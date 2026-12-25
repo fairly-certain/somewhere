@@ -31,25 +31,72 @@ const TERMINAL_NOT_FOUND: Reason = Reason::new("SW_TERMINAL_NOT_FOUND");
 const TERMINAL_INVALID_INPUT: Reason = Reason::new("SW_TERMINAL_INVALID_INPUT");
 const TERMINAL_WRITE_FAILED: Reason = Reason::new("SW_TERMINAL_WRITE_FAILED");
 
+enum StoredFrame {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    Exit(i64),
+    Error(Box<wire::ErrorDetail>),
+}
+
+impl StoredFrame {
+    fn is_output(&self) -> bool {
+        matches!(self, Self::Stdout(_) | Self::Stderr(_))
+    }
+
+    /// Exact base64-encoded byte length without allocating or running the encoder.
+    fn buffered_bytes(&self) -> usize {
+        match self {
+            Self::Stdout(bytes) | Self::Stderr(bytes) => bytes.len().div_ceil(3).saturating_mul(4),
+            Self::Exit(_) | Self::Error(_) => 0,
+        }
+    }
+
+    fn into_wire(self) -> wire::TerminalFrame {
+        match self {
+            Self::Stdout(bytes) => wire::TerminalFrame {
+                kind: wire::TerminalFrameKind::Stdout,
+                data_base64: Some(BASE64.encode(&bytes)),
+                status: None,
+                error: None,
+            },
+            Self::Stderr(bytes) => wire::TerminalFrame {
+                kind: wire::TerminalFrameKind::Stderr,
+                data_base64: Some(BASE64.encode(&bytes)),
+                status: None,
+                error: None,
+            },
+            Self::Exit(status) => wire::TerminalFrame {
+                kind: wire::TerminalFrameKind::Exit,
+                data_base64: None,
+                status: Some(status),
+                error: None,
+            },
+            Self::Error(error) => wire::TerminalFrame {
+                kind: wire::TerminalFrameKind::Error,
+                data_base64: None,
+                status: None,
+                error: Some(*error),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct FrameBuffer {
-    frames: VecDeque<wire::TerminalFrame>,
+    frames: VecDeque<StoredFrame>,
     bytes: usize,
     closed: bool,
 }
 
 impl FrameBuffer {
-    fn push(&mut self, frame: wire::TerminalFrame, approx_bytes: usize) {
+    fn push(&mut self, frame: StoredFrame) {
+        let approx_bytes = frame.buffered_bytes();
         while self.bytes.saturating_add(approx_bytes) > MAX_BUFFERED_BYTES
             && let Some(old) = self.frames.front()
-            && matches!(
-                old.kind,
-                wire::TerminalFrameKind::Stdout | wire::TerminalFrameKind::Stderr
-            )
+            && old.is_output()
         {
             if let Some(dropped) = self.frames.pop_front() {
-                let len = dropped.data_base64.as_ref().map_or(0, String::len);
-                self.bytes = self.bytes.saturating_sub(len);
+                self.bytes = self.bytes.saturating_sub(dropped.buffered_bytes());
             }
         }
         self.bytes = self.bytes.saturating_add(approx_bytes);
@@ -64,9 +111,9 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
-    fn push(&self, frame: wire::TerminalFrame, approx_bytes: usize) {
+    fn push(&self, frame: StoredFrame) {
         if let Ok(mut buf) = self.buffer.lock() {
-            buf.push(frame, approx_bytes);
+            buf.push(frame);
         }
         self.notify.notify_waiters();
     }
@@ -160,45 +207,17 @@ impl TerminalSink for TerminalHub {
                 match chunk {
                     Ok(ExecChunk::Stdout(bytes)) => {
                         stdout.keep(&bytes);
-                        let encoded = BASE64.encode(&bytes);
-                        let len = encoded.len();
-                        entry.push(
-                            wire::TerminalFrame {
-                                kind: wire::TerminalFrameKind::Stdout,
-                                data_base64: Some(encoded),
-                                status: None,
-                                error: None,
-                            },
-                            len,
-                        );
+                        entry.push(StoredFrame::Stdout(bytes));
                     }
                     Ok(ExecChunk::Stderr(bytes)) => {
                         stderr.keep(&bytes);
-                        let encoded = BASE64.encode(&bytes);
-                        let len = encoded.len();
-                        entry.push(
-                            wire::TerminalFrame {
-                                kind: wire::TerminalFrameKind::Stderr,
-                                data_base64: Some(encoded),
-                                status: None,
-                                error: None,
-                            },
-                            len,
-                        );
+                        entry.push(StoredFrame::Stderr(bytes));
                     }
                     Ok(ExecChunk::Truncated) => {
                         truncated = true;
                     }
                     Ok(ExecChunk::Exit(status)) => {
-                        entry.push(
-                            wire::TerminalFrame {
-                                kind: wire::TerminalFrameKind::Exit,
-                                data_base64: None,
-                                status: Some(i64::from(status)),
-                                error: None,
-                            },
-                            0,
-                        );
+                        entry.push(StoredFrame::Exit(i64::from(status)));
                         return Ok(RunOutput {
                             status,
                             truncated: truncated || stdout.full || stderr.full,
@@ -207,32 +226,24 @@ impl TerminalSink for TerminalHub {
                         });
                     }
                     Err(err) => {
-                        entry.push(
-                            wire::TerminalFrame {
-                                kind: wire::TerminalFrameKind::Error,
-                                data_base64: None,
-                                status: None,
-                                error: Some(wire::ErrorDetail {
-                                    actions: Vec::new(),
-                                    binding: None,
-                                    capability: None,
-                                    code: wire::ErrorCode::Failed,
-                                    detail: None,
-                                    generation: None,
-                                    hint: None,
-                                    identity: None,
-                                    intent: None,
-                                    message: err.to_string(),
-                                    module: None,
-                                    provider: None,
-                                    reason: None,
-                                    undo: None,
-                                    vpn: None,
-                                    when_busy: None,
-                                }),
-                            },
-                            0,
-                        );
+                        entry.push(StoredFrame::Error(Box::new(wire::ErrorDetail {
+                            actions: Vec::new(),
+                            binding: None,
+                            capability: None,
+                            code: wire::ErrorCode::Failed,
+                            detail: None,
+                            generation: None,
+                            hint: None,
+                            identity: None,
+                            intent: None,
+                            message: err.to_string(),
+                            module: None,
+                            provider: None,
+                            reason: None,
+                            undo: None,
+                            vpn: None,
+                            when_busy: None,
+                        })));
                         return Err(err);
                     }
                 }
@@ -258,16 +269,20 @@ impl TerminalStream for HubStream {
                 // Register in the waiter list BEFORE locking `buffer`, so a `notify_waiters()`
                 // from `push()` or `close()` between unlock and `.await` is never lost.
                 notified.as_mut().enable();
-                {
+                let next = {
                     let mut buf = self.entry.buffer.lock().ok()?;
                     if let Some(frame) = buf.frames.pop_front() {
-                        let len = frame.data_base64.as_ref().map_or(0, String::len);
-                        buf.bytes = buf.bytes.saturating_sub(len);
-                        return Some(frame);
-                    }
-                    if buf.closed {
+                        buf.bytes = buf.bytes.saturating_sub(frame.buffered_bytes());
+                        Some(frame)
+                    } else if buf.closed {
                         return None;
+                    } else {
+                        None
                     }
+                };
+                if let Some(frame) = next {
+                    // Base64-encode lazily outside the buffer lock only when a client reads.
+                    return Some(frame.into_wire());
                 }
                 notified.await;
             }
@@ -594,15 +609,7 @@ mod tests {
             let producer_entry = Arc::clone(&entry);
             let producer = tokio::spawn(async move {
                 if round % 2 == 0 {
-                    producer_entry.push(
-                        wire::TerminalFrame {
-                            kind: wire::TerminalFrameKind::Stdout,
-                            data_base64: Some(BASE64.encode(b"x")),
-                            status: None,
-                            error: None,
-                        },
-                        1,
-                    );
+                    producer_entry.push(StoredFrame::Stdout(b"x".to_vec()));
                 }
                 producer_entry.close();
             });
@@ -615,5 +622,29 @@ mod tests {
             let expected = usize::from(round % 2 == 0);
             assert_eq!(seen, expected, "round {round}");
         }
+    }
+
+    #[test]
+    fn frame_buffer_tracks_encoded_budget_and_evicts_oldest_output_lazily() {
+        let mut buf = FrameBuffer::default();
+        let half = (MAX_BUFFERED_BYTES / 4) * 3 / 2;
+        buf.push(StoredFrame::Stdout(vec![b'a'; half]));
+        buf.push(StoredFrame::Stderr(vec![b'b'; half]));
+        assert_eq!(buf.frames.len(), 2);
+        buf.push(StoredFrame::Stdout(vec![b'c'; half]));
+        assert_eq!(buf.frames.len(), 2);
+        assert!(buf.bytes <= MAX_BUFFERED_BYTES);
+        let first = buf.frames.pop_front().unwrap().into_wire();
+        assert_eq!(first.kind, wire::TerminalFrameKind::Stderr);
+        assert_eq!(
+            BASE64.decode(first.data_base64.unwrap()).unwrap(),
+            vec![b'b'; half]
+        );
+        let second = buf.frames.pop_front().unwrap().into_wire();
+        assert_eq!(second.kind, wire::TerminalFrameKind::Stdout);
+        assert_eq!(
+            BASE64.decode(second.data_base64.unwrap()).unwrap(),
+            vec![b'c'; half]
+        );
     }
 }

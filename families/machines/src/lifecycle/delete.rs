@@ -25,6 +25,50 @@ use crate::verb::{Failure, Out, described, of_receipt};
 
 /// How long a deletion may run: the destruction analysis reads the guest first.
 pub(super) const DELETE_TIMEOUT: SignedDuration = SignedDuration::from_mins(30);
+/// Maximum retries inside `delete_on_verbs` on explicit `SW_PROVIDER_RATE_LIMITED` responses.
+const DELETE_RETRY_MAX: usize = 3;
+/// Initial exponential backoff delay before retrying a rate-limited delete step.
+const DELETE_RETRY_BASE_DELAY: SignedDuration = SignedDuration::from_millis(500);
+
+fn is_rate_limited(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Refused(r) => r.reason == sw_compute::reason::SW_PROVIDER_RATE_LIMITED,
+        ProviderError::Failed { reason, .. } => {
+            *reason == sw_compute::reason::SW_PROVIDER_RATE_LIMITED
+        }
+        _ => false,
+    }
+}
+
+async fn retry_rate_limited<T, F, Fut>(
+    clock: &dyn sw_compute::Clock,
+    deadline: Option<jiff::Timestamp>,
+    mut call: F,
+) -> Result<T, ProviderError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ProviderError>>,
+{
+    let mut attempt = 0usize;
+    let mut delay = DELETE_RETRY_BASE_DELAY;
+    loop {
+        match call().await {
+            Ok(value) => return Ok(value),
+            Err(err) if is_rate_limited(&err) && attempt < DELETE_RETRY_MAX => {
+                if let Some(limit) = deadline {
+                    let remaining = limit.duration_since(clock.now());
+                    if !remaining.is_positive() || delay >= remaining {
+                        return Err(err);
+                    }
+                }
+                attempt += 1;
+                clock.sleep(delay).await;
+                delay = delay.checked_mul(2).unwrap_or(delay);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 /// `machine.delete.v1`'s arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -99,17 +143,88 @@ impl DeleteTarget {
 
 impl Delete {
     /// The instance's machines after the delete, read under the attempt `op`, or none when
-    /// they cannot be read whole.
+    /// they cannot be read whole. Concurrent post-delete reads on `Idleness::Reported`
+    /// instances coalesce through the shared inventory singleflight so N parallel deletes
+    /// do not trigger N full provider listings.
     async fn listed(
         &self,
         op: &OperationContext,
         target: &DeleteTarget,
     ) -> Option<Vec<crate::row::MachineRow>> {
-        self.instances
-            .listing_unprobed(op, &target.instance)
+        let served = self.instances.by_id.get(&target.instance)?;
+        if !matches!(served.idleness, crate::handlers::Idleness::Reported) {
+            return self
+                .instances
+                .listing_unprobed(op, &target.instance)
+                .await
+                .ok()
+                .map(|(rows, _)| rows);
+        }
+        let inventory = served.inventory.clone()?;
+        let query = sw_compute::InventoryQuery::default();
+        let key = crate::freshness::InventoryFlightKey::of(target.instance.as_str(), &query);
+        let page = self
+            .instances
+            .freshness
+            .singleflight
+            .run(key, || {
+                let inventory = inventory.clone();
+                let query = query.clone();
+                async move { inventory.observe(query).await }
+            })
             .await
-            .ok()
-            .map(|(rows, _)| rows)
+            .ok()?;
+        if !page.complete() {
+            return None;
+        }
+        let now = self.now.as_ref().and_then(|f| f()).unwrap_or_else(|| {
+            self.instances
+                .daemon
+                .get()
+                .map_or(jiff::Timestamp::UNIX_EPOCH, sw_compose::FamilyDaemon::now)
+        });
+        let mut rows: Vec<crate::row::MachineRow> = page
+            .resources
+            .iter()
+            .map(|r| {
+                crate::row::MachineRow::of(
+                    &self.instances.host_name,
+                    served.kind.as_str(),
+                    &target.instance,
+                    r,
+                )
+                .with_preview_capable(served.preview.is_some())
+            })
+            .collect();
+        if op.capability.as_str() == sw_names::MACHINE_DELETE_V1
+            && let Some((del_instance, del_machine)) = self
+                .instances
+                .freshness
+                .activity
+                .in_flight_delete_for(op.attempt.operation)
+            && del_instance == target.instance.as_str()
+        {
+            rows.retain(|r| r.fleet.name != del_machine && r.resource.id != del_machine);
+        }
+        let mut reconciled =
+            self.instances
+                .freshness
+                .tombstones
+                .reconcile_rows(target.instance.as_str(), rows, now);
+        for row in &mut reconciled.rows {
+            self.instances.enrich_guestd_version(row);
+            self.instances.enrich_machine_context(row);
+        }
+        served
+            .observe_emulators(
+                op,
+                &target.instance,
+                &self.instances.host_name,
+                &mut reconciled.rows,
+                false,
+            )
+            .await;
+        Some(reconciled.rows)
     }
 
     fn target(&self, delete: DeleteArguments) -> Result<DeleteTarget, EffectError> {
@@ -147,12 +262,11 @@ impl DeleteTarget {
         op: &OperationContext,
     ) -> Result<(Deleted, Vec<String>, Option<String>, Option<u64>), EffectError> {
         let machine = self.machine.as_str();
-        let removal = Removal::of(
-            machine,
-            verbs.listed(machine).await?,
-            self.force || self.stop_first,
-        )
-        .map_err(ProviderError::from)?;
+        let clock = instances.clock();
+        let initial_listed =
+            retry_rate_limited(clock.as_ref(), op.deadline, || verbs.listed(machine)).await?;
+        let removal = Removal::of(machine, initial_listed, self.force || self.stop_first)
+            .map_err(ProviderError::from)?;
         let (initial_aliases, initial_ext, initial_gen) = match &removal {
             Removal::Delete(r) | Removal::StopFirst(r) => {
                 let mut a = vec![r.id.0.clone()];
@@ -176,7 +290,10 @@ impl DeleteTarget {
                     action: LifecycleAction::Stop,
                     generation: None,
                 };
-                let stopped_receipt = verbs.lifecycle.transition(op, stop).await?;
+                let stopped_receipt = retry_rate_limited(clock.as_ref(), op.deadline, || {
+                    verbs.lifecycle.transition(op, stop.clone())
+                })
+                .await?;
                 // If the stop transition receipt already settled Stopped or Broken, reuse its
                 // fresh post-stop resource directly instead of paying an extra full inventory
                 // sweep; otherwise re-observe the machine.
@@ -186,7 +303,10 @@ impl DeleteTarget {
                 ) {
                     stopped_receipt.resource
                 } else {
-                    let Some(listed) = verbs.listed(machine).await? else {
+                    let Some(listed) =
+                        retry_rate_limited(clock.as_ref(), op.deadline, || verbs.listed(machine))
+                            .await?
+                    else {
                         return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
                     };
                     listed
@@ -234,7 +354,10 @@ impl DeleteTarget {
             generation: resource.generation,
         })?;
         let _ = was_running;
-        allocator.apply(op, plan).await?;
+        retry_rate_limited(clock.as_ref(), op.deadline, || {
+            allocator.apply(op, plan.clone())
+        })
+        .await?;
         Ok((
             Deleted {
                 machine: self.machine.clone(),
@@ -469,5 +592,80 @@ impl Reconcile for Delete {
 
     fn provider_class(&self, arguments: &Value) -> ProviderClass {
         self.instances.class_of(arguments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sw_compute::{Action, Clock, ManualClock, ProviderRefusal, reason};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_rate_limited_retries_with_backoff_and_respects_deadline() {
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let calls = AtomicUsize::new(0);
+        let res = retry_rate_limited(clock.as_ref(), None, || {
+            let n = calls.fetch_add(1, Ordering::AcqRel);
+            async move {
+                if n < 2 {
+                    Err(ProviderError::from(
+                        ProviderRefusal::new(reason::SW_PROVIDER_RATE_LIMITED, "429")
+                            .action(Action::DELETE),
+                    ))
+                } else {
+                    Ok(42usize)
+                }
+            }
+        });
+        let mut fut = std::pin::pin!(res);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        clock.advance(SignedDuration::from_millis(500));
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        clock.advance(SignedDuration::from_secs(1));
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Ok(42))
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), 3);
+
+        // Non-retryable errors and tight deadlines fail immediately without sleeping.
+        let calls_tight = AtomicUsize::new(0);
+        let deadline = clock
+            .now()
+            .checked_add(SignedDuration::from_millis(100))
+            .unwrap();
+        let err = retry_rate_limited(clock.as_ref(), Some(deadline), || {
+            calls_tight.fetch_add(1, Ordering::AcqRel);
+            async {
+                Err::<(), _>(ProviderError::from(
+                    ProviderRefusal::new(reason::SW_PROVIDER_RATE_LIMITED, "429")
+                        .action(Action::DELETE),
+                ))
+            }
+        })
+        .await
+        .expect_err("deadline too tight to sleep");
+        assert!(is_rate_limited(&err));
+        assert_eq!(calls_tight.load(Ordering::Acquire), 1);
+
+        let calls_timeout = AtomicUsize::new(0);
+        let err = retry_rate_limited(clock.as_ref(), None, || {
+            calls_timeout.fetch_add(1, Ordering::AcqRel);
+            async {
+                Err::<(), _>(ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_TIMEOUT,
+                    message: "timed out".into(),
+                })
+            }
+        })
+        .await
+        .expect_err("timeout is not retried inside delete_on_verbs");
+        assert!(!is_rate_limited(&err));
+        assert_eq!(calls_timeout.load(Ordering::Acquire), 1);
     }
 }

@@ -7,6 +7,9 @@
 //! digests and byte counts, and refuses unsafe paths or symlink escapes with typed
 //! `SW_TRANSFER_*` reasons.
 
+use std::collections::VecDeque;
+use std::task::Poll;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sw_kernel_types::EffectFuture;
@@ -349,20 +352,71 @@ where
     let mut offset: u64 = 0;
 
     if stat.size > 0 {
+        struct PrefetchSlot<'a> {
+            want: u64,
+            state: PrefetchState<'a>,
+        }
+        enum PrefetchState<'a> {
+            Pending(TransferFuture<'a, DownloadRangeReply>),
+            Ready(Result<FileTransferReply<DownloadRangeReply>, ProviderError>),
+        }
+
+        let mut parallel = if stat.size > step {
+            usize::from(transfer.capabilities().max_parallel).clamp(1, 8)
+        } else {
+            1
+        };
+        let mut next_launch_offset: u64 = 0;
+        let mut queue: VecDeque<PrefetchSlot<'_>> = VecDeque::with_capacity(parallel);
+
         while offset < stat.size {
-            let want = (stat.size - offset).min(step);
-            let reply = match transfer
-                .download_range(
-                    op,
-                    DownloadRangeRequest {
-                        machine: machine.to_owned(),
-                        path: clean_path.clone(),
-                        offset,
-                        length: want,
-                    },
-                )
-                .await?
-            {
+            let slot = std::future::poll_fn(|cx| {
+                while next_launch_offset < stat.size && queue.len() < parallel {
+                    let want = (stat.size - next_launch_offset).min(step);
+                    let fut = transfer.download_range(
+                        op,
+                        DownloadRangeRequest {
+                            machine: machine.to_owned(),
+                            path: clean_path.clone(),
+                            offset: next_launch_offset,
+                            length: want,
+                        },
+                    );
+                    queue.push_back(PrefetchSlot {
+                        want,
+                        state: PrefetchState::Pending(fut),
+                    });
+                    next_launch_offset = next_launch_offset.saturating_add(want);
+                }
+                for item in &mut queue {
+                    if let PrefetchState::Pending(fut) = &mut item.state
+                        && let Poll::Ready(res) = fut.as_mut().poll(cx)
+                    {
+                        item.state = PrefetchState::Ready(res);
+                    }
+                }
+                if matches!(
+                    queue.front(),
+                    Some(PrefetchSlot {
+                        state: PrefetchState::Ready(_),
+                        ..
+                    })
+                ) {
+                    Poll::Ready(queue.pop_front())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+
+            let Some(PrefetchSlot {
+                want,
+                state: PrefetchState::Ready(res),
+            }) = slot
+            else {
+                break;
+            };
+            let reply = match res? {
                 FileTransferReply::NotRunning(state) => {
                     return Ok(FileTransferReply::NotRunning(state));
                 }
@@ -401,7 +455,15 @@ where
             }
             hasher.update(&reply.data);
             on_chunk(&reply.data)?;
-            offset = offset.saturating_add(reply.data.len() as u64);
+            let got_len = reply.data.len() as u64;
+            offset = offset.saturating_add(got_len);
+            if got_len < want {
+                // Short read: drop remaining prefetched ranges that assumed full chunks and
+                // continue sequentially from the actual offset.
+                queue.clear();
+                parallel = 1;
+                next_launch_offset = offset;
+            }
         }
     }
 
@@ -429,4 +491,317 @@ where
         sha256: final_hex,
         mode: stat.mode.unwrap_or(0o600) & 0o777,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::task::{Context, Waker};
+
+    use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId, RestartCount};
+
+    use super::*;
+
+    fn test_op() -> OperationContext {
+        OperationContext::new(
+            sw_kernel_types::faults::attempt(
+                OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+                RestartCount::ZERO,
+                1,
+            ),
+            DaemonIdentity::alone(DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1)),
+            CapabilityName::new("machine.transfer.v1").expect("cap"),
+            None,
+        )
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct GateState {
+        in_flight: usize,
+        released: bool,
+        max_seen: usize,
+        wakers: Vec<Waker>,
+    }
+
+    #[derive(Debug)]
+    struct ParallelDownloadMock {
+        payload: Vec<u8>,
+        max_parallel: u16,
+        gate_target: usize,
+        short_first_len: Option<usize>,
+        gate: Arc<Mutex<GateState>>,
+        dropped_after_short: Arc<AtomicUsize>,
+        offsets_requested: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl ParallelDownloadMock {
+        fn new(payload: Vec<u8>, max_parallel: u16, gate_target: usize) -> Self {
+            Self {
+                payload,
+                max_parallel,
+                gate_target,
+                short_first_len: None,
+                gate: Arc::new(Mutex::new(GateState::default())),
+                dropped_after_short: Arc::new(AtomicUsize::new(0)),
+                offsets_requested: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    struct DropCounter(Arc<AtomicUsize>, bool);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    struct GatedRangeFuture {
+        gate: Arc<Mutex<GateState>>,
+        gate_target: usize,
+        entered: bool,
+        ready: bool,
+        reply: Option<DownloadRangeReply>,
+        // Delay early offsets until later offsets finish to prove ordering.
+        delay_polls: usize,
+        drop_counter: DropCounter,
+    }
+
+    impl Future for GatedRangeFuture {
+        type Output = Result<FileTransferReply<DownloadRangeReply>, ProviderError>;
+
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            if this.gate_target > 1 {
+                let mut g = this.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                if !this.entered {
+                    this.entered = true;
+                    g.in_flight += 1;
+                    g.max_seen = g.max_seen.max(g.in_flight);
+                    if g.in_flight >= this.gate_target {
+                        g.released = true;
+                        let wakers = std::mem::take(&mut g.wakers);
+                        drop(g);
+                        for w in wakers {
+                            w.wake();
+                        }
+                    } else {
+                        g.wakers.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                } else if !g.released {
+                    g.wakers.push(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+            if this.delay_polls > 0 {
+                this.delay_polls -= 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.ready = true;
+            this.drop_counter.1 = false;
+            if this.gate_target > 1 {
+                let mut g = this.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                g.in_flight = g.in_flight.saturating_sub(1);
+            }
+            let reply = this.reply.take().expect("polled after ready");
+            Poll::Ready(Ok(FileTransferReply::Ok(reply)))
+        }
+    }
+
+    impl Drop for GatedRangeFuture {
+        fn drop(&mut self) {
+            if self.entered && !self.ready && self.gate_target > 1 {
+                let mut g = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                g.in_flight = g.in_flight.saturating_sub(1);
+            }
+        }
+    }
+
+    impl FileTransfer for ParallelDownloadMock {
+        fn capabilities(&self) -> TransferCapabilities {
+            TransferCapabilities::bounded_exec_baseline(self.max_parallel)
+        }
+
+        fn stat_file<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            _request: TransferStatRequest,
+        ) -> TransferFuture<'a, TransferStatReply> {
+            let size = self.payload.len() as u64;
+            let sha = sha256_hex(&self.payload);
+            Box::pin(async move {
+                Ok(FileTransferReply::Ok(TransferStatReply {
+                    exists: true,
+                    kind: Some(TransferEntryKind::Regular),
+                    size,
+                    sha256: Some(sha),
+                    mode: Some(0o644),
+                }))
+            })
+        }
+
+        fn download_range<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            request: DownloadRangeRequest,
+        ) -> TransferFuture<'a, DownloadRangeReply> {
+            let start = request.offset as usize;
+            let mut len = request.length as usize;
+            let is_short_victim = self.short_first_len.is_some() && matches!(request.offset, 4 | 8);
+            if let Some(short) = self.short_first_len
+                && request.offset == 0
+            {
+                len = len.min(short);
+            }
+            let end = start.saturating_add(len).min(self.payload.len());
+            let data = self.payload[start..end].to_vec();
+            let reply = DownloadRangeReply {
+                chunk_sha256: sha256_hex(&data),
+                eof: end == self.payload.len(),
+                total_size: self.payload.len() as u64,
+                offset: request.offset,
+                data,
+            };
+            self.offsets_requested
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.offset);
+            let delay_polls = if request.offset == 0 && self.short_first_len.is_none() {
+                3
+            } else if is_short_victim {
+                5
+            } else {
+                0
+            };
+            let gate_target =
+                if self.short_first_len.is_some() && !matches!(request.offset, 0 | 4 | 8) {
+                    1
+                } else {
+                    self.gate_target
+                };
+            Box::pin(GatedRangeFuture {
+                gate: Arc::clone(&self.gate),
+                gate_target,
+                entered: false,
+                ready: false,
+                reply: Some(reply),
+                delay_polls,
+                drop_counter: DropCounter(Arc::clone(&self.dropped_after_short), is_short_victim),
+            })
+        }
+
+        fn stage_write_range<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            _request: StageWriteRequest,
+        ) -> TransferFuture<'a, StageWriteReply> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn commit_staged_file<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            _request: CommitStagedRequest,
+        ) -> TransferFuture<'a, CommitStagedReply> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn abort_staged_file<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            _request: AbortStagedRequest,
+        ) -> TransferFuture<'a, ()> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    #[test]
+    fn download_file_streaming_pipelines_in_parallel_and_emits_in_exact_order() {
+        let payload: Vec<u8> = (0..22u8).collect();
+        let mock = ParallelDownloadMock::new(payload.clone(), 3, 3);
+        let op = test_op();
+        let mut received = Vec::new();
+        let mut chunk_sizes = Vec::new();
+        let reply = block_on(download_file_streaming(
+            &mock,
+            &op,
+            "vm-1",
+            "dist/data.bin",
+            4,
+            |chunk| {
+                chunk_sizes.push(chunk.len());
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        ))
+        .expect("download succeeds");
+        let FileTransferReply::Ok(committed) = reply else {
+            panic!("expected Ok reply");
+        };
+        assert_eq!(committed.size, payload.len() as u64);
+        assert_eq!(committed.sha256, sha256_hex(&payload));
+        assert_eq!(received, payload);
+        assert_eq!(chunk_sizes, vec![4, 4, 4, 4, 4, 2]);
+        let max_seen = mock
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .max_seen;
+        assert_eq!(max_seen, 3, "must pipeline exactly up to max_parallel=3");
+    }
+
+    #[test]
+    fn download_file_streaming_drops_prefetched_chunks_on_short_read_and_continues_sequentially() {
+        let payload: Vec<u8> = (0..14u8).collect();
+        let mut mock = ParallelDownloadMock::new(payload.clone(), 3, 3);
+        mock.short_first_len = Some(2);
+        let op = test_op();
+        let mut received = Vec::new();
+        let mut chunk_sizes = Vec::new();
+        let reply = block_on(download_file_streaming(
+            &mock,
+            &op,
+            "vm-1",
+            "dist/short.bin",
+            4,
+            |chunk| {
+                chunk_sizes.push(chunk.len());
+                received.extend_from_slice(chunk);
+                Ok(())
+            },
+        ))
+        .expect("short-read download succeeds");
+        let FileTransferReply::Ok(committed) = reply else {
+            panic!("expected Ok reply");
+        };
+        assert_eq!(committed.size, payload.len() as u64);
+        assert_eq!(committed.sha256, sha256_hex(&payload));
+        assert_eq!(received, payload);
+        assert_eq!(chunk_sizes, vec![2, 4, 4, 4]);
+        let offsets = mock
+            .offsets_requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(offsets, vec![0, 4, 8, 2, 6, 10]);
+        assert_eq!(mock.dropped_after_short.load(Ordering::Acquire), 2);
+    }
 }

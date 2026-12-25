@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -163,6 +164,7 @@ impl Verb for TransferRun {
                     &transfer_id,
                     input.mode,
                     caps.max_request_bytes,
+                    caps.max_parallel,
                     stage_only,
                 )
                 .await?
@@ -228,6 +230,7 @@ async fn run_upload(
     transfer_id: &str,
     requested_mode: Option<u32>,
     max_request_bytes: u64,
+    max_parallel: u16,
     stage_only: bool,
 ) -> Result<(u64, String, u32), Failure> {
     let lstat = std::fs::symlink_metadata(local_path).map_err(|e| {
@@ -265,52 +268,95 @@ async fn run_upload(
     let raw_mode = requested_mode.unwrap_or_else(|| fstat.permissions().mode() & 0o777);
     let final_mode = validate_transfer_mode(raw_mode, &name.name)?;
     let chunk_cap = (max_request_bytes as usize).clamp(4096, MAX_TRANSFER_CHUNK_BYTES as usize);
+    let parallel = usize::from(max_parallel).clamp(1, 8);
     let stage_id = format!("tx_{}", &sha256_hex(transfer_id.as_bytes())[..16]);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; chunk_cap];
     let mut offset = 0u64;
 
     let upload_res: Result<sw_compute::CommitStagedReply, Failure> = async {
-        loop {
-            let n = file.read(&mut buf).map_err(|e| {
-                refused(
-                    compute_transfer::reason::SW_TRANSFER_INTEGRITY,
-                    format!("read local source: {e}"),
-                )
-            })?;
-            if n == 0 && offset > 0 {
-                break;
-            }
-            let slice = &buf[..n];
-            hasher.update(slice);
-            match ft
-                .stage_write_range(
-                    op,
-                    StageWriteRequest {
-                        machine: name.name.clone(),
-                        stage_id: stage_id.clone(),
-                        path: clean_remote.to_owned(),
-                        offset,
-                        data: slice.to_vec(),
-                    },
-                )
-                .await?
-            {
-                FileTransferReply::NotRunning(state) => {
-                    return Err(refused(
-                        reason::SW_MACHINE_NOT_RUNNING,
-                        format!("{qualified} is {}", state.word()),
-                    )
-                    .into());
-                }
-                FileTransferReply::Ok(_) => {
+        let mut in_flight: Vec<sw_compute::TransferFuture<'_, sw_compute::StageWriteReply>> =
+            Vec::with_capacity(parallel);
+        let mut eof = false;
+        std::future::poll_fn(|cx| -> Poll<Result<(), Failure>> {
+            loop {
+                while !eof && in_flight.len() < parallel {
+                    let n = match file.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            in_flight.clear();
+                            return Poll::Ready(Err(refused(
+                                compute_transfer::reason::SW_TRANSFER_INTEGRITY,
+                                format!("read local source: {e}"),
+                            )
+                            .into()));
+                        }
+                    };
+                    if n == 0 {
+                        eof = true;
+                        if offset == 0 {
+                            in_flight.push(ft.stage_write_range(
+                                op,
+                                StageWriteRequest {
+                                    machine: name.name.clone(),
+                                    stage_id: stage_id.clone(),
+                                    path: clean_remote.to_owned(),
+                                    offset: 0,
+                                    data: Vec::new(),
+                                },
+                            ));
+                        }
+                        break;
+                    }
+                    let slice = &buf[..n];
+                    hasher.update(slice);
+                    let chunk_offset = offset;
                     offset = offset.saturating_add(n as u64);
+                    in_flight.push(ft.stage_write_range(
+                        op,
+                        StageWriteRequest {
+                            machine: name.name.clone(),
+                            stage_id: stage_id.clone(),
+                            path: clean_remote.to_owned(),
+                            offset: chunk_offset,
+                            data: slice.to_vec(),
+                        },
+                    ));
+                }
+                if in_flight.is_empty() {
+                    return Poll::Ready(Ok(()));
+                }
+                let mut made_progress = false;
+                let mut i = 0usize;
+                while i < in_flight.len() {
+                    match in_flight[i].as_mut().poll(cx) {
+                        Poll::Ready(Ok(FileTransferReply::Ok(_))) => {
+                            drop(in_flight.swap_remove(i));
+                            made_progress = true;
+                        }
+                        Poll::Ready(Ok(FileTransferReply::NotRunning(state))) => {
+                            in_flight.clear();
+                            return Poll::Ready(Err(refused(
+                                reason::SW_MACHINE_NOT_RUNNING,
+                                format!("{qualified} is {}", state.word()),
+                            )
+                            .into()));
+                        }
+                        Poll::Ready(Err(err)) => {
+                            in_flight.clear();
+                            return Poll::Ready(Err(err.into()));
+                        }
+                        Poll::Pending => {
+                            i += 1;
+                        }
+                    }
+                }
+                if !made_progress {
+                    return Poll::Pending;
                 }
             }
-            if n == 0 {
-                break;
-            }
-        }
+        })
+        .await?;
         let mut hex = String::with_capacity(64);
         for byte in hasher.finalize() {
             use std::fmt::Write as _;
@@ -691,6 +737,7 @@ mod tests {
             "tx_stage1",
             Some(0o644),
             65536,
+            2,
             true,
         )
         .await
@@ -725,6 +772,191 @@ mod tests {
             std::fs::read(&dst).unwrap(),
             b"existing-local-bytes",
             "stage_only download must leave existing local destination untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_upload_pipelines_chunks_concurrently_up_to_max_parallel_and_preserves_sha256() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug, Default)]
+        struct UploadGate {
+            in_flight: usize,
+            released: bool,
+            max_seen: usize,
+            wakers: Vec<std::task::Waker>,
+        }
+
+        struct GatedWrite {
+            gate: Arc<Mutex<UploadGate>>,
+            target: usize,
+            entered: bool,
+            staged: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            req: Option<StageWriteRequest>,
+        }
+
+        impl std::future::Future for GatedWrite {
+            type Output = Result<FileTransferReply<StageWriteReply>, sw_compute::ProviderError>;
+
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<Self::Output> {
+                let this = self.get_mut();
+                let mut g = this.gate.lock().unwrap();
+                if !this.entered {
+                    this.entered = true;
+                    g.in_flight += 1;
+                    g.max_seen = g.max_seen.max(g.in_flight);
+                    if g.in_flight >= this.target {
+                        g.released = true;
+                        let wakers = std::mem::take(&mut g.wakers);
+                        drop(g);
+                        for w in wakers {
+                            w.wake();
+                        }
+                    } else {
+                        g.wakers.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                } else if !g.released {
+                    g.wakers.push(cx.waker().clone());
+                    return Poll::Pending;
+                } else {
+                    drop(g);
+                }
+                let req = this.req.take().unwrap();
+                {
+                    let mut g = this.gate.lock().unwrap();
+                    g.in_flight = g.in_flight.saturating_sub(1);
+                }
+                let mut map = this.staged.lock().unwrap();
+                let buf = map.entry(req.stage_id).or_default();
+                let start = req.offset as usize;
+                let end = start + req.data.len();
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[start..end].copy_from_slice(&req.data);
+                let reply = StageWriteReply {
+                    bytes_written: req.data.len() as u64,
+                    chunk_sha256: sha256_hex(&req.data),
+                };
+                Poll::Ready(Ok(FileTransferReply::Ok(reply)))
+            }
+        }
+
+        #[derive(Debug)]
+        struct ParallelFt {
+            caps: TransferCapabilities,
+            gate: Arc<Mutex<UploadGate>>,
+            staged: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            committed: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl FileTransfer for ParallelFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                self.caps.clone()
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                Box::pin(GatedWrite {
+                    gate: Arc::clone(&self.gate),
+                    target: 3,
+                    entered: false,
+                    staged: Arc::clone(&self.staged),
+                    req: Some(req),
+                })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                let staged = Arc::clone(&self.staged);
+                let committed = Arc::clone(&self.committed);
+                Box::pin(async move {
+                    let data = staged.lock().unwrap().remove(&req.stage_id).unwrap();
+                    let sha = sha256_hex(&data);
+                    assert_eq!(data.len() as u64, req.expected_size);
+                    assert_eq!(sha, req.expected_sha256);
+                    let size = data.len() as u64;
+                    committed.lock().unwrap().insert(req.path, data);
+                    Ok(FileTransferReply::Ok(CommitStagedReply {
+                        size,
+                        sha256: sha,
+                        mode: req.mode,
+                    }))
+                })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                Box::pin(async { Ok(FileTransferReply::Ok(())) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        let payload: Vec<u8> = (0..(4 * 4096 + 13)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+
+        let ft = ParallelFt {
+            caps: TransferCapabilities::bounded_exec_baseline(3),
+            gate: Arc::new(Mutex::new(UploadGate::default())),
+            staged: Arc::new(Mutex::new(BTreeMap::new())),
+            committed: Arc::new(Mutex::new(BTreeMap::new())),
+            writes: Arc::new(AtomicUsize::new(0)),
+        };
+        let op = dummy_op();
+        let name = MachineName {
+            kind: Some("local".into()),
+            name: "vm-1".into(),
+        };
+
+        let (sz, sha, _) = run_upload(
+            &ft,
+            &op,
+            &name,
+            "local/vm-1",
+            &src,
+            "dist/big.bin",
+            "tx_parallel",
+            Some(0o644),
+            4096,
+            3,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sz, payload.len() as u64);
+        assert_eq!(sha, sha256_hex(&payload));
+        assert_eq!(ft.writes.load(Ordering::Acquire), 5);
+        assert_eq!(ft.gate.lock().unwrap().max_seen, 3);
+        assert_eq!(
+            ft.committed.lock().unwrap().get("dist/big.bin").unwrap(),
+            &payload
         );
     }
 }

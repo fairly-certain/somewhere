@@ -403,7 +403,11 @@ impl ExecControl for BufferedStdinControl {
 }
 
 fn stdin_wait_timeout(machine: &str, span: SignedDuration, why: &str) -> ProviderError {
-    let secs = span.as_secs().max(1);
+    let secs = if span.is_positive() {
+        span.as_secs().max(1)
+    } else {
+        0
+    };
     ProviderError::Failed {
         reason: reason::SW_PROVIDER_TIMEOUT,
         message: format!("timed out waiting for streamed stdin on {machine}: {why} {secs} s"),
@@ -921,5 +925,15 @@ mod tests {
             drop(s.rx.await.expect("collected"));
             assert_eq!(held(room), 0);
         }
+    }
+
+    #[test]
+    fn expired_stdin_timeout_reports_zero_seconds_instead_of_one() {
+        let zero = stdin_wait_timeout("vm-1", SignedDuration::ZERO, "past deadline of");
+        assert!(zero.to_string().ends_with("0 s"), "{zero}");
+        let neg = stdin_wait_timeout("vm-1", SignedDuration::from_secs(-5), "past deadline of");
+        assert!(neg.to_string().ends_with("0 s"), "{neg}");
+        let subsec = stdin_wait_timeout("vm-1", SignedDuration::from_millis(250), "within");
+        assert!(subsec.to_string().ends_with("1 s"), "{subsec}");
     }
 }
