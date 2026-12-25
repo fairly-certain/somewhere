@@ -250,6 +250,7 @@ export {
   type ExecPermitOptions,
   type ExecReadyReport,
   type GuestExec,
+  type GuestUpload,
   type GuestExecOptions,
   type GuestExecResult,
   type RunDetachedWithDrainOptions,
@@ -269,6 +270,7 @@ export {
 
 export {
   createBrokerStreamFileTransfer,
+  uploadToEndpoint,
   createExecFallbackFileTransfer,
   DEFAULT_EXEC_TRANSFER_CHUNK_BYTES,
   MAX_BROKER_STAGED_UPLOAD_BYTES,

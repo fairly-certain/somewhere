@@ -265,6 +265,17 @@ describe("provider-freestyle", () => {
     expect(binRan).toEqual({ kind: "exited", status: 0 });
     expect(Number(cBin.out.join("").trim())).toBe(binStdin.byteLength);
 
+    // Over 1 MiB it is staged, in chunks as large as one exec's stdin may be.
+    const bigStdin = new Uint8Array(3 * 1024 * 1024 + 5).map((_, i) => i % 253);
+    const cBig = collect();
+    const bigRan = await inst.run!(
+      fx("k-run-big"),
+      { machine: "box-1", argv: ["wc", "-c"], dir: "home", stdin: bigStdin, timeoutMs: 20_000, timeoutRaw: "PT20S" },
+      cBig.output,
+    );
+    expect(bigRan).toEqual({ kind: "exited", status: 0 });
+    expect(Number(cBig.out.join("").trim())).toBe(bigStdin.byteLength);
+
     // Preview without TLS rule refuses with SW_PROVIDER_ACTION_UNSUPPORTED (never fabricates *.vm.freestyle.sh)
     await expect(inst.preview!(readCx(), "box-1", 3000)).rejects.toMatchObject({
       reason: Reason.SW_PROVIDER_ACTION_UNSUPPORTED,

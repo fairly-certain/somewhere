@@ -225,6 +225,17 @@ export async function startMockDaytona(certDir: string, port = 0, options?: Mock
         const res = await portableShellExec(String(jsonBody.command ?? ""));
         return ctx.send(200, { exitCode: res.exitCode, result: res.stdout + res.stderr });
       }
+
+      const upMatch = path.match(/^\/toolbox\/([^/]+)\/files\/upload$/);
+      if (method === "POST" && upMatch) {
+        if (!sandboxes.has(decodeURIComponent(upMatch[1]!))) return ctx.send(404, { message: "sandbox not found" });
+        const form = await new Response(new Uint8Array(ctx.rawBody), { headers: { "Content-Type": String(ctx.req.headers["content-type"]) } }).formData();
+        const file = form.get("file");
+        const target = ctx.url.searchParams.get("path");
+        if (!(file instanceof Blob) || !target) return ctx.send(400, { message: "file and path are required" });
+        await Bun.write(target, file);
+        return ctx.send(200, {});
+      }
     },
   });
 

@@ -58,6 +58,7 @@ import {
   type FileTransfer,
   SW_META_INSTANCE,
   unscopeCaptureOrRefuse,
+  uploadToEndpoint,
   validateCloudBaseUrl,
   validateNormalizedGuestDir,
   validatePosixEnv,
@@ -73,6 +74,7 @@ import {
   type Attempted,
   type CaptureReceipt,
   type CaptureRef,
+  type BrokerFileEndpoint,
   type ComputeInstance,
   type ComputeProviderApp,
   type DeleteRequest,
@@ -510,19 +512,23 @@ class BlaxelInstance implements ComputeInstance {
             .withResource(machine);
         }
         if (found.state.kind !== "running") return TransferReply.notRunning(found.state);
-        const remotePath = cleanPath.startsWith("/") ? cleanPath.slice(1) : cleanPath;
-        const encoded = remotePath.split("/").map(encodeURIComponent).join("/");
-        const base = `/${encodeURIComponent(this.workspace)}/sandboxes/${encodeURIComponent(found.id)}/filesystem/${encoded}`;
-        return TransferReply.ok({
-          destination: DEST_BLAXEL_RUN,
-          generation: `${found.id}:${found.generation}`,
-          downloadPath: base,
-          uploadPath: base,
-          uploadMethod: "PUT",
-          headers: this.workspaceHeaders(),
-        });
+        return TransferReply.ok({ ...this.fileEndpoint(found.id, cleanPath), generation: `${found.id}:${found.generation}` });
       },
     });
+  }
+
+  /** Where the sandbox reads and writes one guest file. */
+  private fileEndpoint(sandboxName: string, guestPath: string): Omit<BrokerFileEndpoint, "generation"> {
+    const remotePath = guestPath.startsWith("/") ? guestPath.slice(1) : guestPath;
+    const encoded = remotePath.split("/").map(encodeURIComponent).join("/");
+    const path = `/${encodeURIComponent(this.workspace)}/sandboxes/${encodeURIComponent(sandboxName)}/filesystem/${encoded}`;
+    return {
+      destination: DEST_BLAXEL_RUN,
+      downloadPath: path,
+      uploadPath: path,
+      uploadMethod: "PUT",
+      headers: this.workspaceHeaders(),
+    };
   }
 
   private workspaceHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -1649,6 +1655,7 @@ class BlaxelInstance implements ComputeInstance {
       signal: cx.signal,
       chunkBytes: STAGE_STDIN_CHUNK_BYTES,
       concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
+      upload: (path, bytes, signal) => uploadToEndpoint(this.net, "blaxel", this.fileEndpoint(sandboxName, path), path, bytes, signal),
     });
     if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
     cmd = wrapped.command;

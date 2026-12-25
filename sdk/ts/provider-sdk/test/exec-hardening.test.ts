@@ -699,6 +699,76 @@ describe("verified stdin staging", () => {
     expect(uploads.every((u) => u.command.length < 200)).toBe(true);
   });
 
+  test("the provider's own file API carries all of the stdin in one request, and one check follows", async () => {
+    const tmpDir = scratchDir();
+    const stdin = randomBytes(700_001);
+    const calls: ExecCall[] = [];
+    const staged = await stageStdinVerified({
+      exec: shExec(calls),
+      upload: async (path, bytes) => writeFileSync(path, bytes),
+      stdin,
+      instanceId: "inst",
+      key: "k-up",
+      resource: "m1",
+      label: "forge-test",
+      tmpDir,
+    });
+    if (staged.kind !== "staged") throw new Error("expected staged");
+    expect(readFileSync(staged.remotePath).equals(stdin)).toBe(true);
+    expect(calls.map((c) => c.tag)).toEqual(["stdin-check"]);
+  });
+
+  test("an upload that fails, or that stores something else, falls back to chunks", async () => {
+    for (const upload of [
+      async () => {
+        throw new Error("HTTP 404");
+      },
+      async (path: string, bytes: Uint8Array) => writeFileSync(path, bytes.subarray(1)),
+    ]) {
+      const tmpDir = scratchDir();
+      const stdin = randomBytes(60_000);
+      const staged = await stageStdinVerified({
+        exec: shExec(),
+        upload,
+        stdin,
+        instanceId: "inst",
+        key: "k-up-fails",
+        resource: "m1",
+        label: "forge-test",
+        tmpDir,
+      });
+      if (staged.kind !== "staged") throw new Error("expected staged");
+      expect(readFileSync(staged.remotePath).equals(stdin)).toBe(true);
+      expect(readdirSync(tmpDir).length).toBe(1);
+    }
+  });
+
+  test("a cancelled upload removes what it stored and sends no chunks", async () => {
+    const tmpDir = scratchDir();
+    const calls: ExecCall[] = [];
+    const ac = new AbortController();
+    const err = await caught(
+      stageStdinVerified({
+        exec: shExec(calls),
+        upload: async (path, bytes) => {
+          writeFileSync(path, bytes);
+          ac.abort(new Error("stop"));
+          throw new Error("aborted");
+        },
+        stdin: randomBytes(60_000),
+        instanceId: "inst",
+        key: "k-up-abort",
+        resource: "m1",
+        label: "forge-test",
+        signal: ac.signal,
+        tmpDir,
+      }),
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(calls.map((c) => c.tag)).toEqual(["stdin-clean"]);
+    expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
   test("a corrupted chunk is refused with SW_PROVIDER_FAILED and every staged file is removed", async () => {
     const tmpDir = scratchDir();
     const calls: ExecCall[] = [];

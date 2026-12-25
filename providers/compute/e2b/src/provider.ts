@@ -54,6 +54,7 @@ import {
   sleepAbortable,
   State,
   unscopeCaptureOrRefuse,
+  uploadToEndpoint,
   validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
@@ -66,6 +67,7 @@ import {
   type Attempted,
   type CaptureReceipt,
   type CaptureRef,
+  type BrokerFileEndpoint,
   type ComputeInstance,
   type ComputeProviderApp,
   type DeleteRequest,
@@ -456,22 +458,29 @@ class E2bInstance implements ComputeInstance {
         if (state.kind !== "running") return TransferReply.notRunning(state);
         this.rememberToken(found);
         const token = found.envdAccessToken ?? this.envdTokens.get(found.sandboxID);
-        const encoded = encodeURIComponent(cleanPath);
         return TransferReply.ok({
-          destination: DEST_ENVD,
+          ...this.fileEndpoint(found.sandboxID, token, cleanPath),
           generation: `${found.sandboxID}:${this.toResource(found).generation}`,
-          downloadPath: `/files?path=${encoded}`,
-          uploadPath: `/files?path=${encoded}`,
-          uploadMethod: "POST",
-          multipartField: "file",
-          headers: {
-            "E2b-Sandbox-Id": found.sandboxID,
-            "E2b-Sandbox-Port": ENVD_PORT,
-            ...(token ? { "X-Access-Token": token } : {}),
-          },
         });
       },
     });
+  }
+
+  /** Where envd reads and writes one guest file. */
+  private fileEndpoint(sandboxID: string, token: string | undefined, guestPath: string): Omit<BrokerFileEndpoint, "generation"> {
+    const path = `/files?path=${encodeURIComponent(guestPath)}`;
+    return {
+      destination: DEST_ENVD,
+      downloadPath: path,
+      uploadPath: path,
+      uploadMethod: "POST",
+      multipartField: "file",
+      headers: {
+        "E2b-Sandbox-Id": sandboxID,
+        "E2b-Sandbox-Port": ENVD_PORT,
+        ...(token ? { "X-Access-Token": token } : {}),
+      },
+    };
   }
 
   private apiPath(path: string): string {
@@ -1146,6 +1155,7 @@ class E2bInstance implements ComputeInstance {
       signal: cx.signal,
       chunkBytes: STAGE_STDIN_CHUNK_BYTES,
       concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
+      upload: (path, bytes, signal) => uploadToEndpoint(this.net, "e2b", this.fileEndpoint(sandboxID, token, path), path, bytes, signal),
     });
     if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
     cmd = wrapped.command;

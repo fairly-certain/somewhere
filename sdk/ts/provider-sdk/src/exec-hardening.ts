@@ -377,6 +377,12 @@ export interface GuestExecOptions {
  */
 export type GuestExec = (command: string, options: GuestExecOptions) => Promise<GuestExecResult>;
 
+/**
+ * Writes `bytes` to an absolute guest path over the provider's own file API, and throws when it
+ * did not. {@link stageStdinVerified} checks what was written, so an implementation need not.
+ */
+export type GuestUpload = (path: string, bytes: Uint8Array, signal?: AbortSignal) => Promise<void>;
+
 // ---------------------------------------------------------------------------
 // waitForExecReady
 // ---------------------------------------------------------------------------
@@ -687,6 +693,11 @@ export interface StageStdinVerifiedOptions {
    * 128 KiB, so this is what lets a chunk be megabytes. The `exec` given must honour `stdin`.
    */
   chunksOnStdin?: boolean;
+  /**
+   * The provider's own file API. One request then carries all of the stdin, where chunks in
+   * commands of 32 KiB take tens of execs a megabyte. When it fails, the chunks are sent instead.
+   */
+  upload?: GuestUpload;
   /** Fixes the path nonce; for tests. */
   nonce?: string;
   /** Absolute guest directory to stage under. Default `/tmp`. */
@@ -698,12 +709,14 @@ export type StagedStdin =
   | { kind: "not_running"; state: MachineState };
 
 /**
- * Stages large stdin in the guest as base64 chunks, assembles it, and verifies the
- * result with {@link verifyStagedFile}. On any failure the staged directory and
+ * Stages large stdin in the guest and verifies the result with {@link verifyStagedFile}. It goes
+ * in one request over `upload` when the provider has one, else as base64 chunks that are
+ * assembled in the guest. On any failure the staged directory and
  * file are removed (best effort, without the caller's signal) before the error
  * propagates.
  *
- * Step tags: `stdin-prep`, `stdin-<part>`, `stdin-cat`, `stdin-clean`.
+ * Step tags: `stdin-check` after an upload; `stdin-prep`, `stdin-<part>`, `stdin-cat`,
+ * `stdin-clean` for chunks.
  * Feed the staged file to the command with {@link buildStagedStdinRunCommand}.
  */
 export async function stageStdinVerified(options: StageStdinVerifiedOptions): Promise<StagedStdin> {
@@ -713,6 +726,33 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
   assertShellSafeLabel(options.label);
   const { remotePath, stagedDir } = stagedStdinPaths(options.instanceId, options.key, options.nonce, options.tmpDir);
   const digest = sha256Hex(stdin);
+
+  // A name of its own: an upload that is given up on may still arrive, and must not touch the
+  // file the chunks are assembled into.
+  const uploadPath = `${remotePath}.up`;
+  if (options.upload) {
+    try {
+      await options.upload(uploadPath, stdin, signal);
+      const verdict = await verifyStagedFile({
+        exec,
+        resource,
+        signal,
+        remotePath: uploadPath,
+        expectedBytes: stdin.byteLength,
+        expectedSha256: digest,
+        label: options.label,
+        tag: "stdin-check",
+      });
+      if (verdict.kind === "not_running") return verdict;
+      return { kind: "staged", remotePath: uploadPath, digest, bytes: stdin.byteLength };
+    } catch (err) {
+      if (signal?.aborted) {
+        await exec(`rm -f ${shellQuote(uploadPath)}`, { tag: "stdin-clean", timeoutSeconds: 15 }).catch(() => {});
+        throw err;
+      }
+      // Chunks need nothing but exec, and say what is wrong when that fails too.
+    }
+  }
 
   // Empty stdin still stages one (empty) part, so the assembly glob always matches a file.
   const partCount = Math.max(1, Math.ceil(stdin.byteLength / chunkBytes));
@@ -728,7 +768,7 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
   }
 
   const prep = await exec(
-    `rm -rf ${shellQuote(stagedDir)} ${shellQuote(remotePath)} && mkdir -p ${shellQuote(stagedDir)}`,
+    `rm -rf ${shellQuote(stagedDir)} ${shellQuote(remotePath)}${options.upload ? ` ${shellQuote(uploadPath)}` : ""} && mkdir -p ${shellQuote(stagedDir)}`,
     { tag: "stdin-prep", timeoutSeconds: 30, signal },
   );
   if (prep.kind === "not_running") return prep;
@@ -1380,6 +1420,8 @@ export interface WrapCommandWithStdinOptions {
   readonly signal?: AbortSignal;
   readonly chunkBytes?: number;
   readonly concurrency?: number;
+  /** See {@link StageStdinVerifiedOptions.upload}. */
+  readonly upload?: GuestUpload;
   readonly tmpDir?: string;
   readonly mismatchText?: string;
 }
@@ -1414,6 +1456,7 @@ export async function wrapCommandWithStdin(
     signal: opts.signal,
     chunkBytes: opts.chunkBytes,
     concurrency: opts.concurrency,
+    upload: opts.upload,
     tmpDir: opts.tmpDir,
   });
   if (staged.kind === "not_running") {

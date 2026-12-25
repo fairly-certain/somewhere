@@ -53,6 +53,7 @@ import {
   serveInventoryPage,
   sleepAbortable,
   State,
+  uploadToEndpoint,
   validateCloudBaseUrl,
   verbStartsFrom,
   waitForExecReady,
@@ -65,6 +66,7 @@ import {
   type Attempted,
   type CaptureReceipt,
   type CaptureRef,
+  type BrokerFileEndpoint,
   type ComputeInstance,
   type ComputeProviderApp,
   type DeleteRequest,
@@ -412,19 +414,25 @@ class DaytonaInstance implements ComputeInstance {
         }
         const state = mapDaytonaState(found.state);
         if (state.kind !== "running") return TransferReply.notRunning(state);
-        const dest = selectToolboxDestination(found, this.config.region);
-        const encoded = encodeURIComponent(cleanPath);
-        const idEnc = encodeURIComponent(found.id);
         return TransferReply.ok({
-          destination: dest,
+          ...this.fileEndpoint(selectToolboxDestination(found, this.config.region), found.id, cleanPath),
           generation: `${found.id}:${sandboxToResource(found, this.defaultMemMiB).generation}`,
-          downloadPath: `/${idEnc}/files/download?path=${encoded}`,
-          uploadPath: `/${idEnc}/files/upload?path=${encoded}`,
-          uploadMethod: "POST",
-          multipartField: "file",
         });
       },
     });
+  }
+
+  /** Where the toolbox reads and writes one guest file. */
+  private fileEndpoint(destination: string, sandboxId: string, guestPath: string): Omit<BrokerFileEndpoint, "generation"> {
+    const files = `/${encodeURIComponent(sandboxId)}/files`;
+    const query = `path=${encodeURIComponent(guestPath)}`;
+    return {
+      destination,
+      downloadPath: `${files}/download?${query}`,
+      uploadPath: `${files}/upload?${query}`,
+      uploadMethod: "POST",
+      multipartField: "file",
+    };
   }
 
   private async resolveOrganizationId(signal?: AbortSignal): Promise<string | undefined> {
@@ -1270,6 +1278,7 @@ class DaytonaInstance implements ComputeInstance {
       signal: cx.signal,
       chunkBytes: STAGE_STDIN_CHUNK_BYTES,
       concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
+      upload: (path, bytes, signal) => uploadToEndpoint(this.net, "daytona", this.fileEndpoint(dest, sandboxId, path), path, bytes, signal),
     });
     if (wrapped.kind === "not_running") return Ran.notRunning(wrapped.state);
     cmd = wrapped.command;

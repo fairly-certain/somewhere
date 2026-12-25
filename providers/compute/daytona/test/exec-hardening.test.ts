@@ -15,7 +15,7 @@ import {
 import { buildSplitStreamCommand, createDaytonaProvider, INLINE_STDIN_MAX_BYTES, SPLIT_STREAM_DIR_PREFIX } from "../src/provider.ts";
 import { startMockDaytona } from "./mock-daytona.ts";
 
-type Req = { method: string; path: string; json?: { command?: string; timeout?: number }; headers?: Record<string, string> };
+type Req = { method: string; path: string; body?: Uint8Array; json?: { command?: string; timeout?: number }; headers?: Record<string, string> };
 type Options = Parameters<typeof createDaytonaProvider>[0];
 
 const clock = { now: () => new Date("2026-12-05T00:00:00Z"), isManual: () => false };
@@ -370,8 +370,10 @@ describe("provider-daytona exec hardening", () => {
     test("large stdin is staged, verified and fed to the command end to end", async () => {
       const dir = mkdtempSync(join(tmpdir(), "daytona-hx-"));
       const mock = await startMockDaytona(dir, 0, { initialState: "started" });
+      const sent: string[] = [];
       try {
         const http = async (dest: string, req: Req): Promise<HttpResponse> => {
+          if (dest !== "daytona-api") sent.push(req.path.replace(/^\/[^/]+|\?.*$/g, ""));
           const base = dest === "daytona-api" ? mock.apiBase : mock.toolboxBase;
           const resp = await fetch(`${base}${req.path}`, {
             method: req.method,
@@ -380,7 +382,7 @@ describe("provider-daytona exec hardening", () => {
               ...(req.json !== undefined ? { "Content-Type": "application/json" } : {}),
               ...(req.headers ?? {}),
             },
-            body: req.json !== undefined ? JSON.stringify(req.json) : undefined,
+            body: req.json !== undefined ? JSON.stringify(req.json) : req.body,
             tls: { rejectUnauthorized: false },
           } as RequestInit);
           const buf = new Uint8Array(await resp.arrayBuffer());
@@ -397,7 +399,8 @@ describe("provider-daytona exec hardening", () => {
         const inst = await app.spec.configure({ size: "small" }, { instance: INSTANCE, clock, net: { http } as unknown as Net });
         await inst.allocate!(fx("k-big-alloc"), { name: "big", spec: {} });
 
-        const stdin = new Uint8Array(100 * 1024);
+        sent.length = 0;
+        const stdin = new Uint8Array(3 * 1024 * 1024);
         for (let i = 0; i < stdin.length; i++) stdin[i] = i % 251;
         const sink = collect();
         const ran = await inst.run!(
@@ -407,6 +410,8 @@ describe("provider-daytona exec hardening", () => {
         );
         expect(ran).toEqual({ kind: "exited", status: 0 });
         expect(sink.out.join("").trim()).toBe(String(stdin.length));
+        // One upload, its check and the command, where 32 KiB chunks took 99 execs.
+        expect(sent).toEqual(["/files/upload", "/process/execute", "/process/execute"]);
       } finally {
         await mock.close();
         rmSync(dir, { recursive: true, force: true });

@@ -668,6 +668,43 @@ export interface BrokerFileEndpoint {
   multipartField?: string;
 }
 
+/** The bytes around a file sent as the one field of a multipart form, and the form's type. */
+function multipartEnvelope(field: string, path: string): { contentType: string; head: Buffer; tail: Buffer } {
+  const boundary = `----SwTransfer${randomBytes(12).toString("hex")}`;
+  const filename = (path.split("/").pop() || "file").replace(/["\\\r\n]/g, "_");
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    head: Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${field}"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      "utf8",
+    ),
+    tail: Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"),
+  };
+}
+
+/** Sends `bytes` to a provider's file endpoint in one request. Throws unless it answers 2xx. */
+export async function uploadToEndpoint(
+  net: Net,
+  provider: string,
+  endpoint: Omit<BrokerFileEndpoint, "generation" | "downloadPath">,
+  guestPath: string,
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  const form = endpoint.multipartField ? multipartEnvelope(endpoint.multipartField, guestPath) : undefined;
+  const res = await net.http(endpoint.destination, {
+    method: endpoint.uploadMethod ?? "POST",
+    path: endpoint.uploadPath,
+    headers: { ...(endpoint.headers ?? {}), "Content-Type": form?.contentType ?? "application/octet-stream" },
+    body: form ? Buffer.concat([form.head, bytes, form.tail]) : bytes,
+    timeoutMs: 120_000,
+    signal,
+  });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Refusal(Reason.SW_PROVIDER_FAILED, `${provider} native upload failed with HTTP ${res.status}`).withAction("exec");
+  }
+}
+
 export interface BrokerStreamFileTransferOptions {
   provider: string;
   net: Net;
@@ -966,22 +1003,14 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
             .withResource(request.machine);
         }
 
-        const boundary = ep.multipartField ? `----SwTransfer${randomBytes(12).toString("hex")}` : undefined;
+        const form = ep.multipartField ? multipartEnvelope(ep.multipartField, clean) : undefined;
         const headers: Record<string, string> = {
           ...(ep.headers ?? {}),
-          ...(boundary
-            ? { "Content-Type": `multipart/form-data; boundary=${boundary}` }
-            : { "Content-Type": "application/octet-stream" }),
+          "Content-Type": form?.contentType ?? "application/octet-stream",
         };
 
         async function* bodyStream(): AsyncGenerator<Uint8Array> {
-          if (boundary && ep.multipartField) {
-            const filename = clean.split("/").pop() ?? "file";
-            yield Buffer.from(
-              `--${boundary}\r\nContent-Disposition: form-data; name="${ep.multipartField}"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
-              "utf8",
-            );
-          }
+          if (form) yield form.head;
           const fd = openSync(entry!.filePath, "r");
           const chunk = Buffer.alloc(65_536);
           try {
@@ -993,9 +1022,7 @@ export function createBrokerStreamFileTransfer(opts: BrokerStreamFileTransferOpt
           } finally {
             closeSync(fd);
           }
-          if (boundary) {
-            yield Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
-          }
+          if (form) yield form.tail;
         }
 
         const uploadRes = await opts.net.uploadFrom(ep.destination, {

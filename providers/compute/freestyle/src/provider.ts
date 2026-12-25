@@ -123,7 +123,8 @@ const MAX_PAGES = 100;
 export const INLINE_STDIN_MAX_BYTES = 1024 * 1024;
 /** Freestyle `/v5/vms/{id}/exec-await` inline wall-clock limit (ms). */
 export const EXEC_INLINE_MAX_TIMEOUT_MS = 300_000;
-export const STAGE_STDIN_CHUNK_BYTES = 32 * 1024;
+/** Bytes of one staged chunk: its base64, which the upload command reads on stdin, is 1 MiB. */
+export const STAGE_STDIN_CHUNK_BYTES = (INLINE_STDIN_MAX_BYTES / 4) * 3;
 const STDIN_STAGE_LABEL = "forge-freestyle";
 
 const MAX_META_ENTRIES = 64;
@@ -1597,6 +1598,7 @@ class FreestyleInstance implements ComputeInstance {
         signal: options.signal,
         machineName,
         httpTimeoutMs: options.httpTimeoutMs,
+        ...(options.stdin !== undefined ? { stdinBase64: Buffer.from(options.stdin).toString("base64") } : {}),
       });
       if (res.kind === "not_running") {
         return { kind: "not_running", state: res.state };
@@ -1663,6 +1665,7 @@ class FreestyleInstance implements ComputeInstance {
           resource: request.machine,
           label: STDIN_STAGE_LABEL,
           signal: cx.signal,
+          chunksOnStdin: true,
           chunkBytes: STAGE_STDIN_CHUNK_BYTES,
           concurrency: Math.min(DEFAULT_STAGE_STDIN_CONCURRENCY, this.execGuard.maxParallelPerSandbox),
         });
