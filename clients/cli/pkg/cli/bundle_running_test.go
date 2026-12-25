@@ -208,3 +208,15 @@ func TestRestartCommandIsTheServiceManagersOwn(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderAddFindsABundleInTheStore(t *testing.T) {
+	h := newBundleHome(t)
+	h.install("1", io.Discard)
+	if err := providerAdd(t.Context(), io.Discard, io.Discard, h.options, "", "demo", "demo-eu", "", false); err != nil {
+		t.Fatal(err)
+	}
+	err := providerAdd(t.Context(), io.Discard, io.Discard, h.options, "", "absent", "", "", false)
+	if reasonOf(err) != "SW_PROVIDER_KIND_UNKNOWN" {
+		t.Fatalf("a kind nobody installed: %v", err)
+	}
+}

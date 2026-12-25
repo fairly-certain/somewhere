@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -1081,7 +1082,7 @@ func newProviderAddCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 		Use:   "add <kind>",
 		Short: "Register a compute provider instance in ~/.config/somewhere/config.toml",
 		Long: "Registers a built-in host compute kind (apple, docker, firecracker) or an installed bundle kind\n" +
-			"(present under ~/.config/somewhere/bundles/) in ~/.config/somewhere/config.toml. When swd is running,\n" +
+			"(present in the bundle store) in ~/.config/somewhere/config.toml. When swd is running,\n" +
 			"signals a clean give-way so socket-activated swd reloads and immediately serves the new provider.",
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{skipConfigAnnotation: "true"},
@@ -1104,11 +1105,14 @@ func isBuiltinHostComputeKind(kind string) bool {
 	}
 }
 
-// hasInstalledProviderBundle reports whether configDir/bundles/ holds an installed
+// hasInstalledProviderBundle reports whether one of the bundle roots holds an installed
 // provider bundle matching kind via manifest.json (provider.kind or bundle name)
 // or bundle directory name (sw-kind-<kind> or <kind>).
-func hasInstalledProviderBundle(configDir, kind string) bool {
-	bundlesDir := filepath.Join(configDir, "bundles")
+func hasInstalledProviderBundle(roots []string, kind string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool { return rootHoldsProviderBundle(root, kind) })
+}
+
+func rootHoldsProviderBundle(bundlesDir, kind string) bool {
 	entries, err := os.ReadDir(bundlesDir)
 	if err != nil {
 		return false
@@ -1120,7 +1124,7 @@ func hasInstalledProviderBundle(configDir, kind string) bool {
 		dirName := entry.Name()
 		activeDir, _ := resolveActiveBundleDir(filepath.Join(bundlesDir, dirName))
 		manifestPath := filepath.Join(activeDir, "manifest.json")
-		if data, readErr := os.ReadFile(manifestPath); readErr == nil { // #nosec G304 -- installed bundle manifest under configDir/bundles.
+		if data, readErr := os.ReadFile(manifestPath); readErr == nil { // #nosec G304 -- installed bundle manifest under a bundle root.
 			var manifest struct {
 				Bundle   string `json:"bundle"`
 				Provider struct {
@@ -1206,11 +1210,14 @@ func providerAdd(ctx context.Context, out, errOut io.Writer, options *globalOpti
 	if err != nil {
 		return err
 	}
-	configDir := filepath.Dir(cfgPath)
-	if !kindName.MatchString(kind) || (!isBuiltinHostComputeKind(kind) && !hasInstalledProviderBundle(configDir, kind)) {
+	roots, err := bundleReadRoots(options, daemonPaths{})
+	if err != nil {
+		return err
+	}
+	if !kindName.MatchString(kind) || (!isBuiltinHostComputeKind(kind) && !hasInstalledProviderBundle(roots, kind)) {
 		return clierror.New(
 			"SW_PROVIDER_KIND_UNKNOWN",
-			fmt.Sprintf("provider kind %q is not a built-in host runtime (apple, docker, firecracker) and no installed bundle was found in %s", kind, filepath.Join(configDir, "bundles")),
+			fmt.Sprintf("provider kind %q is not a built-in host runtime (apple, docker, firecracker) and no installed bundle was found in %s", kind, strings.Join(roots, " or ")),
 		).WithHint("Install a provider bundle first with `sw provider install <bundle-dir> --instance <id>`, or discover available providers with `sw provider search`.")
 	}
 
