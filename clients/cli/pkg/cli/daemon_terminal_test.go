@@ -183,7 +183,7 @@ func TestAttachTerminalRefusesSilentStdinDrop(t *testing.T) {
 
 	client := newDaemonClient(socket)
 	var out1, errOut1 bytes.Buffer
-	_, _, rejectErr := client.attachTerminal(context.Background(), "op_1", strings.NewReader("echo hi\n"), &out1, &errOut1, false)
+	_, _, rejectErr := client.attachTerminal(context.Background(), "op_1", time.Minute, strings.NewReader("echo hi\n"), &out1, &errOut1, false)
 	if rejectErr == nil || !strings.Contains(rejectErr.Error(), "SW_EXEC_STDIN_NOT_DELIVERED") {
 		t.Fatalf("expected SW_EXEC_STDIN_NOT_DELIVERED when POST /v1/terminal rejects stdin, got %v", rejectErr)
 	}
@@ -217,27 +217,22 @@ func TestAttachTerminalRefusesSilentStdinDrop(t *testing.T) {
 
 	client2 := newDaemonClient(socket2)
 	var out, errOut bytes.Buffer
-	_, _, attachErr := client2.attachTerminal(context.Background(), "op_1", strings.NewReader("echo should-run\n"), &out, &errOut, false)
+	_, _, attachErr := client2.attachTerminal(context.Background(), "op_1", time.Minute, strings.NewReader("echo should-run\n"), &out, &errOut, false)
 	if attachErr == nil || !strings.Contains(attachErr.Error(), "SW_EXEC_STDIN_NOT_DELIVERED") {
 		t.Fatalf("expected SW_EXEC_STDIN_NOT_DELIVERED when operation settled before stdin was sent, got %v", attachErr)
 	}
 
 	// Empty stdin on an already-settled operation is still allowed.
-	_, _, emptyErr := client2.attachTerminal(context.Background(), "op_1", strings.NewReader(""), &out, &errOut, false)
+	_, _, emptyErr := client2.attachTerminal(context.Background(), "op_1", time.Minute, strings.NewReader(""), &out, &errOut, false)
 	if emptyErr != nil {
 		t.Fatalf("expected empty stdin on settled op to succeed, got %v", emptyErr)
 	}
 }
 
 func TestRunDaemonExecCancelsOperationOnAttachTimeout(t *testing.T) {
-	origAttach := terminalAttachTimeout
-	origFallback := terminalAttachFallbackTimeout
-	terminalAttachTimeout = 150 * time.Millisecond
-	terminalAttachFallbackTimeout = 100 * time.Millisecond
-	t.Cleanup(func() {
-		terminalAttachTimeout = origAttach
-		terminalAttachFallbackTimeout = origFallback
-	})
+	origGrace := terminalAttachGrace
+	terminalAttachGrace = 0
+	t.Cleanup(func() { terminalAttachGrace = origGrace })
 
 	dir, err := os.MkdirTemp("/tmp", "ftc-*")
 	if err != nil {
@@ -324,6 +319,8 @@ func TestRunDaemonExecCancelsOperationOnAttachTimeout(t *testing.T) {
 		Argv:        []string{"sh", "-c", "cat"},
 		Stream:      true,
 		StdinReader: strings.NewReader("payload"),
+		// The command's own timeout bounds the attach wait.
+		TimeoutSeconds: 1,
 	})
 	if runErr == nil || !strings.Contains(runErr.Error(), "SW_TERMINAL_NOT_FOUND") {
 		t.Fatalf("expected SW_TERMINAL_NOT_FOUND attach timeout, got %v", runErr)
@@ -364,7 +361,7 @@ func TestAttachTerminalSurfacesRealFailureAndApprovalInsteadOfNotFound(t *testin
 
 		client := newDaemonClient(socket)
 		var out, errOut bytes.Buffer
-		_, _, attachErr := client.attachTerminal(context.Background(), "op_fail1", strings.NewReader("payload"), &out, &errOut, false)
+		_, _, attachErr := client.attachTerminal(context.Background(), "op_fail1", time.Minute, strings.NewReader("payload"), &out, &errOut, false)
 		if attachErr == nil || !strings.Contains(attachErr.Error(), "SW_PROVIDER_UNAVAILABLE") {
 			t.Fatalf("expected real SW_PROVIDER_UNAVAILABLE instead of SW_TERMINAL_NOT_FOUND or SW_EXEC_STDIN_NOT_DELIVERED, got %v", attachErr)
 		}
@@ -493,7 +490,7 @@ func TestAttachTerminalSurfacesRealFailureAndApprovalInsteadOfNotFound(t *testin
 
 		client := newDaemonClient(socket)
 		var out, errOut bytes.Buffer
-		_, _, attachErr := client.attachTerminal(context.Background(), "op_post1", strings.NewReader("payload"), &out, &errOut, false)
+		_, _, attachErr := client.attachTerminal(context.Background(), "op_post1", time.Minute, strings.NewReader("payload"), &out, &errOut, false)
 		if attachErr == nil || !strings.Contains(attachErr.Error(), "SW_EXEC_TIMEOUT") {
 			t.Fatalf("expected settled SW_EXEC_TIMEOUT on POST SW_TERMINAL_NOT_FOUND, got %v", attachErr)
 		}
@@ -580,5 +577,69 @@ func TestNonInteractiveEnvHonoredOnMachineDestroy(t *testing.T) {
 	_, _, err := f.run("int-9054\n", "machine", "destroy", "int-9054")
 	if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_CONFIRMATION_REQUIRED") || f.deleteCalls != 0 {
 		t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED under SOMEWHERE_NON_INTERACTIVE=1, got err=%v calls=%d", err, f.deleteCalls)
+	}
+}
+
+// TestStreamTerminalKeepsWaitingWhileTheOperationRuns covers a busy daemon: the session
+// appears long after the client first asks, and one status read in between fails. Neither
+// may end the wait while the Operation is in flight.
+func TestStreamTerminalKeepsWaitingWhileTheOperationRuns(t *testing.T) {
+	if got := terminalAttachTimeout(600, false); got < 600*time.Second {
+		t.Fatalf("attach wait %s is shorter than the command's 600 s timeout", got)
+	}
+	if got := terminalAttachTimeout(0, false); got < defaultBatchExecTimeout {
+		t.Fatalf("attach wait %s is shorter than swd's default timeout", got)
+	}
+	origFallback := terminalAttachFallbackTimeout
+	terminalAttachFallbackTimeout = 600 * time.Millisecond
+	t.Cleanup(func() { terminalAttachFallbackTimeout = origFallback })
+
+	dir, err := os.MkdirTemp("/tmp", "ftk-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := dir + "/d.sock"
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	started := time.Now()
+	const appearsAfter = 1200 * time.Millisecond
+	var failedOneRead atomic.Bool
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/operations/") {
+			// Past the fallback wait, one failed read must not end the wait at once.
+			if time.Since(started) > 700*time.Millisecond && failedOneRead.CompareAndSwap(false, true) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"op_slow","state":"running"}`))
+			return
+		}
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if time.Since(started) < appearsAfter {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"failed","reason":"SW_TERMINAL_NOT_FOUND","message":"no active terminal session"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"kind":"exit","status":0}` + "\n"))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var out, errOut bytes.Buffer
+	status, attached, err := newDaemonClient(socket).attachTerminal(context.Background(), "op_slow", time.Minute, strings.NewReader(""), &out, &errOut, false)
+	if err != nil || !attached || status != 0 {
+		t.Fatalf("status=%d attached=%v err=%v", status, attached, err)
+	}
+	if !failedOneRead.Load() {
+		t.Fatal("the fake never failed a status read, so the test proved nothing")
 	}
 }

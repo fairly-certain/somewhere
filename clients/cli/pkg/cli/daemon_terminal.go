@@ -93,19 +93,41 @@ func (c daemonClient) diagnoseTerminalAbsence(ctx context.Context, opID string) 
 	return nil
 }
 
-// terminalAttachTimeout caps how long streamTerminal waits for TerminalHub registration
-// while swd confirms the Operation is still non-terminal (e.g. queued behind a provider bulkhead).
-var terminalAttachTimeout = 30 * time.Second
+// The machine.exec.v1 timeouts swd applies when the command names none.
+const (
+	defaultBatchExecTimeout       = 300 * time.Second
+	defaultInteractiveExecTimeout = 8 * time.Hour
+)
+
+// terminalAttachGrace is added to the command's own timeout, as swd adds it to the Operation's
+// deadline, so the Operation settles with its own error before the client gives up.
+var terminalAttachGrace = 30 * time.Second
 
 // terminalAttachFallbackTimeout caps attach polling when /v1/operations/{id} cannot confirm
-// that the Operation is live.
+// that the Operation is live. It counts from the last time swd did confirm it.
 var terminalAttachFallbackTimeout = 5 * time.Second
+
+// terminalAttachTimeout is how long to wait for a terminal session while swd says the
+// Operation is still in flight. A busy daemon can hold a command in a provider's queue for
+// longer than any fixed wait, so the bound is the command's own timeout.
+func terminalAttachTimeout(timeoutSeconds int, interactive bool) time.Duration {
+	limit := defaultBatchExecTimeout
+	if interactive {
+		limit = defaultInteractiveExecTimeout
+	}
+	if timeoutSeconds > 0 {
+		limit = time.Duration(timeoutSeconds) * time.Second
+	}
+	return limit + terminalAttachGrace
+}
 
 // streamTerminal connects to GET /v1/terminal/{operation}, invokes onOpen once the
 // stream is attached (200 OK), and invokes onFrame for each decoded NDJSON TerminalFrame.
-func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen func(), onFrame func(contract.TerminalFrame) error) error {
+// attachTimeout bounds the wait for the session to appear while the Operation is in flight.
+func (c daemonClient) streamTerminal(ctx context.Context, opID string, attachTimeout time.Duration, onOpen func(), onFrame func(contract.TerminalFrame) error) error {
 	path := "/v1/terminal/" + url.PathEscape(opID)
 	started := time.Now()
+	confirmed := started
 	pollInterval := 25 * time.Millisecond
 	var response *http.Response
 	for {
@@ -130,21 +152,21 @@ func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen fu
 					return errTerminalOperationWaiting
 				}
 			}
-			budget := terminalAttachFallbackTimeout
 			if opErr == nil {
-				budget = terminalAttachTimeout
+				confirmed = time.Now()
 			}
-			if time.Since(started) < budget {
+			waited := time.Since(started)
+			if waited < attachTimeout && time.Since(confirmed) < terminalAttachFallbackTimeout {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-time.After(pollInterval):
-					if pollInterval < 200*time.Millisecond {
-						pollInterval *= 2
-						if pollInterval > 200*time.Millisecond {
-							pollInterval = 200 * time.Millisecond
-						}
+					// A long wait means a busy daemon, so poll it less often then.
+					pollCap := 200 * time.Millisecond
+					if waited > 10*time.Second {
+						pollCap = time.Second
 					}
+					pollInterval = min(pollInterval*2, pollCap)
 					continue
 				}
 			}
@@ -155,7 +177,7 @@ func (c daemonClient) streamTerminal(ctx context.Context, opID string, onOpen fu
 			return clierror.New(
 				"SW_TERMINAL_NOT_FOUND",
 				fmt.Sprintf("no active terminal session for %s after waiting %s (operation state: %s): %s",
-					opID, budget.Round(time.Millisecond), stateNote, cmpOr(strings.TrimSpace(refused.Error.Message), "terminal stream unavailable")),
+					opID, waited.Round(time.Millisecond), stateNote, cmpOr(strings.TrimSpace(refused.Error.Message), "terminal stream unavailable")),
 			).WithOperation(opID).WithHint(
 				fmt.Sprintf("Inspect the operation with `sw operation follow %s` or machine health with `sw machine list`. For bulk file transfers on remote sandboxes, use `sw fs write --from` or `sw machine cp`.", opID),
 			)
@@ -237,7 +259,7 @@ func terminalWindow(stdin io.Reader) (cols, rows int, isTTY bool) {
 
 // attachTerminal bridges local stdin/stdout/stderr (and raw TTY + SIGWINCH when tty is true)
 // to /v1/terminal/{operation} until the remote command exits or ctx is cancelled.
-func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.Reader, stdout, stderr io.Writer, tty bool) (exitCode int, attached bool, err error) {
+func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTimeout time.Duration, stdin io.Reader, stdout, stderr io.Writer, tty bool) (exitCode int, attached bool, err error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -339,7 +361,7 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, stdin io.
 	}
 
 	sawExit := false
-	streamErr := c.streamTerminal(sessionCtx, opID, startStdin, func(frame contract.TerminalFrame) error {
+	streamErr := c.streamTerminal(sessionCtx, opID, attachTimeout, startStdin, func(frame contract.TerminalFrame) error {
 		switch frame.Kind {
 		case contract.TerminalFrameKindStdout:
 			if frame.DataBase64 != nil && stdout != nil {
@@ -742,7 +764,7 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 		if req.StderrWriter != nil {
 			errWriter = io.MultiWriter(req.StderrWriter, &streamErrBuf)
 		}
-		exitCode, didAttach, attachErr := access.client.attachTerminal(ctx, op.ID, stdinReader, outWriter, errWriter, req.Interactive)
+		exitCode, didAttach, attachErr := access.client.attachTerminal(ctx, op.ID, terminalAttachTimeout(req.TimeoutSeconds, req.Interactive), stdinReader, outWriter, errWriter, req.Interactive)
 		attached = didAttach
 		result.Stdout = streamOutBuf.String()
 		result.Stderr = streamErrBuf.String()

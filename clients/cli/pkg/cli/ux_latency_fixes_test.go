@@ -529,7 +529,7 @@ func TestAttachTerminalTTYExitsImmediatelyOnSawExit(t *testing.T) {
 	client := newDaemonClient(sock)
 	var stdout, stderr bytes.Buffer
 	start := time.Now()
-	code, attached, err := client.attachTerminal(t.Context(), "op_term_1", blocker, &stdout, &stderr, true)
+	code, attached, err := client.attachTerminal(t.Context(), "op_term_1", time.Minute, blocker, &stdout, &stderr, true)
 	elapsed := time.Since(start)
 	if err != nil || !attached || code != 0 {
 		t.Fatalf("attachTerminal got code=%d attached=%v err=%v", code, attached, err)
