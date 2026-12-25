@@ -686,7 +686,7 @@ describe("provider-boat stop and force-stop", () => {
       },
       async ({ mock, inst }) => {
         mock.seedSandbox({ id: "bx_ro", name: "ro-box", state: "running", labels: owned });
-        const err = await caught(inst.stop(fx("k-stop-ro"), { resource: "ro-box" }));
+        const err = await caught(inst.stop!(fx("k-stop-ro"), { resource: "ro-box" }));
         expect(err).toBeInstanceOf(Refusal);
         expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
         expect((err as Refusal).message).toContain("still running");
@@ -704,14 +704,14 @@ describe("provider-boat stop and force-stop", () => {
       async ({ mock, inst }) => {
         mock.seedSandbox({ id: "bx_ro2", name: "ro-box-2", state: "running", labels: owned });
         // Normal stop fails cleanly rather than returning a fake success.
-        const normalErr = await caught(inst.stop(fx("k-ro2"), { resource: "ro-box-2" }));
+        const normalErr = await caught(inst.stop!(fx("k-ro2"), { resource: "ro-box-2" }));
         expect(normalErr).toBeInstanceOf(Refusal);
         expect((normalErr as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
         expect(mock.getSandbox("bx_ro2")?.state).toBe("running");
 
         // Escalating with the same attempt context and force: true uses a distinct key
         // and sends {"force": true}.
-        const receipt = await inst.stop(fx("k-ro2"), { resource: "ro-box-2", force: true });
+        const receipt = await inst.stop!(fx("k-ro2"), { resource: "ro-box-2", force: true });
         expect(receipt.action).toBe("stop");
         expect(receipt.resource.state).toEqual({ kind: "stopped" });
         expect(mock.getSandbox("bx_ro2")?.state).toBe("stopped");
@@ -726,14 +726,14 @@ describe("provider-boat stop and force-stop", () => {
         // lookup() for the normal stop still showing running must return unknown, not completedMoved.
         const normalFound = await inst.lookup!(fx("k-ro2"), {
           verb: "stop",
-          request: { resource: "ro-box-2", action: "stop" },
+          request: { resource: "ro-box-2" },
         });
         expect(normalFound.kind).toBe("unknown");
 
         // lookup() for the force-stop finds the completed force-stop record.
         const found = await inst.lookup!(fx("k-ro2"), {
           verb: "stop",
-          request: { resource: "ro-box-2", action: "stop", force: true },
+          request: { resource: "ro-box-2", force: true },
         });
         expect(found.kind).toBe("completed");
       },
@@ -748,7 +748,7 @@ describe("provider-boat stop and force-stop", () => {
       },
       async ({ mock, inst }) => {
         mock.seedSandbox({ id: "bx_sd", name: "sd-box", state: "running", labels: owned });
-        const stopped = await inst.stop(fx("k-sd"), { resource: "sd-box", force: true });
+        const stopped = await inst.stop!(fx("k-sd"), { resource: "sd-box", force: true });
         expect(stopped.resource.state).toEqual({ kind: "stopped" });
         const deleted = await inst.delete!(fx("k-sd"), {
           id: "bx_sd",
@@ -778,7 +778,7 @@ describe("provider-boat stop and force-stop", () => {
       async ({ mock, inst }) => {
         mock.seedSandbox({ id: "bx_409", name: "box-409", state: "running", labels: owned });
         const started = Date.now();
-        const err = await caught(inst.stop(fx("k-409"), { resource: "box-409" }));
+        const err = await caught(inst.stop!(fx("k-409"), { resource: "box-409" }));
         expect(Date.now() - started).toBeLessThan(1_000);
         expect(err).toBeInstanceOf(Refusal);
         expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_FAILED);
@@ -795,7 +795,7 @@ describe("provider-boat stop and force-stop", () => {
       },
       async ({ mock, inst }) => {
         mock.seedSandbox({ id: "bx_mov", name: "mov-box", state: "archiving", labels: owned });
-        const receipt = await inst.stop(fx("k-mov"), { resource: "mov-box" }).catch((e) => e);
+        const receipt = await inst.stop!(fx("k-mov"), { resource: "mov-box" }).catch((e) => e);
         // admitVerb refuses stop directly on archiving, so simulate POST /stop returning archiving on a running sandbox.
         expect(receipt).toBeInstanceOf(Refusal);
       },
@@ -816,7 +816,7 @@ describe("provider-boat stop and force-stop", () => {
       },
       async ({ mock, inst }) => {
         mock.seedSandbox({ id: "bx_mov2", name: "mov-box-2", state: "running", labels: owned });
-        const receipt = await inst.stop(fx("k-mov2"), { resource: "mov-box-2" });
+        const receipt = await inst.stop!(fx("k-mov2"), { resource: "mov-box-2" });
         expect(receipt.action).toBe("stop");
         expect(receipt.resource.state.kind).toBe("moving");
       },

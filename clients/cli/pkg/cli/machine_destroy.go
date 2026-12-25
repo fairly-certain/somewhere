@@ -480,7 +480,7 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				return err
 			}
 			localHost := localHostName(options.config)
-			skipProbe := destroyOptions.Force && destroyOptions.Yes && !(planOnly || expectedPlanHash != "" || destroyOptions.DryRun)
+			skipProbe := destroyOptions.Force && destroyOptions.Yes && !planOnly && expectedPlanHash == "" && !destroyOptions.DryRun
 			progress.Phase(1, 2, "Analyzing workspace safety for "+args[0])
 			analysis, row, err := analyzeDaemonDestructionWithOptions(cmd.Context(), access, localHost, args[0], host, skipProbe)
 			progress.Clear()
@@ -691,10 +691,6 @@ func resolveDestroyCheckoutRoots(ctx context.Context, access daemonAccess, row v
 		}
 	}
 	return out, nil
-}
-
-func analyzeDaemonDestruction(ctx context.Context, access daemonAccess, localHost, target, host string) (cliDestructionAnalysis, viewMachine, error) {
-	return analyzeDaemonDestructionWithOptions(ctx, access, localHost, target, host, false)
 }
 
 func analyzeDaemonDestructionWithOptions(ctx context.Context, access daemonAccess, localHost, target, host string, skipProbe bool) (cliDestructionAnalysis, viewMachine, error) {

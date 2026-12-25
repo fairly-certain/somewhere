@@ -206,7 +206,7 @@ describe("provider-boat fileTransfer generation cache", () => {
       expect(listingsOf(sent)).toHaveLength(1);
       expect(commandsOf(sent)).toHaveLength(1);
 
-      await inst.stop(fx("ft-stop-op"), { resource: "ft-stop", generation: sb.generation });
+      await inst.stop!(fx("ft-stop-op"), { resource: "ft-stop", generation: sb.generation });
       const listingsAfterStop = listingsOf(sent).length;
 
       const after = await ft.statFile(fx("ft-stop-2"), { machine: "ft-stop", path: "missing.bin" });

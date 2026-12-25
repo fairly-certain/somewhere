@@ -6,14 +6,12 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sw_compute::{
-    AllocationRequest, InstanceId, LifecycleAction, OperationContext, ProviderError,
-    TransitionRequest,
-};
+use sw_compute::{AllocationRequest, InstanceId, OperationContext, ProviderError};
 use sw_kernel_types::{EffectCall, EffectError, Observation, ProviderClass, Receipt};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, Plain, Ran, ReconcilableWrite, Reconcile, Reconciled, Verb};
 
+use super::delete_stop::{StopBeforeDelete, stop_before_delete};
 use super::no_lifecycle;
 use crate::alerts::AlertSink;
 use crate::handlers::{Instances, Written, refused};
@@ -40,55 +38,7 @@ fn is_rate_limited(err: &ProviderError) -> bool {
     }
 }
 
-fn is_escalatable_stop_error(err: &ProviderError) -> bool {
-    match err {
-        ProviderError::Refused(r) => {
-            r.reason == sw_compute::reason::SW_PROVIDER_TIMEOUT
-                || r.reason == sw_compute::reason::SW_PROVIDER_FAILED
-                || r.reason == sw_compute::reason::SW_PROVIDER_ACTION_UNSUPPORTED
-        }
-        ProviderError::Failed { reason, .. } => {
-            *reason == sw_compute::reason::SW_PROVIDER_TIMEOUT
-                || *reason == sw_compute::reason::SW_PROVIDER_FAILED
-        }
-        _ => false,
-    }
-}
-
-fn force_stop_failure_refusal(machine: &str, err: &ProviderError) -> ProviderError {
-    match err {
-        ProviderError::Refused(r) => {
-            let mut rebuilt = r.as_ref().clone();
-            rebuilt.message =
-                format!("stopping running machine {machine} failed even with --force: {err}");
-            if rebuilt.action.is_none() {
-                rebuilt.action = Some(sw_compute::Action::STOP);
-            }
-            if rebuilt.resource.is_none() {
-                rebuilt.resource = Some(machine.to_owned());
-            }
-            ProviderError::Refused(Box::new(rebuilt))
-        }
-        ProviderError::Failed { reason, .. } => ProviderError::from(
-            sw_compute::ProviderRefusal::new(
-                reason.clone(),
-                format!("stopping running machine {machine} failed even with --force: {err}"),
-            )
-            .action(sw_compute::Action::STOP)
-            .resource(machine),
-        ),
-        _ => ProviderError::from(
-            sw_compute::ProviderRefusal::new(
-                sw_compute::reason::SW_PROVIDER_FAILED,
-                format!("stopping running machine {machine} failed even with --force: {err}"),
-            )
-            .action(sw_compute::Action::STOP)
-            .resource(machine),
-        ),
-    }
-}
-
-async fn retry_rate_limited<T, F, Fut>(
+pub(super) async fn retry_rate_limited<T, F, Fut>(
     clock: &dyn sw_compute::Clock,
     deadline: Option<jiff::Timestamp>,
     mut call: F,
@@ -333,127 +283,10 @@ impl DeleteTarget {
         let resource = match removal {
             Removal::Delete(resource) => resource,
             Removal::StopFirst(_) => {
-                let stop = TransitionRequest {
-                    resource: machine.to_owned(),
-                    action: LifecycleAction::Stop,
-                    generation: None,
-                    force: false,
-                };
-                let stop_res = retry_rate_limited(clock.as_ref(), op.deadline, || {
-                    verbs.lifecycle.transition(op, stop.clone())
-                })
-                .await;
-                let can_force_stop = self.force && verbs.lifecycle.supports_force_stop();
-                let mut need_force_stop = false;
-                let graceful_candidate = match stop_res {
-                    Ok(stopped_receipt) => {
-                        // If the stop transition receipt already settled Stopped or Broken, reuse
-                        // its fresh post-stop resource directly instead of paying an extra full
-                        // inventory sweep; otherwise re-observe the machine.
-                        let obs = if matches!(
-                            stopped_receipt.resource.state,
-                            sw_compute::MachineState::Stopped
-                                | sw_compute::MachineState::Broken { .. }
-                        ) {
-                            stopped_receipt.resource
-                        } else {
-                            let Some(listed) =
-                                retry_rate_limited(clock.as_ref(), op.deadline, || {
-                                    verbs.listed(machine)
-                                })
-                                .await?
-                            else {
-                                return Ok((
-                                    self.gone(),
-                                    initial_aliases,
-                                    initial_ext,
-                                    initial_gen,
-                                ));
-                            };
-                            listed
-                        };
-                        if can_force_stop && obs.state == sw_compute::MachineState::Running {
-                            need_force_stop = true;
-                        }
-                        Some(obs)
-                    }
-                    Err(err) if can_force_stop && is_escalatable_stop_error(&err) => {
-                        need_force_stop = true;
-                        None
-                    }
-                    Err(err) if self.force && is_escalatable_stop_error(&err) => {
-                        return Err(force_stop_failure_refusal(machine, &err).into());
-                    }
-                    Err(err) => return Err(err.into()),
-                };
-                let candidate = if need_force_stop {
-                    let force_stop = TransitionRequest {
-                        resource: machine.to_owned(),
-                        action: LifecycleAction::Stop,
-                        generation: None,
-                        force: true,
-                    };
-                    let force_res = retry_rate_limited(clock.as_ref(), op.deadline, || {
-                        verbs.lifecycle.transition(op, force_stop.clone())
-                    })
-                    .await;
-                    match force_res {
-                        Ok(stopped_receipt) => {
-                            if matches!(
-                                stopped_receipt.resource.state,
-                                sw_compute::MachineState::Stopped
-                                    | sw_compute::MachineState::Broken { .. }
-                            ) {
-                                stopped_receipt.resource
-                            } else {
-                                let Some(listed) =
-                                    retry_rate_limited(clock.as_ref(), op.deadline, || {
-                                        verbs.listed(machine)
-                                    })
-                                    .await?
-                                else {
-                                    return Ok((
-                                        self.gone(),
-                                        initial_aliases,
-                                        initial_ext,
-                                        initial_gen,
-                                    ));
-                                };
-                                listed
-                            }
-                        }
-                        Err(err) if is_escalatable_stop_error(&err) => {
-                            return Err(force_stop_failure_refusal(machine, &err).into());
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
-                } else {
-                    graceful_candidate
-                        .expect("graceful candidate is always Some when not escalating")
-                };
-                if matches!(candidate.state, sw_compute::MachineState::Moving { .. }) {
-                    // The stop ran out of its own wait while the machine still saves its disk,
-                    // which on boat has taken over 30 s. The kind knows what its moving states
-                    // lead to, so its delete waits for that or refuses. A refusal here would
-                    // leave a machine that somebody asked to delete, stopped, for good.
-                    candidate
-                } else if self.force && candidate.state == sw_compute::MachineState::Running {
-                    return Err(ProviderError::from(
-                        sw_compute::ProviderRefusal::new(
-                            sw_compute::reason::SW_PROVIDER_FAILED,
-                            format!(
-                                "stopping running machine {machine} failed even with --force; it is still running"
-                            ),
-                        )
-                        .action(sw_compute::Action::STOP)
-                        .resource(machine),
-                    )
-                    .into());
-                } else {
-                    match Removal::of(machine, Some(candidate), false)
-                        .map_err(ProviderError::from)?
-                    {
-                        Removal::Delete(resource) | Removal::StopFirst(resource) => resource,
+                match stop_before_delete(clock.as_ref(), verbs, op, machine, self.force).await? {
+                    StopBeforeDelete::Ready(resource) => resource,
+                    StopBeforeDelete::AlreadyGone => {
+                        return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
                     }
                 }
             }
@@ -799,26 +632,5 @@ mod tests {
         .expect_err("timeout is not retried inside delete_on_verbs");
         assert!(!is_rate_limited(&err));
         assert_eq!(calls_timeout.load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn force_stop_failure_refusal_preserves_constraint_and_fields() {
-        let orig = ProviderError::from(
-            ProviderRefusal::new(reason::SW_PROVIDER_TIMEOUT, "snapshot timed out")
-                .action(Action::STOP)
-                .resource("m-ro")
-                .constraint("stop: snapshot timeout"),
-        );
-        let rebuilt = force_stop_failure_refusal("m-ro", &orig);
-        match rebuilt {
-            ProviderError::Refused(r) => {
-                assert_eq!(r.reason, reason::SW_PROVIDER_TIMEOUT);
-                assert_eq!(r.action, Some(Action::STOP));
-                assert_eq!(r.resource.as_deref(), Some("m-ro"));
-                assert_eq!(r.constraint.as_deref(), Some("stop: snapshot timeout"));
-                assert!(r.message.contains("even with --force"), "{}", r.message);
-            }
-            other => panic!("expected Refused, got {other:?}"),
-        }
     }
 }

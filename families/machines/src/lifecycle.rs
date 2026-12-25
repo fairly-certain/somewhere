@@ -58,6 +58,7 @@ use crate::{RegisterError, VIEW, name, reason};
 
 mod allowance;
 mod delete;
+mod delete_stop;
 mod intent_hooks;
 mod stage_types;
 mod staging;
