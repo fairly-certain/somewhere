@@ -143,6 +143,45 @@ describe("provider-boat command stdin", () => {
   });
 });
 
+describe("provider-boat file transfer", () => {
+  test("a 5 MB file goes up and comes back in chunks of 2 MiB, one command each", async () => {
+    await withRig(same, async ({ mock, inst, sent }) => {
+      mock.seedSandbox({ name: "m", state: "running", labels });
+      const cx = (key: string) => ({ attempt: { operation: `op-${key}`, restart: 0, fence: 1 }, key, daemon: {}, capability: "test", signal: new AbortController().signal });
+      const ft = inst.fileTransfer!;
+      const chunk = ft.capabilities().max_request_bytes;
+      expect(chunk).toBe(2 * 1024 * 1024);
+      const file = binary(5_000_000);
+      const dir = mkdtempSync(join(tmpdir(), "boat-ft-"));
+      const path = join(dir, "file.bin");
+      try {
+        for (let offset = 0; offset < file.length; offset += chunk) {
+          const data = file.subarray(offset, offset + chunk);
+          expect(await ft.stageWriteRange(cx(`up-${offset}`), { machine: "m", stage_id: "s1", path, offset, data })).toMatchObject({
+            kind: "ok",
+            value: { bytes_written: data.length, chunk_sha256: sha(data) },
+          });
+        }
+        await ft.commitStagedFile(cx("commit"), { machine: "m", stage_id: "s1", path, expected_size: file.length, expected_sha256: sha(file), mode: 0o600 });
+        // The probe, three chunks and the commit.
+        expect(commandsOf(sent)).toHaveLength(5);
+        const back: Buffer[] = [];
+        for (let offset = 0, eof = false; !eof; ) {
+          const got = await ft.downloadRange(cx(`down-${offset}`), { machine: "m", path, offset, length: chunk });
+          if (got.kind !== "ok") throw new Error(got.kind);
+          back.push(Buffer.from(got.value.data));
+          offset += got.value.data.length;
+          eof = got.value.eof;
+        }
+        expect(sha(Buffer.concat(back))).toBe(sha(file));
+        expect(commandsOf(sent)).toHaveLength(8);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
 describe("provider-boat run target", () => {
   test("a run seconds after a listing sends the command and nothing else", async () => {
     await withRig(same, async ({ mock, inst, sent }) => {

@@ -40,6 +40,7 @@ import {
   inferResidencyFromRegion,
   invalidUpstreamEnvelope,
   isOwnedMachine,
+  MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
   NetError,
   orUnknown,
   OutcomeUnknown,
@@ -475,6 +476,9 @@ class BoatInstance implements ComputeInstance {
       instance: this,
       instanceId: this.instanceId,
       clock: this.clock ?? { now: () => new Date() },
+      // One command moves a whole chunk, so its size is what decides how many round trips a file takes.
+      maxRequestBytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
+      maxResponseBytes: MAX_FRAME_SAFE_TRANSFER_CHUNK_BYTES,
     });
   }
 
