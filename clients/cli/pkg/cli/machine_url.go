@@ -42,6 +42,10 @@ type machineURLResult struct {
 	TokenProtected   bool   `json:"token_protected,omitempty" yaml:"token_protected,omitempty"`
 	TokenIncluded    bool   `json:"token_included,omitempty" yaml:"token_included,omitempty"`
 	Opened           bool   `json:"opened,omitempty" yaml:"opened,omitempty"`
+
+	// requiresForward marks an address that only opens with the provider's own auth headers,
+	// which stay in swd, so the CLI cannot try it itself.
+	requiresForward bool
 }
 
 func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
@@ -49,6 +53,7 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	openBrowser := false
 	includeToken := false
 	host := ""
+	var wait time.Duration
 	command := &cobra.Command{
 		Use:   "url <name>",
 		Short: "Print or open a machine's browser URL across local and remote compute providers",
@@ -56,33 +61,35 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"(Firecracker, Apple, Docker, Boat.dev, or other remote providers).\n\n" +
 			"For token-protected remote previews (such as Boat.dev edge HTTPS), the default output strips\n" +
 			"the preview token so credentials never leak into logs or transcripts. Pass --open to launch\n" +
-			"the authenticated URL directly in your browser, or --token to print it explicitly.",
+			"the authenticated URL directly in your browser, or --token to print it explicitly.\n\n" +
+			"A machine that has only just started can have no address yet. --wait DURATION holds until it\n" +
+			"has one, and with --port until something answers there. An HTTP 502, 503 or 504 does not count\n" +
+			"as an answer, because a provider's edge sends those while nothing listens.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if port < 1 || port > 65535 {
 				return clierror.New("SW_MACHINE_URL_PORT_INVALID", fmt.Sprintf("port %d must be between 1 and 65535", port))
 			}
+			if wait < 0 {
+				return clierror.New("SW_MACHINE_URL_WAIT_INVALID", fmt.Sprintf("--wait %s must not be negative", wait))
+			}
 			access, err := daemon.open(cmd)
 			if err != nil {
 				return err
 			}
-			view, err := access.machines(cmd.Context())
+			lookup := machineURLLookup{
+				access: access, name: args[0], host: host, localHost: localHostName(options.config),
+				port: port, open: openBrowser, token: includeToken,
+			}
+			var result machineURLResult
+			var launchURL string
+			if wait > 0 {
+				result, launchURL, err = lookup.waitFor(cmd.Context(), wait, cmd.Flags().Changed("port"))
+			} else {
+				result, launchURL, _, err = lookup.resolve(cmd.Context())
+			}
 			if err != nil {
 				return err
-			}
-			row, err := view.resolve(args[0], host, localHostName(options.config))
-			if err != nil {
-				return err
-			}
-			result, launchURL, usedServer, err := resolveServerPreviewURL(cmd.Context(), access.client, row, port, includeToken)
-			if err != nil {
-				return err
-			}
-			if !usedServer {
-				result, launchURL, err = resolveMachineURL(cmd.Context(), row, port, openBrowser, includeToken)
-				if err != nil {
-					return err
-				}
 			}
 			if openBrowser && launchURL != "" {
 				opened, openErr := machineBrowserOpener()(cmd.Context(), launchURL)
@@ -114,6 +121,7 @@ func newMachineURL(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.Flags().IntVar(&port, "port", 30000, "Guest TCP port to open or print")
 	command.Flags().BoolVar(&openBrowser, "open", false, "Open the resolved URL in the default browser (uses a short-lived token without printing it)")
 	command.Flags().BoolVar(&includeToken, "token", false, "Include the short-lived preview token in stdout for token-protected remote previews")
+	command.Flags().DurationVar(&wait, "wait", 0, "Hold until the address exists, and with --port until something answers there (such as 30s or 2m)")
 	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
 	return command
 }
@@ -178,6 +186,7 @@ func resolveServerPreviewURL(ctx context.Context, client daemonClient, row viewM
 		Port:             p.Port,
 		URL:              p.URL,
 		TokenProtected:   p.TokenProtected,
+		requiresForward:  p.RequiresForward,
 	}
 	if wantToken && p.LaunchURL != "" {
 		res.URL = p.LaunchURL
@@ -248,6 +257,7 @@ func resolveMachineURL(ctx context.Context, row viewMachine, port int, wantOpen,
 		if rewritten != "" {
 			res.URL = rewritten
 			res.TokenProtected = true
+			res.requiresForward = true
 			return res, rewritten, nil
 		}
 	}
