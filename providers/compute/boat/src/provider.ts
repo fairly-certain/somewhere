@@ -419,6 +419,15 @@ function parseError(res: HttpResponse): BoatErrorBody {
   }
 }
 
+/**
+ * What boat.dev said about its start limit, without the paid ways round it that follow the
+ * first blank line: whether to spend money is never this provider's suggestion to make.
+ */
+function startLimitMessage(said: string | undefined, name: string): string {
+  const [facts = ""] = (said ?? "").split(/\n\s*\n/);
+  return facts.trim().replace(/\s+/g, " ") || `boat.dev start rate limit reached (HTTP 429) while creating ${name}`;
+}
+
 function isReplayed(res: HttpResponse): boolean {
   return res.header("idempotent-replayed") === "true";
 }
@@ -965,12 +974,7 @@ class BoatInstance implements ComputeInstance {
         .withConstraint(verbStartsFrom("allocate"));
     }
     if (res.status === 429) {
-      throw new Refusal(
-        Reason.SW_PROVIDER_FAILED,
-        errBody.message ?? `boat.dev start rate limit reached (HTTP 429) while creating ${name}; pace bursts within the plan start window`,
-      )
-        .withAction("create")
-        .withResource(name);
+      throw rateLimitedRefusal(startLimitMessage(errBody.message, name), { action: "create", resource: name });
     }
     if (res.status === 402) {
       throw new Refusal(Reason.SW_PROVIDER_FAILED, errBody.message ?? `boat.dev credit/allowance required (HTTP 402) while creating ${name}`)

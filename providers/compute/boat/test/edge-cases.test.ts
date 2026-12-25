@@ -641,3 +641,38 @@ describe("provider-boat delete of a sandbox that is still archiving", () => {
     }
   });
 });
+
+describe("the start limit", () => {
+  const create = (inst: ComputeInstance) =>
+    caught(
+      inst.allocate!(fx("k-limit") as never, {
+        name: "limited",
+        spec: { vcpu: 2, memory_mib: 4096, disk_mib: 20480 },
+        lifetime: { kind: "durable" },
+        labels: {},
+      } as never),
+    );
+  const refuseStarts = (body: unknown) => (req: Req) =>
+    req.method === "POST" && req.path === "/sandboxes" ? mkResp(429, body) : undefined;
+
+  test("a refused create is rate limited, and keeps the facts without the paid ways round them", async () => {
+    const message =
+      "You used all 12 sandbox starts included in the last minute.\nNew ones can start again within a minute.\n\nNeed more now? Pick one:\n  1. Pay per extra start.\n     boat billing extra-starts on";
+    await withRig({ intercept: refuseStarts({ error: "rate_limited", message }) }, async ({ inst }) => {
+      const err = await create(inst);
+      expect(err).toBeInstanceOf(Refusal);
+      expect((err as Refusal).reason).toBe("SW_PROVIDER_RATE_LIMITED");
+      expect((err as Refusal).message).toBe(
+        "You used all 12 sandbox starts included in the last minute. New ones can start again within a minute.",
+      );
+    });
+  });
+
+  test("a 429 with no message still says what was refused", async () => {
+    await withRig({ intercept: refuseStarts({}) }, async ({ inst }) => {
+      const err = await create(inst);
+      expect((err as Refusal).reason).toBe("SW_PROVIDER_RATE_LIMITED");
+      expect((err as Refusal).message).toContain("HTTP 429");
+    });
+  });
+});
