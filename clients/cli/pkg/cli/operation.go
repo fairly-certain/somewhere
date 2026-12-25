@@ -25,8 +25,8 @@ import (
 // persisted before it is sent; the kernel deduplicates it by its key.
 
 func newOperationCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	command := &cobra.Command{Use: "operation", Short: "Act on one swd Operation: follow, answer its ask, cancel, steer, queue, undo, migrate or abandon it, or read its resume View and exports", Args: cobra.NoArgs}
-	command.AddCommand(newOperationFollow(options, daemon), newOperationAnswer(options, daemon), newOperationCancel(options, daemon), newOperationSteer(options, daemon, kernel.CapabilitySteer), newOperationSteer(options, daemon, kernel.CapabilityQueue),
+	command := &cobra.Command{Use: "operation", Short: "List swd Operations, or act on one: follow, answer its ask, cancel, steer, queue, undo, migrate or abandon it, or read its resume View and exports", Args: cobra.NoArgs}
+	command.AddCommand(newOperationList(options, daemon), newOperationFollow(options, daemon), newOperationAnswer(options, daemon), newOperationCancel(options, daemon), newOperationSteer(options, daemon, kernel.CapabilitySteer), newOperationSteer(options, daemon, kernel.CapabilityQueue),
 		newOperationUndo(options, daemon), newOperationMigrate(options, daemon), newOperationAbandon(options, daemon),
 		newOperationResume(options, daemon), newOperationExport(daemon))
 	return command

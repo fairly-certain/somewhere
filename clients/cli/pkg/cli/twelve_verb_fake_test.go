@@ -30,16 +30,18 @@ type checkedInSchemaEntry struct {
 }
 
 type twelveVerbFakeDaemon struct {
-	t                      *testing.T
-	socket                 string
-	intentsDir             string
-	cachePath              string
-	authority              string
-	server                 *http.Server
-	listener               net.Listener
-	mu                     sync.Mutex
-	views                  map[string][]map[string]any
-	viewErrStatus          map[string]int
+	t             *testing.T
+	socket        string
+	intentsDir    string
+	cachePath     string
+	authority     string
+	server        *http.Server
+	listener      net.Listener
+	mu            sync.Mutex
+	views         map[string][]map[string]any
+	viewErrStatus map[string]int
+	// viewPage answers a View read whole from its query, when it is set and returns a page.
+	viewPage               func(name string, r *http.Request) map[string]any
 	operations             []contract.Operation
 	submitted              []contract.Intent
 	opOutcomes             map[string]contract.Operation
@@ -186,6 +188,12 @@ func startTwelveVerbFakeDaemon(t *testing.T) *twelveVerbFakeDaemon {
 				"omissions":        map[string]any{"rows": 0},
 			})
 			return
+		}
+		if f.viewPage != nil {
+			if page := f.viewPage(name, r); page != nil {
+				f.writeJSON(w, http.StatusOK, page)
+				return
+			}
 		}
 		f.mu.Lock()
 		errStatus := f.viewErrStatus[name]
