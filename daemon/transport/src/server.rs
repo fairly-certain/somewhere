@@ -166,7 +166,9 @@ pub fn app(transport: Transport, owner: Owner) -> Router {
         .merge(crate::acp::router(Arc::new(acp)))
         .fallback(unknown_route);
     crate::context::apply_layer(app, allowed)
-        .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::extract::MAX_REQUEST_BODY,
+        ))
         .layer(axum::middleware::map_request(crate::context::last_event_id))
         .layer(axum::middleware::from_fn_with_state(
             Arc::new(owner),

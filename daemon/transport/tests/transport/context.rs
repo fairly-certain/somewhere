@@ -1420,3 +1420,21 @@ async fn strict_view_query_validation_rejects_unknown_params_on_http_and_mcp() {
     let _ = stop.send(());
     started.daemon.stop();
 }
+
+/// A file sent inside the arguments is refused for its size, with where files go instead, and
+/// not as arguments of the wrong form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_over_the_limit_says_so_and_names_the_file_commands() {
+    let rig = start_rig(StreamConfig::default()).await;
+    let body = intent_body(&rig.daemon, "big", &"x".repeat(8 << 20), None);
+    let (status, err) = http(&rig.socket, "POST", "/v1/intents", &[], Some(&body)).await;
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"]["reason"], json!("SW_REQUEST_BODY_LIMIT"));
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("8 MiB")),
+        "{err}"
+    );
+    assert!(err.to_string().contains("sw machine cp"), "{err}");
+}

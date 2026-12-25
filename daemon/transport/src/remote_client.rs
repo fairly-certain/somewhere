@@ -197,7 +197,9 @@ pub fn remote_client_app(transport: Transport, client_devices: Arc<dyn ClientDev
             .route(&format!("{prefix}/{{*rest}}"), any(refuse_local_only));
     }
     crate::context::apply_layer(app.fallback(unknown_route), allowed)
-        .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::extract::MAX_REQUEST_BODY,
+        ))
         .layer(axum::middleware::map_request(crate::context::last_event_id))
         .layer(axum::middleware::from_fn_with_state(
             client_devices,

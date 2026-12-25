@@ -83,6 +83,10 @@ pub const HINTS: &[Hint] = &[
         "Read sw://views/registry?capability=<capability> for the arguments and an example, and send them as one JSON object.",
     ),
     hint(
+        "SW_REQUEST_BODY_LIMIT",
+        "Send the files apart from the call: sw machine cp or sw fs sync copies them in chunks, and sw exec reads a large stdin as a stream.",
+    ),
+    hint(
         "SW_REQUEST_QUERY",
         "Read sw mcp read --help for the arguments a View read takes, each as name=value.",
     ),

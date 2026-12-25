@@ -28,9 +28,6 @@ pub const ALL_CONTEXTS_HEADER: &str = "X-Sw-All-Contexts";
 /// Refusal reason for invalid or conflicting Context selectors.
 pub const SW_REQUEST_CONTEXT: Reason = Reason::new("SW_REQUEST_CONTEXT");
 
-/// Maximum JSON body inspected for an optional top-level `"context"` field.
-const MAX_INSPECT_BODY: usize = 8 << 20;
-
 /// Whether the HTTP request explicitly named a Context (via header, query, or Intent body).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExplicitContext(pub Option<ContextId>);
@@ -358,17 +355,18 @@ pub(crate) async fn resolve_request_context_with_allowed(
     let mut body_ctx: Option<String> = None;
     if intent_post {
         let (parts, body) = request.into_parts();
-        let bytes = match axum::body::to_bytes(body, MAX_INSPECT_BODY).await {
+        let bytes = match axum::body::to_bytes(body, crate::extract::MAX_REQUEST_BODY).await {
             Ok(bytes) => bytes,
             Err(e) => {
-                return errors::raw(
-                    StatusCode::BAD_REQUEST,
-                    &Refusal::new(
-                        Code::Failed,
-                        crate::extract::reason::SW_REQUEST_BODY,
-                        e.to_string(),
-                    ),
-                );
+                let why = e.to_string();
+                // axum names the limit only in its text, and an unread body has no other fault
+                // than the limit or a client that went away.
+                let refusal = if why.contains("length limit") {
+                    crate::extract::body_too_large()
+                } else {
+                    Refusal::new(Code::Failed, crate::extract::reason::SW_REQUEST_BODY, why)
+                };
+                return errors::raw(StatusCode::BAD_REQUEST, &refusal);
             }
         };
         if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes)
