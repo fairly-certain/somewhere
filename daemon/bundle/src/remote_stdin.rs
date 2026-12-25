@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
@@ -201,7 +201,7 @@ impl Drop for StdinBuffer {
 }
 
 struct BufferedStdinControl {
-    buffer: Mutex<StdinBuffer>,
+    buffer: Arc<Mutex<StdinBuffer>>,
     progress: Arc<StdinProgress>,
     /// Closed once nothing waits for the input any more.
     wanted: watch::Receiver<()>,
@@ -212,20 +212,36 @@ struct StdinReader {
     rx: oneshot::Receiver<Collected>,
     progress: Arc<StdinProgress>,
     _wanted: watch::Sender<()>,
+    _unread: Unread,
+}
+
+/// Drops the input, and gives its room back, when nothing waits for it any more. The control
+/// lives as long as the client's connection, which a client that stalled can keep open for ever.
+struct Unread(Weak<Mutex<StdinBuffer>>);
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.0.upgrade() {
+            let unread = lock(&buffer).0.take();
+            drop(unread);
+        }
+    }
 }
 
 fn buffered_stdin(room: &'static StdinRoom) -> (BufferedStdinControl, StdinReader) {
     let (tx, rx) = oneshot::channel();
     let (keep, wanted) = watch::channel(());
     let progress = Arc::new(StdinProgress::default());
+    let buffer = Arc::new(Mutex::new(StdinBuffer(Some(OpenStdin {
+        collected: Collected {
+            bytes: Vec::new(),
+            lease: room.lease(),
+        },
+        tx,
+    }))));
+    let unread = Unread(Arc::downgrade(&buffer));
     let control = BufferedStdinControl {
-        buffer: Mutex::new(StdinBuffer(Some(OpenStdin {
-            collected: Collected {
-                bytes: Vec::new(),
-                lease: room.lease(),
-            },
-            tx,
-        }))),
+        buffer,
         progress: progress.clone(),
         wanted,
     };
@@ -233,6 +249,7 @@ fn buffered_stdin(room: &'static StdinRoom) -> (BufferedStdinControl, StdinReade
         rx,
         progress,
         _wanted: keep,
+        _unread: unread,
     };
     (control, reader)
 }
@@ -337,6 +354,7 @@ async fn await_stdin(
         mut rx,
         progress,
         _wanted,
+        _unread,
     } = stdin;
     let total_deadline = clock
         .now()
@@ -753,6 +771,34 @@ mod tests {
         assert!(err.to_string().contains("took all the room"), "{err}");
         write.await.expect_err("nothing wants the input any more");
         assert_eq!(held(room), MIB);
+    }
+
+    /// A client that stalls keeps its connection, and with it the control, open.
+    #[tokio::test]
+    async fn a_call_that_timed_out_gives_its_room_back_while_its_client_stays() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let room = room(MAX_STREAMED_STDIN_BYTES);
+        let (control, stdin) = buffered_stdin(room);
+        control
+            .write_stdin(vec![1; MAX_STREAMED_STDIN_BYTES])
+            .await
+            .expect("room");
+        let mut wait = Box::pin(await_stdin(
+            stdin,
+            clock.as_ref(),
+            SignedDuration::from_secs(300),
+            STDIN_IDLE_TIMEOUT,
+            "boat/builder",
+        ));
+        assert!(crate::remote::tests::waits(&mut wait).await);
+        clock.advance(STDIN_IDLE_TIMEOUT);
+        wait.await.err().expect("no end of the input came");
+        assert_eq!(held(room), 0);
+        control
+            .write_stdin(b"late".to_vec())
+            .await
+            .expect_err("nothing reads it");
+        assert_eq!(held(room), 0);
     }
 
     #[tokio::test]
