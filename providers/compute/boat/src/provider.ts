@@ -147,9 +147,10 @@ const DELETE_SETTLE_POLL_MS = 500;
 const DELETE_CONFLICT_RETRIES = 2;
 const STOP_SETTLE_TIMEOUT_MS = 30_000;
 const STOP_SETTLE_POLL_MS = 500;
-/** Namespaced idempotency key for start/stop transitions so they never collide with delete under the same attempt key. */
+/** Namespaced idempotency keys for stop / force-stop so they never collide with delete under the same attempt key. */
 function transitionKey(key: string, action: LifecycleAction, force = false): string {
-  return force && action === "stop" ? `${key}:stop:force` : `${key}:${action}`;
+  if (action === "start") return key;
+  return force ? `${key}:stop:force` : `${key}:stop`;
 }
 /** The idempotency key of a delete's `retry`-th send after a conflict; the first send uses the attempt's own key. */
 function deleteRetryKey(key: string, retry: number): string {
@@ -1276,7 +1277,7 @@ class BoatInstance implements ComputeInstance {
           .withResource(target.resource);
       }
       if (action === "start" && mapBoatState(sb.state).kind === "running") {
-        await this.waitForGuestExecReady(sb.id, writeKey, cx.signal, sb.name, action);
+        await this.waitForGuestExecReady(sb.id, cx.key, cx.signal, sb.name, action);
       }
       return {
         action,
@@ -1302,7 +1303,7 @@ class BoatInstance implements ComputeInstance {
       }
       if (mapBoatState(latest.state).kind === wantKind) {
         if (action === "start") {
-          await this.waitForGuestExecReady(latest.id, writeKey, cx.signal, latest.name, action);
+          await this.waitForGuestExecReady(latest.id, cx.key, cx.signal, latest.name, action);
         }
         return {
           action,
