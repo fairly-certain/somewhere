@@ -11,8 +11,29 @@ target = "repo:somewhere@local"
 kind = "repo_override"
 severity = 3
 knowledge_class = "private-org"
-fact = "Wire Option<T> fields need #[serde(skip_serializing_if = \"Option::is_none\")]; never edit ORIGINS.body_schema in daemon/federation/src/store.rs (use Catalogue::with_history ADDITIONS); preserve plugged-in-seat max_fps (1..=240, None=60, reject 0/>240 fail-closed)."
-fix = "Annotate wire Option<T>, migrate federation schemas via Catalogue::with_history, and run SOMEWHERE_SCHEMA_BLESS=1 cargo test -p <family> && make skills after verb/schema edits."
+fact = "Never edit ORIGINS.body_schema in daemon/federation/src/store.rs; existing replica caches must migrate in place via Catalogue::with_history ADDITIONS."
+fix = "Append new columns to Catalogue::with_history ADDITIONS instead of changing ORIGINS.body_schema."
+path_globs = ["daemon/federation/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Wire Option<T> fields need #[serde(skip_serializing_if = \"Option::is_none\")]; preserve plugged-in-seat max_fps (1..=240, None=60, reject 0/>240 fail-closed)."
+fix = "Annotate wire Option<T>, keep max_fps validation fail-closed, and run SOMEWHERE_SCHEMA_BLESS=1 cargo test -p <family> && make skills after verb/schema edits."
+path_globs = ["**/*wire*.rs", "daemon/swd/src/serve/devices/seat_*.rs", "daemon/transport/src/devices_seat.rs", "daemon/federation/src/seat.rs"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Never enable actions/setup-go cache on jobs pulling private somewhere-net (base-branch caches are readable by PRs)."
+fix = "Keep cache: false on actions/setup-go whenever a workflow downloads private somewhere-net modules."
+path_globs = [".github/workflows/**", ".github/scripts/**"]
 trust = "human-authored"
 
 [[notes]]
@@ -20,6 +41,7 @@ target = "repo:somewhere@local"
 kind = "repo_override"
 severity = 2
 knowledge_class = "private-org"
-fact = "Unix socket path limit (103B): prefix TMPDIR=/tmp for smoke/eval-quick/swd-harness; never run make dev-install while delegated agents use swd; never enable actions/setup-go cache on jobs pulling private somewhere-net."
-fix = "Set TMPDIR=/tmp for local socket tests and keep Go caches off jobs fetching private modules."
+fact = "Unix socket path limit (103B): prefix TMPDIR=/tmp for smoke/eval-quick/swd-harness; never run make dev-install while delegated agents use swd."
+fix = "Set TMPDIR=/tmp for local socket tests and avoid make dev-install during active swd sessions."
+path_globs = ["Makefile", "daemon/swd/**", "**/tests/**"]
 trust = "human-authored"
