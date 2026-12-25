@@ -342,6 +342,43 @@ func TestMachineCPMovesTensOfMegabytesInFewExecs(t *testing.T) {
 	}
 }
 
+// InstaBox returns the first 1 MiB of a command's output, marks it truncated and reports success.
+// A 2 MiB range is 2.8 MB of base64, so the copy has to ask for less and not fail its checksum.
+func TestMachineCPDownloadShrinksChunksForAProviderThatTruncatesOutput(t *testing.T) {
+	guestHome := t.TempDir()
+	localDir := t.TempDir()
+	const outputCap = 1 << 20
+	for name, size := range map[string]int{"one-exec.bin": 1_500_000, "ranges.bin": 5_000_000} {
+		t.Run(name, func(t *testing.T) {
+			data := makeDeterministicBytes(size)
+			if err := os.WriteFile(filepath.Join(guestHome, name), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f := startExecFakeDaemon(t)
+			cuts := 0
+			f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+				code, stdout, stderr, failed := runGuestShellLocally(t, guestHome, args)
+				f.execTruncated = len(stdout) > outputCap
+				if f.execTruncated {
+					cuts++
+					stdout = stdout[:outputCap]
+				}
+				return code, stdout, stderr, failed
+			}
+			dst := filepath.Join(localDir, name)
+			if _, _, err := f.run("", "machine", "cp", "9054:"+name, dst); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("download changed the file: len=%d err=%v", len(got), err)
+			}
+			if cuts == 0 {
+				t.Fatal("no answer was cut, so this test proves nothing")
+			}
+		})
+	}
+}
+
 func TestMachineCPDiskBackedLargeUpload(t *testing.T) {
 	origChunk := fsWriteChunkBytes
 	origConc := fsWriteMaxChunkConcurrency

@@ -347,6 +347,16 @@ func downloadVerifiedFileViaDaemonExec(
 		wantSize, parseErr := strconv.ParseInt(fields[1], 10, 64)
 		wantSHA := strings.ToLower(fields[2])
 		srcMode := parseOptionalOctalMode(fields, 3)
+		if res.Truncated && parseErr == nil && wantSize > minChunk && isHexSHA256(wantSHA) {
+			// The provider kept only the start of the answer. The header came through, so read
+			// the file in ranges small enough for it.
+			dlRes, err := downloadChunkedRanges(ctx, access, req, resolvedMachine, wantSize, wantSHA, max(chunkSize/2, minChunk), execTimeout, arg0)
+			if err != nil {
+				return verifiedDownloadResult{}, err
+			}
+			dlRes.Mode = srcMode
+			return dlRes, nil
+		}
 		if parseErr != nil || wantSize < 0 || !isHexSHA256(wantSHA) {
 			return verifiedDownloadResult{}, clierror.New("SW_CP_DOWNLOAD_FAILED", "invalid inline download metadata from guest")
 		}
@@ -605,7 +615,8 @@ func downloadChunkedRanges(
 		`else dd if="$target" of="$tmp_c" bs="$4" skip="$5" count=1 2>/dev/null; fi; ` +
 		`base64 < "$tmp_c"; fi`
 
-	// Outer loop allows adaptive chunk-size halving if a provider hits SW_BROKER_BODY_LIMIT.
+	// Outer loop allows adaptive chunk-size halving if a provider hits SW_BROKER_BODY_LIMIT
+	// or returns only the first part of a chunk.
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return verifiedDownloadResult{}, ctxErr
@@ -713,9 +724,11 @@ func downloadChunkedRanges(
 								recordErr(cExecErr, true, false)
 								return
 							}
-							if roundCtx.Err() != nil && ctx.Err() == nil && errors.Is(cExecErr, context.Canceled) {
-								// Sibling exited because this round was already ended by another worker
-								// (for example, to trigger body-limit chunk halving); do not mark permanent.
+							if roundCtx.Err() != nil && ctx.Err() == nil {
+								// Another worker ended this round, for example to halve the chunks, and its
+								// error is recorded. What cancelling did to this exec has several names
+								// (SW_EXEC_CANCELLED, a failed request to swd), and none is permanent. A real
+								// refusal comes back when the next round asks for this chunk again.
 								return
 							}
 							lastErr = cExecErr
@@ -735,6 +748,13 @@ func downloadChunkedRanges(
 								return
 							}
 							continue
+						}
+						// Some providers keep only the first part of a command's output (InstaBox: 1 MiB)
+						// and say so instead of failing. The same range would be cut again.
+						if cRes.Truncated && chunkSize > minChunk {
+							recordErr(clierror.New("SW_CP_DOWNLOAD_FAILED",
+								fmt.Sprintf("chunk %d was cut short: %s returns less than %d bytes of output", task.index, resolvedMachine, chunkSize)), true, false)
+							return
 						}
 						rawB64 := cOut.String()
 						if rawB64 == "" {
