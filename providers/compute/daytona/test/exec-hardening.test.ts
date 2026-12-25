@@ -410,8 +410,8 @@ describe("provider-daytona exec hardening", () => {
         );
         expect(ran).toEqual({ kind: "exited", status: 0 });
         expect(sink.out.join("").trim()).toBe(String(stdin.length));
-        // One upload, its check and the command, where 32 KiB chunks took 99 execs.
-        expect(sent).toEqual(["/files/upload", "/process/execute", "/process/execute"]);
+        // The file, one upload, its check and the command, where 32 KiB chunks took 99 execs.
+        expect(sent).toEqual(["/process/execute", "/files/upload", "/process/execute", "/process/execute"]);
       } finally {
         await mock.close();
         rmSync(dir, { recursive: true, force: true });

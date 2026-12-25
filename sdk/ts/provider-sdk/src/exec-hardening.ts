@@ -715,7 +715,7 @@ export type StagedStdin =
  * file are removed (best effort, without the caller's signal) before the error
  * propagates.
  *
- * Step tags: `stdin-check` after an upload; `stdin-prep`, `stdin-<part>`, `stdin-cat`,
+ * Step tags: `stdin-file` before an upload and `stdin-check` after it; `stdin-prep`, `stdin-<part>`, `stdin-cat`,
  * `stdin-clean` for chunks.
  * Feed the staged file to the command with {@link buildStagedStdinRunCommand}.
  */
@@ -732,6 +732,11 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
   const uploadPath = `${remotePath}.up`;
   if (options.upload) {
     try {
+      // The file is made first, for its owner alone: a file API may store what it makes readable
+      // to every user of the guest.
+      const made = await exec(`umask 077; : > ${shellQuote(uploadPath)}`, { tag: "stdin-file", timeoutSeconds: 15, signal });
+      if (made.kind === "not_running") return made;
+      if (made.exitCode !== 0) throw new Error(`cannot make ${uploadPath}: ${made.stderr.trim()}`);
       await options.upload(uploadPath, stdin, signal);
       const verdict = await verifyStagedFile({
         exec,
@@ -746,7 +751,9 @@ export async function stageStdinVerified(options: StageStdinVerifiedOptions): Pr
       if (verdict.kind === "not_running") return verdict;
       return { kind: "staged", remotePath: uploadPath, digest, bytes: stdin.byteLength };
     } catch (err) {
-      if (signal?.aborted) {
+      // Tens of chunks would only meet the same refusal.
+      const refused = err instanceof Refusal && (err.reason === SW_PROVIDER_RATE_LIMITED || err.reason === Reason.SW_PROVIDER_TARGET_ABSENT);
+      if (signal?.aborted || refused) {
         await exec(`rm -f ${shellQuote(uploadPath)}`, { tag: "stdin-clean", timeoutSeconds: 15 }).catch(() => {});
         throw err;
       }
@@ -1186,8 +1193,10 @@ export async function runDetachedWithDrain(options: RunDetachedWithDrainOptions)
       }
       const remainingMs = deadline - Date.now();
       if (remainingMs > 0) {
-        await sleepAbortable(Math.min(waitMs, pollIntervalMs, remainingMs), signal);
-        waitMs *= DETACHED_POLL_GROWTH;
+        // Spread a little, so commands that started together do not go on polling together.
+        const spread = 0.85 + 0.3 * Math.random();
+        await sleepAbortable(Math.min(Math.min(waitMs, pollIntervalMs) * spread, remainingMs), signal);
+        waitMs = Math.min(waitMs * DETACHED_POLL_GROWTH, pollIntervalMs);
       }
     }
   } catch (err) {

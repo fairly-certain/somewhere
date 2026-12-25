@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -715,7 +715,8 @@ describe("verified stdin staging", () => {
     });
     if (staged.kind !== "staged") throw new Error("expected staged");
     expect(readFileSync(staged.remotePath).equals(stdin)).toBe(true);
-    expect(calls.map((c) => c.tag)).toEqual(["stdin-check"]);
+    expect(calls.map((c) => c.tag)).toEqual(["stdin-file", "stdin-check"]);
+    expect(statSync(staged.remotePath).mode & 0o777).toBe(0o600);
   });
 
   test("an upload that fails, or that stores something else, falls back to chunks", async () => {
@@ -743,6 +744,30 @@ describe("verified stdin staging", () => {
     }
   });
 
+  test("a provider that is rate limiting is not sent tens of chunks instead", async () => {
+    const tmpDir = scratchDir();
+    const calls: ExecCall[] = [];
+    const sh = shExec(calls);
+    const err = await caught(
+      stageStdinVerified({
+        exec: async (command, options) => {
+          if (options.tag === "stdin-check") throw rateLimitedRefusal("HTTP 429");
+          return sh(command, options);
+        },
+        upload: async (path, bytes) => writeFileSync(path, bytes),
+        stdin: randomBytes(60_000),
+        instanceId: "inst",
+        key: "k-up-429",
+        resource: "m1",
+        label: "forge-test",
+        tmpDir,
+      }),
+    );
+    expect((err as Refusal).reason).toBe(SW_PROVIDER_RATE_LIMITED);
+    expect(calls.map((c) => c.tag)).toEqual(["stdin-file", "stdin-clean"]);
+    expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
   test("a cancelled upload removes what it stored and sends no chunks", async () => {
     const tmpDir = scratchDir();
     const calls: ExecCall[] = [];
@@ -765,7 +790,7 @@ describe("verified stdin staging", () => {
       }),
     );
     expect(err).toBeInstanceOf(Error);
-    expect(calls.map((c) => c.tag)).toEqual(["stdin-clean"]);
+    expect(calls.map((c) => c.tag)).toEqual(["stdin-file", "stdin-clean"]);
     expect(readdirSync(tmpDir)).toEqual([]);
   });
 
