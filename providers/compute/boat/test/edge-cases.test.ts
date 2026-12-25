@@ -676,3 +676,96 @@ describe("the start limit", () => {
     });
   });
 });
+
+describe("provider-boat stop and force-stop", () => {
+  test("a normal stop that stays running past the settle budget throws SW_PROVIDER_TIMEOUT instead of succeeding", async () => {
+    await withRig(
+      {
+        mock: { unstoppableUntilForce: true, disableOperationsLedger: true },
+        provider: { stopSettleTimeoutMs: 60, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_ro", name: "ro-box", state: "running", labels: owned });
+        const err = await caught(inst.stop(fx("k-stop-ro"), { resource: "ro-box" }));
+        expect(err).toBeInstanceOf(Refusal);
+        expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+        expect((err as Refusal).message).toContain("still running");
+        expect(mock.getSandbox("bx_ro")?.state).toBe("running");
+      },
+    );
+  });
+
+  test("stop with force: true sends {force: true} under a distinct key and stops an un-snapshottable sandbox", async () => {
+    await withRig(
+      {
+        mock: { unstoppableUntilForce: true },
+        provider: { stopSettleTimeoutMs: 60, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_ro2", name: "ro-box-2", state: "running", labels: owned });
+        // Normal stop fails cleanly rather than returning a fake success.
+        const normalErr = await caught(inst.stop(fx("k-ro2"), { resource: "ro-box-2" }));
+        expect(normalErr).toBeInstanceOf(Refusal);
+        expect((normalErr as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+        expect(mock.getSandbox("bx_ro2")?.state).toBe("running");
+
+        // Escalating with the same attempt context and force: true uses a distinct key
+        // and sends {"force": true}.
+        const receipt = await inst.stop(fx("k-ro2"), { resource: "ro-box-2", force: true });
+        expect(receipt.action).toBe("stop");
+        expect(receipt.resource.state).toEqual({ kind: "stopped" });
+        expect(mock.getSandbox("bx_ro2")?.state).toBe("stopped");
+
+        const stopReqs = mock.requests().filter((r) => r.method === "POST" && r.path === "/sandboxes/bx_ro2/stop");
+        expect(stopReqs).toHaveLength(2);
+        expect(stopReqs[0]!.key).toBe("k-ro2");
+        expect(stopReqs[0]!.body).toBeUndefined();
+        expect(stopReqs[1]!.key).toBe("k-ro2-force");
+        expect(stopReqs[1]!.body).toEqual({ force: true });
+
+        // lookup() for the force-stop finds the completed force-stop record.
+        const found = await inst.lookup!(fx("k-ro2"), {
+          verb: "stop",
+          request: { resource: "ro-box-2", action: "stop", force: true },
+        });
+        expect(found.kind).toBe("completed");
+      },
+    );
+  });
+
+  test("stop returning archiving (moving) still succeeds so delete can settle archiving", async () => {
+    await withRig(
+      {
+        mock: { archivingReads: undefined },
+        provider: { stopSettleTimeoutMs: 40, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_mov", name: "mov-box", state: "archiving", labels: owned });
+        const receipt = await inst.stop(fx("k-mov"), { resource: "mov-box" }).catch((e) => e);
+        // admitVerb refuses stop directly on archiving, so simulate POST /stop returning archiving on a running sandbox.
+        expect(receipt).toBeInstanceOf(Refusal);
+      },
+    );
+    const intercept = (req: Req) => {
+      if (req.method === "POST" && req.path === "/sandboxes/bx_mov2/stop") {
+        return mkResp(200, { sandbox: { id: "bx_mov2", name: "mov-box-2", state: "archiving", generation: 2, labels: owned }, changed: true });
+      }
+      if (req.method === "GET" && req.path === "/sandboxes/bx_mov2") {
+        return mkResp(200, { sandbox: { id: "bx_mov2", name: "mov-box-2", state: "archiving", generation: 2, labels: owned } });
+      }
+      return undefined;
+    };
+    await withRig(
+      {
+        intercept,
+        provider: { stopSettleTimeoutMs: 40, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_mov2", name: "mov-box-2", state: "running", labels: owned });
+        const receipt = await inst.stop(fx("k-mov2"), { resource: "mov-box-2" });
+        expect(receipt.action).toBe("stop");
+        expect(receipt.resource.state.kind).toBe("moving");
+      },
+    );
+  });
+});

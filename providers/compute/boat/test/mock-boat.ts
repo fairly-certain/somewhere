@@ -61,6 +61,12 @@ export interface MockBoatOptions {
    * each refusal puts the sandbox back to `archiving`.
    */
   deleteConflicts?: number;
+  /**
+   * Simulates an `emergency_ro` sandbox that cannot snapshot on a graceful stop: normal
+   * `POST /sandboxes/{id}/stop` answers 200 while leaving it `running`, whereas
+   * `POST /sandboxes/{id}/stop` with `{"force":true}` stops it.
+   */
+  unstoppableUntilForce?: boolean;
 }
 
 export interface RunningMockBoat {
@@ -69,8 +75,8 @@ export interface RunningMockBoat {
   caPath: string;
   seedSandbox(seed: { id?: string; name: string; state?: Sandbox["state"]; labels?: Record<string, string> }): void;
   getSandbox(nameOrId: string): Sandbox | undefined;
-  /** Every request received, as `METHOD /path`, with its idempotency key when it sent one. */
-  requests(): Array<{ method: string; path: string; key?: string }>;
+  /** Every request received, as `METHOD /path`, with its idempotency key and parsed body when present. */
+  requests(): Array<{ method: string; path: string; key?: string; body?: unknown }>;
   close(): Promise<void>;
 }
 
@@ -99,7 +105,7 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
 
   const archivingReadsLeft = new Map<string, number>();
   let deleteConflictsLeft = options?.deleteConflicts ?? 0;
-  const seen: Array<{ method: string; path: string; key?: string }> = [];
+  const seen: Array<{ method: string; path: string; key?: string; body?: unknown }> = [];
   const beginArchiving = (sb: Sandbox) => {
     sb.state = "archiving";
     if (options?.archivingReads !== undefined) archivingReadsLeft.set(sb.id, options.archivingReads);
@@ -161,7 +167,12 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
       const parsedBody = rawBody.length > 0 ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
 
       const sentKey = req.headers["idempotency-key"];
-      seen.push({ method, path: path.replace(/^\/api\/v1/, ""), ...(typeof sentKey === "string" ? { key: sentKey } : {}) });
+      seen.push({
+        method,
+        path: path.replace(/^\/api\/v1/, ""),
+        ...(typeof sentKey === "string" ? { key: sentKey } : {}),
+        ...(rawBody.length > 0 ? { body: parsedBody } : {}),
+      });
 
       // GET /api/v1/sandboxes/:id
       const getSbMatch = /^\/api\/v1\/sandboxes\/([^/]+)$/.exec(path);
@@ -393,6 +404,11 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
           return;
         }
         const want = act === "resume" ? "running" : "stopped";
+        const forceStop = act === "stop" && parsedBody.force === true;
+        if (want === "stopped" && options?.unstoppableUntilForce && !forceStop) {
+          recordAndSend(200, { sandbox: publicSandbox(sb), changed: true });
+          return;
+        }
         const changed = sb.state !== want;
         if (changed) {
           if (want === "stopped" && options?.archivingReads !== undefined) beginArchiving(sb);

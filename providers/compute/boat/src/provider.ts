@@ -145,6 +145,12 @@ export const DELETE_SETTLE_TIMEOUT_MS = 90_000;
 const DELETE_SETTLE_POLL_MS = 500;
 /** Times a delete is sent again after boat.dev refused it for a sandbox that was still moving. */
 const DELETE_CONFLICT_RETRIES = 2;
+const STOP_SETTLE_TIMEOUT_MS = 30_000;
+const STOP_SETTLE_POLL_MS = 500;
+/** The idempotency key of a force-stop retry; distinct from the graceful stop's key. */
+function forceStopKey(key: string): string {
+  return `${key}-force`;
+}
 /** The idempotency key of a delete's `retry`-th send after a conflict; the first send uses the attempt's own key. */
 function deleteRetryKey(key: string, retry: number): string {
   return `${key}-retry-${retry}`;
@@ -202,6 +208,9 @@ export interface BoatProviderOptions extends OperationsLedgerOptions {
   /** Budget of a delete's wait for a moving sandbox. Default {@link DELETE_SETTLE_TIMEOUT_MS}. */
   deleteSettleTimeoutMs?: number;
   deleteSettlePollMs?: number;
+  /** Budget of a stop's wait for a sandbox to leave `running`. Default 30 s. */
+  stopSettleTimeoutMs?: number;
+  stopSettlePollMs?: number;
 }
 
 // The exec hardening primitives live in the provider SDK; re-export the names boat
@@ -454,6 +463,8 @@ class BoatInstance implements ComputeInstance {
   private readonly commandInlineMaxBytes: number;
   private readonly deleteSettleTimeoutMs: number;
   private readonly deleteSettlePollMs: number;
+  private readonly stopSettleTimeoutMs: number;
+  private readonly stopSettlePollMs: number;
   private readonly execGuard: ExecConcurrencyGuard;
   private readonly operationsLedgerEnabled: boolean;
   private commandStdin: Promise<boolean> | undefined;
@@ -491,6 +502,8 @@ class BoatInstance implements ComputeInstance {
     if (runtimeOptions?.commandStdin !== undefined) this.commandStdin = Promise.resolve(runtimeOptions.commandStdin);
     this.deleteSettleTimeoutMs = runtimeOptions?.deleteSettleTimeoutMs ?? DELETE_SETTLE_TIMEOUT_MS;
     this.deleteSettlePollMs = runtimeOptions?.deleteSettlePollMs ?? DELETE_SETTLE_POLL_MS;
+    this.stopSettleTimeoutMs = runtimeOptions?.stopSettleTimeoutMs ?? STOP_SETTLE_TIMEOUT_MS;
+    this.stopSettlePollMs = runtimeOptions?.stopSettlePollMs ?? STOP_SETTLE_POLL_MS;
     this.fileTransfer = createExecFallbackFileTransfer({
       instance: this,
       instanceId: this.instanceId,
@@ -794,9 +807,11 @@ class BoatInstance implements ComputeInstance {
     };
     if (settled(sb)) return sb;
     let current = sb;
-    const deadline = Date.now() + (expectedKind === "stopped" ? 30_000 : 90_000);
+    const waitMs = expectedKind === "stopped" ? this.stopSettleTimeoutMs : 90_000;
+    const pollMs = expectedKind === "stopped" ? this.stopSettlePollMs : 500;
+    const deadline = Date.now() + waitMs;
     while (Date.now() < deadline && !settled(current) && !signal?.aborted) {
-      await sleepAbortable(500, signal).catch(() => {});
+      await sleepAbortable(Math.min(pollMs, Math.max(0, deadline - Date.now())), signal).catch(() => {});
       if (signal?.aborted) break;
       try {
         const res = await this.net.http(DESTINATION, { method: "GET", path: `/sandboxes/${encodeURIComponent(current.id)}`, signal });
@@ -1188,17 +1203,31 @@ class BoatInstance implements ComputeInstance {
 
   private async transition(action: LifecycleAction, cx: EffectContext, target: Target): Promise<TransitionReceipt> {
     const endpointAction = action === "start" ? "resume" : "stop";
-    const prev = await orUnknown(action, () => this.fetchOperation(cx.key, cx.signal));
+    const isForceStop = action === "stop" && target.force === true;
+    const writeKey = isForceStop ? forceStopKey(cx.key) : cx.key;
+    const prev = await orUnknown(action, () => this.fetchOperation(writeKey, cx.signal));
     if (prev.found && prev.source === "endpoint" && prev.operation.status === 200) {
       if (prev.operation.method !== "POST" || !prev.operation.path.endsWith(`/${endpointAction}`)) {
-        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${cx.key} was used for ${prev.operation.method} ${prev.operation.path}`)
+        throw new Refusal(Reason.SW_PROVIDER_KEY_CONFLICT, `idempotency key ${writeKey} was used for ${prev.operation.method} ${prev.operation.path}`)
           .withAction(action)
           .withResource(target.resource);
       }
       const payload = prev.operation.response as { sandbox: BoatSandbox; changed: boolean };
+      let sb = payload.sandbox;
+      if (action === "stop" && mapBoatState(sb.state).kind === "running") {
+        sb = await this.waitForSandboxSettled(sb, cx.signal, "stopped");
+        if (mapBoatState(sb.state).kind === "running") {
+          throw new Refusal(
+            Reason.SW_PROVIDER_TIMEOUT,
+            `${target.resource} is still running after ${isForceStop ? "force " : ""}stop did not stop it within the wait budget`,
+          )
+            .withAction(action)
+            .withResource(target.resource);
+        }
+      }
       return {
         action,
-        resource: sandboxToResource(payload.sandbox, this.defaultMemMiB),
+        resource: sandboxToResource(sb, this.defaultMemMiB),
         changed: payload.changed,
         repeated: true,
         native: sanitizeSandboxForReceipt(payload),
@@ -1216,7 +1245,8 @@ class BoatInstance implements ComputeInstance {
     }
 
     const wantKind = action === "start" ? "running" : "stopped";
-    const res = await this.sendWrite(action, cx.key, "POST", `/sandboxes/${encodeURIComponent(found!.id)}/${endpointAction}`, undefined, cx.signal);
+    const body = isForceStop ? { force: true } : undefined;
+    const res = await this.sendWrite(action, writeKey, "POST", `/sandboxes/${encodeURIComponent(found!.id)}/${endpointAction}`, body, cx.signal);
     if (res.status === 200 || res.status === 202) {
       const payload = parseUpstreamJson<{ sandbox?: BoatSandbox; changed?: boolean }>(res, {
         provider: "boat",
@@ -1236,8 +1266,16 @@ class BoatInstance implements ComputeInstance {
         }
       }
       sb = await this.waitForSandboxSettled(sb ?? { ...found!, state: action === "start" ? "running" : "archived" }, cx.signal, wantKind);
+      if (action === "stop" && mapBoatState(sb.state).kind === "running") {
+        throw new Refusal(
+          Reason.SW_PROVIDER_TIMEOUT,
+          `${target.resource} is still running after ${isForceStop ? "force " : ""}stop did not stop it within the wait budget`,
+        )
+          .withAction(action)
+          .withResource(target.resource);
+      }
       if (action === "start" && mapBoatState(sb.state).kind === "running") {
-        await this.waitForGuestExecReady(sb.id, cx.key, cx.signal, sb.name, action);
+        await this.waitForGuestExecReady(sb.id, writeKey, cx.signal, sb.name, action);
       }
       return {
         action,
@@ -1261,7 +1299,7 @@ class BoatInstance implements ComputeInstance {
       latest = await this.waitForSandboxSettled(latest, cx.signal, wantKind);
       if (mapBoatState(latest.state).kind === wantKind) {
         if (action === "start") {
-          await this.waitForGuestExecReady(latest.id, cx.key, cx.signal, latest.name, action);
+          await this.waitForGuestExecReady(latest.id, writeKey, cx.signal, latest.name, action);
         }
         return {
           action,
@@ -1855,7 +1893,9 @@ class BoatInstance implements ComputeInstance {
           ? await this.fetchDeleteOperation(cx.key, cx.signal)
           : attempted.verb === "run"
             ? await this.fetchRunOperation(cx.key, cx.signal)
-            : await this.fetchOperation(cx.key, cx.signal);
+            : attempted.verb === "stop" && attempted.request.force
+              ? await this.fetchOperation(forceStopKey(cx.key), cx.signal)
+              : await this.fetchOperation(cx.key, cx.signal);
     } catch (err) {
       return FoundResult.unknown(`could not read boat.dev operation ${cx.key}: ${err instanceof Error ? err.message : String(err)}`);
     }
