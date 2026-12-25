@@ -531,6 +531,13 @@ impl TransitionReceipt {
 /// over a socket, answers about the resource the attempt named after a restart. An action a
 /// resource does not take is a typed refusal before any effect.
 pub trait Lifecycle: Send + Sync {
+    /// Whether this lifecycle honours [`TransitionRequest::force`] on stop (for example,
+    /// stopping a sandbox that cannot be snapshotted). Defaults to `false` so forced deletes
+    /// never send a duplicate stop to providers that ignore `force`.
+    fn supports_force_stop(&self) -> bool {
+        false
+    }
+
     fn transition<'a>(
         &'a self,
         op: &'a OperationContext,

@@ -126,6 +126,8 @@ pub struct Delete {
 pub struct Target {
     pub resource: String,
     pub generation: Option<ResourceGeneration>,
+    /// When true on a stop, ask the provider to force-stop even if graceful shutdown or snapshotting fails.
+    pub force: bool,
 }
 
 /// A restore of a capture into a new machine, or into the machine itself.

@@ -179,6 +179,11 @@ impl Shared {
                 {
                     lock(&self.transfer_caps).insert(instance.clone(), caps);
                 }
+                if reply.get("force_stop").and_then(Value::as_bool) == Some(true) {
+                    lock(&self.force_stop_instances).insert(instance.clone());
+                } else {
+                    lock(&self.force_stop_instances).remove(instance);
+                }
                 lock(&link.configured).insert(instance.clone());
                 Ok(())
             }

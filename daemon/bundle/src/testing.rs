@@ -476,6 +476,13 @@ impl Allocator for Settled {
 }
 
 impl Lifecycle for Settled {
+    fn supports_force_stop(&self) -> bool {
+        self.instance
+            .lifecycle
+            .as_ref()
+            .is_some_and(|inner| inner.supports_force_stop())
+    }
+
     fn transition<'a>(
         &'a self,
         op: &'a OperationContext,

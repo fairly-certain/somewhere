@@ -48,11 +48,14 @@ enum Status {
 struct Truth {
     containers: BTreeMap<String, (Status, u64)>,
     stops: usize,
+    graceful_stop_attempts: usize,
     force_stops: usize,
     deletes: usize,
     lose_stop: bool,
     lose_delete: bool,
+    supports_force_stop: bool,
     graceful_stop_fails: bool,
+    graceful_stop_constraint: Option<String>,
     graceful_stop_stays_running: bool,
     force_stop_stays_running: bool,
 }
@@ -185,6 +188,10 @@ impl Inventory for Engine {
 }
 
 impl Lifecycle for Engine {
+    fn supports_force_stop(&self) -> bool {
+        self.truth().supports_force_stop
+    }
+
     fn transition<'a>(
         &'a self,
         op: &'a OperationContext,
@@ -192,10 +199,11 @@ impl Lifecycle for Engine {
     ) -> EffectFuture<'a, Result<TransitionReceipt, ProviderError>> {
         let answer = match request.action {
             LifecycleAction::Stop => {
-                let (graceful_fails, graceful_stays, force_stays) = {
+                let (graceful_fails, graceful_constraint, graceful_stays, force_stays) = {
                     let t = self.truth();
                     (
                         t.graceful_stop_fails,
+                        t.graceful_stop_constraint.clone(),
                         t.graceful_stop_stays_running,
                         t.force_stop_stays_running,
                     )
@@ -226,12 +234,18 @@ impl Lifecycle for Engine {
                         })
                     }
                 } else if graceful_fails {
-                    Err(ProviderError::refused(
+                    self.truth().graceful_stop_attempts += 1;
+                    let mut refusal = sw_compute::ProviderRefusal::new(
                         reason::SW_PROVIDER_TIMEOUT,
-                        Action::STOP,
                         "graceful stop timed out while snapshotting",
-                    ))
+                    )
+                    .action(Action::STOP);
+                    if let Some(c) = graceful_constraint {
+                        refusal = refusal.constraint(c);
+                    }
+                    Err(ProviderError::from(refusal))
                 } else if graceful_stays {
+                    self.truth().graceful_stop_attempts += 1;
                     let (status, generation) = self
                         .truth()
                         .containers
@@ -246,6 +260,7 @@ impl Lifecycle for Engine {
                         native: json!({}),
                     })
                 } else {
+                    self.truth().graceful_stop_attempts += 1;
                     self.stop().and_then(|(resource, changed)| {
                         if std::mem::take(&mut self.truth().lose_stop) {
                             return Err(Engine::unknown(op, Action::STOP));
@@ -641,10 +656,14 @@ fn a_forced_delete_takes_a_broken_machine_without_a_stop_and_refuses_one_already
 
 #[test]
 fn a_forced_delete_escalates_to_force_stop_when_graceful_stop_fails_or_stays_running() {
-    // Graceful stop times out: forced delete escalates once to force-stop and deletes.
+    // Graceful stop times out on a force-stop-capable provider: escalate once and delete.
     let dir = tempfile::tempdir().expect("a directory");
     let engine = Engine::holding(Some(Status::Running));
-    engine.truth().graceful_stop_fails = true;
+    {
+        let mut t = engine.truth();
+        t.supports_force_stop = true;
+        t.graceful_stop_fails = true;
+    }
     let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
     let op = submit(&mut kernel, true);
     drive(&mut kernel);
@@ -656,13 +675,24 @@ fn a_forced_delete_escalates_to_force_stop_when_graceful_stop_fails_or_stays_run
     );
     let truth = engine.truth();
     assert!(truth.containers.is_empty());
-    assert_eq!((truth.force_stops, truth.deletes), (1, 1));
+    assert_eq!(
+        (
+            truth.graceful_stop_attempts,
+            truth.force_stops,
+            truth.deletes
+        ),
+        (1, 1, 1)
+    );
     drop(truth);
 
-    // Graceful stop returns running: forced delete escalates once to force-stop and deletes.
+    // Graceful stop returns running on a force-stop-capable provider: escalate once and delete.
     let dir = tempfile::tempdir().expect("a directory");
     let engine = Engine::holding(Some(Status::Running));
-    engine.truth().graceful_stop_stays_running = true;
+    {
+        let mut t = engine.truth();
+        t.supports_force_stop = true;
+        t.graceful_stop_stays_running = true;
+    }
     let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
     let op = submit(&mut kernel, true);
     drive(&mut kernel);
@@ -674,14 +704,25 @@ fn a_forced_delete_escalates_to_force_stop_when_graceful_stop_fails_or_stays_run
     );
     let truth = engine.truth();
     assert!(truth.containers.is_empty());
-    assert_eq!((truth.force_stops, truth.deletes), (1, 1));
+    assert_eq!(
+        (
+            truth.graceful_stop_attempts,
+            truth.force_stops,
+            truth.deletes
+        ),
+        (1, 1, 1)
+    );
     drop(truth);
 
     // Even force-stop leaves it running: refuse cleanly without telling the caller to pass force.
     let dir = tempfile::tempdir().expect("a directory");
     let engine = Engine::holding(Some(Status::Running));
-    engine.truth().graceful_stop_fails = true;
-    engine.truth().force_stop_stays_running = true;
+    {
+        let mut t = engine.truth();
+        t.supports_force_stop = true;
+        t.graceful_stop_fails = true;
+        t.force_stop_stays_running = true;
+    }
     let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
     let op = submit(&mut kernel, true);
     drive(&mut kernel);
@@ -690,7 +731,45 @@ fn a_forced_delete_escalates_to_force_stop_when_graceful_stop_fails_or_stays_run
     assert!(msg.contains("even with --force"), "{msg}");
     assert!(!msg.contains("delete it with force"), "{msg}");
     let truth = engine.truth();
-    assert_eq!((truth.force_stops, truth.deletes), (1, 0));
+    assert_eq!(
+        (
+            truth.graceful_stop_attempts,
+            truth.force_stops,
+            truth.deletes
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        truth.containers.get(MACHINE).map(|(s, _)| *s),
+        Some(Status::Running)
+    );
+    drop(truth);
+
+    // Provider without force-stop support: do NOT send a second duplicate stop, and preserve refusal detail.
+    let dir = tempfile::tempdir().expect("a directory");
+    let engine = Engine::holding(Some(Status::Running));
+    {
+        let mut t = engine.truth();
+        t.supports_force_stop = false;
+        t.graceful_stop_fails = true;
+        t.graceful_stop_constraint = Some("stop: snapshot timeout".into());
+    }
+    let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+    let op = submit(&mut kernel, true);
+    drive(&mut kernel);
+    assert_eq!(state(&kernel, op), "failed");
+    let msg = reason_of(&kernel, op).expect("failure reason");
+    assert!(msg.contains("even with --force"), "{msg}");
+    assert!(!msg.contains("delete it with force"), "{msg}");
+    let truth = engine.truth();
+    assert_eq!(
+        (
+            truth.graceful_stop_attempts,
+            truth.force_stops,
+            truth.deletes
+        ),
+        (1, 0, 0)
+    );
     assert_eq!(
         truth.containers.get(MACHINE).map(|(s, _)| *s),
         Some(Status::Running)

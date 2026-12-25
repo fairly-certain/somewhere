@@ -118,6 +118,7 @@ pub(crate) struct Shared {
     pub(crate) availability: Arc<AvailabilityCell>,
     pub(crate) instances: Mutex<BTreeMap<InstanceId, Arc<Configured>>>,
     pub(crate) transfer_caps: Mutex<BTreeMap<InstanceId, sw_compute::TransferCapabilities>>,
+    pub(crate) force_stop_instances: Mutex<BTreeSet<InstanceId>>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), Flight>>,
     pub(crate) epochs: AtomicU64,
     handles: AtomicU64,
@@ -184,6 +185,7 @@ impl Session {
                 availability: Arc::new(AvailabilityCell::new()),
                 instances: Mutex::default(),
                 transfer_caps: Mutex::default(),
+                force_stop_instances: Mutex::default(),
                 flights: Mutex::default(),
                 epochs: AtomicU64::new(0),
                 handles: AtomicU64::new(0),
@@ -1112,6 +1114,10 @@ impl Allocator for Remote {
 }
 
 impl Lifecycle for Remote {
+    fn supports_force_stop(&self) -> bool {
+        lock(&self.shared.force_stop_instances).contains(&self.instance)
+    }
+
     fn transition<'a>(
         &'a self,
         op: &'a OperationContext,

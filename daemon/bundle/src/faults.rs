@@ -531,6 +531,13 @@ impl Allocator for Piped {
 }
 
 impl Lifecycle for Piped {
+    fn supports_force_stop(&self) -> bool {
+        self.inner
+            .lifecycle
+            .as_ref()
+            .is_some_and(|inner| inner.supports_force_stop())
+    }
+
     fn transition<'a>(
         &'a self,
         op: &'a OperationContext,

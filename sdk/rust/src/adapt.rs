@@ -361,6 +361,7 @@ fn target(request: &TransitionRequest) -> Target {
     Target {
         resource: request.resource.clone(),
         generation: request.generation,
+        force: request.force,
     }
 }
 
@@ -525,6 +526,7 @@ fn capture_attempt(request: &CaptureRequest) -> Attempted {
         } => Attempted::Capture(Target {
             resource,
             generation,
+            force: false,
         }),
         CaptureRequest::Restore { capture, into } => Attempted::Restore(Restore { capture, into }),
         CaptureRequest::Retire { capture, resource } => {
@@ -560,6 +562,7 @@ impl<K: Kind> Captures for Adapter<K> {
                     let target = Target {
                         resource,
                         generation,
+                        force: false,
                     };
                     self.kind.capture(&cx, target).await
                 }

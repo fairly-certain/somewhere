@@ -165,6 +165,7 @@ impl Kind for Docker {
             Attempted::Capture(Target {
                 resource,
                 generation,
+                ..
             }) => {
                 let request = CaptureRequest::Capture {
                     resource,

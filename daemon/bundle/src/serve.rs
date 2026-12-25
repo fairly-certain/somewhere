@@ -413,11 +413,19 @@ impl State {
         };
         let instance = (self.factory.build)(&self.factory, &config, &deps)?;
         let transfer_caps = instance.file_transfer.as_ref().map(|ft| ft.capabilities());
+        let force_stop = instance
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lc| lc.supports_force_stop());
         lock(&self.instances).insert(id, instance);
-        Ok(match transfer_caps {
-            Some(caps) => json!({"file_transfer": caps}),
-            None => json!({}),
-        })
+        let mut reply = serde_json::Map::new();
+        if let Some(caps) = transfer_caps {
+            reply.insert("file_transfer".into(), json!(caps));
+        }
+        if force_stop {
+            reply.insert("force_stop".into(), json!(true));
+        }
+        Ok(Value::Object(reply))
     }
 
     fn instance(&self, params: &Value) -> Result<Instance, ProviderError> {

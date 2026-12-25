@@ -338,6 +338,10 @@ struct DyingLifecycle {
 }
 
 impl Lifecycle for DyingLifecycle {
+    fn supports_force_stop(&self) -> bool {
+        self.inner.supports_force_stop()
+    }
+
     fn transition<'a>(
         &'a self,
         op: &'a OperationContext,

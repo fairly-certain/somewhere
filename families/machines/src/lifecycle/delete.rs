@@ -56,19 +56,36 @@ fn is_escalatable_stop_error(err: &ProviderError) -> bool {
 }
 
 fn force_stop_failure_refusal(machine: &str, err: &ProviderError) -> ProviderError {
-    let reason = match err {
-        ProviderError::Refused(r) => r.reason.clone(),
-        ProviderError::Failed { reason, .. } => reason.clone(),
-        _ => sw_compute::reason::SW_PROVIDER_FAILED,
-    };
-    ProviderError::from(
-        sw_compute::ProviderRefusal::new(
-            reason,
-            format!("stopping running machine {machine} failed even with --force: {err}"),
-        )
-        .action(sw_compute::Action::STOP)
-        .resource(machine),
-    )
+    match err {
+        ProviderError::Refused(r) => {
+            let mut rebuilt = r.as_ref().clone();
+            rebuilt.message =
+                format!("stopping running machine {machine} failed even with --force: {err}");
+            if rebuilt.action.is_none() {
+                rebuilt.action = Some(sw_compute::Action::STOP);
+            }
+            if rebuilt.resource.is_none() {
+                rebuilt.resource = Some(machine.to_owned());
+            }
+            ProviderError::Refused(Box::new(rebuilt))
+        }
+        ProviderError::Failed { reason, .. } => ProviderError::from(
+            sw_compute::ProviderRefusal::new(
+                reason.clone(),
+                format!("stopping running machine {machine} failed even with --force: {err}"),
+            )
+            .action(sw_compute::Action::STOP)
+            .resource(machine),
+        ),
+        _ => ProviderError::from(
+            sw_compute::ProviderRefusal::new(
+                sw_compute::reason::SW_PROVIDER_FAILED,
+                format!("stopping running machine {machine} failed even with --force: {err}"),
+            )
+            .action(sw_compute::Action::STOP)
+            .resource(machine),
+        ),
+    }
 }
 
 async fn retry_rate_limited<T, F, Fut>(
@@ -326,6 +343,7 @@ impl DeleteTarget {
                     verbs.lifecycle.transition(op, stop.clone())
                 })
                 .await;
+                let can_force_stop = self.force && verbs.lifecycle.supports_force_stop();
                 let mut need_force_stop = false;
                 let graceful_candidate = match stop_res {
                     Ok(stopped_receipt) => {
@@ -354,14 +372,17 @@ impl DeleteTarget {
                             };
                             listed
                         };
-                        if self.force && obs.state == sw_compute::MachineState::Running {
+                        if can_force_stop && obs.state == sw_compute::MachineState::Running {
                             need_force_stop = true;
                         }
                         Some(obs)
                     }
-                    Err(err) if self.force && is_escalatable_stop_error(&err) => {
+                    Err(err) if can_force_stop && is_escalatable_stop_error(&err) => {
                         need_force_stop = true;
                         None
+                    }
+                    Err(err) if self.force && is_escalatable_stop_error(&err) => {
+                        return Err(force_stop_failure_refusal(machine, &err).into());
                     }
                     Err(err) => return Err(err.into()),
                 };
@@ -778,5 +799,26 @@ mod tests {
         .expect_err("timeout is not retried inside delete_on_verbs");
         assert!(!is_rate_limited(&err));
         assert_eq!(calls_timeout.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn force_stop_failure_refusal_preserves_constraint_and_fields() {
+        let orig = ProviderError::from(
+            ProviderRefusal::new(reason::SW_PROVIDER_TIMEOUT, "snapshot timed out")
+                .action(Action::STOP)
+                .resource("m-ro")
+                .constraint("stop: snapshot timeout"),
+        );
+        let rebuilt = force_stop_failure_refusal("m-ro", &orig);
+        match rebuilt {
+            ProviderError::Refused(r) => {
+                assert_eq!(r.reason, reason::SW_PROVIDER_TIMEOUT);
+                assert_eq!(r.action, Some(Action::STOP));
+                assert_eq!(r.resource.as_deref(), Some("m-ro"));
+                assert_eq!(r.constraint.as_deref(), Some("stop: snapshot timeout"));
+                assert!(r.message.contains("even with --force"), "{}", r.message);
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
     }
 }
