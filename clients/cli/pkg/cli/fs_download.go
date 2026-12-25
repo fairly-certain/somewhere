@@ -140,6 +140,9 @@ func isRetryableTransferError(err error) bool {
 		"sw_provider_read_failed",
 		"sw_provider_failed",
 		"sw_outcome_unknown",
+		// How swd words a provider's lost answer. A chunk may be sent twice: it is read, or
+		// written whole to a file of its own, and the finished file's digest is checked.
+		"outcome unknown",
 		"sw_cp_checksum_mismatch",
 		"sw_transfer_integrity",
 		"http 429",

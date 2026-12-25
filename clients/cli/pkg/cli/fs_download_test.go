@@ -299,6 +299,19 @@ func TestMachineCPDownloadAdaptiveHalvingOnBrokerBodyLimitAndSourceDrift(t *test
 	}
 }
 
+// A provider's gateway answered one of 2,600 requests with a 502 and the copy of a 90 MB file
+// was lost, because swd reports that as an unknown outcome under SW_DAEMON_FAILED.
+func TestTransferRetriesAnUnknownOutcomeButNotARefusal(t *testing.T) {
+	lost := errors.New("SW_DAEMON_FAILED: exec under op_01: outcome unknown (<html><title>502 Bad Gateway</title></html>); its reconcile read resolves it")
+	if !isRetryableTransferError(lost) {
+		t.Fatal("a chunk whose answer was lost must be sent again")
+	}
+	gone := errors.New("SW_PROVIDER_TARGET_ABSENT: the earlier outcome unknown (x) was resolved: no such machine")
+	if isRetryableTransferError(gone) {
+		t.Fatal("a machine that is gone must not be retried")
+	}
+}
+
 func TestMachineCPDiskBackedLargeUpload(t *testing.T) {
 	origChunk := fsWriteChunkBytes
 	origConc := fsWriteMaxChunkConcurrency
