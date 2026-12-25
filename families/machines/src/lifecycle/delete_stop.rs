@@ -13,7 +13,7 @@ use crate::provisioning::{Removal, Verbs};
 /// Outcome of stopping a running machine before its allocation is deleted.
 pub(super) enum StopBeforeDelete {
     /// The machine is ready for allocation delete (stopped, broken, or moving/archiving).
-    Ready(Resource),
+    Ready(Box<Resource>),
     /// The machine disappeared while stopping; nothing remains to delete.
     AlreadyGone,
 }
@@ -36,8 +36,7 @@ fn force_stop_failure_refusal(machine: &str, err: &ProviderError) -> ProviderErr
     match err {
         ProviderError::Refused(r) => {
             let mut rebuilt = r.as_ref().clone();
-            rebuilt.message =
-                format!("stopping running machine {machine} failed even with --force: {err}");
+            rebuilt.message = format!("stopping machine {machine} failed even with --force: {err}");
             if rebuilt.action.is_none() {
                 rebuilt.action = Some(Action::STOP);
             }
@@ -49,7 +48,7 @@ fn force_stop_failure_refusal(machine: &str, err: &ProviderError) -> ProviderErr
         ProviderError::Failed { reason: code, .. } => ProviderError::from(
             ProviderRefusal::new(
                 code.clone(),
-                format!("stopping running machine {machine} failed even with --force: {err}"),
+                format!("stopping machine {machine} failed even with --force: {err}"),
             )
             .action(Action::STOP)
             .resource(machine),
@@ -57,7 +56,7 @@ fn force_stop_failure_refusal(machine: &str, err: &ProviderError) -> ProviderErr
         _ => ProviderError::from(
             ProviderRefusal::new(
                 reason::SW_PROVIDER_FAILED,
-                format!("stopping running machine {machine} failed even with --force: {err}"),
+                format!("stopping machine {machine} failed even with --force: {err}"),
             )
             .action(Action::STOP)
             .resource(machine),
@@ -82,47 +81,59 @@ async fn observe_post_stop(
     Ok(listed)
 }
 
-/// Stops a running machine before deletion, escalating once to `force: true` when `force` was
-/// requested and the provider advertises `supports_force_stop()`.
+/// Stops a running (or stuck moving) machine before deletion, escalating once to `force: true`
+/// when `force` was requested and the provider advertises `supports_force_stop()`. When
+/// `start_with_force` is true (a machine already wedged in a moving state such as `archiving`),
+/// graceful stop is skipped and `force: true` is sent directly.
 pub(super) async fn stop_before_delete(
     clock: &dyn Clock,
     verbs: &Verbs,
     op: &OperationContext,
     machine: &str,
     force: bool,
+    start_with_force: bool,
 ) -> Result<StopBeforeDelete, EffectError> {
-    let stop = TransitionRequest {
-        resource: machine.to_owned(),
-        action: LifecycleAction::Stop,
-        generation: None,
-        force: false,
-    };
-    let stop_res = retry_rate_limited(clock, op.deadline, || {
-        verbs.lifecycle.transition(op, stop.clone())
-    })
-    .await;
     let can_force_stop = force && verbs.lifecycle.supports_force_stop();
-    let mut need_force_stop = false;
-    let graceful_candidate = match stop_res {
-        Ok(stopped_receipt) => {
-            let Some(obs) =
-                observe_post_stop(clock, verbs, op, machine, stopped_receipt.resource).await?
-            else {
-                return Ok(StopBeforeDelete::AlreadyGone);
-            };
-            if can_force_stop && obs.state == MachineState::Running {
-                need_force_stop = true;
+    let mut need_force_stop = start_with_force && can_force_stop;
+    let graceful_candidate = if need_force_stop {
+        None
+    } else {
+        let stop = TransitionRequest {
+            resource: machine.to_owned(),
+            action: LifecycleAction::Stop,
+            generation: None,
+            force: false,
+        };
+        let stop_res = retry_rate_limited(clock, op.deadline, || {
+            verbs.lifecycle.transition(op, stop.clone())
+        })
+        .await;
+        match stop_res {
+            Ok(stopped_receipt) => {
+                let Some(obs) =
+                    observe_post_stop(clock, verbs, op, machine, stopped_receipt.resource).await?
+                else {
+                    return Ok(StopBeforeDelete::AlreadyGone);
+                };
+                if can_force_stop
+                    && matches!(
+                        obs.state,
+                        MachineState::Running | MachineState::Moving { .. }
+                    )
+                {
+                    need_force_stop = true;
+                }
+                Some(obs)
             }
-            Some(obs)
+            Err(err) if can_force_stop && is_escalatable_stop_error(&err) => {
+                need_force_stop = true;
+                None
+            }
+            Err(err) if force && is_escalatable_stop_error(&err) => {
+                return Err(force_stop_failure_refusal(machine, &err).into());
+            }
+            Err(err) => return Err(err.into()),
         }
-        Err(err) if can_force_stop && is_escalatable_stop_error(&err) => {
-            need_force_stop = true;
-            None
-        }
-        Err(err) if force && is_escalatable_stop_error(&err) => {
-            return Err(force_stop_failure_refusal(machine, &err).into());
-        }
-        Err(err) => return Err(err.into()),
     };
 
     let candidate = if need_force_stop {
@@ -154,18 +165,24 @@ pub(super) async fn stop_before_delete(
         graceful_candidate.expect("graceful candidate is always Some when not escalating")
     };
 
-    if matches!(candidate.state, MachineState::Moving { .. }) {
+    if !need_force_stop && matches!(candidate.state, MachineState::Moving { .. }) {
         // The stop ran out of its own wait while the machine still saves its disk, which on boat
         // has taken over 30 s. The kind knows what its moving states lead to, so its delete waits
         // for that or refuses.
-        return Ok(StopBeforeDelete::Ready(candidate));
+        return Ok(StopBeforeDelete::Ready(Box::new(candidate)));
     }
-    if force && candidate.state == MachineState::Running {
+    if force
+        && matches!(
+            candidate.state,
+            MachineState::Running | MachineState::Moving { .. }
+        )
+    {
         return Err(ProviderError::from(
             ProviderRefusal::new(
                 reason::SW_PROVIDER_FAILED,
                 format!(
-                    "stopping running machine {machine} failed even with --force; it is still running"
+                    "stopping machine {machine} failed even with --force; it is still {}",
+                    candidate.state.word()
                 ),
             )
             .action(Action::STOP)
@@ -173,10 +190,10 @@ pub(super) async fn stop_before_delete(
         )
         .into());
     }
-    match Removal::of(machine, Some(candidate), false).map_err(ProviderError::from)? {
-        Removal::Delete(resource) | Removal::StopFirst(resource) => {
-            Ok(StopBeforeDelete::Ready(resource))
-        }
+    match Removal::of(machine, Some(candidate), false, false).map_err(ProviderError::from)? {
+        Removal::Delete(resource)
+        | Removal::StopFirst(resource)
+        | Removal::ForceStopFirst(resource) => Ok(StopBeforeDelete::Ready(Box::new(resource))),
     }
 }
 

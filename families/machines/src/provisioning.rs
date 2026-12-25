@@ -428,23 +428,29 @@ impl Verbs {
 
 /// How a delete on an instance's verbs goes on from the machine's standing (decision 5). A
 /// kind deletes a stopped or broken machine only, so the family stops a running one first
-/// when the caller asked for `stop_first` or `force`, and refuses it otherwise.
+/// when the caller asked for `stop_first` or `force`, force-stops a stuck moving one (such
+/// as a wedged `archiving` snapshot) when `force` is asked on a force-stop-capable provider,
+/// and refuses otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Removal {
     /// Stopped or broken: the allocator deletes it.
     Delete(Resource),
     /// Running, with `stop_first` or `force` asked: the family stops it, then the allocator deletes it.
     StopFirst(Resource),
+    /// Moving (for example stuck `archiving`), with `force` asked on a force-stop-capable
+    /// provider: the family force-stops it directly, then the allocator deletes it.
+    ForceStopFirst(Resource),
 }
 
 impl Removal {
     /// The removal of `machine` as `listed`, or the refusal before any effect, naming its
-    /// state: an unlisted machine, a running one without `stop_first`/`force`, and a paused or
-    /// moving one.
+    /// state: an unlisted machine, a running one without `stop_first`/`force`, a paused one,
+    /// and a moving one unless `allow_force_stop_moving` is set.
     pub(crate) fn of(
         machine: &str,
         listed: Option<Resource>,
         allow_stop_first: bool,
+        allow_force_stop_moving: bool,
     ) -> Result<Removal, ProviderRefusal> {
         let Some(resource) = listed else {
             return Err(ProviderRefusal::new(
@@ -456,6 +462,9 @@ impl Removal {
         };
         if resource.state == MachineState::Running && allow_stop_first {
             return Ok(Removal::StopFirst(resource));
+        }
+        if matches!(resource.state, MachineState::Moving { .. }) && allow_force_stop_moving {
+            return Ok(Removal::ForceStopFirst(resource));
         }
         match Verb::Delete.admit(machine, &Standing::Listed(resource.state.clone())) {
             Ok(()) => Ok(Removal::Delete(resource)),
@@ -504,47 +513,58 @@ mod tests {
         assert_eq!(Step::of_key("everything"), None);
     }
 
-    /// Decision 5: the state decides, and force only lets the family stop a running machine
-    /// first.
+    /// Decision 5: the state decides; force stops a running machine first and can force-stop
+    /// a stuck moving machine when the provider supports force-stop.
     #[test]
     fn a_delete_goes_on_from_the_machines_state_and_force_only_stops_a_running_one() {
         let broken = MachineState::Broken {
             native: "dead".into(),
         };
+        let moving = MachineState::Moving {
+            native: "restarting".into(),
+        };
+        let paused = MachineState::Paused {
+            native: "paused".into(),
+        };
         for force in [false, true] {
             assert_eq!(
-                Removal::of("m", Some(resource(MachineState::Stopped)), force),
+                Removal::of("m", Some(resource(MachineState::Stopped)), force, false),
                 Ok(Removal::Delete(resource(MachineState::Stopped)))
             );
             assert_eq!(
-                Removal::of("m", Some(resource(broken.clone())), force),
+                Removal::of("m", Some(resource(broken.clone())), force, false),
                 Ok(Removal::Delete(resource(broken.clone())))
             );
-            for refused in [
-                MachineState::Paused {
-                    native: "paused".into(),
-                },
-                MachineState::Moving {
-                    native: "restarting".into(),
-                },
-            ] {
+            for refused in [paused.clone(), moving.clone()] {
                 let word = refused.word().to_owned();
-                let Err(refusal) = Removal::of("m", Some(resource(refused)), force) else {
+                let Err(refusal) = Removal::of("m", Some(resource(refused)), force, false) else {
                     panic!("{word} was admitted");
                 };
                 assert_eq!(refusal.reason, reason::SW_PROVIDER_ACTION_UNSUPPORTED);
                 assert!(refusal.message.contains(&word), "{}", refusal.message);
             }
-            let Err(absent) = Removal::of("m", None, force) else {
+            let Err(absent) = Removal::of("m", None, force, false) else {
                 panic!("an unlisted machine was admitted");
             };
             assert_eq!(absent.reason, reason::SW_PROVIDER_TARGET_ABSENT);
         }
         assert_eq!(
-            Removal::of("m", Some(resource(MachineState::Running)), true),
+            Removal::of("m", Some(resource(MachineState::Running)), true, false),
             Ok(Removal::StopFirst(resource(MachineState::Running)))
         );
-        let Err(running) = Removal::of("m", Some(resource(MachineState::Running)), false) else {
+        assert_eq!(
+            Removal::of("m", Some(resource(moving.clone())), true, true),
+            Ok(Removal::ForceStopFirst(resource(moving)))
+        );
+        let Err(paused_refusal) = Removal::of("m", Some(resource(paused)), true, true) else {
+            panic!("paused was admitted for force-stop");
+        };
+        assert_eq!(
+            paused_refusal.reason,
+            reason::SW_PROVIDER_ACTION_UNSUPPORTED
+        );
+        let Err(running) = Removal::of("m", Some(resource(MachineState::Running)), false, false)
+        else {
             panic!("a running machine was deleted without force");
         };
         assert_eq!(running.reason, reason::SW_PROVIDER_ACTION_UNSUPPORTED);

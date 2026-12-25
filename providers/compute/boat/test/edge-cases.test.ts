@@ -822,4 +822,54 @@ describe("provider-boat stop and force-stop", () => {
       },
     );
   });
+
+  test("force stop is admitted on an archiving sandbox and stops it with {force: true}", async () => {
+    await withRig(
+      {
+        mock: { archivingReads: undefined },
+        provider: { stopSettleTimeoutMs: 60, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_arch_force", name: "arch-force", state: "archiving", labels: owned });
+        const receipt = await inst.stop!(fx("k-af"), { resource: "arch-force", force: true });
+        expect(receipt.action).toBe("stop");
+        expect(receipt.resource.state).toEqual({ kind: "stopped" });
+        expect(mock.getSandbox("bx_arch_force")?.state).toBe("stopped");
+        const stopReqs = mock.requests().filter((r) => r.method === "POST" && r.path === "/sandboxes/bx_arch_force/stop");
+        expect(stopReqs).toHaveLength(1);
+        expect(stopReqs[0]!.key).toBe("k-af:stop:force");
+        expect(stopReqs[0]!.body).toEqual({ force: true });
+      },
+    );
+  });
+
+  test("force stop that stays archiving past the settle budget throws SW_PROVIDER_TIMEOUT", async () => {
+    const intercept = (req: Req) => {
+      if (req.method === "POST" && req.path === "/sandboxes/bx_arch_stuck/stop") {
+        return mkResp(200, {
+          sandbox: { id: "bx_arch_stuck", name: "arch-stuck", state: "archiving", generation: 2, labels: owned },
+          changed: false,
+        });
+      }
+      if (req.method === "GET" && req.path === "/sandboxes/bx_arch_stuck") {
+        return mkResp(200, {
+          sandbox: { id: "bx_arch_stuck", name: "arch-stuck", state: "archiving", generation: 2, labels: owned },
+        });
+      }
+      return undefined;
+    };
+    await withRig(
+      {
+        intercept,
+        provider: { stopSettleTimeoutMs: 40, stopSettlePollMs: 10 },
+      },
+      async ({ mock, inst }) => {
+        mock.seedSandbox({ id: "bx_arch_stuck", name: "arch-stuck", state: "archiving", labels: owned });
+        const err = await caught(inst.stop!(fx("k-as"), { resource: "arch-stuck", force: true }));
+        expect(err).toBeInstanceOf(Refusal);
+        expect((err as Refusal).reason).toBe(Reason.SW_PROVIDER_TIMEOUT);
+        expect((err as Refusal).message).toContain("still archiving");
+      },
+    );
+  });
 });

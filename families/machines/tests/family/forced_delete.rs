@@ -39,6 +39,7 @@ const DELETE: &str = "machine.delete.v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Running,
+    Archiving,
     Exited,
     Dead,
 }
@@ -57,6 +58,7 @@ struct Truth {
     graceful_stop_fails: bool,
     graceful_stop_constraint: Option<String>,
     graceful_stop_stays_running: bool,
+    graceful_stop_leaves_archiving: bool,
     force_stop_stays_running: bool,
 }
 
@@ -87,6 +89,9 @@ impl Engine {
             generation: ResourceGeneration(generation),
             state: match status {
                 Status::Running => MachineState::Running,
+                Status::Archiving => MachineState::Moving {
+                    native: "archiving".into(),
+                },
                 Status::Exited => MachineState::Stopped,
                 Status::Dead => MachineState::Broken {
                     native: "dead".into(),
@@ -116,7 +121,7 @@ impl Engine {
                 "no such container",
             ));
         };
-        let changed = *status == Status::Running;
+        let changed = matches!(*status, Status::Running | Status::Archiving);
         if changed {
             *status = Status::Exited;
             *generation += 1;
@@ -199,12 +204,19 @@ impl Lifecycle for Engine {
     ) -> EffectFuture<'a, Result<TransitionReceipt, ProviderError>> {
         let answer = match request.action {
             LifecycleAction::Stop => {
-                let (graceful_fails, graceful_constraint, graceful_stays, force_stays) = {
+                let (
+                    graceful_fails,
+                    graceful_constraint,
+                    graceful_stays,
+                    graceful_archiving,
+                    force_stays,
+                ) = {
                     let t = self.truth();
                     (
                         t.graceful_stop_fails,
                         t.graceful_stop_constraint.clone(),
                         t.graceful_stop_stays_running,
+                        t.graceful_stop_leaves_archiving,
                         t.force_stop_stays_running,
                     )
                 };
@@ -255,6 +267,23 @@ impl Lifecycle for Engine {
                     Ok(TransitionReceipt {
                         action: request.action,
                         resource: Self::resource(MACHINE, status, generation),
+                        changed: true,
+                        repeated: false,
+                        native: json!({}),
+                    })
+                } else if graceful_archiving {
+                    let mut t = self.truth();
+                    t.graceful_stop_attempts += 1;
+                    let (status, generation) = t
+                        .containers
+                        .get_mut(MACHINE)
+                        .expect("running container to archive");
+                    *status = Status::Archiving;
+                    *generation += 1;
+                    let resource = Self::resource(MACHINE, *status, *generation);
+                    Ok(TransitionReceipt {
+                        action: request.action,
+                        resource,
                         changed: true,
                         repeated: false,
                         native: json!({}),
@@ -774,4 +803,86 @@ fn a_forced_delete_escalates_to_force_stop_when_graceful_stop_fails_or_stays_run
         truth.containers.get(MACHINE).map(|(s, _)| *s),
         Some(Status::Running)
     );
+}
+
+#[test]
+fn a_forced_delete_force_stops_a_stuck_archiving_machine_directly_or_after_graceful_stop() {
+    // Graceful stop leaves the machine archiving on a force-stop-capable provider: escalate to force-stop and delete.
+    let dir = tempfile::tempdir().expect("a directory");
+    let engine = Engine::holding(Some(Status::Running));
+    {
+        let mut t = engine.truth();
+        t.supports_force_stop = true;
+        t.graceful_stop_leaves_archiving = true;
+    }
+    let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+    let op = submit(&mut kernel, true);
+    drive(&mut kernel);
+    assert_eq!(
+        state(&kernel, op),
+        "succeeded",
+        "{:?}",
+        reason_of(&kernel, op)
+    );
+    let truth = engine.truth();
+    assert!(truth.containers.is_empty());
+    assert_eq!(
+        (
+            truth.graceful_stop_attempts,
+            truth.force_stops,
+            truth.deletes
+        ),
+        (1, 1, 1)
+    );
+    drop(truth);
+
+    // Already stuck in archiving when forced delete begins: skip graceful stop, force-stop directly, and delete.
+    let dir = tempfile::tempdir().expect("a directory");
+    let engine = Engine::holding(Some(Status::Archiving));
+    engine.truth().supports_force_stop = true;
+    let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+    let op = submit(&mut kernel, true);
+    drive(&mut kernel);
+    assert_eq!(
+        state(&kernel, op),
+        "succeeded",
+        "{:?}",
+        reason_of(&kernel, op)
+    );
+    let truth = engine.truth();
+    assert!(truth.containers.is_empty());
+    assert_eq!(
+        (
+            truth.graceful_stop_attempts,
+            truth.force_stops,
+            truth.deletes
+        ),
+        (0, 1, 1)
+    );
+    drop(truth);
+
+    // Already archiving without force-stop support (or without --force): refused before any effect.
+    for (supports_force, force_flag) in [(false, true), (true, false)] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let engine = Engine::holding(Some(Status::Archiving));
+        engine.truth().supports_force_stop = supports_force;
+        let mut kernel = open(&dir.path().join("swd.db"), &engine, 1);
+        let op = submit(&mut kernel, force_flag);
+        drive(&mut kernel);
+        assert_eq!(state(&kernel, op), "failed");
+        assert!(
+            reason_of(&kernel, op).is_some_and(|r| r.contains("SW_PROVIDER_ACTION_UNSUPPORTED")),
+            "{:?}",
+            reason_of(&kernel, op)
+        );
+        let truth = engine.truth();
+        assert_eq!(
+            (
+                truth.graceful_stop_attempts,
+                truth.force_stops,
+                truth.deletes
+            ),
+            (0, 0, 0)
+        );
+    }
 }

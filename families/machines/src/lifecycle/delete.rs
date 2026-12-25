@@ -263,10 +263,16 @@ impl DeleteTarget {
         let clock = instances.clock();
         let initial_listed =
             retry_rate_limited(clock.as_ref(), op.deadline, || verbs.listed(machine)).await?;
-        let removal = Removal::of(machine, initial_listed, self.force || self.stop_first)
-            .map_err(ProviderError::from)?;
+        let allow_force_stop_moving = self.force && verbs.lifecycle.supports_force_stop();
+        let removal = Removal::of(
+            machine,
+            initial_listed,
+            self.force || self.stop_first,
+            allow_force_stop_moving,
+        )
+        .map_err(ProviderError::from)?;
         let (initial_aliases, initial_ext, initial_gen) = match &removal {
-            Removal::Delete(r) | Removal::StopFirst(r) => {
+            Removal::Delete(r) | Removal::StopFirst(r) | Removal::ForceStopFirst(r) => {
                 let mut a = vec![r.id.0.clone()];
                 if let Some(ext) = &r.external_id {
                     a.push(ext.clone());
@@ -279,12 +285,21 @@ impl DeleteTarget {
             &self.qualified,
             &initial_aliases,
         )?;
-        let was_running = matches!(removal, Removal::StopFirst(_));
         let resource = match removal {
             Removal::Delete(resource) => resource,
-            Removal::StopFirst(_) => {
-                match stop_before_delete(clock.as_ref(), verbs, op, machine, self.force).await? {
-                    StopBeforeDelete::Ready(resource) => resource,
+            Removal::StopFirst(_) | Removal::ForceStopFirst(_) => {
+                let start_with_force = matches!(removal, Removal::ForceStopFirst(_));
+                match stop_before_delete(
+                    clock.as_ref(),
+                    verbs,
+                    op,
+                    machine,
+                    self.force,
+                    start_with_force,
+                )
+                .await?
+                {
+                    StopBeforeDelete::Ready(resource) => *resource,
                     StopBeforeDelete::AlreadyGone => {
                         return Ok((self.gone(), initial_aliases, initial_ext, initial_gen));
                     }
@@ -318,7 +333,6 @@ impl DeleteTarget {
             id: resource.id,
             generation: resource.generation,
         })?;
-        let _ = was_running;
         retry_rate_limited(clock.as_ref(), op.deadline, || {
             allocator.apply(op, plan.clone())
         })

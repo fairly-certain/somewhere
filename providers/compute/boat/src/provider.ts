@@ -1216,12 +1216,14 @@ class BoatInstance implements ComputeInstance {
       }
       const payload = prev.operation.response as { sandbox: BoatSandbox; changed: boolean };
       let sb = payload.sandbox;
-      if (action === "stop" && mapBoatState(sb.state).kind === "running") {
+      const prevKind = mapBoatState(sb.state).kind;
+      if (action === "stop" && (prevKind === "running" || (isForceStop && prevKind === "moving"))) {
         sb = await this.waitForSandboxSettled(sb, cx.signal, "stopped");
-        if (mapBoatState(sb.state).kind === "running") {
+        const settledKind = mapBoatState(sb.state).kind;
+        if (settledKind === "running" || (isForceStop && settledKind === "moving")) {
           throw new Refusal(
             Reason.SW_PROVIDER_TIMEOUT,
-            `${target.resource} is still running after ${isForceStop ? "force " : ""}stop did not stop it within the wait budget`,
+            `${target.resource} is still ${sb.state} after ${isForceStop ? "force " : ""}stop did not stop it within the wait budget`,
           )
             .withAction(action)
             .withResource(target.resource);
@@ -1239,7 +1241,9 @@ class BoatInstance implements ComputeInstance {
     const sandboxes = await orUnknown(action, async () => (await this.listSandboxes(cx.signal)).sandboxes);
     const found = sandboxes.find((sb) => sb.name === target.resource);
     const standing: Standing = found ? { kind: "listed", state: mapBoatState(found.state) } : { kind: "unlisted" };
-    admitVerb(action, target.resource, standing);
+    if (!(isForceStop && standing.kind === "listed" && standing.state.kind === "moving")) {
+      admitVerb(action, target.resource, standing);
+    }
     if (found && target.generation !== undefined && found.generation !== target.generation) {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found.generation}, not ${target.generation}`)
         .withAction(action)
@@ -1268,10 +1272,11 @@ class BoatInstance implements ComputeInstance {
         }
       }
       sb = await this.waitForSandboxSettled(sb ?? { ...found!, state: action === "start" ? "running" : "archived" }, cx.signal, wantKind);
-      if (action === "stop" && mapBoatState(sb.state).kind === "running") {
+      const stoppedKind = mapBoatState(sb.state).kind;
+      if (action === "stop" && (stoppedKind === "running" || (isForceStop && stoppedKind === "moving"))) {
         throw new Refusal(
           Reason.SW_PROVIDER_TIMEOUT,
-          `${target.resource} is still running after ${isForceStop ? "force " : ""}stop did not stop it within the wait budget`,
+          `${target.resource} is still ${sb.state} after ${isForceStop ? "force " : ""}stop did not stop it within the wait budget`,
         )
           .withAction(action)
           .withResource(target.resource);
@@ -1972,9 +1977,11 @@ class BoatInstance implements ComputeInstance {
       case "start":
       case "stop": {
         const payload = op.response as { sandbox: BoatSandbox; changed: boolean };
-        if (attempted.verb === "stop" && mapBoatState(payload.sandbox.state).kind === "running") {
+        const isForceStop = attempted.verb === "stop" && attempted.request.force === true;
+        const kind = mapBoatState(payload.sandbox.state).kind;
+        if (attempted.verb === "stop" && (kind === "running" || (isForceStop && kind === "moving"))) {
           return FoundResult.unknown(
-            `boat.dev stop record under key ${cx.key} still shows ${payload.sandbox.name} running`,
+            `boat.dev ${isForceStop ? "force " : ""}stop record under key ${cx.key} still shows ${payload.sandbox.name} ${payload.sandbox.state}`,
           );
         }
         return FoundResult.completedMoved({

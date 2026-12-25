@@ -411,8 +411,11 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
         }
         const changed = sb.state !== want;
         if (changed) {
-          if (want === "stopped" && options?.archivingReads !== undefined) beginArchiving(sb);
-          else sb.state = want;
+          if (want === "stopped" && options?.archivingReads !== undefined && !forceStop) beginArchiving(sb);
+          else {
+            archivingReadsLeft.delete(sb.id);
+            sb.state = want;
+          }
           revision++;
           sb.generation = revision;
         }
