@@ -222,13 +222,17 @@ async fn p2_dynamic_bundle_capability_uses_declared_timeout_not_ten_minute_fallb
     let mut start_req = intent("start-dyn", "kernel.module.start.v1");
     start_req.arguments = json!({"bundle": "dyn-short", "digest": digest.to_string()});
     let start_id = submit_accepted(&started.daemon, start_req).await;
-    wait_for_rest(&started.daemon).await;
-    let start_op = started
-        .daemon
-        .operation(start_id)
-        .await
-        .expect("start op")
-        .expect("recorded");
+    // At rest is not settled: the effect's answer can still be on its way to the driver.
+    let mut changes = started.daemon.feed().changes();
+    let start_op = loop {
+        changes.borrow_and_update();
+        let read = started.daemon.operation(start_id).await.expect("start op");
+        let read = read.expect("recorded");
+        if read.record.settled() {
+            break read;
+        }
+        changes.changed().await.expect("feed");
+    };
     assert!(
         matches!(
             start_op.record.state,
