@@ -439,6 +439,11 @@ func withUploadStdin(request daemonExecRequest, req verifiedUploadRequest, encod
 
 // uploadInOneExec sends src, decodes and checks it in one guest call.
 func uploadInOneExec(ctx context.Context, access daemonAccess, req verifiedUploadRequest, src uploadSource, _ int64) (verifiedUploadResult, error) {
+	release, err := access.takeTransfer(ctx)
+	if err != nil {
+		return verifiedUploadResult{}, err
+	}
+	defer release()
 	wireData := make([]byte, src.wireBytes)
 	if _, err := io.ReadFull(io.NewSectionReader(src.wire, 0, src.wireBytes), wireData); err != nil {
 		return verifiedUploadResult{}, clierror.New("SW_CP_SOURCE_UNREADABLE", "cannot read the source").WithCause(err)
@@ -560,9 +565,14 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 	stageCtx, cancelStage := context.WithCancel(ctx)
 	defer cancelStage()
 
-	stageChunk := func(idx int, buf []byte) error {
+	stageChunk := func(idx int) error {
+		release, err := access.takeTransfer(stageCtx)
+		if err != nil {
+			return err
+		}
+		defer release()
 		offset := int64(idx) * chunkSize
-		chunk := buf[:min(chunkSize, src.wireBytes-offset)]
+		chunk := make([]byte, min(chunkSize, src.wireBytes-offset))
 		if n, err := src.wire.ReadAt(chunk, offset); n != len(chunk) {
 			return clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("read %d of %d bytes of chunk %d", n, len(chunk), idx)).WithCause(err)
 		}
@@ -596,13 +606,12 @@ func uploadInChunks(ctx context.Context, access daemonAccess, req verifiedUpload
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			buf := make([]byte, chunkSize)
 			for stageCtx.Err() == nil {
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= numChunks {
 					return
 				}
-				if err := stageChunk(idx, buf); err != nil {
+				if err := stageChunk(idx); err != nil {
 					mu.Lock()
 					firstErr = cmpErr(firstErr, err)
 					mu.Unlock()

@@ -41,11 +41,16 @@ type fanoutTree struct {
 
 	mu       sync.Mutex
 	archives map[string]*fanoutArchive
+	// packing is held by the one archive being packed.
+	packing sync.Mutex
 }
 
+// fanoutArchive is a packed archive in a file, so that a run holds no more of it in memory than
+// the parts on their way.
 type fanoutArchive struct {
 	once   sync.Once
-	data   []byte
+	path   string
+	bytes  int64
 	sha256 string
 	files  int
 	err    error
@@ -243,7 +248,11 @@ func (t *fanoutTree) archiveFor(have string) *fanoutArchive {
 		t.archives[have] = a
 	}
 	t.mu.Unlock()
-	a.once.Do(func() { a.err = t.pack(have, a) })
+	a.once.Do(func() {
+		t.packing.Lock()
+		defer t.packing.Unlock()
+		a.err = t.pack(have, a)
+	})
 	return a
 }
 
@@ -282,11 +291,17 @@ func (t *fanoutTree) pack(have string, a *fanoutArchive) error {
 		return err
 	}
 	slices.SortFunc(send, func(a, b fsSyncEntry) int { return strings.Compare(a.Rel, b.Rel) })
-	if a.data, err = buildFSSyncArchive(send); err != nil {
+	file, err := os.CreateTemp(t.scratch, "archive-")
+	if err != nil {
 		return err
 	}
-	a.sha256 = sha256HexBytes(a.data)
-	return nil
+	sum := sha256.New()
+	a.bytes, err = writeFSSyncArchive(io.MultiWriter(file, sum), send)
+	if closeErr := file.Close(); err == nil && closeErr != nil {
+		err = clierror.New("SW_FANOUT_SYNC", "cannot write the packed folder").WithCause(closeErr)
+	}
+	a.path, a.sha256 = file.Name(), hex.EncodeToString(sum.Sum(nil))
+	return err
 }
 
 // withFanoutFolders adds the folders the files are in. The machine unpacks with no umask, so a

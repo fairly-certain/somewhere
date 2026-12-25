@@ -57,6 +57,22 @@ type daemonAccess struct {
 	contextName     string
 	localHost       string
 	hostDiagCollect func(context.Context) hostDiagFacts
+	// transfers, when set, is how many chunks of files may be on their way at once over every
+	// copy of this access. Each one is held in memory, several times over, until it is taken.
+	transfers chan struct{}
+}
+
+// takeTransfer waits for room for one more chunk, and returns what gives it back.
+func (d daemonAccess) takeTransfer(ctx context.Context) (release func(), err error) {
+	if d.transfers == nil {
+		return func() {}, nil
+	}
+	select {
+	case d.transfers <- struct{}{}:
+		return func() { <-d.transfers }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func newDaemonAccess(socket, intents string, report io.Writer) daemonAccess {

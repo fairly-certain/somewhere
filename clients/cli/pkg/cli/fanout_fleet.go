@@ -43,6 +43,10 @@ var (
 	fanoutSettle = 90 * time.Second
 )
 
+// fanoutTransfers is how many chunks of 2 MiB a whole run sends or reads at once. Each machine
+// asks for up to four, which over 64 machines would hold gigabytes in memory.
+const fanoutTransfers = 16
+
 // fanoutFleet runs jobs on swd's machines.
 type fanoutFleet struct {
 	access    daemonAccess
@@ -259,14 +263,14 @@ func (f *fanoutFleet) Prepare(ctx context.Context, machine string) (fanout.Prepa
 		err := fanoutUntilTaken(ctx, func() error {
 			_, err := sendFSSyncArchive(ctx, f.access, fsSyncSend{
 				Machine: f.target(machine), LocalHost: f.localHost, GuestDir: "~/" + f.workdir,
-				Archive: archive.data, SHA256: archive.sha256, TimeoutSeconds: defaultMachineCPTimeoutSeconds,
+				ArchivePath: archive.path, ArchiveBytes: archive.bytes, SHA256: archive.sha256, TimeoutSeconds: defaultMachineCPTimeoutSeconds,
 			})
 			return err
 		})
 		if err != nil {
 			return prepared, err
 		}
-		prepared.SentFiles, prepared.SentBytes = archive.files, int64(len(archive.data))
+		prepared.SentFiles, prepared.SentBytes = archive.files, archive.bytes
 	}
 	prepared.Sync = time.Since(began)
 

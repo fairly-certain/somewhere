@@ -703,6 +703,10 @@ func downloadChunkedRanges(
 							case <-timer.C:
 							}
 						}
+						release, waitErr := access.takeTransfer(roundCtx)
+						if waitErr != nil {
+							return
+						}
 						var cOut, cErr bytes.Buffer
 						cRes, cExecErr := runDaemonExec(roundCtx, access, daemonExecRequest{
 							Machine: resolvedMachine,
@@ -719,6 +723,7 @@ func downloadChunkedRanges(
 							StdoutWriter:   &cOut,
 							StderrWriter:   &cErr,
 						})
+						release()
 						if cExecErr != nil {
 							if isBrokerBodyLimitError(cExecErr) {
 								recordErr(cExecErr, true, false)

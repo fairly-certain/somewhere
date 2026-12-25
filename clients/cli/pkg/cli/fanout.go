@@ -318,6 +318,7 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 		progress = io.Discard
 	}
 	_, _ = fmt.Fprintf(progress, "%s on %s of %s, named %s-…\n", counted(len(jobs), "job"), counted(len(f.names), "machine"), instance, f.prefix)
+	access.transfers = make(chan struct{}, fanoutTransfers)
 	fleet := &fanoutFleet{
 		access: access, localHost: localHostName(options.config), instance: instance, workdir: f.workdir,
 		existing: f.reused, setup: f.setup, setupLimit: f.setupTimeout.seconds(), jobLimit: f.timeout.seconds(),

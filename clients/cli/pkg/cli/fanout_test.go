@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,6 +264,53 @@ func TestFanoutStopsWhatAnEarlierCallLeftRunning(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		_ = stray.Process.Kill()
 		t.Error("the stray command still runs")
+	}
+}
+
+// One limit covers every chunk of a run, whichever machine it is for.
+func TestFanoutChunksShareOneLimit(t *testing.T) {
+	oldChunk := fsWriteChunkBytes
+	fsWriteChunkBytes = 16 * 1024
+	t.Cleanup(func() { fsWriteChunkBytes = oldChunk })
+	home := t.TempDir()
+	limit := make(chan struct{}, 1)
+	chunks := new(atomic.Int32)
+	daemon, _ := runGuestShellFakeWithHooks(t, home, []string{"TMPDIR=" + t.TempDir()}, &guestShellFakeHooks{
+		beforeExec: func(_ int, argv []string) {
+			// The call that puts the chunks together carries none.
+			if !strings.Contains(argv[2], "mv -f") {
+				chunks.Add(1)
+				if len(limit) != 1 {
+					t.Error("a chunk is on its way without a place in the limit")
+				}
+			}
+		},
+	})
+	access := newDaemonAccess(daemon.socket, t.TempDir(), io.Discard)
+	access.transfers = limit
+	payload := makeIncompressiblePayload(4*fsWriteChunkBytes + 100)
+	source := filepath.Join(t.TempDir(), "archive")
+	if err := os.WriteFile(source, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var wait sync.WaitGroup
+	for i := range 3 {
+		wait.Go(func() {
+			req := verifiedUploadRequest{Machine: "boat/m", LocalHost: "lab", TargetPath: fmt.Sprintf("~/copy%d", i), DataPath: source, ForceStream: true, TimeoutSeconds: 30}
+			if _, err := uploadVerifiedFileFromDiskViaDaemonExec(t.Context(), access, req); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wait.Wait()
+	for i := range 3 {
+		requireFile(t, filepath.Join(home, fmt.Sprintf("copy%d", i)), string(payload))
+	}
+	if n := chunks.Load(); n != 15 {
+		t.Errorf("%d chunks, want 5 for each of 3 machines", n)
+	}
+	if len(limit) != 0 {
+		t.Error("a chunk's place was not given back")
 	}
 }
 

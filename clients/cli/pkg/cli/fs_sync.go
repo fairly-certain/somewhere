@@ -585,9 +585,30 @@ func collectFSSyncEntriesWithLimit(sources, excludes []string, maxRawBytes int64
 // zeroed, no gzip name or timestamp.
 func buildFSSyncArchive(entries []fsSyncEntry) ([]byte, error) {
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
-	if err != nil {
+	if _, err := writeFSSyncArchive(&buf, entries); err != nil {
 		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// countingWriter counts what goes through it.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// writeFSSyncArchive writes the archive of entries to w and returns its size.
+func writeFSSyncArchive(w io.Writer, entries []fsSyncEntry) (int64, error) {
+	out := &countingWriter{w: w}
+	zw, err := gzip.NewWriterLevel(out, gzip.DefaultCompression)
+	if err != nil {
+		return 0, err
 	}
 	tw := tar.NewWriter(zw)
 	for _, e := range entries {
@@ -608,27 +629,27 @@ func buildFSSyncArchive(entries []fsSyncEntry) ([]byte, error) {
 			hdr.Size = e.Size
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
-			return nil, clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot archive %q", e.Source)).WithCause(err)
+			return 0, clierror.New("SW_FS_SYNC_FAILED", fmt.Sprintf("cannot archive %q", e.Source)).WithCause(err)
 		}
 		if hdr.Typeflag == tar.TypeReg {
 			if err := copyFSSyncFile(tw, e); err != nil {
-				return nil, err
+				return 0, err
 			}
 		}
-		if int64(buf.Len()) > fsSyncMaxRawBytes {
-			return nil, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
+		if out.n > fsSyncMaxRawBytes {
+			return 0, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
 		}
 	}
 	if err := tw.Close(); err != nil {
-		return nil, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
+		return 0, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
 	}
 	if err := zw.Close(); err != nil {
-		return nil, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
+		return 0, clierror.New("SW_FS_SYNC_FAILED", "cannot finish archive").WithCause(err)
 	}
-	if int64(buf.Len()) > fsSyncMaxRawBytes {
-		return nil, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
+	if out.n > fsSyncMaxRawBytes {
+		return 0, clierror.New("SW_FS_SYNC_TOO_LARGE", fmt.Sprintf("archive exceeds the %d-byte sync limit", fsSyncMaxRawBytes))
 	}
-	return buf.Bytes(), nil
+	return out.n, nil
 }
 
 func copyFSSyncFile(w io.Writer, e fsSyncEntry) error {
@@ -659,11 +680,15 @@ func fsSyncFailureNeedsCleanup(err error) bool {
 }
 
 type fsSyncSend struct {
-	Machine        string
-	Dir            string
-	LocalHost      string
-	GuestDir       string
-	Archive        []byte
+	Machine   string
+	Dir       string
+	LocalHost string
+	GuestDir  string
+	Archive   []byte
+	// ArchivePath names a file that holds the archive instead, of ArchiveBytes. Only the
+	// chunks on their way are then in memory.
+	ArchivePath    string
+	ArchiveBytes   int64
 	SHA256         string
 	TimeoutSeconds int
 }
@@ -672,6 +697,20 @@ type fsSyncSendResult struct {
 	Machine    string
 	Chunks     int
 	GuestCalls int
+}
+
+// readFSSyncArchive reads a packed archive of a known, small size.
+func readFSSyncArchive(name string, size int64) ([]byte, error) {
+	f, err := os.Open(name) // #nosec G304 -- the caller's own packed archive
+	if err != nil {
+		return nil, clierror.New("SW_FS_SYNC_FAILED", "cannot read the packed files").WithCause(err)
+	}
+	defer func() { _ = f.Close() }()
+	data := make([]byte, size)
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, clierror.New("SW_FS_SYNC_FAILED", "cannot read the packed files").WithCause(err)
+	}
+	return data, nil
 }
 
 // sendFSSyncArchive installs the archive in one guest call when it fits a
@@ -697,11 +736,26 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 		})
 	}
 
-	if len(req.Archive) <= chunkSize {
-		encoded := base64.StdEncoding.EncodeToString(req.Archive)
+	size := int64(len(req.Archive))
+	if req.ArchivePath != "" {
+		size = req.ArchiveBytes
+	}
+	if size <= int64(chunkSize) {
+		release, err := access.takeTransfer(ctx)
+		if err != nil {
+			return fsSyncSendResult{}, err
+		}
+		defer release()
+		archive := req.Archive
+		if req.ArchivePath != "" {
+			if archive, err = readFSSyncArchive(req.ArchivePath, size); err != nil {
+				return fsSyncSendResult{}, err
+			}
+		}
+		encoded := base64.StdEncoding.EncodeToString(archive)
 		execReq := daemonExecRequest{
 			Machine:        req.Machine,
-			Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, "-", strconv.Itoa(len(req.Archive)), req.SHA256},
+			Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, "-", strconv.Itoa(len(archive)), req.SHA256},
 			Dir:            req.Dir,
 			TimeoutSeconds: req.TimeoutSeconds,
 			LocalHost:      req.LocalHost,
@@ -731,13 +785,14 @@ func sendFSSyncArchive(ctx context.Context, access daemonAccess, req fsSyncSend)
 	}
 
 	guestArchive := path.Join(fsSyncGuestTempDir, ".sw-sync-"+nonce+".tar.gz")
-	up, err := uploadVerifiedFileViaDaemonExec(ctx, access, verifiedUploadRequest{
+	up, err := uploadVerifiedFileFromDiskViaDaemonExec(ctx, access, verifiedUploadRequest{
 		Machine:        req.Machine,
 		Dir:            req.Dir,
 		LocalHost:      req.LocalHost,
 		TargetPath:     guestArchive,
 		Mode:           "0600",
 		Data:           req.Archive,
+		DataPath:       req.ArchivePath,
 		TimeoutSeconds: req.TimeoutSeconds,
 		Arg0:           fsSyncArg0,
 		FailCode:       "SW_FS_SYNC_FAILED",
