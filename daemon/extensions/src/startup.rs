@@ -247,8 +247,15 @@ impl Modules {
             drop(running);
             drop(offered);
             self.index_offered_digest(bundle_id, key.digest, removed_old.then_some(old_digest));
+            // A new digest is what `.current` led to. The same one with changed files may be a
+            // Generation the caller named, so it is compared with `.current` as it stood.
+            let current = if old_digest == key.digest {
+                self.active_digest(bundle_id)
+            } else {
+                Some(key.digest)
+            };
             self.set_active_generation(bundle_id.to_owned(), key.digest);
-            self.record_context_generation(bundle_id, &ctx_for_record, key.digest);
+            self.record_context_generation(bundle_id, &ctx_for_record, key.digest, current);
             if let Behind::Installed(inst) = &offer.code {
                 let forbidden = sw_bundle::Forbidden {
                     socket: Some(self.settings.confine.socket.clone()),
@@ -281,7 +288,8 @@ impl Modules {
             let digest = key.digest;
             running.insert(key, Running::Process(process));
             drop(running);
-            self.record_context_generation(bundle_id, &ctx_for_record, digest);
+            let current = self.active_digest(bundle_id);
+            self.record_context_generation(bundle_id, &ctx_for_record, digest, current);
             Ok(true)
         }
     }

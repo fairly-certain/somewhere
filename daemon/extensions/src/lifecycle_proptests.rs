@@ -7,6 +7,8 @@
 //!   context has a running process for that bundle.
 //! - Reloading the persisted context-generations snapshot from disk always matches the live
 //!   `(bundle, ContextId) -> Digest` map.
+//! - A daemon that starts next moves every pin that followed `.current` and no pin that was held,
+//!   whatever `.current` it finds and whatever was recorded for the bundle's other Contexts.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,7 +25,7 @@ use sw_kernel::{ContextId, OperationId, reason};
 
 use crate::Settings;
 use crate::confine::Confine;
-use crate::generation_pins::load_context_generations;
+use crate::generation_pins::{load_context_generations, load_pins_following};
 use crate::host::Process;
 use crate::installed::Installed;
 use crate::lifecycle_ext::UpgradeGuard;
@@ -118,6 +120,15 @@ enum Cmd {
         target_ctx: CtxChoice,
     },
     ReloadSnapshotFromDisk,
+    /// Another Generation becomes the bundle's `.current`, as a cold start after an install does.
+    SetCurrent {
+        bundle: BundleChoice,
+        gen_idx: usize,
+    },
+    /// What a daemon that starts now would restore. `None` is a missing or broken `.current`.
+    CheckNextStart {
+        current: [Option<usize>; 2],
+    },
 }
 
 fn gen_bundle(rng: &mut SplitMix64) -> BundleChoice {
@@ -129,7 +140,7 @@ fn gen_ctx(rng: &mut SplitMix64) -> CtxChoice {
 }
 
 fn gen_cmd(rng: &mut SplitMix64) -> Cmd {
-    match rng.choose_index(7) {
+    match rng.choose_index(9) {
         0 => Cmd::Start {
             bundle: gen_bundle(rng),
             ctx: gen_ctx(rng),
@@ -153,6 +164,13 @@ fn gen_cmd(rng: &mut SplitMix64) -> Cmd {
         5 => Cmd::CheckUpgrade {
             bundle: gen_bundle(rng),
             target_ctx: gen_ctx(rng),
+        },
+        6 => Cmd::SetCurrent {
+            bundle: gen_bundle(rng),
+            gen_idx: rng.choose_index(2),
+        },
+        7 => Cmd::CheckNextStart {
+            current: [(); 2].map(|()| [None, Some(0), Some(1)][rng.choose_index(3)]),
         },
         _ => Cmd::ReloadSnapshotFromDisk,
     }
@@ -364,6 +382,10 @@ struct Model {
     running: BTreeMap<(BundleChoice, CtxChoice), (Digest<BundleKind>, OperationId)>,
     /// Persisted / live `(bundle, ctx) -> digest`
     generations: BTreeMap<(String, ContextId), Digest<BundleKind>>,
+    /// The pins that follow `.current`; the others are held.
+    followed: std::collections::BTreeSet<(String, ContextId)>,
+    /// Each bundle's `.current` Generation, where it is not the first.
+    current: BTreeMap<BundleChoice, usize>,
     /// Active RAII UpgradeGuards per bundle
     upgrading: BTreeMap<BundleChoice, UpgradeGuard>,
     next_op_seq: u128,
@@ -528,9 +550,17 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                                 .map_err(|e| format!("commit_installed failed: {e:?}"))?;
                             check_eq(committed, true, "commit_installed inserted")?;
                             model.running.insert((bundle, ctx), (inst.generation, op));
-                            model
-                                .generations
-                                .insert((bundle.id().to_owned(), cid), inst.generation);
+                            let pin = (bundle.id().to_owned(), cid);
+                            let current = model.current.get(&bundle).copied().unwrap_or(0);
+                            let before = model.generations.insert(pin.clone(), inst.generation);
+                            // Starting the pinned Generation again leaves the pin as it stood.
+                            if before != Some(inst.generation) {
+                                if current == gen_idx {
+                                    model.followed.insert(pin);
+                                } else {
+                                    model.followed.remove(&pin);
+                                }
+                            }
                         }
                     }
                 }
@@ -539,7 +569,9 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                 let cid = ctx.context_id();
                 let state = fixture.modules.stop_in_context(bundle.id(), &cid).await;
                 model.running.remove(&(bundle, ctx));
-                model.generations.remove(&(bundle.id().to_owned(), cid));
+                let pin = (bundle.id().to_owned(), cid);
+                model.generations.remove(&pin);
+                model.followed.remove(&pin);
                 let any_sibling = CtxChoice::ALL
                     .iter()
                     .any(|c| model.running.contains_key(&(bundle, *c)));
@@ -602,6 +634,36 @@ async fn run_trace(cmds: &[Cmd], shared: &SharedBundles) -> Result<(), String> {
                 } else {
                     res.map_err(|e| format!("upgrade without running siblings failed: {e:?}"))?;
                 }
+            }
+            Cmd::SetCurrent { bundle, gen_idx } => {
+                let digest = shared.installed_map[&(bundle, gen_idx)].generation;
+                fixture
+                    .modules
+                    .set_active_generation(bundle.id().to_owned(), digest);
+                model.current.insert(bundle, gen_idx);
+            }
+            Cmd::CheckNextStart { current } => {
+                let active: BTreeMap<String, Digest<BundleKind>> = BundleChoice::ALL
+                    .into_iter()
+                    .zip(current)
+                    .filter_map(|(bundle, idx)| {
+                        let installed = &shared.installed_map[&(bundle, idx?)];
+                        Some((bundle.id().to_owned(), installed.generation))
+                    })
+                    .collect();
+                let mut expected = model.generations.clone();
+                for (pin, digest) in &mut expected {
+                    if model.followed.contains(pin)
+                        && let Some(now) = active.get(&pin.0)
+                    {
+                        *digest = *now;
+                    }
+                }
+                check_eq(
+                    load_pins_following(&fixture.work_dir, &active),
+                    expected,
+                    "pins after the next start",
+                )?;
             }
             Cmd::ReloadSnapshotFromDisk => {
                 let reloaded = load_context_generations(&fixture.work_dir);

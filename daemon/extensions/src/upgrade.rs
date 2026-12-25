@@ -521,7 +521,7 @@ async fn run_upgrade(
             old_running.as_ref().map(|(k, _)| k),
         );
         modules.set_active_generation(args.bundle.clone(), new_digest);
-        modules.record_context_generation(&args.bundle, context, new_digest);
+        modules.record_context_generation(&args.bundle, context, new_digest, Some(new_digest));
         let forbidden = sw_bundle::Forbidden {
             socket: Some(settings.confine.socket.clone()),
             state: Some(settings.confine.state.clone()),

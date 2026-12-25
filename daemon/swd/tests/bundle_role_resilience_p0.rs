@@ -1700,49 +1700,116 @@ async fn round6_post_boot_corrupt_current_blocks_direct_implicit_wake() {
 async fn an_installed_generation_is_served_from_the_next_daemon_start() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bundles_dir = dir.path().join("bundles");
-    let install = |kind: &str| {
-        let (manifest, schemas) = ticket_pack_manifest("followed", kind, true);
+    let install = |bundle: &str, kind: &str| {
+        let (manifest, schemas) = ticket_pack_manifest(bundle, kind, true);
         let digest = sw_digest::digest::<sw_digest::Bundle>(&manifest).expect("digest");
-        let exe = ticket_pack_script("followed", kind, &digest.to_string(), false);
-        stage_bundle(&bundles_dir, "followed", &manifest, &schemas, &exe);
-        std::fs::read_to_string(bundles_dir.join("followed").join(installed::CURRENT))
-            .expect(".current")
+        let exe = ticket_pack_script(bundle, kind, &digest.to_string(), false);
+        stage_bundle(&bundles_dir, bundle, &manifest, &schemas, &exe);
+        let hex = std::fs::read_to_string(bundles_dir.join(bundle).join(installed::CURRENT))
+            .expect(".current");
+        format!("sha256:{hex}")
     };
-    let mut served = Vec::new();
-    let mut installs = Vec::new();
-    for (boot, kind) in ["old-kind", "new-kind"].into_iter().enumerate() {
-        installs.push(format!("sha256:{}", install(kind)));
-        let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
-        if boot == 0 {
-            run_intent(
-                &started.daemon,
-                "first-start",
-                bundle::START,
-                json!({"bundle": "followed"}),
-                ContextId::default(),
-            )
-            .await;
-        } else {
-            // The daemon stopped with the bundle running, so it brings it back by itself.
-            let restored = ext.restore(&started.daemon).await;
-            assert!(!restored.is_empty(), "the running bundle must be restored");
-            let mut changes = started.daemon.feed().changes();
-            while ext.modules().process_keys().is_empty() {
-                changes.changed().await.expect("feed");
-            }
-        }
-        let running: Vec<String> = ext
+    let work: ContextId = "work".parse().expect("work");
+    let held: ContextId = "held".parse().expect("held");
+    let old = install("followed", "old-kind");
+    let other = install("other", "other-kind");
+    let running = |ext: &sw_extensions::Extensions| {
+        let mut keys: Vec<(String, String)> = ext
             .modules()
             .process_keys()
             .iter()
-            .map(|k| k.digest.to_string())
+            .map(|k| {
+                let context = k.context.clone().unwrap_or_default();
+                (context.to_string(), k.digest.to_string())
+            })
             .collect();
-        served.push(running);
+        keys.sort();
+        keys
+    };
+    let at = |context: &str, digest: &str| (context.to_owned(), digest.to_owned());
+
+    let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    let start = async |key: &str, arguments: Value, context: &ContextId| {
+        let op = run_intent(
+            &started.daemon,
+            key,
+            bundle::START,
+            arguments,
+            context.clone(),
+        )
+        .await;
+        assert!(
+            matches!(op.state, OperationState::Settled(Terminal::Succeeded)),
+            "{key}: {:?}",
+            op.state
+        );
+    };
+    start(
+        "first",
+        json!({"bundle": "followed"}),
+        &ContextId::default(),
+    )
+    .await;
+    // Installed under a running daemon: the next Context to start gets it, and the default one
+    // keeps what it runs until the daemon starts again.
+    let new = install("followed", "new-kind");
+    start("second", json!({"bundle": "followed"}), &work).await;
+    // One Context asks for the older Generation by name, so no later start may move it.
+    let chosen = json!({"bundle": "followed", "digest": old});
+    start("chosen", chosen, &held).await;
+    assert_eq!(
+        running(&ext),
+        [at("default", &old), at("held", &old), at("work", &new)]
+    );
+    started.daemon.stop();
+    let _ = started.thread.join();
+
+    // The daemon stopped with the bundle running, so it brings each Context back by itself: the
+    // default one on what is installed now, though another Context ran that first.
+    let restored = async |count: usize| {
+        let (started, ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+        assert!(!ext.restore(&started.daemon).await.is_empty(), "a restore");
+        let mut changes = started.daemon.feed().changes();
+        while running(&ext).len() < count {
+            changes.changed().await.expect("feed");
+        }
+        let keys = running(&ext);
         started.daemon.stop();
         let _ = started.thread.join();
-    }
+        keys
+    };
     assert_eq!(
-        served,
-        installs.iter().map(|d| vec![d.clone()]).collect::<Vec<_>>()
+        restored(3).await,
+        [at("default", &new), at("held", &old), at("work", &new)]
     );
+
+    // `.current` cannot be read at this start, and another bundle's start rewrites the pins.
+    let current = bundles_dir.join("followed").join(installed::CURRENT);
+    std::fs::write(&current, "not a generation").expect("break .current");
+    let (started, _ext, _sock) = open_p0_daemon(dir.path(), &bundles_dir, false);
+    let op = run_intent(
+        &started.daemon,
+        "other",
+        bundle::START,
+        json!({"bundle": "other"}),
+        ContextId::default(),
+    )
+    .await;
+    assert!(matches!(
+        op.state,
+        OperationState::Settled(Terminal::Succeeded)
+    ));
+    started.daemon.stop();
+    let _ = started.thread.join();
+
+    // The next install mends it, and moves the Contexts that followed, named or not.
+    let newest = install("followed", "newest-kind");
+    let mut expected = [
+        at("default", &newest),
+        at("default", &other),
+        at("held", &old),
+        at("work", &newest),
+    ];
+    expected.sort();
+    assert_eq!(restored(4).await, expected);
 }
