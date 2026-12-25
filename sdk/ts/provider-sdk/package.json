@@ -16,7 +16,7 @@
     "test:replay": "tear test test/replay/fly-machines.tear.ts test/replay/boat.tear.ts"
   },
   "dependencies": {
-    "effect": "4.1.7"
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@anomaly/tear": "0.3.1"
