@@ -131,6 +131,9 @@ fn options(o: &mut sw_verb::Options, instances: &Arc<Instances>, stage: Stage) {
             .owned()
             .waiting(),
     ];
+    if stage == Stage::Machine {
+        o.publishes = vec![crate::VIEW.into(), "operation".into()];
+    }
     o.timeout = declared.timeout;
 }
 
@@ -278,7 +281,7 @@ fn made_report(request: &LifecycleRequest, resource: &Resource) -> StageReport {
 
 impl<S> StageHandler<S> {
     /// The machine stage on an instance's verbs: the allocation, or the restore when `from` names
-    /// a capture, which makes the machine and leaves it stopped. A create admits a name the
+    /// a capture, which makes the machine and leaves it as the provider does, stopped or running. A create admits a name the
     /// instance does not list (`Verb::Allocate`, `Verb::Restore`), so a listed one is refused
     /// `SW_MACHINE_EXISTS`, naming its state, unless the stage's own lookup reads it as this
     /// attempt's: the stage then answers what it made, as a reconcilable write asked again does.
@@ -290,13 +293,13 @@ impl<S> StageHandler<S> {
         named: &str,
         delegation: Option<&Delegation>,
         anchor_now: jiff::Timestamp,
-    ) -> Result<StageReport, EffectError> {
+    ) -> Result<(StageReport, Option<Resource>), EffectError> {
         let request = &resolved.request;
         if self.stage != Stage::Machine {
             if let Some(profile) = &verbs.profile {
-                return Ok(
-                    crate::stages::run_stage(verbs, profile, op, request, self.stage).await?,
-                );
+                let report =
+                    crate::stages::run_stage(verbs, profile, op, request, self.stage).await?;
+                return Ok((report, None));
             }
             return Err(crate::provisioning::only_the_machine_stage(
                 &resolved.instance,
@@ -329,7 +332,7 @@ impl<S> StageHandler<S> {
                 }
             }
         };
-        Ok(made_report(request, &resource))
+        Ok((made_report(request, &resource), Some(resource)))
     }
 
     async fn effect(
@@ -418,7 +421,7 @@ impl<S> StageHandler<S> {
                 }
             }
         }
-        let report_result: Result<StageReport, EffectError> = match &resolved.provisioning {
+        let report_result = match &resolved.provisioning {
             Provisioning::Verbs(verbs) => {
                 self.make_on_verbs(verbs, &resolved, &op, &named, call.delegation, anchor_now)
                     .await
@@ -433,6 +436,7 @@ impl<S> StageHandler<S> {
                         Ok(true) => program
                             .run_stage(&op, &resolved.request, self.stage)
                             .await
+                            .map(|report| (report, None))
                             .map_err(Into::into),
                         Err(err) => Err(err.into()),
                     }
@@ -440,13 +444,14 @@ impl<S> StageHandler<S> {
                     program
                         .run_stage(&op, &resolved.request, self.stage)
                         .await
+                        .map(|report| (report, None))
                         .map_err(Into::into)
                 }
             }
             Provisioning::None => Err(no_lifecycle(&resolved.instance)),
         };
-        let report = match report_result {
-            Ok(report) => report,
+        let (report, made) = match report_result {
+            Ok(made) => made,
             Err(err) => {
                 if let Some(charge) = daily_charge {
                     self.durability
@@ -463,7 +468,27 @@ impl<S> StageHandler<S> {
                 .clear_resource(resolved.instance.as_str(), &resolved.request.machine);
         }
         record_created_context(&self.instances, self.stage, &resolved, call.context)?;
-        Ok(resolved.ran(report).receipt())
+        let running = made.and_then(|made| self.made_running(&resolved, &made));
+        Ok(resolved.ran(report).running(running).receipt())
+    }
+
+    /// The machine a create made, when the provider made it running: its row reaches the
+    /// `machines` View and its Generation the resource fold as a start's would, so the create
+    /// needs no start.
+    fn made_running(&self, resolved: &Resolved, made: &Resource) -> Option<Receipt> {
+        if made.state != MachineState::Running {
+            return None;
+        }
+        let served = self.instances.by_id.get(&resolved.instance)?;
+        Some(crate::handlers::machine_receipt(
+            &self.instances,
+            &resolved.instance,
+            &served.kind,
+            made,
+            true,
+            &Value::Null,
+            |_| String::new(),
+        ))
     }
 
     async fn lookup(
@@ -543,8 +568,10 @@ impl<S> StageHandler<S> {
                                 });
                             }
                             let report = made_report(&resolved.request, &resource);
+                            let running = self.made_running(&resolved, &resource);
+                            let done = resolved.ran(report).running(running).receipt();
                             Reconciled::Completed {
-                                ran: of_receipt(resolved.ran(report).receipt(), Out::new)?,
+                                ran: of_receipt(done, Out::new)?,
                                 observation,
                             }
                         }

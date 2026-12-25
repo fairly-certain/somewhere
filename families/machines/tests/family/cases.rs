@@ -36,6 +36,8 @@ struct Held {
     captures: BTreeMap<OperationId, CaptureReceipt>,
     /// The attempt each allocated machine was made under, as a kind labels it.
     made: BTreeMap<String, AttemptKey>,
+    /// An allocation answers with a running machine, as a cloud's does.
+    allocates_running: bool,
     /// Each guest's identity as the identity command leaves it, by machine.
     guests: BTreeMap<String, Guest>,
 }
@@ -198,10 +200,15 @@ impl Allocator for Machines {
                         "the name is held",
                     )),
                     _ => {
+                        let state = if held.allocates_running {
+                            "running"
+                        } else {
+                            "stopped"
+                        };
                         let (state, generation) = held
                             .machines
                             .entry(name.clone())
-                            .or_insert_with(|| ("stopped".into(), 1))
+                            .or_insert_with(|| (state.into(), 1))
                             .clone();
                         held.made.insert(name.clone(), op.key.clone());
                         Ok(AllocationReceipt {
@@ -1530,6 +1537,64 @@ impl Provisioner for FailingDatabase {
 
     fn absent<'a>(&'a self, _: &'a str) -> EffectFuture<'a, Result<bool, ProviderError>> {
         Box::pin(async { Ok(false) })
+    }
+}
+
+/// A cloud's allocation answers with a machine that runs, so the create starts nothing. The
+/// `machines` View and the ownership ledger must still hold what a start's result would have
+/// put there, at once: the machine running, and this daemon as its owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_starts_only_the_machine_its_provider_left_stopped() {
+    for (running, steps) in [(true, &["machine"][..]), (false, &["machine", "start"][..])] {
+        let provider = Machines::new(&[]);
+        provider
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allocates_running = running;
+        let rig = verbs_rig(&provider);
+        let daemon = &rig.daemon;
+        let create = accepted(
+            daemon,
+            asked(
+                "create-1",
+                "machine.create.v1",
+                json!({"machine": "test/int-1", "instance": "local"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            settled(daemon, create).await,
+            OperationState::Settled(Terminal::Succeeded)
+        );
+        let record = daemon
+            .operation(create)
+            .await
+            .expect("a read")
+            .expect("recorded")
+            .record;
+        let children: Vec<&str> = record.children.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(children, steps);
+        let output = &record.result.as_ref().expect("a result").output["machine"];
+        assert_eq!(output["result"]["state"], "running");
+        let rows = machines(daemon).await;
+        let made = row(&rows, "test/int-1");
+        assert_eq!(made["current"]["observed"], "running");
+        assert_eq!(
+            standing(daemon, "test/int-1").await.as_deref(),
+            Some("confirmed")
+        );
+        // A stop pinned to the Generation the View shows acts on it, with nothing to adopt.
+        let generation = made["current"]["resource"]["generation"].clone();
+        let stop = accepted(
+            daemon,
+            write("stop-1", "machine.stop.v1", "test/int-1", &generation),
+        )
+        .await;
+        assert_eq!(
+            settled(daemon, stop).await,
+            OperationState::Settled(Terminal::Succeeded)
+        );
     }
 }
 

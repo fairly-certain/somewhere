@@ -279,6 +279,8 @@ pub fn view() -> Result<ViewDecl, RegisterError> {
         rows: "/machines".into(),
         updates: vec![
             ViewUpdate::rows(name(START)?, "/machine/row"),
+            // A create whose provider made the machine running has no start to name its row.
+            ViewUpdate::rows(name(&stages::Stage::Machine.capability())?, "/machine/row"),
             ViewUpdate::rows(name(STOP)?, "/machine/row"),
             ViewUpdate::rows(name(ADOPT)?, "/machine/row"),
             // A delete lists its instance once the machine is gone, and that listing replaces
@@ -735,6 +737,7 @@ fn register_all(
     let mut decl = view()?;
     decl.updates.retain(|u| match u.capability.as_str() {
         lifecycle::DELETE => creates,
+        c if c == stages::Stage::Machine.capability() => creates,
         ADOPT | INVENTORY_POLL => true,
         _ => writes,
     });

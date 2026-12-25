@@ -107,8 +107,8 @@ struct StagedReport {
 }
 
 /// The machine stage's semantic revision. 1 since K1 phase 3: on an instance's verbs the stage
-/// makes the machine and leaves it stopped, and a `machine.start.v1` child starts it. Before,
-/// it made and started the machine in one effect.
+/// makes the machine, and a `machine.start.v1` child starts it unless the provider made it
+/// running. Before, it made and started the machine in one effect.
 pub(super) const MACHINE_STAGE_SEMANTIC: u32 = 1;
 
 /// A stage that ran or was found in place: the typestate a stage's handler reaches only
@@ -117,6 +117,8 @@ pub(super) const MACHINE_STAGE_SEMANTIC: u32 = 1;
 pub(super) struct Ran {
     instance: InstanceId,
     report: StageReport,
+    /// The running machine a create's machine stage made, as a start would have answered it.
+    running: Option<Receipt>,
 }
 
 impl Resolved {
@@ -125,14 +127,25 @@ impl Resolved {
         Ran {
             instance: self.instance,
             report,
+            running: None,
         }
     }
 }
 
 impl Ran {
+    /// Adds the machine a create left running, which no start follows to report.
+    pub(super) fn running(mut self, machine: Option<Receipt>) -> Ran {
+        self.running = machine;
+        self
+    }
+
     /// `Ran → receipt`: the kernel's receipt for the stage.
     pub(super) fn receipt(self) -> Receipt {
-        let Ran { instance, report } = self;
+        let Ran {
+            instance,
+            report,
+            running,
+        } = self;
         let machine = report
             .result
             .get("machine")
@@ -150,12 +163,17 @@ impl Ran {
         let native = json!({"stage": report.stage, "machine": machine, "ran": report.ran});
         let mut output = Map::new();
         output.insert("stage".into(), json!(report));
+        let mut resource_generation = None;
+        if let Some(mut running) = running {
+            resource_generation = running.resource_generation;
+            output.append(&mut running.output);
+        }
         Receipt {
             provider: instance.to_string(),
             native,
             output,
             summary,
-            resource_generation: None,
+            resource_generation,
         }
     }
 }

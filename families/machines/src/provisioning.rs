@@ -4,9 +4,10 @@
 //! names for the instance and the traits the instance fills, never from its kind's name.
 //!
 //! On an instance's verbs a create is two children of `machine.create.v1`: the machine stage,
-//! an allocation or a restore that leaves the machine stopped, then `machine.start.v1`. "Made
-//! and not started" is the composite's own position between them, so the machine stage makes
-//! one effect and its lookup has two answers. A delete is the allocator's, of a stopped or
+//! an allocation or a restore, then `machine.start.v1`. "Made and not started" is the
+//! composite's own position between them, so the machine stage makes one effect and its lookup
+//! has two answers. A cloud answers an allocation with a machine that already runs, and then
+//! the create runs no start. A delete is the allocator's, of a stopped or
 //! broken machine; a running one is stopped first when the caller asked for force.
 
 use std::sync::Arc;
@@ -165,7 +166,7 @@ impl Provisioning {
 }
 
 /// What a create's machine stage asks of an instance's verbs: an allocation, or a restore of a
-/// capture into a new machine. Each leaves the machine stopped.
+/// capture into a new machine. The provider leaves the machine stopped or running.
 pub(crate) enum Making {
     Allocate {
         allocator: Arc<dyn Allocator>,

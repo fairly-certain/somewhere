@@ -2850,6 +2850,7 @@
     "pins": "None",
     "provider": "local",
     "publishes": [
+      "machines",
       "operation"
     ],
     "reads_snapshots": false,

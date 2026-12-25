@@ -668,11 +668,13 @@ fn a_create_interrupted_under_the_one_stage_shape_finishes_once_under_phase_thre
             .as_str()
             .to_owned();
         assert_eq!(state, "succeeded", "{died:?}");
-        assert_eq!(
-            stage_of(&kernel, create),
-            ["machine", "start"],
-            "{died:?}: this build added the start child"
-        );
+        // The lookup of the first finds the machine running, so there is nothing to start.
+        // The stage that settled under the earlier build names no row, so a start still runs.
+        let children: &[&str] = match died {
+            Died::EffectRan => &["machine"],
+            _ => &["machine", "start"],
+        };
+        assert_eq!(stage_of(&kernel, create), children, "{died:?}");
         let truth = engine.truth();
         assert_eq!(truth.creates, 1, "{died:?}: one machine made");
         assert_eq!(truth.starts, 1, "{died:?}: one start");

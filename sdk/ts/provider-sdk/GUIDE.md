@@ -41,6 +41,7 @@ Rules that keep them safe:
 - Wrap only the leaf upstream exec call in the guard. Never hold a permit while acquiring another for the same sandbox: staging and readiness probes take their own permits.
 - Derive each step's idempotency key from `GuestExecOptions.tag` (for example `${cx.key}-${tag}`). Cleanup and kill steps arrive without a signal so that they still run after the caller aborts.
 - Cap staging concurrency at `guard.maxParallelPerSandbox` (the smaller of the per-sandbox and global bounds). Surplus workers only queue on the guard and can refuse themselves.
+- An `allocate` or `restore` that answers `state=running` ends the machine's creation: `machine.create.v1` calls `start` only for a machine you left in another state.
 - Probe on every path that is about to report `state=running` from a live upstream answer: a fresh create, a start (also when the machine was already running), a restore, and a retry that finds its machine by attempt key. Only a receipt re-read from the upstream operations ledger is reported as stored, without a probe. Never probe for `stop`.
 - Run the probe outside any `catch` that tolerates a failed pre-create read. A failed probe is an unknown outcome and must never fall through to a second create.
 - The cache is an in-process optimisation. `lookup` must still query the upstream, because the process is restarted between calls in conformance tests.

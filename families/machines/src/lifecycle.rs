@@ -4,8 +4,8 @@
 //! - **The parents**, `machine.create.v1`, `machine.provision.v1` and `machine.refresh.v1`,
 //!   are idempotent writes the kernel schedules. Their plan is pure: on an instance whose
 //!   lifecycle the family composes from its verbs, a create is the machine stage, an
-//!   allocation or a restore that leaves the machine stopped, then a `machine.start.v1`
-//!   child; on an instance that brings its own program, the program names the stages. The
+//!   allocation or a restore, then a `machine.start.v1` child unless the provider made the
+//!   machine running; on an instance that brings its own program, the program names the stages. The
 //!   parent dispatches one child per step, keyed by the stage's name or `start`, each once
 //!   the one before it succeeded. The kernel records a `progress` entry as it dispatches each
 //!   step and `done` before the parent's own effect, which composes the result from its
@@ -343,6 +343,30 @@ fn plan(instances: &Instances, operation: LifecycleKind, arguments: &Value) -> O
     })
 }
 
+/// Leaves the start out of a create whose machine stage answered with a running machine and its
+/// row: there is nothing left to start. A stage an earlier build recorded names no row, and a
+/// start already dispatched stays in the plan.
+fn skip_needless_start(planned: &mut Planned, dispatched: &[Dispatched]) {
+    let recorded = |step: Step| dispatched.iter().find(|d| d.key.as_str() == step.key());
+    let running = recorded(Step::Stage(Stage::Machine)).is_some_and(|made| {
+        made.settled == Some(TerminalKind::Succeeded)
+            && made
+                .output
+                .get("machine")
+                .is_some_and(|m| m["state"] == "running" && m["row"].is_object())
+    });
+    if !running || recorded(Step::Start).is_some() {
+        return;
+    }
+    let before = planned.children.len();
+    planned
+        .children
+        .retain(|c| c.key.as_ref().map(IntentKey::as_str) != Some(Step::Start.key()));
+    if planned.children.len() < before {
+        planned.stages = planned.stages.map(|total| total.saturating_sub(1));
+    }
+}
+
 /// The child that runs `step`: a stage reads the parent's request and the operation, and a
 /// start names the machine alone.
 fn child(step: Step, operation: LifecycleKind, parent: &ParentArguments) -> Option<ChildSpec> {
@@ -585,6 +609,9 @@ pub(crate) fn register(
                     let Some(mut planned) = plan(&planner, operation, arguments) else {
                         return Planned::default();
                     };
+                    if operation == LifecycleKind::Create {
+                        skip_needless_start(&mut planned, dispatched);
+                    }
                     let plan: Vec<Step> = planned
                         .children
                         .iter()
