@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -133,4 +136,67 @@ func TestMachineURLWaitAcceptsAServiceThatIsNotHTTP(t *testing.T) {
 	if _, _, err := f.run(t, "machine", "url", "web", "--port", strconv.Itoa(port), "--wait", "10s"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// An address that only opens through sw forward is asked from inside the guest, where a database
+// or an SSH server must count as up as well as a web server.
+func TestGuestPortAnswersForAnyServiceAndNotForAShutPort(t *testing.T) {
+	listen := func(serve func(net.Conn)) string {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				serve(conn)
+			}
+		}()
+		return strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	}
+	banner := listen(func(c net.Conn) { _, _ = c.Write([]byte("SSH-2.0-test\r\n")); _ = c.Close() })
+	hangsUp := listen(func(c net.Conn) { _ = c.Close() })
+	web := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(web.Close)
+	shut := httptest.NewServer(http.NotFoundHandler())
+	shutPort := urlPort(t, shut.URL)
+	shut.Close()
+
+	for _, tools := range [][]string{{"curl"}, {"bash"}, {"python3"}} {
+		t.Run(tools[0], func(t *testing.T) {
+			bin := t.TempDir()
+			for _, tool := range append([]string{"sh"}, tools...) {
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skip(tool + " is not on this host")
+				}
+				if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, c := range map[string]struct {
+				port string
+				up   bool
+			}{"banner": {banner, true}, "hangs up": {hangsUp, true}, "web": {urlPort(t, web.URL), true}, "shut": {shutPort, false}} {
+				probe := exec.Command(filepath.Join(bin, "sh"), "-c", guestPortAnswersScript, "sw-url-wait", c.port) // #nosec G204 -- the script under test.
+				probe.Env = []string{"PATH=" + bin}
+				if out, err := probe.CombinedOutput(); (err == nil) != c.up {
+					t.Errorf("%s: up=%t, want %t (%v %s)", name, err == nil, c.up, err, out)
+				}
+			}
+		})
+	}
+}
+
+func urlPort(t *testing.T, address string) string {
+	t.Helper()
+	parsed, err := url.Parse(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed.Port()
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,15 +100,25 @@ func remoteWithoutAddress(row viewMachine, result machineURLResult) bool {
 		strings.TrimSpace(cmpOr(row.Address, row.Fleet.Address)) == "" && !isLocalComputeProvider(row.Fleet.Provider)
 }
 
+// guestPortAnswersScript exits 0 when something accepts a connection on port $1 of the guest. A
+// database or an SSH server counts too, so an HTTP answer is not needed: curl reports the time
+// it took to connect whatever came after, and a guest without curl opens the port another way.
+const guestPortAnswersScript = `if command -v curl >/dev/null 2>&1; then ` +
+	`set -- "$1" $(curl -s -o /dev/null -w '%{http_code} %{time_connect}' --max-time 3 "http://127.0.0.1:$1/"); ` +
+	`case "${2:-000}" in 000) ;; *) exit 0 ;; esac; ` +
+	`case "${3:-0}" in *[1-9]*) exit 0 ;; esac; exit 1; ` +
+	`elif command -v bash >/dev/null 2>&1; then exec bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' sw-url-wait "$1" 2>/dev/null; ` +
+	`elif command -v python3 >/dev/null 2>&1; then exec python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 3)' "$1" 2>/dev/null; ` +
+	`else exec nc -z -w 3 127.0.0.1 "$1"; fi`
+
 // probe returns nil once something answers at the address.
 func (l machineURLLookup) probe(ctx context.Context, row viewMachine, result machineURLResult, launchURL string) error {
 	silent := func(why string) error {
 		return clierror.New("SW_MACHINE_URL_NO_ANSWER", fmt.Sprintf("nothing answers on port %d (%s)", l.port, why))
 	}
 	if result.requiresForward {
-		script := fmt.Sprintf(`code=$(curl -s -o /dev/null -w '%%{http_code}' --max-time 3 http://127.0.0.1:%d/); [ -n "$code" ] && [ "$code" != 000 ]`, l.port)
 		res, err := runDaemonExec(ctx, l.access, daemonExecRequest{
-			Machine: execTargetForRow(row), Argv: []string{"sh", "-c", script}, TimeoutSeconds: 15, LocalHost: l.localHost,
+			Machine: execTargetForRow(row), Argv: []string{"sh", "-c", guestPortAnswersScript, "sw-url-wait", strconv.Itoa(l.port)}, TimeoutSeconds: 15, LocalHost: l.localHost,
 		})
 		if err != nil {
 			return err
