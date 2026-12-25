@@ -42,7 +42,13 @@ fail() {
 
 # Milliseconds from any fixed point. Not every date command can print them.
 now() {
-  if read -r up _ 2>/dev/null </proc/uptime; then echo "${up%.*}${up#*.}0"; else echo "$(date +%s)000"; fi
+  if read -r up _ 2>/dev/null </proc/uptime; then
+    ms="${up%.*}${up#*.}0"
+    while [ "${#ms}" -gt 1 ] && [ "${ms#0}" != "$ms" ]; do ms="${ms#0}"; done
+    echo "$ms"
+  else
+    echo "$(date +%s)000"
+  fi
 }
 
 # When process $1 started. With its number that names one process, as numbers are used again.
@@ -93,33 +99,49 @@ inside() {
     case $to in /*) p=$to ;; *) p=$(dirname "$p")/$to ;; esac
   done
   if [ -d "$p" ]; then
-    p=$(cd "$p" 2>/dev/null && pwd -P) || return 1
+    p=$(cd -P "$p" 2>/dev/null && pwd -P) || return 1
   else
-    p=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)/$(basename "$p")
+    p=$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P)/$(basename "$p")
   fi
   case $p in "$here"/*) ;; *) return 1 ;; esac
+}
+
+canon_dir() { (cd -P "$1" 2>/dev/null && pwd -P); }
+
+# Walks one directory without -L, checking every symlink with inside before descending into it.
+# Tracks canonical directories already visited in $visited to prevent symlink loops.
+walk() {
+  target=$1
+  real=$(canon_dir "$target") || return 0
+  case "$nl$visited$nl" in *"$nl$real$nl"*) return 0 ;; esac
+  visited="$visited$nl$real"
+  find -H "$target" \( -type f -o -type l \) -print 2>/dev/null | while IFS= read -r entry; do
+    if [ -L "$entry" ]; then
+      if ! inside "$entry"; then
+        echo "$entry" >>"$a/outside"
+      elif [ -f "$entry" ]; then
+        printf '%s\n' "$entry"
+      elif [ -d "$entry" ]; then
+        walk "$entry"
+      fi
+    else
+      printf '%s\n' "$entry"
+    fi
+  done
 }
 
 # The files a job leaves, one a line: what its patterns match and all that is below. Links are
 # followed as long as they stay in this folder. One that leads out is noted instead.
 collect() {
+  visited=''
   matches | while IFS= read -r f; do
     if ! inside "$f"; then
       echo "$f" >>"$a/outside"
-      continue
+    elif [ -d "$f" ]; then
+      walk "$f"
+    elif [ -f "$f" ]; then
+      printf '%s\n' "$f"
     fi
-    find -H "$f" -type f
-    find -H "$f" -type l | while IFS= read -r link; do
-      if ! inside "$link"; then
-        echo "$link" >>"$a/outside"
-      elif [ -f "$link" ]; then
-        printf '%s\n' "$link"
-      else
-        find -L "$link" -type f 2>/dev/null | while IFS= read -r f; do
-          if inside "$f"; then printf '%s\n' "$f"; else echo "$f" >>"$a/outside"; fi
-        done
-      fi
-    done
   done | LC_ALL=C sort -u
 }
 
@@ -164,11 +186,14 @@ if [ "$mode" = setup ]; then
 elif [ -n "$patterns" ]; then
   # A file an earlier job left would pass for this one's, also one in a folder that matches.
   # Files that were sent stay. A link is removed, not followed.
-  { echo ./ && cut -d ' ' -f 3- "$c/manifest" | sed 's|^|./|'; } >"$a/sent"
-  matches | while IFS= read -r f; do
-    up=${f%/*}
-    if [ "$(cd "$up" 2>/dev/null && pwd -P)" = "$here" ] || inside "$up"; then find "$f" ! -type d ! -path "*$nl*"; fi
-  done | LC_ALL=C grep -vxF -f "$a/sent" | tr '\n' '\0' | xargs -0 rm -f --
+  matches >"$a/want"
+  if [ -s "$a/want" ]; then
+    { echo ./ && cut -d ' ' -f 3- "$c/manifest" | sed 's|^|./|'; } >"$a/sent"
+    while IFS= read -r f; do
+      up=${f%/*}
+      if [ "$(cd -P "$up" 2>/dev/null && pwd -P)" = "$here" ] || inside "$up"; then find "$f" ! -type d ! -path "*$nl*"; fi
+    done <"$a/want" | LC_ALL=C grep -vxF -f "$a/sent" | tr '\n' '\0' | xargs -0 rm -f --
+  fi
 fi
 
 began=$(now)
@@ -217,4 +242,4 @@ if [ "$bytes" -le "$inline" ]; then
   rm -f "$archive"
 fi
 # The folder stays, empty, so that an attempt older than this one is still refused.
-rm -f "$a/log" "$a/output" "$a/list" "$a/tar.err" "$a/packed" "$a/sent" "$a/outside" "$a/runner"
+rm -f "$a/log" "$a/output" "$a/list" "$a/tar.err" "$a/packed" "$a/sent" "$a/want" "$a/outside" "$a/runner"

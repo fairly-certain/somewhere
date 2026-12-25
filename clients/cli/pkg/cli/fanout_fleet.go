@@ -49,6 +49,9 @@ var (
 	fanoutHandOver = 5 * time.Second
 	// fanoutHandOverPoll is the pause between two looks at it.
 	fanoutHandOverPoll = 50 * time.Millisecond
+	// fanoutGoneTTL is how long a fresh fleet inventory read is reused across concurrent deletes
+	// that hit SW_APPROVAL_REQUIRED.
+	fanoutGoneTTL = 2 * time.Second
 )
 
 // fanoutTransfers is how many chunks of 2 MiB a whole run sends or reads at once. Each machine
@@ -77,6 +80,17 @@ type fanoutFleet struct {
 	mu     sync.Mutex
 	absent map[string]bool // machines the provider refused to make
 	guests map[string]*fanoutGuest
+
+	goneMu       sync.Mutex
+	goneAt       time.Time
+	goneRows     []viewMachine
+	goneInFlight *fanoutGoneRead
+}
+
+type fanoutGoneRead struct {
+	done chan struct{}
+	rows []viewMachine
+	ok   bool
 }
 
 // fanoutGuest is what a machine was last asked to do.
@@ -188,22 +202,66 @@ func (f *fanoutFleet) Start(ctx context.Context, machine string) error {
 		err := f.operate(ctx, capability.MachineCreateV1, args)
 		limited, passing := fanoutStartLimit(err)
 		if !limited {
+			if fanoutPreCreateRefusal(err) {
+				f.markAbsent(machine)
+			}
 			return err
 		}
 		if !passing || time.Since(began)+wait > fanoutStartPatience {
-			f.mu.Lock()
-			f.absent[machine] = true
-			f.mu.Unlock()
+			f.markAbsent(machine)
 			return fanout.Final(err)
 		}
 		if err := fanoutPause(ctx, wait); err != nil {
-			f.mu.Lock()
-			f.absent[machine] = true
-			f.mu.Unlock()
+			f.markAbsent(machine)
 			return err
 		}
 		wait = min(2*wait, 30*time.Second)
 	}
+}
+
+func (f *fanoutFleet) markAbsent(machine string) {
+	f.mu.Lock()
+	f.absent[machine] = true
+	f.mu.Unlock()
+}
+
+// fanoutPreCreateRefusal reports whether err is a permanent refusal that stopped machine
+// creation before anything was created.
+func fanoutPreCreateRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch cliErrorCode(err) {
+	case "SW_POLICY_DENIED",
+		"SW_FORBIDDEN",
+		"SW_AUTH_REQUIRED",
+		"SW_INVALID_ARGUMENT",
+		"SW_ARGUMENTS_INVALID",
+		"SW_ARGUMENT_INVALID",
+		"SW_DECISION_DENIED",
+		"SW_DECISION_REJECTED",
+		"SW_DECISION_CEILING",
+		"SW_DELEGATION_EXPIRED",
+		"SW_DELEGATION_REVOKED",
+		"SW_DELEGATION_UNKNOWN",
+		"SW_CAPABILITY_UNKNOWN",
+		"SW_DAEMON_DECISION_DENIED",
+		"SW_DAEMON_AUTHENTICATION_FAILED",
+		"SW_DAEMON_CAPABILITY_UNSUPPORTED",
+		"SW_DAEMON_UNKNOWN_CAPABILITY",
+		"SW_PROVIDER_CREDENTIALS_MISSING",
+		"SW_PROVIDER_CREDENTIALS_EXPIRED",
+		"SW_PROVIDER_INSTANCE_INVALID",
+		"SW_PROVIDER_ACTION_UNSUPPORTED",
+		"SW_PROVIDER_REFUSED",
+		"SW_MACHINE_NAME_INVALID",
+		"SW_MACHINE_METADATA_INVALID",
+		"SW_REFUSED",
+		"SW_DENIED",
+		"SW_USAGE":
+		return true
+	}
+	return false
 }
 
 // fanoutStartLimit reads a provider's refusal to start another machine: whether it is one, and
@@ -213,14 +271,14 @@ func fanoutStartLimit(err error) (limited, passing bool) {
 		return false, false
 	}
 	said := strings.ToLower(err.Error())
+	for _, short := range []string{"last minute", "per minute", "per-minute", "rate limit", "rate_limited", "http 429", "too many requests"} {
+		if strings.Contains(said, short) {
+			return true, true
+		}
+	}
 	for _, long := range []string{"last hour", "last day", "last 24 hours", "per hour", "per day", "quota", "http 402"} {
 		if strings.Contains(said, long) {
 			return true, false
-		}
-	}
-	for _, short := range []string{"last minute", "per minute", "rate limit", "rate_limited", "http 429", "too many requests"} {
-		if strings.Contains(said, short) {
-			return true, true
 		}
 	}
 	return false, false
@@ -318,6 +376,7 @@ func (f *fanoutFleet) held(ctx context.Context, machine, want string) (fanoutHel
 	}
 	zipped, err := gzip.NewReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(rest)))
 	if err == nil {
+		defer func() { _ = zipped.Close() }()
 		var list []byte
 		list, err = io.ReadAll(zipped)
 		held.manifest = string(list)
@@ -499,12 +558,17 @@ func (f *fanoutFleet) fetch(ctx context.Context, machine, job string, facts map[
 	if got.SHA256 != facts["sha256"] {
 		return result, clierror.New("SW_FANOUT_MACHINE", fmt.Sprintf("the files of job %s from %s changed on the way", job, machine))
 	}
-	// It is whole here, so the machine needs its disk back. A call that fails leaves it to the
-	// next attempt there.
+	// It is whole here, so the machine needs its disk back. A single short, non-retried call
+	// avoids holding up Keep or speculative cancellation; if it fails, the next attempt removes it.
 	deleted := make(chan struct{})
 	go func() {
 		defer close(deleted)
-		_, _ = f.exec(ctx, machine, []string{"rm", "-f", facts["archive"]}, 20)
+		rmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, _ = runDaemonExec(rmCtx, f.access, daemonExecRequest{
+			Machine: f.target(machine), LocalHost: f.localHost, Argv: []string{"rm", "-f", facts["archive"]},
+			TimeoutSeconds: 10, FinishSubmit: true,
+		})
 	}()
 	defer func() { <-deleted }()
 	archive, err := os.Open(local) // #nosec G304 -- sw's own staging file
@@ -536,6 +600,7 @@ func (f *fanoutFleet) unpack(job string, archive io.Reader, result fanout.Result
 	if err != nil {
 		return bad(err)
 	}
+	defer func() { _ = zipped.Close() }()
 	packed := tar.NewReader(zipped)
 	for {
 		header, err := packed.Next()
@@ -739,10 +804,77 @@ func (f *fanoutFleet) Destroy(ctx context.Context, machine string) (pending stri
 			}
 			return "", nil
 		}
+		if !fanoutDestroyRetryable(err) {
+			return "", err
+		}
 		if fanoutPause(ctx, wait) != nil {
 			return "", err
 		}
 	}
+}
+
+// fanoutDestroyRetryable reports whether a failed machine delete is worth retrying. Permanent
+// refusals fail fast instead of looping until destroyTimeout expires.
+func fanoutDestroyRetryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch cliErrorCode(err) {
+	case "SW_PROVIDER_RATE_LIMITED",
+		"SW_EXTENSION_BUSY",
+		"SW_LEASE_HELD",
+		"SW_BUDGET_EXHAUSTED",
+		"SW_SOURCE_BUDGET_EMPTY",
+		"SW_DELEGATION_EXHAUSTED",
+		"SW_WHEN_BUSY_REJECTED",
+		"SW_TIMEOUT",
+		"SW_EXEC_TIMEOUT",
+		"SW_EFFECT_TIMEOUT",
+		"SW_PROVIDER_TIMEOUT",
+		"SW_PROVIDER_UNAVAILABLE",
+		"SW_PROVIDER_NOT_READY",
+		"SW_DAEMON_UNAVAILABLE",
+		"SW_DAEMON_RESTARTING",
+		"SW_DAEMON_GIVING_WAY",
+		"SW_DAEMON_AUTHORITY_UNAVAILABLE",
+		"SW_DAEMON_BUDGET_EXCEEDED",
+		"SW_DAEMON_GATEWAY_UNREACHABLE",
+		"SW_DAEMON_LEASE_HELD",
+		"SW_DAEMON_OUTCOME_UNKNOWN",
+		"SW_DAEMON_TIMEOUT",
+		"SW_DAEMON_WHEN_BUSY_REJECTED",
+		"SW_MODULE_STARTING",
+		"SW_VIEW_MOVING",
+		"SW_VIEW_UNAVAILABLE",
+		"SW_MACHINE_INVENTORY_PENDING",
+		"SW_MACHINE_INVENTORY_UNAVAILABLE",
+		"SW_STORE",
+		"SW_STORE_HEADROOM",
+		"SW_PROCESS_LOSS",
+		"SW_EFFECT_INTERRUPTED",
+		"SW_EFFECT_FAILED",
+		"SW_OUTCOME_UNKNOWN":
+		return true
+	case "SW_OPERATION_FAILED", "SW_PROVIDER_FAILED", "SW_CHILD_FAILED", "SW_DAEMON_FAILED", "":
+		// Generic or untyped errors may carry a transient transport/provider cause.
+	default:
+		return false
+	}
+	said := strings.ToLower(err.Error())
+	for _, transient := range []string{
+		"rate limit", "rate_limited", "too many requests", "http 429",
+		"busy", "timeout", "timed out", "deadline exceeded",
+		"unavailable", "restarting", "giving way", "moving", "starting",
+		"outcome unknown", "connection reset", "connection refused", "broken pipe", "eof",
+		"http 500", "http 502", "http 503", "http 504",
+		"status 500", "status 502", "status 503", "status 504",
+		"internal server error", "bad gateway", "gateway timeout",
+	} {
+		if strings.Contains(said, transient) {
+			return true
+		}
+	}
+	return false
 }
 
 // daemonIsThisBuild reports whether swd was built from the same commit as this sw. An older one
@@ -787,17 +919,60 @@ func (f *fanoutFleet) begun(ctx context.Context, op *contract.Operation) bool {
 	}
 }
 
-// gone reports whether a fresh read of the provider no longer lists the machine.
+// gone reports whether a fresh read of the provider no longer lists the machine. Concurrent
+// callers share one in-flight read and reuse a fresh snapshot for fanoutGoneTTL.
 func (f *fanoutFleet) gone(ctx context.Context, machine string) bool {
-	fresh, wait := 0, 10
-	view, err := f.access.machinesWithOptions(ctx, fleetReadOptions{MaxAge: &fresh, Wait: &wait})
-	if err != nil {
+	rows, ok := f.goneSnapshot(ctx)
+	if !ok {
 		return false
 	}
-	rows, _ := view.localRows()
 	return !slices.ContainsFunc(rows, func(row viewMachine) bool {
 		return row.ProviderInstance == f.instance && row.Fleet.Name == machine
 	})
+}
+
+func (f *fanoutFleet) goneSnapshot(ctx context.Context) ([]viewMachine, bool) {
+	f.goneMu.Lock()
+	if f.goneRows != nil && time.Since(f.goneAt) < fanoutGoneTTL {
+		rows := f.goneRows
+		f.goneMu.Unlock()
+		return rows, true
+	}
+	if inFlight := f.goneInFlight; inFlight != nil {
+		f.goneMu.Unlock()
+		select {
+		case <-inFlight.done:
+			return inFlight.rows, inFlight.ok
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	inFlight := &fanoutGoneRead{done: make(chan struct{})}
+	f.goneInFlight = inFlight
+	f.goneMu.Unlock()
+
+	defer func() {
+		f.goneMu.Lock()
+		if inFlight.ok {
+			f.goneRows = inFlight.rows
+			f.goneAt = time.Now()
+		}
+		f.goneInFlight = nil
+		close(inFlight.done)
+		f.goneMu.Unlock()
+	}()
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	fresh, wait := 0, 10
+	view, err := f.access.machinesWithOptions(readCtx, fleetReadOptions{MaxAge: &fresh, Wait: &wait})
+	if err == nil {
+		rows, _ := view.localRows()
+		if rows == nil {
+			rows = []viewMachine{}
+		}
+		inFlight.rows, inFlight.ok = rows, true
+	}
+	return inFlight.rows, inFlight.ok
 }
 
 func lastLines(text string, n int) string {

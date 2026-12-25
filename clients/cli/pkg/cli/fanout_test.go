@@ -510,6 +510,63 @@ func TestFanoutDoesNotFollowLinksOut(t *testing.T) {
 	requireFile(t, filepath.Join(secret, "key"), "secret")
 }
 
+// Nested symlinks inside a symlinked directory must not escape $here, and loops must stop.
+func TestFanoutDoesNotFollowNestedSymlinksOut(t *testing.T) {
+	b := newFanoutBench(t)
+	secret := t.TempDir()
+	writeSyncTree(t, secret, map[string]syncTestFile{"nested/key": {data: "top-secret"}})
+	b.command = []string{"sh", "-c", `mkdir -p out/1 shared/deep && echo inside > shared/deep/f &&
+		ln -s ../../shared out/1/folder && ln -s "$1/nested" shared/deep/escape && ln -s .. shared/deep/loop`, "job", secret}
+	b.collect = []string{"out/{n}"}
+	b.prepare(t)
+	result := b.job(t, "1")
+	if err := b.Keep("1", result); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for path, f := range snapshotSyncTree(t, b.outDir) {
+		if strings.Contains(fmt.Sprint(f), "top-secret") {
+			t.Errorf("%s was collected from outside through a nested symlink", path)
+		}
+		got = append(got, path)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"1", "1/folder", "1/folder/deep", "1/folder/deep/f"}) || result.Skipped != 1 {
+		t.Errorf("collected %v and skipped %d, want [1 1/folder 1/folder/deep 1/folder/deep/f] and skipped 1", got, result.Skipped)
+	}
+}
+
+// Freshly booted VMs report uptime under 1s (e.g. 0.08); now() must strip leading zeros so
+// POSIX arithmetic does not fail on invalid octal like 0080.
+func TestFanoutGuestNowStripsLeadingZeros(t *testing.T) {
+	start := strings.Index(fanoutGuestScript, "now() {")
+	if start < 0 {
+		t.Fatal("now() not found in fanout_guest.sh")
+	}
+	end := strings.Index(fanoutGuestScript[start:], "\n}")
+	if end < 0 {
+		t.Fatal("end of now() not found in fanout_guest.sh")
+	}
+	fn := fanoutGuestScript[start : start+end+2]
+	uptime := filepath.Join(t.TempDir(), "uptime")
+	fn = strings.ReplaceAll(fn, "/proc/uptime", shellQuote(uptime))
+	for _, tc := range []struct{ raw, want string }{
+		{"0.08 0.16\n", "80"},
+		{"0.00 0.00\n", "0"},
+		{"1.05 2.00\n", "1050"},
+	} {
+		if err := os.WriteFile(uptime, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		script := fn + "\nv=$(now)\necho \"$v $((v - 0))\"\n"
+		out, err := exec.Command("sh", "-c", script).CombinedOutput()
+		wantLine := tc.want + " " + tc.want + "\n"
+		if err != nil || string(out) != wantLine {
+			t.Errorf("uptime %q: got %q (%v), want %q", tc.raw, out, err, wantLine)
+		}
+	}
+}
+
 // A kept machine whose folder was cut off halfway holds nobody knows what, so it is sent whole.
 func TestFanoutStartsOverAfterACutOffSync(t *testing.T) {
 	b := newFanoutBench(t).installed(t)
@@ -640,6 +697,7 @@ func TestFanoutStartLimits(t *testing.T) {
 		limited, passing bool
 	}{
 		{"You used all 20 sandbox starts included in the last minute.", true, true},
+		{"per-minute quota exceeded", true, true},
 		{"start rate limit reached (HTTP 429) while creating x", true, true},
 		{"You used all 60 sandbox starts included in the last hour.", true, false},
 		{"credit/allowance required (HTTP 402) while creating x", true, false},
@@ -807,6 +865,92 @@ func TestFanoutKnowsAMachineThatIsAlreadyGone(t *testing.T) {
 	}
 	if _, err := fleet.Destroy(t.Context(), "crew-01"); err == nil {
 		t.Error("a machine that still runs was reported destroyed")
+	}
+}
+
+func TestFanoutDestroyFailsFastOnPermanentRefusal(t *testing.T) {
+	for _, reason := range []string{"SW_POLICY_DENIED", "SW_FORBIDDEN", "SW_AUTH_REQUIRED", "SW_INVALID_ARGUMENT"} {
+		t.Run(reason, func(t *testing.T) {
+			f := setupFanoutForged(t)
+			var deletes atomic.Int32
+			f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+				if op.Capability != capability.MachineDeleteV1 {
+					return nil, false
+				}
+				deletes.Add(1)
+				f.settleAs = map[string]contract.OperationState{op.ID: contract.OperationStateFailed}
+				op.State = contract.OperationStateFailed
+				return map[string]any{"state": "failed", "error": map[string]any{"code": "failed", "reason": reason, "message": "refused"}}, true
+			}
+			fleet := &fanoutFleet{access: newDaemonAccess(f.socket, f.intents, io.Discard), instance: "boat", absent: map[string]bool{}, waitDestroyed: true}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if _, err := fleet.Destroy(ctx, "crew-01"); cliErrorCode(err) != reason {
+				t.Errorf("%s: got %v, want code %s", reason, err, reason)
+			}
+			if got := deletes.Load(); got != 1 {
+				t.Errorf("%s: retried delete %d times, want 1", reason, got)
+			}
+		})
+	}
+
+	t.Run("retries transient rate limit", func(t *testing.T) {
+		f := setupFanoutForged(t)
+		var deletes atomic.Int32
+		f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+			if op.Capability != capability.MachineDeleteV1 {
+				return nil, false
+			}
+			if deletes.Add(1) == 1 {
+				f.settleAs = map[string]contract.OperationState{op.ID: contract.OperationStateFailed}
+				op.State = contract.OperationStateFailed
+				return map[string]any{"state": "failed", "error": map[string]any{"code": "failed", "reason": "SW_PROVIDER_RATE_LIMITED", "message": "slow down"}}, true
+			}
+			return map[string]any{"state": "running"}, true
+		}
+		fleet := &fanoutFleet{access: newDaemonAccess(f.socket, f.intents, io.Discard), instance: "boat", absent: map[string]bool{}, waitDestroyed: true}
+		if _, err := fleet.Destroy(t.Context(), "crew-01"); err != nil {
+			t.Errorf("transient delete failed: %v", err)
+		}
+		if got := deletes.Load(); got != 2 {
+			t.Errorf("deletes = %d, want 2", got)
+		}
+	})
+}
+
+func TestFanoutGoneCoalescesConcurrentReads(t *testing.T) {
+	f := setupFanoutForged(t)
+	var reads atomic.Int32
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	prev := f.extraHandler
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/views/machines" && r.URL.Query().Get("cursor") == "" {
+			if reads.Add(1) == 1 {
+				entered <- struct{}{}
+				<-release
+			}
+		}
+		return prev(w, r)
+	}
+	fleet := &fanoutFleet{access: newDaemonAccess(f.socket, f.intents, io.Discard), instance: "boat", absent: map[string]bool{}}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			if !fleet.gone(t.Context(), fmt.Sprintf("crew-%02d", i)) {
+				t.Errorf("crew-%02d reported present", i)
+			}
+		})
+	}
+	<-entered
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if !fleet.gone(t.Context(), "crew-99") {
+		t.Error("crew-99 reported present")
+	}
+	if got := reads.Load(); got != 1 {
+		t.Errorf("machines view read %d times, want 1", got)
 	}
 }
 

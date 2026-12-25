@@ -103,7 +103,7 @@ func newFanoutCommand(options *globalOptions, daemon daemonPaths, commandRunner 
 	flags.Var(f.setupTimeout, "setup-timeout", "Limit for --setup in seconds or a Go duration (default: 15m)")
 	flags.StringVar(&f.name, "name", "", "Start of the machines' names (default: fan- and four random characters)")
 	flags.BoolVar(&f.keep, "keep", false, "Leave the machines running at the end, for --reuse")
-	flags.BoolVar(&f.noWait, "no-wait", false, "Leave destroying the machines to swd, which tries once, and end at once")
+	flags.BoolVar(&f.noWait, "no-wait", false, "Leave destroying the machines to swd, which tries once, and end at once (still waits if swd is a different build)")
 	flags.StringVar(&f.reuse, "reuse", "", "Use the machines an earlier run kept under this name, and make any that are missing")
 	flags.BoolVar(&f.noCopies, "no-copies", false, "Never run a second copy of a slow job")
 	flags.BoolVar(&f.allowPayg, "allow-payg", false, "Approve pay-as-you-go cloud spend")
@@ -345,7 +345,9 @@ func runFanout(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, c
 	if err != nil {
 		return err
 	}
-	go tree.archiveFor("")
+	var prewarm sync.WaitGroup
+	defer prewarm.Wait()
+	prewarm.Go(func() { tree.archiveFor("") })
 	text, results := !structured(options.format), false
 	summary, runErr := fanout.Run(ctx, fleet, fanout.Config{
 		Jobs: jobs, Machines: f.names, Spare: f.spare, Retries: f.retries, NoCopies: f.noCopies, Keep: f.keep, Existing: existing,

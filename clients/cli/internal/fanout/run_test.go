@@ -28,6 +28,7 @@ type fakeFleet struct {
 	prepare  func(ctx context.Context, machine string) error
 	run      func(ctx context.Context, machine, job string) (Result, error)
 	unwell   map[string]bool
+	healthy  func(ctx context.Context, machine string) bool
 	keep     func(job string) error
 	destroy  func(machine string) error
 	pending  string
@@ -79,7 +80,12 @@ func (f *fakeFleet) Run(ctx context.Context, machine, job string) (Result, error
 	return Result{}, pause(ctx, time.Second)
 }
 
-func (f *fakeFleet) Healthy(_ context.Context, machine string) bool { return !f.unwell[machine] }
+func (f *fakeFleet) Healthy(ctx context.Context, machine string) bool {
+	if f.healthy != nil {
+		return f.healthy(ctx, machine)
+	}
+	return !f.unwell[machine]
+}
 
 func (f *fakeFleet) Keep(job string, _ Result) error {
 	f.mu.Lock()
@@ -701,6 +707,144 @@ func TestAMachineStillGoingIsNotCalledDestroyed(t *testing.T) {
 		s, err := Run(t.Context(), f, Config{Jobs: jobNames(1), Machines: machineNames(1)})
 		if m := s.Machines[0]; err != nil || m.Destroyed || m.Destroying != "op_1" || m.DestroyErr != nil {
 			t.Errorf("run: %v, %+v", err, m)
+		}
+	})
+}
+
+// Concurrent Run and Fetch failures on the same machine during an swd restart share one
+// Healthy check instead of earning two strikes and cancelling up.
+func TestConcurrentFailuresCoalesceHealthCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFleet()
+		fetchStarted := make(chan struct{})
+		inHealthy := make(chan struct{})
+		releaseHealthy := make(chan struct{})
+		var (
+			mu          sync.Mutex
+			healthCalls int
+			failedRun   bool
+			failedFetch bool
+		)
+		f.healthy = func(ctx context.Context, _ string) bool {
+			mu.Lock()
+			healthCalls++
+			first := healthCalls == 1
+			mu.Unlock()
+			if first {
+				close(inHealthy)
+				<-releaseHealthy
+			}
+			if ctx.Err() != nil {
+				t.Errorf("health check context was cancelled while in flight: %v", ctx.Err())
+				return false
+			}
+			return true
+		}
+		f.run = func(ctx context.Context, _, job string) (Result, error) {
+			if job == "0" {
+				mu.Lock()
+				fail := !failedFetch
+				failedFetch = true
+				mu.Unlock()
+				if fail {
+					return Result{Fetch: func(context.Context) (Result, error) {
+						close(fetchStarted)
+						<-inHealthy
+						return Result{}, errBroken
+					}}, nil
+				}
+			}
+			if job == "1" {
+				mu.Lock()
+				fail := !failedRun
+				failedRun = true
+				mu.Unlock()
+				if fail {
+					<-fetchStarted
+					return Result{}, errBroken
+				}
+			}
+			return Result{}, pause(ctx, time.Second)
+		}
+
+		var (
+			s   Summary
+			err error
+		)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s, err = Run(t.Context(), f, Config{Jobs: jobNames(3), Machines: machineNames(1), Spare: spares(), NoCopies: true})
+		}()
+
+		<-inHealthy
+		synctest.Wait()
+		close(releaseHealthy)
+		<-done
+
+		if err != nil || !s.OK() {
+			t.Fatalf("run: %v %+v", err, s)
+		}
+		if len(f.started) != 1 || s.Machines[0].Err != nil {
+			t.Errorf("machine was lost during concurrent restart failures: started=%v machine=%+v", f.started, s.Machines[0])
+		}
+		if healthCalls != 1 {
+			t.Errorf("Healthy called %d times, want 1", healthCalls)
+		}
+	})
+}
+
+func TestEventOrderingAndNoClearingWithoutMachines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var emptyEvents []EventKind
+		if _, err := Run(t.Context(), newFakeFleet(), Config{
+			Jobs: nil, Machines: machineNames(2),
+			Report: func(e Event) { emptyEvents = append(emptyEvents, e.Kind) },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(emptyEvents, EventClearing) {
+			t.Errorf("emitted EventClearing with zero jobs: %v", emptyEvents)
+		}
+
+		f := newFakeFleet()
+		f.start = func(string) error { return Final(errBroken) }
+		var failedStartEvents []EventKind
+		if _, err := Run(t.Context(), f, Config{
+			Jobs: jobNames(2), Machines: machineNames(1),
+			Report: func(e Event) { failedStartEvents = append(failedStartEvents, e.Kind) },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(failedStartEvents, EventClearing) {
+			t.Errorf("emitted EventClearing after all machines were already destroyed: %v", failedStartEvents)
+		}
+
+		var seq []string
+		f = newFakeFleet()
+		f.run = func(ctx context.Context, machine, _ string) (Result, error) {
+			if machine == "m1" {
+				return Result{}, pause(ctx, time.Second)
+			}
+			return Result{}, pause(ctx, time.Hour)
+		}
+		if _, err := Run(t.Context(), f, Config{
+			Jobs: jobNames(1), Machines: machineNames(2),
+			Report:   func(e Event) { seq = append(seq, string(e.Kind)) },
+			Finished: func(Summary) { seq = append(seq, "finished") },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		idx := func(want string) int {
+			i := slices.Index(seq, want)
+			if i < 0 {
+				t.Fatalf("missing %q in %v", want, seq)
+			}
+			return i
+		}
+		doneAt, finishedAt, clearingAt, destroyedAt := idx(string(EventDone)), idx("finished"), idx(string(EventClearing)), idx(string(EventDestroyed))
+		if !(doneAt < finishedAt && finishedAt < clearingAt && clearingAt < destroyedAt) {
+			t.Errorf("event order %v: want job_done < finished < clearing < machine_destroyed", seq)
 		}
 	})
 }

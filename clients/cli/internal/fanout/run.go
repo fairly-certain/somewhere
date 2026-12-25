@@ -218,8 +218,10 @@ type run struct {
 
 	reporting sync.Mutex
 	// clearing marks the moment the jobs are over and only machines remain to deal with.
-	clearing sync.Once
-	workedAt time.Time
+	clearing  sync.Once
+	cleared   chan struct{}
+	destroyed int
+	workedAt  time.Time
 }
 
 // Run does the jobs and returns how each ended. The error is a cancelled ctx or a fault on
@@ -231,7 +233,7 @@ func Run(ctx context.Context, fleet Fleet, cfg Config) (Summary, error) {
 	defer stop()
 	r := &run{
 		cfg: cfg, fleet: fleet, began: time.Now(), changed: make(chan struct{}), jobs: map[string]*job{},
-		open: len(cfg.Jobs), live: map[string]bool{}, stop: stop,
+		open: len(cfg.Jobs), live: map[string]bool{}, stop: stop, cleared: make(chan struct{}),
 	}
 	for _, name := range cfg.Jobs {
 		j := &job{report: JobReport{Job: name}, tried: map[string]bool{}}
@@ -293,9 +295,11 @@ func (r *run) report(e Event) {
 // clear notes that the jobs are over, once.
 func (r *run) clear(ctx context.Context) {
 	r.clearing.Do(func() {
+		defer close(r.cleared)
 		r.mu.Lock()
 		r.workedAt = time.Now()
 		finished := r.open == 0
+		clearing := !r.cfg.Keep && r.destroyed < len(r.machines)
 		r.mu.Unlock()
 		if finished && r.cfg.Finished != nil {
 			summary := r.summary(ctx)
@@ -303,7 +307,7 @@ func (r *run) clear(ctx context.Context) {
 			r.cfg.Finished(summary)
 			r.reporting.Unlock()
 		}
-		if !r.cfg.Keep {
+		if clearing {
 			r.report(Event{Kind: EventClearing})
 		}
 	})
@@ -365,7 +369,7 @@ func (r *run) serve(ctx context.Context, m *MachineReport) (ready bool, err erro
 			t.restore()
 		case cancelled:
 			// The other copy won, or the run is ending: the machine did nothing wrong.
-		case t.strike() > 1 || !r.fleet.Healthy(up, m.Machine):
+		case !t.healthy(up, func() bool { return r.fleet.Healthy(up, m.Machine) }):
 			lose(err)
 		}
 	}
@@ -403,22 +407,62 @@ func (r *run) serve(ctx context.Context, m *MachineReport) (ready bool, err erro
 }
 
 // trust counts a machine's failures since it last finished a job whole, files and all.
+// Concurrent failures share one in-flight health check so an swd restart cannot earn two
+// strikes at once and defeat Healthy.
 type trust struct {
 	mu      sync.Mutex
 	strikes int
+	epoch   int
+	check   *healthCheck
+}
+
+type healthCheck struct {
+	done    chan struct{}
+	healthy bool
 }
 
 func (t *trust) restore() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.strikes = 0
+	t.epoch++
 }
 
-func (t *trust) strike() int {
+func (t *trust) healthy(ctx context.Context, probe func() bool) bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	if c := t.check; c != nil {
+		t.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.healthy
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if t.strikes >= 1 {
+		t.strikes++
+		t.mu.Unlock()
+		return false
+	}
 	t.strikes++
-	return t.strikes
+	epoch := t.epoch
+	c := &healthCheck{done: make(chan struct{})}
+	t.check = c
+	t.mu.Unlock()
+
+	var ok bool
+	defer func() {
+		t.mu.Lock()
+		c.healthy = ok
+		t.check = nil
+		if ok && t.epoch != epoch {
+			t.strikes = 0
+		}
+		close(c.done)
+		t.mu.Unlock()
+	}()
+	ok = probe()
+	return ok
 }
 
 // next waits for something for the machine to do. It returns false when there is no more.
@@ -629,8 +673,14 @@ func (r *run) retire(ctx, work context.Context, m *MachineReport, ready bool, er
 	if failed {
 		r.report(Event{Kind: EventLost, Machine: m.Machine, Err: err, Prepared: m.Prepared})
 	}
-	if cutShort {
-		r.clear(ctx)
+	if work.Err() != nil {
+		if cutShort {
+			r.clear(ctx)
+		} else {
+			// Wait for the worker that ended the last job to emit EventDone and run clear()
+			// before peer workers emit EventDestroyed.
+			<-r.cleared
+		}
 	}
 	if r.cfg.Keep && (r.cfg.Existing[m.Machine] || ready && !failed) {
 		return
@@ -641,6 +691,7 @@ func (r *run) retire(ctx, work context.Context, m *MachineReport, ready bool, er
 	r.mu.Lock()
 	m.Destroying, m.DestroyErr = pending, destroyErr
 	m.Destroyed = destroyErr == nil && pending == ""
+	r.destroyed++
 	r.mu.Unlock()
 	r.report(Event{Kind: EventDestroyed, Machine: m.Machine, Err: destroyErr})
 }

@@ -19,7 +19,7 @@ type fanoutRecord struct {
 	Total    int    `json:"total"`
 	Done     int    `json:"done"`
 	// JobsMS is the time to the end of the last job. ElapsedMS also takes in what followed:
-	// destroying the machines with --wait, or handing that to swd.
+	// destroying the machines, or handing that to swd with --no-wait.
 	JobsMS    int64 `json:"jobs_ms"`
 	ElapsedMS int64 `json:"elapsed_ms"`
 	// MachineMS adds up what the machines spent on each step, over all of them.
