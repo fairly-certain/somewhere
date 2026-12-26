@@ -896,7 +896,7 @@ mod tests {
         writer.execute_batch("ROLLBACK;").unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn has_hosted_and_notify_track_lifecycle_and_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("swd.seat-grants.db");

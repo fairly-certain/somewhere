@@ -453,18 +453,21 @@ pub async fn monitor(tracker: Arc<HostPressureTracker>, daemon: Daemon, no_sched
 const CGROUP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(target_os = "linux")]
-static SELF_CGROUP_V2_REL: Mutex<Option<(std::time::Instant, PathBuf)>> = Mutex::new(None);
+static SELF_CGROUP_V2_REL: Mutex<Option<(std::time::Duration, PathBuf)>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+static CGROUP_CLOCK_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 #[cfg(any(target_os = "linux", test))]
 fn cached_cgroup_v2_rel(
-    cache: &Mutex<Option<(std::time::Instant, PathBuf)>>,
+    cache: &Mutex<Option<(std::time::Duration, PathBuf)>>,
     cgroup_file: &Path,
-    now: std::time::Instant,
+    now_elapsed: std::time::Duration,
 ) -> Option<PathBuf> {
     {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((cached_at, ref rel)) = *guard
-            && now.saturating_duration_since(cached_at) < CGROUP_CACHE_TTL
+            && now_elapsed.saturating_sub(cached_at) < CGROUP_CACHE_TTL
         {
             return Some(rel.clone());
         }
@@ -472,7 +475,7 @@ fn cached_cgroup_v2_rel(
     // Never cache `None` permanently so transient read failures retry on the next sample.
     let fresh = read_cgroup_v2_rel(cgroup_file);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    *guard = fresh.as_ref().map(|rel| (now, rel.clone()));
+    *guard = fresh.as_ref().map(|rel| (now_elapsed, rel.clone()));
     fresh
 }
 
@@ -485,8 +488,13 @@ fn probe_os() -> RawHostSample {
         clippy::disallowed_methods,
         reason = "bounded monotonic TTL for refreshing /proc/self/cgroup path"
     )]
-    let now = std::time::Instant::now();
-    let cgroup_rel = cached_cgroup_v2_rel(&SELF_CGROUP_V2_REL, Path::new("/proc/self/cgroup"), now);
+    let origin = *CGROUP_CLOCK_ORIGIN.get_or_init(std::time::Instant::now);
+    let now_elapsed = origin.elapsed();
+    let cgroup_rel = cached_cgroup_v2_rel(
+        &SELF_CGROUP_V2_REL,
+        Path::new("/proc/self/cgroup"),
+        now_elapsed,
+    );
     probe_linux_with_cgroup(
         Path::new("/proc"),
         Path::new("/sys/fs/cgroup"),
@@ -1048,11 +1056,7 @@ mod tests {
         std::fs::write(cg_dir.join("user.slice/other/cpu.max"), "200000 100000\n").unwrap();
 
         let cache = Mutex::new(None);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test monotonic clock for cgroup cache TTL verification"
-        )]
-        let t0 = std::time::Instant::now();
+        let t0 = std::time::Duration::ZERO;
         let first = cached_cgroup_v2_rel(&cache, &cg_file, t0);
         assert_eq!(first.as_deref(), Some(Path::new("user.slice/forge")));
 

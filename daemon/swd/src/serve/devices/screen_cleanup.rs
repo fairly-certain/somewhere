@@ -140,7 +140,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn enqueue_cleanup_notifies_once_per_distinct_entry() {
         let dir = tempfile::tempdir().unwrap();
         let (coord, _clock) = super::super::seat_tests::coordinator(dir.path());
