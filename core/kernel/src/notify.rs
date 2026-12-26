@@ -235,6 +235,19 @@ impl Router {
 
     /// The View's Generation: the digest of every rule's ID, source, key, predicate and retention.
     pub(crate) fn digest(&self) -> Result<Digest<Fold>, sw_digest::CanonicalError> {
+        self.digest_with_retain(true)
+    }
+
+    /// Pre-Wave-6C digest (omitting `retain`), accepted once when migrating an existing
+    /// unpruned `notifications` snapshot forward without a full-log startup replay.
+    pub(crate) fn legacy_digest(&self) -> Result<Digest<Fold>, sw_digest::CanonicalError> {
+        self.digest_with_retain(false)
+    }
+
+    fn digest_with_retain(
+        &self,
+        include_retain: bool,
+    ) -> Result<Digest<Fold>, sw_digest::CanonicalError> {
         let rules: Vec<Value> = self
             .rules
             .iter()
@@ -251,7 +264,8 @@ impl Router {
                     "keep": c.rule.keep,
                     "show": c.rule.show,
                 });
-                if let Some(retain) = c.rule.retain
+                if include_retain
+                    && let Some(retain) = c.rule.retain
                     && let Some(map) = obj.as_object_mut()
                 {
                     map.insert("retain".into(), json!(retain.to_string()));

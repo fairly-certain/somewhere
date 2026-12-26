@@ -473,12 +473,22 @@ pub(crate) fn load(
         && let Ok(base) = router.digest().map(|d| d.to_string())
     {
         let expected = snapshot_fold_digest(base.clone(), true);
+        let legacy_base = router.legacy_digest().ok().map(|d| d.to_string());
+        let legacy_expected = legacy_base
+            .as_ref()
+            .map(|b| snapshot_fold_digest(b.clone(), true));
+        let matches_expected =
+            |fold: &str| fold == expected || legacy_expected.as_deref() == Some(fold);
+        let matches_unpartitioned_base =
+            |fold: &str| fold == base || legacy_base.as_deref() == Some(fold);
         let prefix = format!("{}@ctx:", crate::notify::VIEW);
         if let Some(row) = stored.remove(crate::notify::VIEW) {
-            if row.fold == expected {
+            if matches_expected(&row.fold) {
                 router.fold = row.state;
                 through.insert(crate::notify::VIEW.to_owned(), row.through);
-            } else if row.fold == base && has_compaction_through(connection, row.through)? {
+            } else if matches_unpartitioned_base(&row.fold)
+                && has_compaction_through(connection, row.through)?
+            {
                 let op_infos = match &mut op_infos_cache {
                     Some(map) => map,
                     slot @ None => slot.insert(accepted_operations(connection)?),
@@ -507,8 +517,9 @@ pub(crate) fn load(
             .collect();
         for key in matching {
             if let Some(row) = stored.remove(&key)
-                && (row.fold == expected
-                    || (row.fold == base && has_compaction_through(connection, row.through)?))
+                && (matches_expected(&row.fold)
+                    || (matches_unpartitioned_base(&row.fold)
+                        && has_compaction_through(connection, row.through)?))
                 && let Some(ctx_str) = key.strip_prefix(&prefix)
                 && let Ok(ctx) = ctx_str.parse::<ContextId>()
                 && !ctx.is_default()
