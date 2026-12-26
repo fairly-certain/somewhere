@@ -119,6 +119,7 @@ fn instances(
         kind: ProviderKind::new(kind).unwrap(),
         emulator_path: path,
         class: ProviderClass::EvidenceOnly,
+        isolation: sw_compute::Isolation::Container,
         inventory: Some(Arc::new(InventoryWithEtag(resources))),
         lifecycle: None,
         provisioning: crate::provisioning::Provisioning::None,

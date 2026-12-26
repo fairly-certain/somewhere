@@ -19,7 +19,7 @@ use crate::reason;
 use crate::service_verbs::types::{ServiceReadyInput, ServiceReadyOutput};
 use crate::service_verbs::{
     ENSURE, MAX_EVIDENCE_BYTES, READY, SERVICE_NEVER_DIRECTLY, STOP, clip_utf8, resolve_executor,
-    slot_key, validate_slot,
+    scoped_slot_key, validate_slot,
 };
 use crate::verb::{Failure, ran};
 
@@ -71,7 +71,7 @@ impl Verb for ServiceReady {
             READY,
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
-        let guest_slot_key = slot_key(call.context, &input.slot);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
         let op = OperationContext::of(&call, None);
 
         // Security gate: machine.service.ready.v1 is a RepeatableRead (auto-allowed without a

@@ -51,16 +51,18 @@ pub(super) const MAX_EVIDENCE_BYTES: usize = 4096;
 pub(super) const SERVICE_NEVER_DIRECTLY: &str =
     "Never directly: plan.apply.v1 dispatches service slot lifecycle and readiness steps.";
 
+fn is_valid_slot_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Validates a service slot identifier (`[a-zA-Z0-9._-]`, 1..=64 bytes, no traversal).
 pub(super) fn validate_slot(slot: &str) -> Result<(), EffectError> {
-    if slot.is_empty()
-        || slot.len() > 64
-        || slot == "."
-        || slot == ".."
-        || !slot
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
+    if !is_valid_slot_ident(slot) {
         return Err(refused(
             reason::SW_MACHINE_NAME_INVALID,
             format!(
@@ -93,6 +95,34 @@ pub fn slot_key(context: &ContextId, slot: &str) -> String {
         slot.to_owned()
     } else {
         format!("ctx:{}:{slot}", context.as_str())
+    }
+}
+
+/// Derives an injective slot key from `(context, machine, slot, isolation)`.
+/// Non-`Process` isolations reuse [`slot_key`]; `Isolation::Process` scopes by `machine`
+/// (`host:<machine>:<slot>` or `ctx:<context>:host:<machine>:<slot>`) so machines sharing a host
+/// never collide on state dirs, logs, systemd units, or `serves` claim subjects.
+pub fn scoped_slot_key(
+    context: &ContextId,
+    machine: &str,
+    slot: &str,
+    isolation: sw_compute::Isolation,
+) -> String {
+    if isolation != sw_compute::Isolation::Process {
+        return slot_key(context, slot);
+    }
+    assert!(
+        is_valid_slot_ident(machine),
+        "invalid machine name for process-scoped slot key: {machine:?}"
+    );
+    assert!(
+        is_valid_slot_ident(slot),
+        "invalid service slot for process-scoped slot key: {slot:?}"
+    );
+    if context.is_default() {
+        format!("host:{machine}:{slot}")
+    } else {
+        format!("ctx:{}:host:{machine}:{slot}", context.as_str())
     }
 }
 
@@ -221,19 +251,15 @@ pub(super) fn parse_actuator_error(out: &RunOutput, payload: Option<&ActuatorPay
         let detail = p.detail.clone().unwrap_or_default();
         match p.error.as_deref() {
             Some("port_conflict") => {
-                let port = p.port.unwrap_or(0);
-                let pid = p.foreign_pid.unwrap_or(0);
-                return refused(
-                    reason::SW_SERVICE_PORT_CONFLICT,
-                    if detail.is_empty() {
-                        format!(
-                            "port {port} is held by foreign unowned process {pid}; refusing SIGKILL"
-                        )
-                    } else {
-                        detail
-                    },
-                )
-                .into();
+                let (port, pid) = (p.port.unwrap_or(0), p.foreign_pid.unwrap_or(0));
+                let msg = if detail.is_empty() {
+                    format!(
+                        "port {port} is held by foreign unowned process {pid}; refusing SIGKILL"
+                    )
+                } else {
+                    detail
+                };
+                return refused(reason::SW_SERVICE_PORT_CONFLICT, msg).into();
             }
             Some("stale_fence") => {
                 return refused(
@@ -305,48 +331,35 @@ pub(super) fn parse_actuator_error(out: &RunOutput, payload: Option<&ActuatorPay
     })
 }
 
+fn unknown_inspect(qualified: &str, slot: &str) -> ServiceInspectOutput {
+    ServiceInspectOutput {
+        machine: qualified.to_owned(),
+        slot: slot.to_owned(),
+        state: "unknown".into(),
+        alive: false,
+        invocation_id: None,
+        launch_key: None,
+        request_id: None,
+        boot_id: None,
+        fence: None,
+        pid: None,
+        pgid: None,
+        start_time: None,
+        supervision_backend: "unknown".into(),
+        capabilities: SupervisionCapabilities::default(),
+        boot_enabled: None,
+        exit_receipt: None,
+    }
+}
+
 fn parse_inspect_output(qualified: &str, slot: &str, out: &RunOutput) -> ServiceInspectOutput {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let trimmed = stdout.trim();
     if !out.succeeded() || trimmed.is_empty() {
-        return ServiceInspectOutput {
-            machine: qualified.to_owned(),
-            slot: slot.to_owned(),
-            state: "unknown".into(),
-            alive: false,
-            invocation_id: None,
-            launch_key: None,
-            request_id: None,
-            boot_id: None,
-            fence: None,
-            pid: None,
-            pgid: None,
-            start_time: None,
-            supervision_backend: "unknown".into(),
-            capabilities: SupervisionCapabilities::default(),
-            boot_enabled: None,
-            exit_receipt: None,
-        };
+        return unknown_inspect(qualified, slot);
     }
     let Ok(payload) = serde_json::from_str::<ActuatorPayload>(trimmed) else {
-        return ServiceInspectOutput {
-            machine: qualified.to_owned(),
-            slot: slot.to_owned(),
-            state: "unknown".into(),
-            alive: false,
-            invocation_id: None,
-            launch_key: None,
-            request_id: None,
-            boot_id: None,
-            fence: None,
-            pid: None,
-            pgid: None,
-            start_time: None,
-            supervision_backend: "unknown".into(),
-            capabilities: SupervisionCapabilities::default(),
-            boot_enabled: None,
-            exit_receipt: None,
-        };
+        return unknown_inspect(qualified, slot);
     };
     let backend = payload
         .supervision_backend
@@ -469,7 +482,7 @@ impl Verb for ServiceInspect {
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
         let op = OperationContext::of(&call, None);
-        let key = slot_key(call.context, &input.slot);
+        let key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
         let inspected = run_inspect_probe(
             &*executor,
             &op,

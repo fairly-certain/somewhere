@@ -16,7 +16,7 @@ use super::types::{
 };
 use super::{
     ENSURE, compute_launch_key, effective_fence, parse_actuator_error, resolve_executor,
-    run_actuator, run_inspect_probe, slot_key, validate_slot,
+    run_actuator, run_inspect_probe, scoped_slot_key, validate_slot,
 };
 
 fn is_posix_env_key(key: &str) -> bool {
@@ -156,7 +156,7 @@ impl Verb for ServiceEnsure {
             ENSURE,
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
-        let guest_slot_key = slot_key(call.context, &input.slot);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
         let request_id = input
@@ -304,7 +304,7 @@ impl Reconcile for ServiceEnsure {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| compute_launch_key(&input));
 
-        let guest_slot_key = slot_key(call.context, &input.slot);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
         let inspected = match run_inspect_probe(
             &*executor,
             &op,

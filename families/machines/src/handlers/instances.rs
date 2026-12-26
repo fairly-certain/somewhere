@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sw_compose::FamilyDaemonSlot;
 use sw_compute::{
     Captures, Cost, DataLocality, Economics, Executor, FileTransfer, InstanceId, Inventory,
-    InventoryPage, InventoryQuery, Lifecycle, OperationContext, Preview, ProviderError,
+    InventoryPage, InventoryQuery, Isolation, Lifecycle, OperationContext, Preview, ProviderError,
     ProviderKind, Ready,
 };
 use sw_kernel_types::{Code, EffectError, ProviderClass};
@@ -28,6 +28,8 @@ pub(crate) struct Served {
     pub(crate) emulator_path: Option<PathBuf>,
     /// The instance's provider class, which every write on its machines inherits.
     pub(crate) class: ProviderClass,
+    /// How strongly the instance isolates its machines (scopes host service slots for `Process`).
+    pub(crate) isolation: Isolation,
     pub(crate) inventory: Option<Arc<dyn Inventory>>,
     pub(crate) lifecycle: Option<Arc<dyn Lifecycle>>,
     /// How the family runs the instance's machine lifecycle: from its verbs, through the
@@ -524,6 +526,7 @@ mod tests {
             emulator_path: None,
             kind: ProviderKind::new(kind).expect("kind"),
             class: ProviderClass::EvidenceOnly,
+            isolation: Isolation::Container,
             inventory: None,
             lifecycle: None,
             provisioning: crate::provisioning::Provisioning::None,

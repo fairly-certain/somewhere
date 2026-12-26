@@ -562,6 +562,7 @@ mod tests {
                 emulator_path: None,
                 kind: ProviderKind::new(kind).unwrap(),
                 class: ProviderClass::EvidenceOnly,
+                isolation: sw_compute::Isolation::Container,
                 inventory: Some(Arc::new(StaticInventory(resources))),
                 lifecycle: None,
                 provisioning: Provisioning::None,
@@ -779,6 +780,7 @@ mod tests {
                 emulator_path: None,
                 kind: ProviderKind::new("vps").unwrap(),
                 class: ProviderClass::EvidenceOnly,
+                isolation: sw_compute::Isolation::Container,
                 inventory: Some(Arc::new(StaticInventory(vec![running_resource(
                     "box-1",
                     Some("203.0.113.10/24"),

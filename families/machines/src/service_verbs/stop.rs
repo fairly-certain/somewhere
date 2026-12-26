@@ -16,7 +16,7 @@ use crate::service_verbs::types::{
 };
 use crate::service_verbs::{
     STOP, effective_fence, parse_actuator_error, resolve_executor, run_actuator, run_inspect_probe,
-    slot_key, validate_slot,
+    scoped_slot_key, validate_slot,
 };
 use crate::verb::{Failure, ran};
 
@@ -109,7 +109,7 @@ impl Verb for ServiceStop {
             STOP,
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
-        let guest_slot_key = slot_key(call.context, &input.slot);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
 
@@ -205,7 +205,7 @@ impl Reconcile for ServiceStop {
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
 
-        let guest_slot_key = slot_key(call.context, &input.slot);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
         let inspected = match run_inspect_probe(
             &*executor,
             &op,

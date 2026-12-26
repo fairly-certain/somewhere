@@ -543,6 +543,7 @@ fn register_all(
                     kind: i.kind.clone(),
                     emulator_path: emulators::host_path(i.kind.as_str()),
                     class: i.class.clone(),
+                    isolation: i.constraints.isolation,
                     inventory,
                     lifecycle: i.lifecycle.clone(),
                     provisioning: provisioning::Provisioning::of(
