@@ -205,4 +205,19 @@ impl Daemon {
         })
         .await
     }
+
+    /// The live (unsettled) Operations and their capability names, used to rebuild follower
+    /// tracking state after [`crate::Follow::Behind`].
+    pub async fn live_operation_capabilities(
+        &self,
+    ) -> Result<Vec<(OperationId, sw_kernel::CapabilityName)>, CoreError> {
+        self.call(|kernel, _| {
+            kernel
+                .operations()
+                .filter(|op| !op.settled())
+                .map(|op| (op.id, op.capability.clone()))
+                .collect()
+        })
+        .await
+    }
 }

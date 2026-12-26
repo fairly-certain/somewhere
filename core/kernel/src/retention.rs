@@ -2,7 +2,7 @@
 //!
 //! Once an Operation settles, its in-memory journal (`Vec<Entry>`) is dropped immediately and
 //! reads fall back to SQLite. Settled Operation records and their in-memory Intent keys stay
-//! within a bounded window (`DEFAULT_SETTLED_WINDOW`, 1,024); evicted Operations remain
+//! within a bounded window (`DEFAULT_SETTLED_WINDOW`, 256); evicted Operations remain
 //! readable from SQLite, and Stage 1 `Admit` checks the SQLite `intent_keys` index on cache
 //! misses so late retries stay idempotent and detect payload conflicts.
 
@@ -28,13 +28,14 @@ use crate::state::TerminalKind;
 #[cfg(test)]
 pub(crate) use keys::INTENT_KEYS_TABLE;
 pub(crate) use keys::{
-    DURABLE_ENTRY_WINDOW, ReadCache, ReaderCell, ResourceDisposition, check_existing_intent,
-    ensure_decisions_index, ensure_intent_keys, entry_window_after_seq_conn,
-    entry_window_before_seq_conn, operation_last_seq_conn, record_intent_keys,
+    DURABLE_ENTRY_WINDOW, DecisionPolicy, ReadCache, ReaderCell, ResourceDisposition,
+    check_existing_intent, ensure_decisions_index, ensure_intent_keys, entry_window_after_seq_conn,
+    entry_window_before_seq_conn, load_decision_policies_for_conn, operation_last_seq_conn,
+    record_intent_keys,
 };
 
 /// Default maximum number of unpinned settled Operation records kept in memory.
-pub(crate) const DEFAULT_SETTLED_WINDOW: usize = 1_024;
+pub(crate) const DEFAULT_SETTLED_WINDOW: usize = 256;
 
 /// Entries decoded per batch during startup log replay so peak startup memory stays bounded.
 const REPLAY_BATCH: usize = 4_096;
@@ -51,6 +52,9 @@ pub(crate) struct RetentionState {
     pub(crate) fold_starts: BTreeMap<OperationId, EffectStart>,
     pub(crate) last_begun: BTreeMap<OperationId, Seq>,
     pub(crate) latest_confirmed: BTreeMap<OperationId, OperationId>,
+    /// Reverse index of `Core::borrowed_by` so `evict_settled` drops evicted borrowers
+    /// without scanning every lease.
+    pub(crate) borrowed_leases_by_op: BTreeMap<OperationId, Vec<crate::id::LeaseId>>,
     record_cache: ReadCache<OperationId, Operation>,
     journal_cache: ReadCache<OperationId, Vec<Entry>>,
     pub(crate) last_seq: Seq,
@@ -86,6 +90,7 @@ impl RetentionState {
             fold_starts: BTreeMap::new(),
             last_begun: BTreeMap::new(),
             latest_confirmed: BTreeMap::new(),
+            borrowed_leases_by_op: BTreeMap::new(),
             record_cache: ReadCache::default(),
             journal_cache: ReadCache::default(),
             last_seq: Seq::ZERO,
@@ -314,10 +319,20 @@ impl Core {
                     Err(unreadable) => {
                         if let Some(op) = unreadable.operation {
                             self.unreadable.insert(op, unreadable);
-                            self.remove_record(op);
+                            let removed_parent = if let Some(removed) = self.remove_record(op) {
+                                for dec_id in &removed.decisions {
+                                    self.decision_policy.remove(dec_id);
+                                }
+                                removed.parent
+                            } else {
+                                None
+                            };
+                            self.prune_spawned_children_for(op, removed_parent);
                             self.journals.remove(&op);
                             self.retention.fold_starts.remove(&op);
                             self.retention.last_begun.remove(&op);
+                            self.retention.latest_confirmed.remove(&op);
+                            self.prune_borrowed_by(op);
                         }
                         for folded in self.views.values_mut() {
                             folded.skip(logged.cursor.seq);
@@ -340,8 +355,20 @@ impl Core {
         let is_reopen = matches!(entry.body, Body::Admitted(Admitted::Reopen { .. }));
         let is_resnapshot = matches!(entry.body, Body::Resnapshot(_));
 
+        let (prior_decisions, prior_parent) = match self.records.get(&op) {
+            Some(r) => (Some(r.decisions.clone()), r.parent),
+            None => (None, None),
+        };
+        let mut hydrated_decisions: Option<Vec<DecisionPolicy>> = None;
         if is_reopen {
             self.unqueue_settled(op);
+            if !self.records.contains_key(&op) {
+                hydrated_decisions = self
+                    .retention
+                    .with_reader(|conn| load_decision_policies_for_conn(conn, op).ok())
+                    .ok()
+                    .flatten();
+            }
             if !self.journals.contains_key(&op) {
                 let mut loaded = self
                     .retention
@@ -361,8 +388,6 @@ impl Core {
             }
         }
 
-        let prior_decisions = self.records.get(&op).map(|r| r.decisions.clone());
-        let mut hydrated_decisions = None;
         let folded = if !is_reopen
             && !is_resnapshot
             && self.records.contains_key(&op)
@@ -402,7 +427,7 @@ impl Core {
                 .with_reader(|conn| {
                     (
                         keys::load_journal_through_conn(conn, op, entry.seq).unwrap_or_default(),
-                        keys::load_decisions_for_conn(conn, op),
+                        load_decision_policies_for_conn(conn, op).ok(),
                     )
                 })
                 .unwrap_or_default();
@@ -419,8 +444,15 @@ impl Core {
 
         match folded {
             Ok((mut record, start)) => {
-                if let Some(prior) = prior_decisions.or(hydrated_decisions) {
+                if let Some(prior) = prior_decisions {
                     for id in prior {
+                        if !record.decisions.contains(&id) {
+                            record.decisions.push(id);
+                        }
+                    }
+                } else if let Some(hydrated) = hydrated_decisions {
+                    for (id, generation) in hydrated {
+                        self.decision_policy.insert(id, generation);
                         if !record.decisions.contains(&id) {
                             record.decisions.push(id);
                         }
@@ -437,10 +469,7 @@ impl Core {
                         }
                     }
                     for &lease_id in &record.borrowed_leases {
-                        let borrowers = self.borrowed_by.entry(lease_id).or_default();
-                        if !borrowers.contains(&op) {
-                            borrowers.push(op);
-                        }
+                        self.record_borrowed_by(lease_id, op);
                     }
                 }
                 if let Body::Admitted(
@@ -453,10 +482,7 @@ impl Core {
                 ) = &entry.body
                 {
                     for &lease_id in borrowed_leases {
-                        let borrowers = self.borrowed_by.entry(lease_id).or_default();
-                        if !borrowers.contains(&op) {
-                            borrowers.push(op);
-                        }
+                        self.record_borrowed_by(lease_id, op);
                     }
                 }
                 if let Body::Settled(settled) = &entry.body {
@@ -476,6 +502,7 @@ impl Core {
                     if crate::owner::is_owner(&record) {
                         self.retention.latest_confirmed.remove(&op);
                     } else if let Some(owner) = record.owner
+                        && self.records.get(&owner).is_some_and(|o| !o.settled())
                         && record
                             .result
                             .as_ref()
@@ -530,9 +557,24 @@ impl Core {
                 }
             }
             Err(unreadable) => {
-                self.remove_record(op);
+                if let Some(prior) = &prior_decisions {
+                    for dec_id in prior {
+                        self.decision_policy.remove(dec_id);
+                    }
+                }
+                let removed_parent = if let Some(removed) = self.remove_record(op) {
+                    for dec_id in &removed.decisions {
+                        self.decision_policy.remove(dec_id);
+                    }
+                    removed.parent.or(prior_parent)
+                } else {
+                    prior_parent
+                };
+                self.prune_spawned_children_for(op, removed_parent);
                 self.retention.fold_starts.remove(&op);
                 self.retention.last_begun.remove(&op);
+                self.retention.latest_confirmed.remove(&op);
+                self.prune_borrowed_by(op);
                 self.unreadable.insert(op, unreadable);
             }
         }
@@ -543,7 +585,104 @@ impl Core {
         }
         self.workspaces.apply(&entry);
         self.wake.apply(&entry);
+        if let Body::Admitted(Admitted::Wait { subjects, .. }) = &entry.body {
+            self.hydrate_evicted_wait_subjects(subjects, entry.seq);
+        }
         self.tail.push(cursor, entry);
+    }
+
+    /// Removes `op` from `parent`'s `spawned_children` entry (dropping empty keys) and cleans
+    /// `spawned_children[op]` of any children that are no longer live unsettled records.
+    fn prune_spawned_children_for(&mut self, op: OperationId, parent: Option<OperationId>) {
+        if let Some(parent) = parent
+            && self.records.get(&parent).is_none_or(Operation::settled)
+            && let Some(children) = self.spawned_children.get_mut(&parent)
+        {
+            children.retain(|&c| c != op);
+            if children.is_empty() {
+                self.spawned_children.remove(&parent);
+            }
+        }
+        if let Some(mut children) = self.spawned_children.remove(&op) {
+            children.retain(|c| self.records.get(c).is_some_and(|r| !r.settled()));
+            if !children.is_empty() {
+                self.spawned_children.insert(op, children);
+            }
+        }
+    }
+
+    /// Restores evicted `OperationSettled` / `LeaseReleased` subjects from durable SQLite
+    /// state (through `wait_seq`) when a late waiter registers after the settled Operation
+    /// has already been evicted from `WakeIndex::happened`.
+    fn hydrate_evicted_wait_subjects(
+        &mut self,
+        subjects: &[crate::state::WaitSubject],
+        wait_seq: Seq,
+    ) {
+        use crate::state::WaitSubject;
+
+        for subject in subjects {
+            if self.wake.happened(subject).is_some() {
+                continue;
+            }
+            match subject {
+                WaitSubject::OperationSettled(target_op) => {
+                    let settled_failed = if let Some(record) = self.records.get(target_op) {
+                        record.settled().then(|| {
+                            record
+                                .result
+                                .as_ref()
+                                .is_some_and(|r| r.state != TerminalKind::Succeeded)
+                        })
+                    } else {
+                        self.retention
+                            .with_reader(|conn| {
+                                keys::load_operation_through_conn(conn, *target_op, wait_seq)
+                            })
+                            .ok()
+                            .flatten()
+                            .and_then(|record| {
+                                record.settled().then(|| {
+                                    record
+                                        .result
+                                        .as_ref()
+                                        .is_some_and(|r| r.state != TerminalKind::Succeeded)
+                                })
+                            })
+                    };
+                    if let Some(failed) = settled_failed {
+                        self.wake.hydrate_evicted_happened(subject.clone(), failed);
+                    }
+                }
+                WaitSubject::LeaseReleased(lease_id)
+                    if self.wake.has_pruned_leases()
+                        && self.leases.find(*lease_id).is_none()
+                        && !self
+                            .records
+                            .values()
+                            .any(|r| !r.settled() && r.leases.contains(lease_id))
+                        && self
+                            .retention
+                            .with_reader(|conn| {
+                                let max_seq = wait_seq.min(self.retention.evicted_max_seq);
+                                keys::lease_released_through_conn(conn, *lease_id, max_seq)
+                            })
+                            .ok()
+                            .unwrap_or(false) =>
+                {
+                    self.wake.hydrate_evicted_happened(subject.clone(), false);
+                }
+                WaitSubject::LeaseReleased(_)
+                | WaitSubject::OperationRead(_)
+                | WaitSubject::OperationTrigger(_)
+                | WaitSubject::LeaseFenced(_)
+                | WaitSubject::Attempt(..)
+                | WaitSubject::Time(_)
+                | WaitSubject::DaemonReachable(_)
+                | WaitSubject::ResourceReleased(_)
+                | WaitSubject::External(_) => {}
+            }
+        }
     }
 
     /// Drops settled Operations' in-memory journals immediately, enforces the bounded settled
@@ -617,6 +756,30 @@ impl Core {
         before.saturating_sub(self.settled_in_memory())
     }
 
+    fn record_borrowed_by(&mut self, lease_id: crate::id::LeaseId, op: OperationId) {
+        let borrowers = self.borrowed_by.entry(lease_id).or_default();
+        if !borrowers.contains(&op) {
+            borrowers.push(op);
+        }
+        let tracked = self.retention.borrowed_leases_by_op.entry(op).or_default();
+        if !tracked.contains(&lease_id) {
+            tracked.push(lease_id);
+        }
+    }
+
+    fn prune_borrowed_by(&mut self, op: OperationId) {
+        if let Some(leases) = self.retention.borrowed_leases_by_op.remove(&op) {
+            for lease_id in leases {
+                if let Some(borrowers) = self.borrowed_by.get_mut(&lease_id) {
+                    borrowers.retain(|&b| b != op);
+                    if borrowers.is_empty() {
+                        self.borrowed_by.remove(&lease_id);
+                    }
+                }
+            }
+        }
+    }
+
     fn evict_settled(&mut self) {
         if !self.retention.pinned_settled.is_empty() {
             let pinned = std::mem::take(&mut self.retention.pinned_settled);
@@ -660,14 +823,40 @@ impl Core {
             if let Some(evicted) = self.remove_record(id) {
                 self.retention.evicted_max_seq =
                     self.retention.evicted_max_seq.max(evicted.last_seq);
+                for dec_id in &evicted.decisions {
+                    self.decision_policy.remove(dec_id);
+                }
+                if let Some(owner) = evicted.owner
+                    && self.records.get(&owner).is_none_or(Operation::settled)
+                {
+                    self.retention.latest_confirmed.remove(&owner);
+                }
+                if let Some(parent) = evicted.parent
+                    && self.records.get(&parent).is_none_or(Operation::settled)
+                    && let Some(children) = self.spawned_children.get_mut(&parent)
+                {
+                    children.retain(|&c| c != id);
+                    if children.is_empty() {
+                        self.spawned_children.remove(&parent);
+                    }
+                }
                 let key = (scope(&evicted), evicted.key);
                 if self.keys.get(&key) == Some(&id) {
                     self.keys.remove(&key);
                 }
             }
+            if let Some(mut children) = self.spawned_children.remove(&id) {
+                children.retain(|c| self.records.get(c).is_some_and(|r| !r.settled()));
+                if !children.is_empty() {
+                    self.spawned_children.insert(id, children);
+                }
+            }
+            self.prune_borrowed_by(id);
+            self.wake.prune_settled(id);
             self.journals.remove(&id);
             self.retention.fold_starts.remove(&id);
             self.retention.last_begun.remove(&id);
+            self.retention.latest_confirmed.remove(&id);
             self.retention.settled_queued.remove(&id);
         }
     }
@@ -675,3 +864,454 @@ impl Core {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave2a_soak_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::json;
+
+    use super::DEFAULT_SETTLED_WINDOW;
+    use crate::EffectError;
+    use crate::effect::{
+        Effect, EffectCall, EffectDone, EffectFuture, EffectOutcome, Execute, Receipt,
+    };
+    use crate::id::{LeaseId, OperationId, RngIds};
+    use crate::intent::Intent;
+    use crate::kernel::{Kernel, KernelConfig};
+    use crate::log::Tail;
+    use crate::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+    use crate::principal::{CapabilityName, IntentKey, Principal};
+    use crate::registry::{CapabilityDecl, RegistryBuilder};
+    use crate::schema::SchemaDoc;
+
+    const TEST_CAP: &str = "test.soak.v1";
+
+    struct NoopExecute;
+
+    impl Execute for NoopExecute {
+        fn execute<'a>(
+            &'a self,
+            _call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            Box::pin(async {
+                Ok(Receipt {
+                    provider: "fake".into(),
+                    native: json!({}),
+                    output: Default::default(),
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })
+            })
+        }
+    }
+
+    fn test_policy() -> Policy {
+        let allow = Layer::parse(
+            "user",
+            "layer: user\nversion: 1\nstatements:\n  - {id: allow-test, when: {action: 'test.*'}, effect: allow}\n",
+        )
+        .unwrap();
+        Policy {
+            layers: vec![Layer::shipped("test").unwrap(), allow],
+            ceilings: BTreeMap::new(),
+            saved: Saved::new(
+                "saved",
+                vec![SavedPattern {
+                    scope: LayerName::User,
+                    principal: "*@*".into(),
+                    action: "*".into(),
+                    resources: vec!["*".into()],
+                    context: Default::default(),
+                }],
+            )
+            .unwrap(),
+            evaluator: sw_digest::digest("{}").unwrap(),
+        }
+    }
+
+    fn open(path: &Path, seed: u64, now: Timestamp) -> Kernel {
+        let mut builder = RegistryBuilder::new(1);
+        let schema = SchemaDoc::parse(r#"{"type":"object"}"#).unwrap();
+        builder
+            .register(CapabilityDecl::new(
+                CapabilityName::new(TEST_CAP).unwrap(),
+                schema.clone(),
+                schema,
+                Effect::IdempotentWrite(Arc::new(NoopExecute)),
+                "fake",
+            ))
+            .unwrap();
+        let (kernel, _) = Kernel::open(
+            path,
+            builder.build().unwrap(),
+            test_policy(),
+            KernelConfig::default(),
+            Box::new(RngIds::seeded(seed)),
+            now,
+        )
+        .unwrap();
+        kernel
+    }
+
+    fn assert_bounded(kernel: &Kernel, label: &str) {
+        let max_settled = DEFAULT_SETTLED_WINDOW;
+        let max_with_kernel = max_settled + 16;
+        assert_eq!(DEFAULT_SETTLED_WINDOW, 256);
+        assert!(
+            kernel.settled_in_memory() <= max_settled,
+            "{label}: settled_in_memory {} > {max_settled}",
+            kernel.settled_in_memory()
+        );
+        assert!(
+            kernel.core.records.len() <= max_with_kernel,
+            "{label}: records.len() {} > {max_with_kernel}",
+            kernel.core.records.len()
+        );
+        assert!(
+            kernel.core.decision_policy.len() <= max_with_kernel,
+            "{label}: decision_policy.len() {} > {max_with_kernel}",
+            kernel.core.decision_policy.len()
+        );
+        assert!(
+            kernel.core.wake.happened_len() <= max_with_kernel,
+            "{label}: wake.happened_len() {} > {max_with_kernel}",
+            kernel.core.wake.happened_len()
+        );
+        assert!(
+            kernel.core.wake.released_by_len() <= max_with_kernel,
+            "{label}: wake.released_by_len() {} > {max_with_kernel}",
+            kernel.core.wake.released_by_len()
+        );
+        assert_eq!(
+            kernel.core.spawned_children.len(),
+            0,
+            "{label}: spawned_children leaked"
+        );
+        assert_eq!(
+            kernel.core.borrowed_by.len(),
+            0,
+            "{label}: borrowed_by leaked"
+        );
+        assert_eq!(
+            kernel.core.retention.borrowed_leases_by_op.len(),
+            0,
+            "{label}: borrowed_leases_by_op leaked"
+        );
+        assert_eq!(
+            kernel.core.retention.latest_confirmed.len(),
+            0,
+            "{label}: latest_confirmed leaked"
+        );
+        assert!(
+            kernel.core.tail.len() <= 512,
+            "{label}: tail.len() {} > 512",
+            kernel.core.tail.len()
+        );
+        assert!(
+            kernel.core.tail.estimated_bytes() <= Tail::DEFAULT_MAX_BYTES,
+            "{label}: tail.estimated_bytes() {} > {}",
+            kernel.core.tail.estimated_bytes(),
+            Tail::DEFAULT_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn soak_2048_settled_operations_keep_all_kernel_maps_and_tail_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swd.db");
+        let now: Timestamp = "2026-12-26T10:00:00Z".parse().unwrap();
+        let total = 2_048usize;
+        let mut kernel = open(&path, 42, now);
+        assert_eq!(kernel.core.retention.settled_limit, DEFAULT_SETTLED_WINDOW);
+
+        let mut ops: Vec<OperationId> = Vec::with_capacity(total);
+        let wave_size = 64usize;
+        let mut idx = 0usize;
+        while idx < total {
+            let end = (idx + wave_size).min(total);
+            for i in idx..end {
+                let op = kernel
+                    .submit(
+                        Intent {
+                            principal: Principal::Person("alice@workstation".into()),
+                            delegation: None,
+                            key: IntentKey::new(format!("soak-{i}")).unwrap(),
+                            capability: CapabilityName::new(TEST_CAP).unwrap(),
+                            arguments: json!({"value": i}),
+                            parent: None,
+                            expires: None,
+                            preconditions: Vec::new(),
+                            context: Default::default(),
+                        },
+                        now,
+                    )
+                    .unwrap()
+                    .operation();
+                ops.push(op);
+            }
+            let step = kernel.step(now).unwrap();
+            for req in step.effects {
+                let op = req.attempt.operation;
+                kernel
+                    .effect_done(
+                        EffectDone {
+                            attempt: req.attempt,
+                            outcome: EffectOutcome::Ran(Ok(Receipt {
+                                provider: "fake".into(),
+                                native: json!({"op": op.to_string()}),
+                                output: Default::default(),
+                                summary: "ok".into(),
+                                resource_generation: None,
+                            })),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            idx = end;
+        }
+
+        // Attach synthetic parent/child, borrowed lease, and owner links onto the oldest
+        // evicted-eligible settled op so we verify evict_settled prunes all three maps.
+        let oldest_resident = kernel.core.retention.settled_order[0];
+        let fake_lease = LeaseId::from_parts(now, 9_999);
+        let dead_owner = OperationId::from_parts(now, 8_888);
+        let dead_parent = OperationId::from_parts(now, 7_777);
+        kernel.core.spawned_children.insert(oldest_resident, vec![]);
+        kernel
+            .core
+            .spawned_children
+            .entry(dead_parent)
+            .or_default()
+            .push(oldest_resident);
+        if let Some(rec) = kernel.core.records.get_mut(&oldest_resident) {
+            rec.parent = Some(dead_parent);
+            rec.owner = Some(dead_owner);
+        }
+        kernel.core.record_borrowed_by(fake_lease, oldest_resident);
+        kernel
+            .core
+            .retention
+            .latest_confirmed
+            .insert(dead_owner, oldest_resident);
+        kernel
+            .core
+            .retention
+            .latest_confirmed
+            .insert(oldest_resident, dead_owner);
+        // Submit + settle one more op to force oldest_resident out.
+        let extra = kernel
+            .submit(
+                Intent {
+                    principal: Principal::Person("alice@workstation".into()),
+                    delegation: None,
+                    key: IntentKey::new("soak-extra").unwrap(),
+                    capability: CapabilityName::new(TEST_CAP).unwrap(),
+                    arguments: json!({"value": 9999}),
+                    parent: None,
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: Default::default(),
+                },
+                now,
+            )
+            .unwrap()
+            .operation();
+        let step = kernel.step(now).unwrap();
+        for req in step.effects {
+            kernel
+                .effect_done(
+                    EffectDone {
+                        attempt: req.attempt,
+                        outcome: EffectOutcome::Ran(Ok(Receipt {
+                            provider: "fake".into(),
+                            native: json!({"op": extra.to_string()}),
+                            output: Default::default(),
+                            summary: "ok".into(),
+                            resource_generation: None,
+                        })),
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        assert_bounded(&kernel, "live after 2049 ops");
+        let first = ops[0];
+        assert!(!kernel.core.records.contains_key(&first));
+        assert!(
+            !kernel.decisions(first).unwrap().is_empty(),
+            "evicted op's decisions remain readable from SQLite"
+        );
+        assert_eq!(kernel.operation(first).unwrap().id, first);
+
+        // Reopen: startup replay + indexed resident decision loading stay strictly bounded.
+        drop(kernel);
+        let later = now + SignedDuration::from_mins(2);
+        let reopened = open(&path, 43, later);
+        assert_bounded(&reopened, "after restart");
+        assert!(!reopened.core.records.contains_key(&first));
+        assert!(
+            !reopened.decisions(first).unwrap().is_empty(),
+            "evicted op's decisions remain readable from SQLite after restart"
+        );
+        assert_eq!(reopened.operation(first).unwrap().id, first);
+    }
+
+    #[test]
+    fn late_wait_on_evicted_failed_operation_hydrates_live_and_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late-wait.db");
+        let now: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+        let mut kernel = open(&path, 55, now);
+
+        // 1. Submit and settle a failing operation.
+        let failed_op = kernel
+            .submit(
+                Intent {
+                    principal: Principal::Person("alice@workstation".into()),
+                    delegation: None,
+                    key: IntentKey::new("failed-child").unwrap(),
+                    capability: CapabilityName::new(TEST_CAP).unwrap(),
+                    arguments: json!({"value": 0}),
+                    parent: None,
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: Default::default(),
+                },
+                now,
+            )
+            .unwrap()
+            .operation();
+        let step = kernel.step(now).unwrap();
+        for req in step.effects {
+            kernel
+                .effect_done(
+                    EffectDone {
+                        attempt: req.attempt,
+                        outcome: EffectOutcome::Ran(Err(crate::EffectError::new(
+                            crate::error::Code::Failed,
+                            crate::reason::SW_EFFECT_FAILED,
+                            "boom",
+                        ))),
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        assert!(kernel.operation(failed_op).unwrap().settled());
+
+        // 2. Settle enough subsequent operations to evict `failed_op` past DEFAULT_SETTLED_WINDOW.
+        for i in 0..(DEFAULT_SETTLED_WINDOW + 8) {
+            let op = kernel
+                .submit(
+                    Intent {
+                        principal: Principal::Person("alice@workstation".into()),
+                        delegation: None,
+                        key: IntentKey::new(format!("filler-{i}")).unwrap(),
+                        capability: CapabilityName::new(TEST_CAP).unwrap(),
+                        arguments: json!({"value": i}),
+                        parent: None,
+                        expires: None,
+                        preconditions: Vec::new(),
+                        context: Default::default(),
+                    },
+                    now,
+                )
+                .unwrap()
+                .operation();
+            let step = kernel.step(now).unwrap();
+            for req in step.effects {
+                kernel
+                    .effect_done(
+                        EffectDone {
+                            attempt: req.attempt,
+                            outcome: EffectOutcome::Ran(Ok(Receipt {
+                                provider: "fake".into(),
+                                native: json!({"op": op.to_string()}),
+                                output: Default::default(),
+                                summary: "ok".into(),
+                                resource_generation: None,
+                            })),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(
+            !kernel.core.records.contains_key(&failed_op),
+            "failed_op must have been evicted from memory"
+        );
+        let subject = crate::state::WaitSubject::OperationSettled(failed_op);
+        assert_eq!(
+            kernel.core.wake.happened(&subject),
+            None,
+            "eviction must prune settled op from WakeIndex::happened when no waiter exists"
+        );
+
+        // 3. A late waiter registers a wait on the evicted failed_op via the durable log.
+        let waiter = kernel
+            .submit(
+                Intent {
+                    principal: Principal::Person("alice@workstation".into()),
+                    delegation: None,
+                    key: IntentKey::new("late-waiter").unwrap(),
+                    capability: CapabilityName::new(TEST_CAP).unwrap(),
+                    arguments: json!({"value": 999}),
+                    parent: None,
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: Default::default(),
+                },
+                now,
+            )
+            .unwrap()
+            .operation();
+        let wait_entry = crate::entry::NewEntry::new(
+            waiter,
+            now,
+            crate::entry::Body::Admitted(crate::entry::Admitted::Wait {
+                subjects: vec![subject.clone()],
+                policy: crate::state::WaitPolicy::Any,
+                until: None,
+                ask: None,
+                interaction: None,
+                deadline: None,
+                purpose: None,
+            }),
+        )
+        .unwrap();
+        let committed = kernel
+            .store
+            .full(|tx| kernel.core.writer.append(tx, &[wait_entry]))
+            .unwrap();
+        for (cursor, entry) in committed {
+            kernel.core.absorb_entry(cursor, entry, &|_| None);
+        }
+
+        // Live late wait immediately surfaces the failed wake from SQLite hydration.
+        let pending = kernel.core.wake.pending();
+        assert!(
+            pending
+                .iter()
+                .any(|w| w.operation == waiter && w.subject == subject && w.failed),
+            "late waiter must receive failed wake after eviction, got {pending:?}"
+        );
+
+        // 4. Restart before the wake event is emitted: replay_log must hydrate the exact same wake.
+        drop(kernel);
+        let reopened = open(&path, 56, now + SignedDuration::from_mins(1));
+        let reopened_pending = reopened.core.wake.pending();
+        assert!(
+            reopened_pending
+                .iter()
+                .any(|w| w.operation == waiter && w.subject == subject && w.failed),
+            "reopened late waiter must still receive failed wake, got {reopened_pending:?}"
+        );
+    }
+}

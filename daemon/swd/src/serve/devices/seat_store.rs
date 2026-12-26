@@ -347,7 +347,7 @@ impl SeatGrantStore {
     /// Opens `path`, importing `legacy_grants` (`device_grants.json`) once as daemon grants so
     /// an existing explicit grant keeps working. A store that cannot open admits no one.
     pub(crate) fn open(path: &Path, legacy_grants: &Path, now: i64) -> Self {
-        let store = match Store::open(path, &CATALOGUE) {
+        let store = match Store::open_with_cache(path, &CATALOGUE, 256, 256) {
             Ok((mut store, _)) => match requests::ensure_tables(&mut store) {
                 Ok(()) => Some(Mutex::new(store)),
                 Err(error) => {

@@ -256,31 +256,76 @@ pub(crate) fn load_journal_through_conn(
     (!filtered.is_empty()).then_some(filtered)
 }
 
-/// Reads all recorded [`crate::id::DecisionId`]s for `id` in `rowid` order from SQLite
-/// using the `decisions_operation` index (used only when re-hydrating an F202-evicted record).
-pub(crate) fn load_decisions_for_conn(
+/// One `(DecisionId, Digest<Policy>)` row read from the `decisions` table via the
+/// `decisions_operation` index.
+pub(crate) type DecisionPolicy = (crate::id::DecisionId, Digest<sw_digest::Policy>);
+
+/// Reads all recorded `(DecisionId, Digest<Policy>)` pairs for `id` in `rowid` order from
+/// SQLite using the `decisions_operation` index (used at boot for resident Operations and
+/// when re-hydrating an evicted Operation).
+pub(crate) fn load_decision_policies_for_conn(
     conn: &Connection,
     id: OperationId,
-) -> Option<Vec<crate::id::DecisionId>> {
-    let mut statement = conn
-        .prepare_cached("SELECT id FROM decisions WHERE operation = ?1 ORDER BY rowid")
-        .ok()?;
-    let rows = statement
-        .query_map([id.to_string()], |row| row.get::<_, String>(0))
-        .ok()?;
+) -> Result<Vec<DecisionPolicy>, rusqlite::Error> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, generation FROM decisions WHERE operation = ?1 ORDER BY rowid",
+    )?;
+    let rows = statement.query_map([id.to_string()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     let mut out = Vec::new();
     for row in rows {
-        let text = row.ok()?;
-        if let Ok(dec_id) = text.parse() {
-            out.push(dec_id);
+        let (dec_raw, gen_raw) = row?;
+        if let (Ok(dec_id), Ok(generation)) = (dec_raw.parse(), gen_raw.parse()) {
+            out.push((dec_id, generation));
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 pub(crate) fn load_operation_conn(conn: &Connection, id: OperationId) -> Option<Operation> {
     let entries = LogReader::operation_entries_conn(conn, id)?;
     fold(&entries).ok()
+}
+
+/// Folds `id` up through `max_seq` from SQLite so late-wait hydration during live execution
+/// and startup replay observes only history at or before the wait's log position.
+pub(crate) fn load_operation_through_conn(
+    conn: &Connection,
+    id: OperationId,
+    max_seq: Seq,
+) -> Option<Operation> {
+    let entries = load_journal_through_conn(conn, id, max_seq)?;
+    fold(&entries).ok()
+}
+
+/// Returns `true` when `lease` appeared in a committed `settled` entry's `leases_released`
+/// list at or before `max_seq`. Only invoked on cache misses for late lease-release waits.
+pub(crate) fn lease_released_through_conn(
+    conn: &Connection,
+    lease: crate::id::LeaseId,
+    max_seq: Seq,
+) -> bool {
+    let lease_str = lease.to_string();
+    let max_seq_i64 = i64::try_from(max_seq.get()).unwrap_or(i64::MAX);
+    let Ok(mut statement) = conn.prepare_cached(
+        "SELECT body FROM entries
+         WHERE kind = 'settled' AND seq <= ?1 AND instr(body, ?2) > 0",
+    ) else {
+        return false;
+    };
+    let Ok(rows) = statement.query_map((max_seq_i64, lease_str), |row| row.get::<_, String>(0))
+    else {
+        return false;
+    };
+    for body in rows.flatten() {
+        if serde_json::from_str::<crate::entry::Settled>(&body)
+            .is_ok_and(|s| s.leases_released.contains(&lease))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bounded number of journal entry rows read per durable `operations` View window.

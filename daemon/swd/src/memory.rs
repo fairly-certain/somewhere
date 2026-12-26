@@ -12,6 +12,13 @@
     all(target_os = "linux", target_env = "gnu"),
     expect(unsafe_code, reason = "malloc_trim is glibc's own C function")
 )]
+#![cfg_attr(
+    target_os = "macos",
+    expect(
+        unsafe_code,
+        reason = "proc_pid_rusage through libc for ri_phys_footprint"
+    )
+)]
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -19,8 +26,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Default Tier 0 soft-RSS high-water mark in MiB (512 MiB).
-pub(crate) const DEFAULT_SOFT_RSS_MIB: u64 = 512;
+/// Default Tier 0 soft-RSS high-water mark in MiB (128 MiB).
+pub(crate) const DEFAULT_SOFT_RSS_MIB: u64 = 128;
 
 /// Number of newest settled records kept after a Tier 0 soft-RSS shed.
 pub(crate) const SHED_KEEP_SETTLED: usize = 128;
@@ -54,7 +61,8 @@ pub(crate) trait RssReader: Send + Sync + std::fmt::Debug {
     fn rss_bytes(&self) -> Option<u64>;
 }
 
-/// Reads the current process's resident memory from `/proc/self/statm` on Linux.
+/// Reads the current process's resident memory from `/proc/self/statm` on Linux or
+/// `ri_phys_footprint` via `proc_pid_rusage(RUSAGE_INFO_V4)` on macOS.
 #[derive(Debug, Default)]
 pub(crate) struct ProcessRss;
 
@@ -68,7 +76,23 @@ impl RssReader for ProcessRss {
             let page_size: u64 = 4096;
             Some(resident_pages.saturating_mul(page_size))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let pid = libc::c_int::try_from(std::process::id()).ok()?;
+            let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+            // SAFETY: `info` is a properly aligned, zero-initialised `rusage_info_v4` buffer
+            // matching `RUSAGE_INFO_V4`.
+            let rc = unsafe {
+                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast())
+            };
+            if rc != 0 {
+                return None;
+            }
+            // SAFETY: `proc_pid_rusage` returned 0, so it initialised `info`.
+            let info = unsafe { info.assume_init() };
+            Some(info.ri_phys_footprint)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             None
         }
@@ -399,5 +423,15 @@ mod tests {
 
         daemon.stop();
         let _ = started_daemon.thread.join();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_rss_reader_reports_nonzero_footprint() {
+        let bytes = ProcessRss.rss_bytes().expect("rss_bytes should succeed");
+        assert!(
+            bytes > 0,
+            "expected positive process footprint, got {bytes}"
+        );
     }
 }

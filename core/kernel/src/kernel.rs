@@ -118,7 +118,7 @@ pub struct KernelConfig {
     /// refused `SW_STORE_HEADROOM` and a recurring read waits, while accepted work
     /// settles (sw_store::Headroom). None measures nothing.
     pub headroom: Option<sw_store::Gauge>,
-    /// Optional cap on unpinned settled Operation records kept in memory (defaults to 1,024).
+    /// Optional cap on unpinned settled Operation records kept in memory (defaults to 256).
     pub settled_limit: Option<usize>,
     /// Optional pre-redacted flight recorder attached to failed / `outcome_unknown` Operations.
     pub flight_recorder: Option<std::sync::Arc<dyn crate::FlightRecorderSource>>,
@@ -144,7 +144,7 @@ impl Default for KernelConfig {
             protocol: BTreeMap::new(),
             busy_ttl: SignedDuration::from_mins(5),
             admission: None,
-            tail: 4096,
+            tail: 512,
             views: Vec::new(),
             bundle_views: BTreeMap::new(),
             facts: Vec::new(),
@@ -1316,34 +1316,31 @@ impl Kernel {
                 core.resources.observe(named, &rows);
             }
         }
-        let mut op_decisions: BTreeMap<OperationId, Vec<DecisionId>> = BTreeMap::new();
-        {
-            let mut statement =
-                reader.prepare("SELECT id, operation, generation FROM decisions ORDER BY rowid")?;
-            let rows = statement.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, op, generation) = row?;
-                if let (Ok(id), Ok(generation)) = (id.parse(), generation.parse()) {
-                    core.decision_policy.insert(id, generation);
-                    if let Ok(op_id) = op.parse::<OperationId>() {
-                        op_decisions.entry(op_id).or_default().push(id);
-                    }
-                }
-            }
-        }
         let log = LogReader::new(reader, daemon);
         core.replay_log(&log)?;
-        for (op_id, ids) in op_decisions {
-            if let Some(record) = core.records.get_mut(&op_id) {
-                for id in ids {
-                    if !record.decisions.contains(&id) {
-                        record.decisions.push(id);
+        // Load decision IDs and pinned policy generations only for resident Operations
+        // (unsettled + bounded settled window), using the `decisions_operation` index so
+        // boot does not scan or retain historical decisions for settled/evicted Operations.
+        let resident_ops: Vec<OperationId> = core.records.keys().copied().collect();
+        if !resident_ops.is_empty() {
+            let loaded = core.retention.with_reader(|conn| {
+                let mut out: Vec<(OperationId, Vec<crate::retention::DecisionPolicy>)> =
+                    Vec::with_capacity(resident_ops.len());
+                for op_id in resident_ops {
+                    let decs = crate::retention::load_decision_policies_for_conn(conn, op_id)?;
+                    if !decs.is_empty() {
+                        out.push((op_id, decs));
+                    }
+                }
+                Ok::<_, rusqlite::Error>(out)
+            })??;
+            for (op_id, decs) in loaded {
+                if let Some(record) = core.records.get_mut(&op_id) {
+                    for (id, generation) in decs {
+                        core.decision_policy.insert(id, generation);
+                        if !record.decisions.contains(&id) {
+                            record.decisions.push(id);
+                        }
                     }
                 }
             }
@@ -1508,10 +1505,12 @@ impl Kernel {
                     steps.after(core);
                 }
                 for (op_id, dec_id) in decisions {
-                    if let Some(record) = core.records.get_mut(&op_id)
-                        && !record.decisions.contains(&dec_id)
-                    {
-                        record.decisions.push(dec_id);
+                    if let Some(record) = core.records.get_mut(&op_id) {
+                        if !record.decisions.contains(&dec_id) {
+                            record.decisions.push(dec_id);
+                        }
+                    } else {
+                        core.decision_policy.remove(&dec_id);
                     }
                 }
                 crate::pipeline_settle::commit_ephemeral_results(core, ephemeral_results);

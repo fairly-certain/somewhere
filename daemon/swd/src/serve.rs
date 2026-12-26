@@ -956,6 +956,7 @@ async fn lifetime(
         &mut background,
         serving.memory,
         daemon.clone(),
+        peers.federation.clone(),
         clock.clone(),
         flags.no_schedules,
     );

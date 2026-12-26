@@ -78,6 +78,12 @@ pub const APPLICATION_ID: i32 = 0x5357_4442;
 /// How long a connection waits on SQLite's own lock before it reports busy.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default per-connection SQLite page cache size for writer connections, in KiB.
+pub const DEFAULT_WRITER_CACHE_KIB: u32 = 2048;
+
+/// Default per-connection SQLite page cache size for reader connections, in KiB.
+pub const DEFAULT_READER_CACHE_KIB: u32 = 1024;
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -197,6 +203,8 @@ pub struct Store {
     writer: Connection,
     /// The current `synchronous` setting, so a transaction changes it only when it differs.
     synchronous: &'static str,
+    /// Per-connection SQLite page cache size for read-only connections on this store, in KiB.
+    reader_cache_kib: u32,
     /// What measures the store's volume, when anything does.
     gauge: Option<Gauge>,
     /// Held for the store's life; declared last so connections close before the lock unlocks.
@@ -207,6 +215,22 @@ impl Store {
     /// Opens the store at `path` with `catalogue`, creating it when it is missing or empty,
     /// and renaming it aside when this build cannot read it.
     pub fn open(path: &Path, catalogue: &Catalogue) -> Result<(Self, Opening), StoreError> {
+        Self::open_with_cache(
+            path,
+            catalogue,
+            DEFAULT_WRITER_CACHE_KIB,
+            DEFAULT_READER_CACHE_KIB,
+        )
+    }
+
+    /// Opens the store at `path` with `catalogue` and explicit per-connection SQLite page
+    /// cache budgets in KiB for the writer and read-only connections.
+    pub fn open_with_cache(
+        path: &Path,
+        catalogue: &Catalogue,
+        writer_cache_kib: u32,
+        reader_cache_kib: u32,
+    ) -> Result<(Self, Opening), StoreError> {
         let lock = lock(path)?;
         roll_back_hot_journal(path)?;
         let opening = match contents(path, catalogue)? {
@@ -225,7 +249,8 @@ impl Store {
             }
         };
         let creating = matches!(opening, Opening::Created | Opening::Replaced { .. });
-        let mut store = Self::open_writer(path, lock, creating)?;
+        let mut store =
+            Self::open_writer_with_cache(path, lock, creating, writer_cache_kib, reader_cache_kib)?;
         match opening {
             Opening::Existing => {}
             Opening::Kept | Opening::Converted => store.record_history(catalogue)?,
@@ -247,6 +272,22 @@ impl Store {
     pub fn open_rebuildable(
         path: &Path,
         catalogue: &Catalogue,
+    ) -> Result<(Self, CacheOpening), StoreError> {
+        Self::open_rebuildable_with_cache(
+            path,
+            catalogue,
+            DEFAULT_WRITER_CACHE_KIB,
+            DEFAULT_READER_CACHE_KIB,
+        )
+    }
+
+    /// Opens a rebuildable cache store at `path` with `catalogue` and explicit per-connection
+    /// SQLite page cache budgets in KiB for the writer and read-only connections.
+    pub fn open_rebuildable_with_cache(
+        path: &Path,
+        catalogue: &Catalogue,
+        writer_cache_kib: u32,
+        reader_cache_kib: u32,
     ) -> Result<(Self, CacheOpening), StoreError> {
         let lock = lock(path)?;
         let opening = match roll_back_hot_journal(path) {
@@ -273,7 +314,8 @@ impl Store {
             Err(err) => return Err(err),
         };
         let creating = matches!(opening, CacheOpening::Created | CacheOpening::Rebuilt);
-        let mut store = Self::open_writer(path, lock, creating)?;
+        let mut store =
+            Self::open_writer_with_cache(path, lock, creating, writer_cache_kib, reader_cache_kib)?;
         match opening {
             CacheOpening::Existing => {}
             CacheOpening::Kept | CacheOpening::Converted => store.record_history(catalogue)?,
@@ -284,6 +326,22 @@ impl Store {
     }
 
     fn open_writer(path: &Path, lock: StoreLock, creating: bool) -> Result<Self, StoreError> {
+        Self::open_writer_with_cache(
+            path,
+            lock,
+            creating,
+            DEFAULT_WRITER_CACHE_KIB,
+            DEFAULT_READER_CACHE_KIB,
+        )
+    }
+
+    fn open_writer_with_cache(
+        path: &Path,
+        lock: StoreLock,
+        creating: bool,
+        writer_cache_kib: u32,
+        reader_cache_kib: u32,
+    ) -> Result<Self, StoreError> {
         #[expect(
             clippy::disallowed_methods,
             reason = "home(files): the store opens its writer connection"
@@ -321,15 +379,16 @@ impl Store {
             .pragma_update(None, "fullfsync", true)
             .map_err(|e| StoreError::sqlite(path, e))?;
         writer
-            .pragma_update(None, "temp_store", "MEMORY")
+            .pragma_update(None, "temp_store", "DEFAULT")
             .map_err(|e| StoreError::sqlite(path, e))?;
         writer
-            .pragma_update(None, "cache_size", -16000)
+            .pragma_update(None, "cache_size", -i64::from(writer_cache_kib))
             .map_err(|e| StoreError::sqlite(path, e))?;
         Ok(Self {
             path: path.to_path_buf(),
             writer,
             synchronous: "",
+            reader_cache_kib,
             gauge: None,
             reader_conn: RefCell::new(None),
             _lock: lock,
@@ -359,7 +418,9 @@ impl Store {
 
     /// A new read-only connection to the store.
     pub fn reader(&self) -> Result<Reader, StoreError> {
-        Reader::inspect(&self.path)
+        Ok(Reader {
+            connection: open_readonly(&self.path, self.reader_cache_kib)?,
+        })
     }
 
     /// Runs `f` against this store's persistent read-only connection (opened lazily on first
@@ -371,13 +432,13 @@ impl Store {
     ) -> Result<T, StoreError> {
         if let Ok(mut slot) = self.reader_conn.try_borrow_mut() {
             if slot.is_none() {
-                *slot = Some(open_readonly(&self.path)?);
+                *slot = Some(open_readonly(&self.path, self.reader_cache_kib)?);
             }
             if let Some(conn) = slot.as_ref() {
                 return f(conn);
             }
         }
-        let transient = open_readonly(&self.path)?;
+        let transient = open_readonly(&self.path, self.reader_cache_kib)?;
         f(&transient)
     }
 
@@ -408,7 +469,7 @@ impl Store {
     }
 }
 
-fn open_readonly(path: &Path) -> Result<Connection, StoreError> {
+fn open_readonly(path: &Path, cache_kib: u32) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
@@ -425,10 +486,10 @@ fn open_readonly(path: &Path) -> Result<Connection, StoreError> {
         .pragma_update(None, "query_only", true)
         .map_err(|e| StoreError::sqlite(path, e))?;
     connection
-        .pragma_update(None, "temp_store", "MEMORY")
+        .pragma_update(None, "temp_store", "DEFAULT")
         .map_err(|e| StoreError::sqlite(path, e))?;
     connection
-        .pragma_update(None, "cache_size", -8000)
+        .pragma_update(None, "cache_size", -i64::from(cache_kib))
         .map_err(|e| StoreError::sqlite(path, e))?;
     Ok(connection)
 }
@@ -439,7 +500,7 @@ impl Reader {
     /// nothing and creates nothing: a missing store is an error.
     pub fn inspect(path: &Path) -> Result<Reader, StoreError> {
         Ok(Reader {
-            connection: open_readonly(path)?,
+            connection: open_readonly(path, DEFAULT_READER_CACHE_KIB)?,
         })
     }
 
@@ -737,5 +798,74 @@ mod lock_tests {
         let relocked = lock(&db).expect("lock released despite duplicate fd");
         drop(relocked);
         drop(dup);
+    }
+
+    #[test]
+    fn store_applies_configured_cache_size_and_default_temp_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let catalogue = Catalogue::new(&[]);
+
+        // Default budgets: 2048 KiB writer / 1024 KiB reader, temp_store = DEFAULT (0).
+        let default_db = dir.path().join("default.db");
+        let (default_store, _) = Store::open(&default_db, &catalogue).expect("open default");
+        let writer_cache: i64 = default_store
+            .writer
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .expect("writer cache_size");
+        let writer_temp: i64 = default_store
+            .writer
+            .pragma_query_value(None, "temp_store", |r| r.get(0))
+            .expect("writer temp_store");
+        assert_eq!(writer_cache, -i64::from(DEFAULT_WRITER_CACHE_KIB));
+        assert_eq!(writer_temp, 0);
+        default_store
+            .with_reader(|conn| {
+                let reader_cache: i64 =
+                    conn.pragma_query_value(None, "cache_size", |r| r.get(0))?;
+                let reader_temp: i64 = conn.pragma_query_value(None, "temp_store", |r| r.get(0))?;
+                assert_eq!(reader_cache, -i64::from(DEFAULT_READER_CACHE_KIB));
+                assert_eq!(reader_temp, 0);
+                Ok(())
+            })
+            .expect("default reader pragmas");
+
+        // Explicit tight budgets on open_with_cache.
+        let tight_db = dir.path().join("tight.db");
+        let (tight_store, _) =
+            Store::open_with_cache(&tight_db, &catalogue, 256, 128).expect("open tight");
+        let tight_writer_cache: i64 = tight_store
+            .writer
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .expect("tight writer cache_size");
+        assert_eq!(tight_writer_cache, -256);
+        let tight_reader = tight_store.reader().expect("tight reader");
+        let tight_reader_cache: i64 = tight_reader
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .expect("tight reader cache_size");
+        assert_eq!(tight_reader_cache, -128);
+        tight_store
+            .with_reader(|conn| {
+                let cache: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0))?;
+                assert_eq!(cache, -128);
+                Ok(())
+            })
+            .expect("tight with_reader cache_size");
+
+        // Explicit budgets on open_rebuildable_with_cache.
+        let rebuildable_db = dir.path().join("rebuildable.db");
+        let (rebuildable_store, _) =
+            Store::open_rebuildable_with_cache(&rebuildable_db, &catalogue, 1024, 512)
+                .expect("open rebuildable");
+        let reb_writer_cache: i64 = rebuildable_store
+            .writer
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .expect("rebuildable writer cache_size");
+        assert_eq!(reb_writer_cache, -1024);
+        let reb_reader_cache: i64 = rebuildable_store
+            .reader()
+            .expect("rebuildable reader")
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .expect("rebuildable reader cache_size");
+        assert_eq!(reb_reader_cache, -512);
     }
 }

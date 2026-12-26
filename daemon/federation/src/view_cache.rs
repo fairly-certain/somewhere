@@ -45,6 +45,7 @@ struct CachedReplica {
     key: ReplicaKey,
     valid_from: Timestamp,
     valid_until: Option<Timestamp>,
+    last_read: Timestamp,
     rows: Arc<Vec<SizedRow>>,
     source_coverage: Arc<Vec<Coverage>>,
 }
@@ -343,12 +344,15 @@ impl CatalogueCache {
                 draining,
             };
             let cache_key = (view.to_owned(), origin.clone());
-            let cached_replica = self
-                .per_replica
-                .lock()
-                .ok()
-                .and_then(|map| map.get(&cache_key).cloned())
-                .filter(|c| c.valid_at(&key, now));
+            let cached_replica = self.per_replica.lock().ok().and_then(|mut map| {
+                let hit = map.get_mut(&cache_key)?;
+                if hit.valid_at(&key, now) {
+                    hit.last_read = now;
+                    Some(hit.clone())
+                } else {
+                    None
+                }
+            });
 
             let (rows, source_cov, rep_until) = match cached_replica {
                 Some(hit) => (hit.rows, hit.source_coverage, hit.valid_until),
@@ -373,6 +377,7 @@ impl CatalogueCache {
                                 key,
                                 valid_from: now,
                                 valid_until: rep_until,
+                                last_read: now,
                                 rows: Arc::clone(&rows),
                                 source_coverage: Arc::clone(&source_cov),
                             },
@@ -590,8 +595,8 @@ impl CatalogueCache {
         own
     }
 
-    /// Evicts cached Views untouched for longer than [`IDLE_TTL`] so an idle catalogue
-    /// releases heap memory back to the allocator.
+    /// Evicts cached Views and per-replica snapshots untouched for longer than [`IDLE_TTL`]
+    /// so an idle catalogue releases heap memory back to the allocator.
     pub(crate) fn evict_idle(&self, now: Timestamp) {
         let mut evicted_views = BTreeSet::new();
         if let Ok(mut merged) = self.merged.lock() {
@@ -603,10 +608,12 @@ impl CatalogueCache {
                 keep
             });
         }
-        if !evicted_views.is_empty()
-            && let Ok(mut per_replica) = self.per_replica.lock()
-        {
-            per_replica.retain(|(view, _), _| !evicted_views.contains(view));
+        if let Ok(mut per_replica) = self.per_replica.lock() {
+            per_replica.retain(|(view, _), entry| {
+                !evicted_views.contains(view)
+                    && now >= entry.last_read
+                    && now.duration_since(entry.last_read) < IDLE_TTL
+            });
         }
     }
 
@@ -620,8 +627,92 @@ impl CatalogueCache {
     }
 }
 
+impl crate::Federation {
+    /// Evicts idle cached catalogue Views and per-replica snapshots older than `IDLE_TTL`.
+    pub fn evict_idle_views(&self, now: Timestamp) {
+        self.view_cache.evict_idle(now);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod f37_tests;
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
+    }
+
+    fn dummy_replica(last_read: Timestamp) -> CachedReplica {
+        CachedReplica {
+            key: ReplicaKey {
+                fold_revision: 1,
+                heartbeat_at: None,
+                owner_freshness: "current",
+                reachable: true,
+                revoked: false,
+                draining: false,
+            },
+            valid_from: last_read,
+            valid_until: None,
+            last_read,
+            rows: Arc::new(Vec::new()),
+            source_coverage: Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn evict_idle_drops_orphaned_and_expired_per_replica_entries_independently() {
+        let cache = CatalogueCache::default();
+        // View "hot" has a fresh merged entry, one expired per_replica entry, and one fresh one.
+        cache.merged.lock().unwrap().insert(
+            "hot".to_owned(),
+            Arc::new(CachedMerged {
+                replicas_revision: 1,
+                links_version: 1,
+                valid_from: ts(100),
+                valid_until: None,
+                chunks: Vec::new(),
+                order: Vec::new(),
+                pinned_count: 0,
+                prefix_bytes: vec![0],
+                coverage: Vec::new(),
+                last_read: ts(150),
+            }),
+        );
+        {
+            let mut pr = cache.per_replica.lock().unwrap();
+            pr.insert(
+                ("orphan".to_owned(), "dmn_old".to_owned()),
+                dummy_replica(ts(100)),
+            );
+            pr.insert(
+                ("orphan".to_owned(), "dmn_new".to_owned()),
+                dummy_replica(ts(150)),
+            );
+            pr.insert(
+                ("hot".to_owned(), "dmn_stale".to_owned()),
+                dummy_replica(ts(99)),
+            );
+            pr.insert(
+                ("hot".to_owned(), "dmn_fresh".to_owned()),
+                dummy_replica(ts(120)),
+            );
+        }
+
+        // At t = 160: IDLE_TTL is 60s, so entries with last_read <= 100 are expired.
+        cache.evict_idle(ts(160));
+
+        assert!(cache.merged.lock().unwrap().contains_key("hot"));
+        let pr = cache.per_replica.lock().unwrap();
+        assert!(!pr.contains_key(&("orphan".to_owned(), "dmn_old".to_owned())));
+        assert!(pr.contains_key(&("orphan".to_owned(), "dmn_new".to_owned())));
+        assert!(!pr.contains_key(&("hot".to_owned(), "dmn_stale".to_owned())));
+        assert!(pr.contains_key(&("hot".to_owned(), "dmn_fresh".to_owned())));
+    }
+}

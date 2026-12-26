@@ -154,7 +154,7 @@ impl ClientDeviceStore {
     /// Opens the store at `path`, creating it when missing, stamping with `now`. A file this
     /// build cannot read is renamed aside by `sw_store`, never silently rebuilt over.
     pub fn open(path: &Path, now: Now) -> Result<Self, StoreError> {
-        let (store, _opening) = Store::open(path, &CATALOGUE)?;
+        let (store, _opening) = Store::open_with_cache(path, &CATALOGUE, 256, 256)?;
         Ok(Self {
             store: Mutex::new(store),
             now,

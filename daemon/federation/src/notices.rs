@@ -90,6 +90,45 @@ impl Notices {
         self.sent.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Snapshot of currently watched carried operations and their carrying daemons.
+    fn snapshot_watched(&self) -> Vec<(OperationId, String)> {
+        self.watched
+            .lock()
+            .map(|w| w.iter().map(|(&op, via)| (op, via.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    /// Reconciles `watched` after a `Follow::Behind` gap against the daemon's live carried
+    /// operations (`live`). Operations that were in `prior_watched` (snapshotted before
+    /// querying `carried_here`) and are no longer live settled during the gap: remove them
+    /// and return their carrying daemons to notify (deduplicated through `Notice::changed`).
+    /// Concurrent `watch()` registrations added after `prior_watched` are preserved.
+    fn reconcile_carried(
+        &self,
+        prior_watched: &[(OperationId, String)],
+        live: &[(OperationId, String)],
+    ) -> Vec<String> {
+        let live_ids: BTreeSet<OperationId> = live.iter().map(|(op, _)| *op).collect();
+        let mut to_notify = Vec::new();
+        if let Ok(mut watched) = self.watched.lock() {
+            for (op, via) in prior_watched {
+                if !live_ids.contains(op) && watched.remove(op).is_some() {
+                    to_notify.push(via.clone());
+                }
+            }
+            for (op, via) in live {
+                watched.entry(*op).or_insert_with(|| via.clone());
+            }
+        }
+        let mut trigger = Vec::new();
+        for via in to_notify {
+            if self.step(&via, Notice::changed) {
+                trigger.push(via);
+            }
+        }
+        trigger
+    }
+
     /// The daemon to tell about an entry of `operation`, forgetting the Operation once the
     /// entry settles it.
     fn whom(&self, operation: OperationId, settles: bool) -> Option<String> {
@@ -183,6 +222,53 @@ pub(crate) fn is_replicated_change(
     }
 }
 
+/// Advances `position` and reconciles `tracked_ops` for a single [`Follow`] batch.
+/// Returns `(notify_catalogues, via_notifications)` to emit to carrying daemons.
+/// On [`Follow::Behind`], `tracked_ops` is cleared so operations settled during the skipped
+/// gap do not remain leaked indefinitely.
+fn reconcile_follow_step(
+    step: Follow,
+    newest: Option<Seq>,
+    position: &mut Seq,
+    tracked_ops: &mut BTreeMap<OperationId, bool>,
+    replicated_caps: &BTreeSet<CapabilityName>,
+    dynamic_pointers: &[String],
+    notices: &Notices,
+) -> (bool, Vec<String>) {
+    match step {
+        Follow::Entries { entries, .. } if !entries.is_empty() => {
+            let mut notify_catalogues = false;
+            let mut via_notify = Vec::new();
+            for committed in entries {
+                *position = committed.cursor.seq;
+                let settles = matches!(committed.entry.body, Body::Settled(_));
+                if let Some(via) = notices.whom(committed.entry.operation, settles)
+                    && notices.step(&via, Notice::changed)
+                {
+                    via_notify.push(via);
+                }
+                if is_replicated_change(
+                    &committed.entry,
+                    replicated_caps,
+                    dynamic_pointers,
+                    tracked_ops,
+                ) {
+                    notify_catalogues = true;
+                }
+            }
+            (notify_catalogues, via_notify)
+        }
+        Follow::Behind => {
+            tracked_ops.clear();
+            *position = newest.unwrap_or(*position);
+            // Conservatively invalidate catalogues because replicated views may have changed
+            // inside the skipped gap.
+            (true, Vec::new())
+        }
+        Follow::Entries { .. } => (false, Vec::new()),
+    }
+}
+
 /// Follows this daemon's committed entries until `stop` turns true, and tells each daemon
 /// that carried an Operation here when that Operation's journal grows, as well as enrolled
 /// catalogues when a replicated catalogue View changes.
@@ -211,40 +297,70 @@ pub(crate) async fn follow(
     loop {
         while sends.try_join_next().is_some() {}
         changes.borrow_and_update();
-        match feed.after(position, BATCH, |_| true) {
-            Follow::Entries { entries, .. } if !entries.is_empty() => {
-                let mut notify_catalogues = false;
-                for committed in entries {
-                    position = committed.cursor.seq;
-                    let settles = matches!(committed.entry.body, Body::Settled(_));
-                    if let Some(via) = federation.notices.whom(committed.entry.operation, settles)
-                        && federation.notices.step(&via, Notice::changed)
-                    {
-                        sends.spawn(send(federation.clone(), via));
+        let step = feed.after(position, BATCH, |_| true);
+        let (progressed, notify_catalogues, via_notify) = if matches!(&step, Follow::Behind) {
+            // Read the new feed tip FIRST, then snapshot `watched` BEFORE querying the daemon:
+            // - Ops carried & settled at or before `target_pos` are in `prior` and absent from
+            //   `carried_here()`, so `reconcile_carried` removes them and notifies their `via`.
+            // - Ops carried & settled after `target_pos` are not in `prior`, and their
+            //   `Settled` entry sits at `seq > target_pos`, so subsequent `feed.after` handles them.
+            let target_pos = feed.newest().map(|c| c.seq).unwrap_or(position);
+            let prior = federation.notices.snapshot_watched();
+            let (carried_res, live_ops_res) =
+                tokio::join!(daemon.carried_here(), daemon.live_operation_capabilities(),);
+            match (carried_res, live_ops_res) {
+                (Ok(carried), Ok(live_ops)) => {
+                    let live: Vec<(OperationId, String)> = carried
+                        .into_iter()
+                        .map(|(op, via)| (op, via.to_string()))
+                        .collect();
+                    let via_notify = federation.notices.reconcile_carried(&prior, &live);
+                    let prev_tracked = std::mem::take(&mut tracked_ops);
+                    for (op, cap) in live_ops.into_iter().take(MAX_TRACKED_OPS) {
+                        let matched = replicated_caps.contains(&cap)
+                            || prev_tracked.get(&op).copied().unwrap_or(false);
+                        tracked_ops.insert(op, matched);
                     }
-                    if is_replicated_change(
-                        &committed.entry,
-                        &replicated_caps,
-                        &dynamic_pointers,
-                        &mut tracked_ops,
-                    ) {
-                        notify_catalogues = true;
-                    }
+                    position = target_pos;
+                    (true, true, via_notify)
                 }
-                if notify_catalogues {
-                    for catalogue in federation.links.active_catalogues() {
-                        if federation.notices.step(&catalogue, Notice::changed) {
-                            sends.spawn(send(federation.clone(), catalogue));
-                        }
+                _ => {
+                    // Driver may be temporarily busy under load: keep `position` and `tracked_ops`
+                    // intact and retry reconciliation after a brief pause.
+                    tokio::select! {
+                        Some(_) = sends.join_next(), if !sends.is_empty() => {}
+                        () = retry_backoff() => {}
+                        _ = stop.wait_for(|s| *s) => return,
                     }
+                    continue;
                 }
-                continue;
             }
-            Follow::Behind => {
-                position = feed.newest().map_or(position, |c| c.seq);
-                continue;
+        } else {
+            let progressed =
+                matches!(&step, Follow::Entries { entries, .. } if !entries.is_empty());
+            let (notify_catalogues, via_notify) = reconcile_follow_step(
+                step,
+                feed.newest().map(|c| c.seq),
+                &mut position,
+                &mut tracked_ops,
+                &replicated_caps,
+                &dynamic_pointers,
+                &federation.notices,
+            );
+            (progressed, notify_catalogues, via_notify)
+        };
+        for via in via_notify {
+            sends.spawn(send(federation.clone(), via));
+        }
+        if notify_catalogues {
+            for catalogue in federation.links.active_catalogues() {
+                if federation.notices.step(&catalogue, Notice::changed) {
+                    sends.spawn(send(federation.clone(), catalogue));
+                }
             }
-            Follow::Entries { .. } => {}
+        }
+        if progressed {
+            continue;
         }
         if feed.is_closed() {
             return;
@@ -255,6 +371,14 @@ pub(crate) async fn follow(
             _ = stop.wait_for(|s| *s) => return,
         }
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "brief backoff before retrying Follow::Behind reconciliation when driver returns Busy"
+)]
+async fn retry_backoff() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 #[cfg(test)]
@@ -275,5 +399,60 @@ mod tests {
         assert_eq!(notices.whom(op, false).as_deref(), Some("dmn_b"));
         assert_eq!(notices.whom(op, true).as_deref(), Some("dmn_b"));
         assert_eq!(notices.whom(op, false), None);
+    }
+
+    #[test]
+    fn follow_behind_clears_tracked_ops_and_advances_position() {
+        let notices = Notices::default();
+        let op1: OperationId = "op_01M6P17C88ZSDZED5SGBPVX9AV".parse().unwrap();
+        let op2: OperationId = "op_01M6P17C88ZSDZED5SGBPVX9AW".parse().unwrap();
+        let mut tracked_ops = BTreeMap::new();
+        tracked_ops.insert(op1, true);
+        tracked_ops.insert(op2, false);
+        let mut position = Seq::new(10);
+        let replicated_caps = BTreeSet::new();
+        let (notify_catalogues, via_notify) = reconcile_follow_step(
+            Follow::Behind,
+            Some(Seq::new(900)),
+            &mut position,
+            &mut tracked_ops,
+            &replicated_caps,
+            &[],
+            &notices,
+        );
+        assert!(
+            notify_catalogues,
+            "Follow::Behind must conservatively invalidate catalogues"
+        );
+        assert!(via_notify.is_empty());
+        assert!(
+            tracked_ops.is_empty(),
+            "Follow::Behind must clear tracked_ops so settled ops in the skipped gap do not leak"
+        );
+        assert_eq!(position, Seq::new(900));
+    }
+
+    #[test]
+    fn reconcile_carried_prunes_settled_gap_ops_and_preserves_concurrent_watches() {
+        let notices = Notices::default();
+        let settled_in_gap: OperationId = "op_01M6P17C88ZSDZED5SGBPVX9AV".parse().unwrap();
+        let still_live: OperationId = "op_01M6P17C88ZSDZED5SGBPVX9AW".parse().unwrap();
+        let concurrent_new: OperationId = "op_01M6P17C88ZSDZED5SGBPVX9AX".parse().unwrap();
+
+        notices.watch(settled_in_gap, "dmn_a");
+        notices.watch(still_live, "dmn_b");
+        let prior = notices.snapshot_watched();
+
+        // Simulate a concurrent watch() arriving while carried_here() is in flight.
+        notices.watch(concurrent_new, "dmn_c");
+
+        let triggered = notices.reconcile_carried(&prior, &[(still_live, "dmn_b".into())]);
+        assert_eq!(triggered, vec!["dmn_a".to_owned()]);
+        assert_eq!(notices.whom(settled_in_gap, false), None);
+        assert_eq!(notices.whom(still_live, false).as_deref(), Some("dmn_b"));
+        assert_eq!(
+            notices.whom(concurrent_new, false).as_deref(),
+            Some("dmn_c")
+        );
     }
 }

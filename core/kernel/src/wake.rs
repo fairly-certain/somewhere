@@ -135,6 +135,15 @@ pub struct WakeIndex {
     ask_deadline_by_op: HashMap<OperationId, Timestamp>,
     /// Subjects that happened, with whether they failed.
     happened: BTreeMap<WaitSubject, bool>,
+    /// Leases released by each settled Operation, so `prune_settled` can drop them once evicted.
+    released_by: HashMap<OperationId, Vec<crate::id::LeaseId>>,
+    /// Subjects kept alive in `happened` past their Operation's eviction because a live waiter
+    /// still references them; pruned once the last waiter leaves `by_subject`.
+    deferred_prune: BTreeSet<WaitSubject>,
+    /// Number of `LeaseReleased` subjects ever pruned (or scheduled for deferred pruning)
+    /// due to settled-op eviction. Zero means no `LeaseReleased` subject has ever left
+    /// `happened`, so cache misses never need a SQLite fallback scan.
+    pruned_leases: usize,
     /// Operations whose result names a failure and that have not settled yet.
     failing: BTreeSet<OperationId>,
     /// Waiters on `operation:<id>:read` whose read recorded a result after they began to
@@ -222,11 +231,19 @@ impl WakeIndex {
             Body::Settled(settled) => {
                 self.remove(entry.operation);
                 let failed = self.failing.remove(&entry.operation);
-                self.happened
-                    .insert(WaitSubject::OperationSettled(entry.operation), failed);
-                for lease in &settled.leases_released {
-                    self.happened
-                        .insert(WaitSubject::LeaseReleased(*lease), false);
+                let settled_subject = WaitSubject::OperationSettled(entry.operation);
+                self.deferred_prune.remove(&settled_subject);
+                self.happened.insert(settled_subject, failed);
+                if !settled.leases_released.is_empty() {
+                    let tracked = self.released_by.entry(entry.operation).or_default();
+                    for lease in &settled.leases_released {
+                        let lease_subject = WaitSubject::LeaseReleased(*lease);
+                        self.deferred_prune.remove(&lease_subject);
+                        self.happened.insert(lease_subject, false);
+                        if !tracked.contains(lease) {
+                            tracked.push(*lease);
+                        }
+                    }
                 }
             }
             Body::Result(result) => {
@@ -286,6 +303,9 @@ impl WakeIndex {
                 waiters.remove(&operation);
                 if waiters.is_empty() {
                     self.by_subject.remove(subject);
+                    if self.deferred_prune.remove(subject) {
+                        self.happened.remove(subject);
+                    }
                 }
             }
             if let Some(at) = subject.instant()
@@ -382,6 +402,62 @@ impl WakeIndex {
     /// Whether `subject` happened, and whether it failed.
     pub fn happened(&self, subject: &WaitSubject) -> Option<bool> {
         self.happened.get(subject).copied()
+    }
+
+    /// Hydrates a previously evicted historical subject back into `happened` for a late
+    /// waiter and marks it in `deferred_prune` so it is pruned again once the waiter leaves.
+    pub(crate) fn hydrate_evicted_happened(&mut self, subject: WaitSubject, failed: bool) {
+        if !self.happened.contains_key(&subject) {
+            self.happened.insert(subject.clone(), failed);
+            if self.by_subject.contains_key(&subject) {
+                self.deferred_prune.insert(subject);
+            }
+        }
+    }
+
+    /// Whether any `LeaseReleased` subject has ever been evicted from `happened`.
+    pub(crate) fn has_pruned_leases(&self) -> bool {
+        self.pruned_leases > 0
+    }
+
+    /// Prunes settled-history entries for an evicted Operation from `happened`.
+    /// Any subject still referenced by a live waiter in `by_subject` is deferred until the
+    /// last waiter leaves so late/unprocessed wakes are never dropped.
+    pub(crate) fn prune_settled(&mut self, operation: OperationId) {
+        let settled_subject = WaitSubject::OperationSettled(operation);
+        if self.by_subject.contains_key(&settled_subject) {
+            self.deferred_prune.insert(settled_subject);
+        } else {
+            self.happened.remove(&settled_subject);
+            self.deferred_prune.remove(&settled_subject);
+        }
+        if let Some(leases) = self.released_by.remove(&operation) {
+            for lease in leases {
+                let lease_subject = WaitSubject::LeaseReleased(lease);
+                self.pruned_leases = self.pruned_leases.saturating_add(1);
+                if self.by_subject.contains_key(&lease_subject) {
+                    self.deferred_prune.insert(lease_subject);
+                } else {
+                    self.happened.remove(&lease_subject);
+                    self.deferred_prune.remove(&lease_subject);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn happened_len(&self) -> usize {
+        self.happened.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn released_by_len(&self) -> usize {
+        self.released_by.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_prune_len(&self) -> usize {
+        self.deferred_prune.len()
     }
 
     /// The `time:` subjects due at `now`, earliest first.
@@ -1269,5 +1345,87 @@ mod tests {
             }
             prop_assert_eq!(WakeIndex::fold(&log), incremental);
         }
+    }
+
+    #[test]
+    fn prune_settled_defers_while_waiter_lives_then_cleans_happened() {
+        let mut ids = RngIds::seeded(77);
+        let settled_op = OperationId::from_parts(at(0), ids.random());
+        let waiter = OperationId::from_parts(at(0), ids.random());
+        let lease = crate::id::LeaseId::from_parts(at(0), ids.random());
+        let settled_subject = WaitSubject::OperationSettled(settled_op);
+        let lease_subject = WaitSubject::LeaseReleased(lease);
+
+        let mut index = WakeIndex::default();
+        index.apply(&entry(
+            1,
+            waiter,
+            wait(
+                vec![settled_subject.clone(), lease_subject.clone()],
+                WaitPolicy::AllSettled,
+            ),
+        ));
+        index.apply(&entry(
+            2,
+            settled_op,
+            Body::Settled(crate::entry::Settled {
+                leases_released: vec![lease],
+                resource_generation: None,
+            }),
+        ));
+
+        // Evicting settled_op while waiter still references both subjects defers pruning.
+        index.prune_settled(settled_op);
+        assert_eq!(index.happened(&settled_subject), Some(false));
+        assert_eq!(index.happened(&lease_subject), Some(false));
+        assert_eq!(index.deferred_prune_len(), 2);
+
+        // Waking the waiter drains both subjects from happened and deferred_prune.
+        index.apply(&entry(3, waiter, event(settled_subject.clone(), false)));
+        index.apply(&entry(4, waiter, event(lease_subject.clone(), false)));
+        assert_eq!(index.happened_len(), 0);
+        assert_eq!(index.released_by_len(), 0);
+        assert_eq!(index.deferred_prune_len(), 0);
+    }
+
+    #[test]
+    fn prune_settled_cleans_all_lease_generations_after_reopen() {
+        let mut ids = RngIds::seeded(43);
+        let op = OperationId::from_parts(at(0), ids.random());
+        let lease_a = crate::id::LeaseId::from_parts(at(0), ids.random());
+        let lease_b = crate::id::LeaseId::from_parts(at(0), ids.random());
+        let mut index = WakeIndex::default();
+
+        index.apply(&entry(
+            1,
+            op,
+            Body::Settled(crate::entry::Settled {
+                resource_generation: None,
+                leases_released: vec![lease_a],
+            }),
+        ));
+        index.apply(&entry(
+            2,
+            op,
+            Body::Settled(crate::entry::Settled {
+                resource_generation: None,
+                leases_released: vec![lease_b],
+            }),
+        ));
+        assert_eq!(
+            index.happened(&WaitSubject::LeaseReleased(lease_a)),
+            Some(false)
+        );
+        assert_eq!(
+            index.happened(&WaitSubject::LeaseReleased(lease_b)),
+            Some(false)
+        );
+
+        index.prune_settled(op);
+        assert_eq!(index.happened(&WaitSubject::OperationSettled(op)), None);
+        assert_eq!(index.happened(&WaitSubject::LeaseReleased(lease_a)), None);
+        assert_eq!(index.happened(&WaitSubject::LeaseReleased(lease_b)), None);
+        assert_eq!(index.happened_len(), 0);
+        assert_eq!(index.released_by_len(), 0);
     }
 }

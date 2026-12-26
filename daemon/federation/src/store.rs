@@ -153,7 +153,7 @@ impl Replicas {
     /// Opens the store at `path`, creating it, or cleanly rebuilding a stale cache from
     /// another schema without leaving `.unreadable-*` or `-shm`/`-wal` debris.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let (store, opening) = Store::open_rebuildable(path, &CATALOGUE)?;
+        let (store, opening) = Store::open_rebuildable_with_cache(path, &CATALOGUE, 1024, 512)?;
         if opening == sw_store::CacheOpening::Rebuilt {
             tracing::info!(
                 path = %path.display(),

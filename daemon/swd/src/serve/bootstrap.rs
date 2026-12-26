@@ -19,10 +19,10 @@ use crate::flags::Flags;
 use super::Extras;
 
 /// Minimum and maximum Tokio worker threads for `swd`'s runtime.
-pub(crate) const MIN_WORKER_THREADS: usize = 4;
-pub(crate) const MAX_WORKER_THREADS: usize = 8;
+pub(crate) const MIN_WORKER_THREADS: usize = 2;
+pub(crate) const MAX_WORKER_THREADS: usize = 4;
 
-/// Computes Tokio worker thread count from host parallelism, clamped to `4..=8`.
+/// Computes Tokio worker thread count from host parallelism, clamped to `2..=4`.
 pub(crate) fn worker_threads() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -31,7 +31,7 @@ pub(crate) fn worker_threads() -> usize {
 }
 
 /// Explicit upper bound on Tokio's blocking thread pool (`serve/bootstrap.rs`, Phase 0).
-pub(crate) const MAX_BLOCKING_THREADS: usize = 64;
+pub(crate) const MAX_BLOCKING_THREADS: usize = 16;
 
 /// Loads the host config, validating it unless `validate` is false (e.g. `--print-registry`).
 pub(super) fn load_config(path: &Path, validate: bool) -> Result<Config, SwdError> {
@@ -52,11 +52,13 @@ pub(crate) fn build_runtime() -> Result<tokio::runtime::Runtime, SwdError> {
         .map_err(|e| SwdError::Failed(format!("the runtime: {e}")))
 }
 
-/// Spawns the periodic Tier 0 soft-RSS monitor on `background` using the daemon's injected clock.
+/// Spawns the periodic Tier 0 soft-RSS monitor and idle View cache eviction on `background`
+/// using the daemon's injected clock.
 pub(super) fn spawn_memory_monitor(
     background: &mut tokio::task::JoinSet<()>,
     monitor: crate::memory::MemoryMonitor,
     daemon: sw_core::Daemon,
+    federation: Arc<Federation>,
     clock: Arc<dyn sw_compute::Clock>,
     no_schedules: bool,
 ) {
@@ -67,6 +69,7 @@ pub(super) fn spawn_memory_monitor(
         let every = jiff::SignedDuration::from_secs(60);
         loop {
             clock.sleep(every).await;
+            federation.evict_idle_views(clock.now());
             let _ = monitor
                 .check_and_shed(&daemon, crate::memory::SHED_KEEP_SETTLED)
                 .await;
@@ -644,7 +647,7 @@ mod tests {
             (MIN_WORKER_THREADS..=MAX_WORKER_THREADS).contains(&workers),
             "worker_threads={workers} outside {MIN_WORKER_THREADS}..={MAX_WORKER_THREADS}"
         );
-        assert_eq!(MAX_BLOCKING_THREADS, 64);
+        assert_eq!(MAX_BLOCKING_THREADS, 16);
         let rt = build_runtime().expect("runtime should build cleanly");
         let answer = rt.block_on(async { tokio::task::spawn_blocking(|| 42usize).await.unwrap() });
         assert_eq!(answer, 42);
