@@ -31,6 +31,13 @@ pub struct Flags {
     pub restore_from: Option<PathBuf>,
     pub version: bool,
     pub print_registry: bool,
+    /// Run offline store reclamation (prunes eligible settled artifacts + outbox and enables
+    /// incremental auto-vacuum) without starting the daemon or allocating an epoch.
+    pub reclaim_store: bool,
+    /// Override `SWD_ARTIFACT_MAX_AGE_DAYS` (`0` disables age-based pruning).
+    pub artifact_max_age_days: Option<u64>,
+    /// Override `SWD_ARTIFACT_MAX_MB` (`0` disables byte-cap pruning).
+    pub artifact_max_mb: Option<u64>,
     /// Run the read-only bridge HTTP artifact cache server (`forged --serve-artifacts`).
     pub serve_artifacts: bool,
     /// Retire the old Apple web proxy LaunchAgent that starts `forged --serve-apple-proxy`;
@@ -78,6 +85,23 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, harness: bool) -> Result<
             }
             Long("version") => flags.version = true,
             Long("print-registry") => flags.print_registry = true,
+            Long("reclaim-store") => flags.reclaim_store = true,
+            Long("artifact-max-age-days") => {
+                let raw = parser.value().map_err(bad)?.into_string().map_err(|_| {
+                    SwdError::Flags("--artifact-max-age-days must be a non-negative integer".into())
+                })?;
+                flags.artifact_max_age_days = Some(raw.parse::<u64>().map_err(|_| {
+                    SwdError::Flags("--artifact-max-age-days must be a non-negative integer".into())
+                })?);
+            }
+            Long("artifact-max-mb") => {
+                let raw = parser.value().map_err(bad)?.into_string().map_err(|_| {
+                    SwdError::Flags("--artifact-max-mb must be a non-negative integer".into())
+                })?;
+                flags.artifact_max_mb = Some(raw.parse::<u64>().map_err(|_| {
+                    SwdError::Flags("--artifact-max-mb must be a non-negative integer".into())
+                })?);
+            }
             Long("serve-artifacts") => flags.serve_artifacts = true,
             Long("serve-apple-proxy") => flags.serve_apple_proxy = true,
             Long("address") => {
@@ -167,5 +191,30 @@ mod tests {
         assert_eq!(harness.localapi, Some(PathBuf::from("/l")));
         assert_eq!(harness.peer_roots, Some(PathBuf::from("/r")));
         assert!(parse(args("extra"), false).is_err());
+    }
+
+    #[test]
+    fn reclaim_store_flags_parse_and_validate() {
+        let flags = parse(
+            args("--reclaim-store --artifact-max-age-days 14 --artifact-max-mb 512"),
+            false,
+        )
+        .unwrap();
+        assert!(flags.reclaim_store);
+        assert_eq!(flags.artifact_max_age_days, Some(14));
+        assert_eq!(flags.artifact_max_mb, Some(512));
+
+        let disabled = parse(
+            args("--reclaim-store --artifact-max-age-days 0 --artifact-max-mb 0"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(disabled.artifact_max_age_days, Some(0));
+        assert_eq!(disabled.artifact_max_mb, Some(0));
+
+        assert!(parse(args("--artifact-max-age-days -1"), false).is_err());
+        assert!(parse(args("--artifact-max-age-days abc"), false).is_err());
+        assert!(parse(args("--artifact-max-mb -5"), false).is_err());
+        assert!(parse(args("--artifact-max-mb nope"), false).is_err());
     }
 }

@@ -592,7 +592,8 @@ fn catalogue_config_is_os_independent() {
     let catalogue = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../clients/cli/pkg/skills/generate/catalogue.yaml");
     let composed = compose_config(dir.path(), &catalogue);
-    let catalogue = super::registry_rows(&composed.composition).expect("printed registry");
+    let catalogue =
+        super::bootstrap::registry_rows(&composed.composition).expect("printed registry");
     let names: BTreeSet<_> = ["rows", "operation_intents"]
         .into_iter()
         .flat_map(|section| catalogue[section].as_array().expect("registry rows"))

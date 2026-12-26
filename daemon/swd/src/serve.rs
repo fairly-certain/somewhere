@@ -29,14 +29,15 @@ mod offload_artifacts;
 pub mod peer_transfer;
 mod policy;
 mod preview;
+mod reclaim;
 mod startup_intents;
 mod workspace;
 
 pub use bootstrap::Paths;
 use bootstrap::{
-    Tailnet, build_runtime, check_store_row, composition_error, compute_allowance_policy,
-    install_logging, join_driver, machine_durability_options, out, owner_principal, place_export,
-    protocol, rebuild_catalogue, registry_rows, spawn_memory_monitor,
+    Tailnet, build_runtime, composition_error, compute_allowance_policy, install_logging,
+    join_driver, machine_durability_options, out, owner_principal, place_export, protocol,
+    rebuild_catalogue, spawn_memory_monitor,
 };
 
 /// What a binary adds to the composition: the harness adds the fake kind, its clock and its
@@ -688,22 +689,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         activated: false,
         schedules: !flags.no_schedules,
     };
-    if flags.print_registry || flags.check_store {
-        // `--print-registry` emits the daemon's complete built-in capability catalog for
-        // generated client names and agent skills regardless of whether the host has a
-        // VPN configured in its local forge.yaml.
-        let mut effective = config.clone();
-        if flags.print_registry && effective.vpn.mode.is_none() && effective.vpn.placement.is_none()
-        {
-            effective.vpn.mode = Some("managed".into());
-        }
-        let Composed { composition, .. } =
-            compose(extras, &clock, &effective, &paths, running, Tailnet::off())?;
-        if flags.print_registry {
-            out(&registry_rows(&composition)?)?;
-            return Ok(Exit::Stopped);
-        }
-        out(&check_store_row(&paths.store, &composition.registry)?)?;
+    if reclaim::try_run_offline_mode(flags, extras, &clock, &config, &paths, running)? {
         return Ok(Exit::Stopped);
     }
     // A catalogue rebuild runs while the daemon is stopped, since it takes the store's lock:
@@ -812,6 +798,10 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
                 served_beside: sw_transport::VIEWS.iter().map(|&v| v.to_owned()).collect(),
                 // Below the floor nothing new is admitted, before the store wedges.
                 headroom: Some(crate::space::gauge()),
+                artifact_retention: reclaim::startup_retention(
+                    flags.artifact_max_age_days,
+                    flags.artifact_max_mb,
+                ),
                 flight_recorder: Some(crate::log::flight_recorder()),
                 #[cfg(feature = "harness")]
                 faults: extras.faults(),
