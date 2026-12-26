@@ -563,6 +563,7 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
         return;
     };
     federation.replicas.load();
+    federation.replicas.prune_expired(federation.now()).await;
     let mut last_peers_gen: Option<u64> = None;
     let mut last_evict = federation.now();
     let mut net_changes = federation.listener.subscribe_network_changes();
@@ -584,6 +585,7 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
         let now = federation.now();
         if now.duration_since(last_evict) >= SignedDuration::from_secs(60) {
             federation.view_cache.evict_idle(now);
+            federation.replicas.prune_expired(now).await;
             last_evict = now;
         }
         let slots = CONCURRENT.saturating_sub(greetings.len());

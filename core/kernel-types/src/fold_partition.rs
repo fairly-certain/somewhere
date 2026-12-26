@@ -69,6 +69,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
                     index: BTreeMap::new(),
                     subject_index: Default::default(),
                     verified_at: BTreeMap::new(),
+                    resource_fences: self.resource_fences.clone(),
                 },
             );
         }
@@ -106,6 +107,23 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
             self.subject_index.clear();
         }
         total
+    }
+
+    /// Clears `row.previous` on every row matching `predicate`, freeing duplicate value trees
+    /// without altering `current`, `changes`, or `runs`. Returns the number of rows cleared.
+    pub fn clear_previous_where(
+        &mut self,
+        mut predicate: impl FnMut(&K, &Latest<V>) -> bool,
+    ) -> usize {
+        let mut cleared = 0usize;
+        for (key, row) in &mut self.rows {
+            if row.previous.is_some() && predicate(key, row) {
+                row.previous = None;
+                row.cached_size.clear();
+                cleared += 1;
+            }
+        }
+        cleared
     }
 
     /// Normalizes legacy source identifiers (such as `observer:<cap>@<digest>|<subject>` ->

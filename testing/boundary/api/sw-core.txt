@@ -107,6 +107,7 @@ sw_core::Daemon: impl Daemon :: async fn grant(&self, granted_by: DecisionId) ->
 sw_core::Daemon: impl Daemon :: async fn hydrate_operation_result(&self, read: &mut OperationRead, max_bytes: usize) -> sw_kernel::HydratedOutput
 sw_core::Daemon: impl Daemon :: async fn hydrate_result_bounded(&self, record: &Operation, max_bytes: usize) -> sw_kernel::HydratedOutput
 sw_core::Daemon: impl Daemon :: async fn last_clock_gap(&self) -> Result<Option<ClockGap>, CoreError>
+sw_core::Daemon: impl Daemon :: async fn live_operation_capabilities(&self) -> Result<Vec<(OperationId, sw_kernel::CapabilityName)>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn log_reader(&self) -> Result<sw_kernel::LogReader, CoreError>
 sw_core::Daemon: impl Daemon :: async fn operation(&self, id: OperationId) -> Result<Option<OperationRead>, CoreError>
 sw_core::Daemon: impl Daemon :: async fn operations_of(&self, capabilities: Vec<CapabilityName>) -> Result<Vec<Operation>, CoreError>

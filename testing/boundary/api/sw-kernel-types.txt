@@ -685,6 +685,7 @@ sw_kernel_types::KeyedLatest: impl KeyedLatest<String, Value> :: fn view(&self, 
 sw_kernel_types::KeyedLatest: impl KeyedLatest<String, Value> :: fn view_filtered(&self, spec: &FoldSpec, cursor: Cursor, budget: Budget, offset: usize, arguments: &BTreeMap<String, String>, now: Timestamp) -> Result<ViewPage, sw_digest::CanonicalError>
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn apply(&mut self, read: SourceRead<K, V>)
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn apply_since(&mut self, read: SourceRead<K, V>, began: Option<Seq>)
+sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn clear_previous_where(&mut self, mut predicate: impl FnMut(&K, &Latest<V>) -> bool) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn coverage(&self, now: Timestamp) -> Vec<Coverage>
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn get(&self, key: &K) -> Option<&Latest<V>>
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn index_all(&self) -> &BTreeMap<String, BTreeSet<K>>
@@ -695,9 +696,12 @@ sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLa
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn len(&self) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn new(spec: Spec) -> Self
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn normalize_sources(&mut self, mut map_source: impl FnMut(&str) -> Option<String>, mut rekey_row: impl FnMut(&K, &mut V, &str) -> Option<K>) -> bool
+sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn prune_resource_fences(&mut self, cutoff: Timestamp) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn rebuild_index(&mut self, extract: impl Fn(&V) -> Option<String>)
+sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn record_resource_fences(&mut self, targets: impl IntoIterator<Item = String>, at: Timestamp, written: Seq) -> bool
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn replace(&mut self, read: SourceRead<K, V>, written: Seq, began: Option<Seq>)
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn replace_batch(&mut self, reads: Vec<SourceRead<K, V>>, written: Seq, began: Option<Seq>)
+sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn resource_fences(&self) -> &BTreeMap<String, (Timestamp, Seq)>
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn retain_newest(&mut self, max_rows: usize) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn retire_where(&mut self, mut drop_row: impl FnMut(&K, &Latest<V>) -> bool, mut drop_empty_source: impl FnMut(&str) -> bool) -> usize
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn rows(&self, now: Timestamp) -> Vec<(&K, &Latest<V>, Freshness)>

@@ -495,6 +495,7 @@ sw_kernel::LogReader: impl LogReader :: fn hydrate_result_output_bounded(&self, 
 sw_kernel::LogReader: impl LogReader :: fn last(&self) -> Result<Option<Cursor>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn new(reader: Reader, authority: DaemonId) -> Self
 sw_kernel::LogReader: impl LogReader :: fn operation(&self, id: OperationId) -> Result<Vec<Logged>, KernelError>
+sw_kernel::LogReader: impl LogReader :: fn operation_head(&self, id: OperationId, limit: usize) -> Result<Vec<Logged>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn outbox_after(&self, position: u64, limit: usize) -> Result<Vec<(u64, Logged)>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn retained(&self, reference: EvidenceId) -> Result<Option<crate::evidence::Artifact>, KernelError>
 sw_kernel::LogReader: impl LogReader :: fn snapshot_into(&self, dest: &std::path::Path) -> Result<u64, KernelError>
@@ -817,8 +818,10 @@ sw_kernel::Submitted::Accepted: Accepted { operation: OperationId, cursor: Optio
 sw_kernel::Submitted::Asked: Asked { operation: OperationId, ask: Box<Ask> }
 sw_kernel::Submitted::Delivered: Delivered { operation: OperationId }
 sw_kernel::Submitted::Existing: Existing { operation: OperationId }
+sw_kernel::Tail: impl Tail :: const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024
 sw_kernel::Tail: impl Tail :: fn new(capacity: usize) -> Self
 sw_kernel::Tail: impl Tail :: fn resume(&self, from: &Cursor) -> Resume
+sw_kernel::Tail: impl Tail :: fn with_budget(capacity: usize, max_bytes: usize) -> Self
 sw_kernel::Tail: struct Tail {..}  #[derive(Debug)]
 sw_kernel::Terminal: pub use sw_kernel_types::Terminal
 sw_kernel::TerminalKind: pub use sw_kernel_types::TerminalKind
@@ -1240,12 +1243,15 @@ sw_kernel::redact_sensitive: pub use sw_kernel_types::redact_sensitive
 sw_kernel::remote_decision_row: fn remote_row(record: &Operation, registry: &crate::registry::Registry, authority: &str) -> Option<Value>
 sw_kernel::replica: mod
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn apply(&mut self, registry: &Registry, entry: Entry, artifact: &dyn Fn(EvidenceId) -> Option<Value>) -> Result<(), Unreadable>
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn apply_tracking(&mut self, registry: &Registry, entry: Entry, artifact: &dyn Fn(EvidenceId) -> Option<Value>) -> Result<Vec<String>, Unreadable>
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn emptied(&self) -> Self
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn hold(&mut self, entry: Entry)
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn journal(&self, operation: OperationId) -> &[Entry]
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn journals(&self) -> impl Iterator<Item = (&OperationId, &[Entry])>
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn new(decls: impl IntoIterator<Item = ViewDecl>) -> Self
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn prune_expired(&mut self, now: jiff::Timestamp) -> Vec<String>
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn restore(&mut self, state: ViewState) -> Restored
+sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn state(&self, name: &str) -> Option<ViewState>
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn states(&self) -> Vec<ViewState>
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn tombstone(&mut self, operation: OperationId, deleted: impl Fn(Seq) -> bool)
 sw_kernel::replica::ReplicaFold: impl ReplicaFold :: fn unfolded(&self) -> impl Iterator<Item = &str>

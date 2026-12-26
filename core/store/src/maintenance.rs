@@ -90,6 +90,14 @@ impl Store {
         Ok(reclaimed)
     }
 
+    /// Runs a non-blocking passive WAL checkpoint so committed frames flush back into the
+    /// main database file and WAL space can be reused without stalling readers or writers.
+    pub fn checkpoint_passive(&mut self) -> Result<(), StoreError> {
+        self.writer
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .map_err(|e| StoreError::sqlite(&self.path, e))
+    }
+
     /// Ensures an additive auxiliary index table `name` exists and is registered in `meta`,
     /// running `ddl` and `populate` in one `Txn<Full>` the first time. Existing stores gain
     /// derived indexes without breaking the catalogue cut. Returns `true` when created.

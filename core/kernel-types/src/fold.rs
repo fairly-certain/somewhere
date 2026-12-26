@@ -175,6 +175,11 @@ pub struct KeyedLatest<K: Ord, V> {
     /// while live coverage and row freshness stay current across unchanged cycles.
     #[serde(skip)]
     pub(crate) verified_at: BTreeMap<String, Timestamp>,
+    /// Resource-level write fences `(released_at, written_seq)` recorded when a releasing
+    /// capability ends claims for a resource, so an overlapping read that began before
+    /// `written_seq` cannot resurrect claims whose prior rows were already pruned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) resource_fences: BTreeMap<String, (Timestamp, Seq)>,
 }
 
 impl<K: Ord + PartialEq, V: PartialEq> PartialEq for KeyedLatest<K, V> {
@@ -184,6 +189,7 @@ impl<K: Ord + PartialEq, V: PartialEq> PartialEq for KeyedLatest<K, V> {
             && self.sources == other.sources
             && self.next == other.next
             && self.skipped == other.skipped
+            && self.resource_fences == other.resource_fences
     }
 }
 
@@ -205,6 +211,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
             index: BTreeMap::new(),
             subject_index: SubjectIndexCache::default(),
             verified_at: BTreeMap::new(),
+            resource_fences: BTreeMap::new(),
         }
     }
 
@@ -502,6 +509,48 @@ impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> {
     /// The maintained secondary index map.
     pub fn index_all(&self) -> &BTreeMap<String, BTreeSet<K>> {
         &self.index
+    }
+
+    /// Records resource-level write fences `(at, written)` for each target resource.
+    /// Updates an entry whenever it is absent, `written > existing.1`, or
+    /// `(written == existing.1 && at > existing.0)`. Returns whether any entry changed.
+    pub fn record_resource_fences(
+        &mut self,
+        targets: impl IntoIterator<Item = String>,
+        at: Timestamp,
+        written: Seq,
+    ) -> bool {
+        let mut changed = false;
+        for target in targets {
+            match self.resource_fences.get_mut(&target) {
+                Some(existing)
+                    if written > existing.1 || (written == existing.1 && at > existing.0) =>
+                {
+                    *existing = (at, written);
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.resource_fences.insert(target, (at, written));
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Recorded resource-level write fences mapping target resource to `(released_at, written_seq)`.
+    pub fn resource_fences(&self) -> &BTreeMap<String, (Timestamp, Seq)> {
+        &self.resource_fences
+    }
+
+    /// Retains only resource-level write fences whose `released_at >= cutoff`, returning the
+    /// number of fences removed.
+    pub fn prune_resource_fences(&mut self, cutoff: Timestamp) -> usize {
+        let before = self.resource_fences.len();
+        self.resource_fences
+            .retain(|_, &mut (released_at, _)| released_at >= cutoff);
+        before.saturating_sub(self.resource_fences.len())
     }
 
     /// Records an entry this build could not read, which every View of the fold names in

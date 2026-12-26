@@ -54,34 +54,51 @@ fn snapshot_fold_digest(base: String, partitioned: bool) -> String {
     }
 }
 
-/// Writes every View's fold (including per-Context partitions) as it holds every entry
-/// through `through`.
-pub(crate) fn save(core: &mut Core, tx: &mut Txn<'_, Full>, through: Seq) -> Result<(), Abort> {
+/// Writes one keyed-latest View's fold (including per-Context partitions) as it holds every
+/// entry through `through`.
+pub(crate) fn save_view(
+    core: &Core,
+    tx: &mut Txn<'_, Full>,
+    name: &str,
+    through: Seq,
+) -> Result<(), Abort> {
+    let Some(folded) = core.views.get(name) else {
+        return Ok(());
+    };
     let digest = |e: sw_digest::CanonicalError| crate::kernel::malformed(e.to_string());
-    for (name, folded) in &core.views {
-        let base = folded.decl.fold.digest().map_err(digest)?.to_string();
-        let fold = snapshot_fold_digest(base, folded.is_partitioned());
+    let base = folded.decl.fold.digest().map_err(digest)?.to_string();
+    let fold = snapshot_fold_digest(base, folded.is_partitioned());
+    put(
+        tx,
+        name,
+        &Row {
+            fold: fold.clone(),
+            through,
+            state: folded.default.clone(),
+        },
+    )?;
+    for (ctx, latest) in &folded.contexts {
         put(
             tx,
-            name,
+            &format!("{name}@ctx:{}", ctx.as_str()),
             &Row {
                 fold: fold.clone(),
                 through,
-                state: folded.default.clone(),
+                state: latest.clone(),
             },
         )?;
-        for (ctx, latest) in &folded.contexts {
-            put(
-                tx,
-                &format!("{name}@ctx:{}", ctx.as_str()),
-                &Row {
-                    fold: fold.clone(),
-                    through,
-                    state: latest.clone(),
-                },
-            )?;
-        }
     }
+    Ok(())
+}
+
+/// Writes every View's fold (including per-Context partitions) as it holds every entry
+/// through `through`.
+pub(crate) fn save(core: &mut Core, tx: &mut Txn<'_, Full>, through: Seq) -> Result<(), Abort> {
+    let names: Vec<String> = core.views.keys().cloned().collect();
+    for name in &names {
+        save_view(core, tx, name, through)?;
+    }
+    let digest = |e: sw_digest::CanonicalError| crate::kernel::malformed(e.to_string());
     if let Some(router) = &core.router {
         let base = router.digest().map_err(digest)?.to_string();
         let fold = snapshot_fold_digest(base, true);

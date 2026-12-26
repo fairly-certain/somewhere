@@ -629,3 +629,53 @@ fn a_late_dynamic_feed_operation_backfills_its_opening_entries_without_journal_o
     assert_eq!(receipt3.added, 0);
     assert_eq!(receipt3.duplicates, 1);
 }
+
+#[test]
+fn machines_result_marks_only_machines_view_dirty_not_claims() {
+    let machines_decl = ViewDecl::new(
+        FoldSpec {
+            view: "machines".into(),
+            key: "/name".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        CapabilityName::new(READ).unwrap(),
+        "/machines",
+    );
+    let claims_decl = ViewDecl {
+        fold: FoldSpec {
+            view: "claims".into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        capability: CapabilityName::new("claims.assert.v1").unwrap(),
+        rows: "/claims".into(),
+        source: None,
+        updates: Vec::new(),
+        completeness: None,
+        resources: None,
+        dynamic: Some(sw_kernel::DynamicFeed {
+            rows: "/claims".into(),
+            subjects: Some("/claim_subjects".into()),
+            principal_capabilities: vec![CapabilityName::new("claims.assert.v1").unwrap()],
+        }),
+        index: Some("/object_key".into()),
+        partition: sw_kernel::ViewPartition::Context,
+    };
+    let fold = ReplicaFold::new([machines_decl, claims_decl]);
+    let mut r = Replica::new(B, fold);
+    r.position = Position::Following { seq: 0 };
+    r.authority_epoch = AuthorityEpoch(2);
+
+    let p = page(0, 4, 4, read(1, &["m-1"]));
+    r.receive(&p, &registry(), ME, HEARTBEAT).unwrap();
+    assert_eq!(r.dirty.views, BTreeSet::from(["machines".to_owned()]));
+
+    let delta = r.take_save_delta().expect("machines view dirty");
+    let views = delta.views.expect("views delta present");
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].view, "machines");
+}

@@ -55,9 +55,15 @@ pub struct Replicas {
     empty: OnceLock<ReplicaFold>,
     /// Monotonic revision bumped whenever any replica's state or the set of replicas changes.
     revision: AtomicU64,
+    /// Serialises `take_save_delta` through SQLite commit (and `drop_origin`) so concurrent
+    /// saves (e.g. an older prune racing a newer exchange) cannot commit out of order or
+    /// regress persisted cursor/epoch/views. Never hold `self.held` across `.await`.
+    persist_lock: tokio::sync::Mutex<()>,
     pub(crate) journal_changes: tokio::sync::watch::Sender<()>,
     /// How many SQLite store writes ran across all replicas (diagnostic/test counter).
     store_writes: AtomicU64,
+    #[cfg(test)]
+    before_store_write_notify: tokio::sync::Notify,
     /// How many View-affecting folds or snapshot resets ran across all replicas.
     view_folds: AtomicU64,
 }
@@ -75,8 +81,11 @@ impl Replicas {
                 .collect(),
             empty: OnceLock::new(),
             revision: AtomicU64::new(1),
+            persist_lock: tokio::sync::Mutex::new(()),
             journal_changes: Default::default(),
             store_writes: AtomicU64::new(0),
+            #[cfg(test)]
+            before_store_write_notify: tokio::sync::Notify::new(),
             view_folds: AtomicU64::new(0),
         }
     }
@@ -141,6 +150,24 @@ impl Replicas {
     /// authority's last-known rows before any exchange.
     pub fn load(&self) {
         let _ = self.empty();
+    }
+
+    /// Prunes expired observer claims and old ended claims across every loaded replica,
+    /// persisting only the Views that actually changed.
+    pub(crate) async fn prune_expired(&self, now: jiff::Timestamp) {
+        let changed: Vec<String> = match self.held.lock() {
+            Ok(mut held) => held
+                .iter_mut()
+                .filter_map(|(origin, replica)| replica.prune_expired(now).then(|| origin.clone()))
+                .collect(),
+            Err(_) => return,
+        };
+        if !changed.is_empty() {
+            self.bump_revision();
+            for origin in changed {
+                self.save(&origin).await;
+            }
+        }
     }
 
     /// Whether any replicated peer authority is currently held in memory.
@@ -263,6 +290,7 @@ impl Replicas {
             }
             return;
         };
+        let _persist = self.persist_lock.lock().await;
         let delta = match self.held.lock() {
             Ok(mut held) => match held.get_mut(origin).and_then(Replica::take_save_delta) {
                 Some(delta) => delta,
@@ -271,6 +299,8 @@ impl Replicas {
             Err(_) => return,
         };
         self.store_writes.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.before_store_write_notify.notify_waiters();
         let mut work = tokio::task::JoinSet::new();
         work.spawn_blocking(move || {
             store
@@ -327,6 +357,7 @@ impl Replicas {
 
     async fn forget_stored(&self, origin: &str) {
         if let Some(store) = self.store.clone() {
+            let _persist = self.persist_lock.lock().await;
             let origin_owned = origin.to_owned();
             let mut work = tokio::task::JoinSet::new();
             work.spawn_blocking(move || {
@@ -673,4 +704,275 @@ pub async fn sync_crdt_with_peer(
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use serde_json::{Value, json};
+    use sw_kernel::replica::ReplicaFold;
+    use sw_kernel::{CapabilityName, Entry, FoldSpec, RegistryBuilder, ViewDecl};
+
+    use super::*;
+    use crate::wire::{Frame, Page, SnapshotPage};
+
+    const ME: &str = "dmn_01M6FYH37WM416B4G08RYAJBBG";
+    const HEARTBEAT: &str = "kernel.daemon.heartbeat.v1";
+    const READ: &str = "inventory.observe.v1";
+
+    fn at(s: i64) -> Timestamp {
+        Timestamp::from_second(1_794_000_000 + s).unwrap()
+    }
+
+    fn machines_decl() -> ViewDecl {
+        ViewDecl::new(
+            FoldSpec {
+                view: "machines".into(),
+                key: "/name".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            CapabilityName::new(READ).unwrap(),
+            "/machines",
+        )
+    }
+
+    fn make_entry(seq: u64, op: &str, kind: &str, ts: Timestamp, members: Value) -> Entry {
+        let mut value = json!({"seq": seq, "operation": op, "kind": kind, "at": ts.to_string()});
+        if let (Some(out), Some(add)) = (value.as_object_mut(), members.as_object()) {
+            out.extend(add.clone());
+        }
+        Entry::from_json(value).unwrap()
+    }
+
+    fn inventory_frames(
+        origin: &str,
+        op: &str,
+        seq: u64,
+        names: &[&str],
+        ts: Timestamp,
+    ) -> Vec<Frame> {
+        let machines: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"name": n, "status": "running"}))
+            .collect();
+        let make_frame = |entry: Entry| Frame {
+            origin: origin.to_owned(),
+            epoch: 2,
+            seq: entry.seq.get(),
+            operation: entry.operation,
+            capability: CapabilityName::new(READ).unwrap(),
+            resource: None,
+            tombstone: None,
+            entry,
+        };
+        vec![
+            make_frame(make_entry(
+                seq,
+                op,
+                "accepted",
+                ts,
+                json!({
+                    "decision": "dec_01M6G4SN3EDVQ0Q013B4DMDYM3",
+                    "principal": origin,
+                    "key": op,
+                    "capability": READ,
+                    "payload_digest": format!("sha256:{}", "0".repeat(64))
+                }),
+            )),
+            make_frame(make_entry(
+                seq + 1,
+                op,
+                "intent",
+                ts,
+                json!({"effect": "repeatable_read", "arguments": {}, "parent": null}),
+            )),
+            make_frame(make_entry(
+                seq + 2,
+                op,
+                "effect_begun",
+                ts,
+                json!({"provider": "fake", "worker": "w1", "restart": 0}),
+            )),
+            make_frame(make_entry(
+                seq + 3,
+                op,
+                "result",
+                ts,
+                json!({"state": "succeeded", "artifacts": [], "machines": machines}),
+            )),
+        ]
+    }
+
+    /// Verifies that `persist_lock` serialises delta extraction through SQLite commit so a
+    /// concurrent older save blocked on the store cannot race a newer exchange save and
+    /// regress persisted cursor or View rows.
+    #[tokio::test]
+    async fn concurrent_saves_serialize_extraction_through_sqlite_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("swd.replicas.db");
+        let store = store::Replicas::open(&db_path).unwrap();
+        let replicas = Arc::new(Replicas::new(Some(store), vec![machines_decl()]));
+        let empty = ReplicaFold::new([machines_decl()]);
+        let registry = RegistryBuilder::new(1).build().unwrap();
+        let origin = "dmn_01M6G4SN3EDVQ0Q013B4DM0001".to_owned();
+
+        // Baseline snapshot committed at cursor 4.
+        let init = SnapshotPage {
+            origin: origin.clone(),
+            epoch: 2,
+            build: "dev".into(),
+            seq: 0,
+            offset: 0,
+            next: 0,
+            total: 0,
+            generations: Vec::new(),
+            views: Vec::new(),
+            frames: Vec::new(),
+            artifacts: Vec::new(),
+        };
+        replicas.apply_snapshot_for_test(&origin, init, &empty, ME, HEARTBEAT);
+        let base_page = Page {
+            origin: origin.clone(),
+            epoch: 2,
+            build: "dev".into(),
+            after: 0,
+            through: 4,
+            last: 4,
+            frames: inventory_frames(
+                &origin,
+                "op_01M6G4SN3EDVQ0Q013B49P0001",
+                1,
+                &["base"],
+                at(10),
+            ),
+            artifacts: Vec::new(),
+        };
+        replicas.apply_page_for_test(&origin, &base_page, &registry, ME, HEARTBEAT);
+        replicas.save(&origin).await;
+        assert_eq!(replicas.store_writes(), 1);
+
+        // Apply older update (cursor 10, machine "old").
+        let old_page = Page {
+            origin: origin.clone(),
+            epoch: 2,
+            build: "dev".into(),
+            after: 4,
+            through: 10,
+            last: 10,
+            frames: inventory_frames(
+                &origin,
+                "op_01M6G4SN3EDVQ0Q013B49P0002",
+                7,
+                &["old"],
+                at(20),
+            ),
+            artifacts: Vec::new(),
+        };
+        replicas.apply_page_for_test(&origin, &old_page, &registry, ME, HEARTBEAT);
+
+        // Hold the underlying SQLite store mutex on a dedicated OS thread so save A acquires
+        // `persist_lock`, extracts its delta, and blocks inside `spawn_blocking` before committing.
+        let store_handle = replicas.store.clone().unwrap();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = std::thread::spawn(move || {
+            let guard = store_handle.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        locked_rx.await.unwrap();
+
+        let task_a = {
+            let entered_write = replicas.before_store_write_notify.notified();
+            tokio::pin!(entered_write);
+            entered_write.as_mut().enable();
+
+            let replicas_a = Arc::clone(&replicas);
+            let origin_a = origin.clone();
+            let task_a = tokio::spawn(async move {
+                replicas_a.save(&origin_a).await;
+            });
+
+            // Wait deterministically via explicit notification until task A has acquired
+            // `persist_lock`, extracted delta A, and started its blocked `spawn_blocking` write.
+            while replicas.store_writes.load(Ordering::Relaxed) < 2 {
+                entered_write.as_mut().await;
+                entered_write.set(replicas.before_store_write_notify.notified());
+                entered_write.as_mut().enable();
+            }
+            task_a
+        };
+        assert!(
+            replicas.persist_lock.try_lock().is_err(),
+            "task A must hold persist_lock until delta A commits"
+        );
+
+        // While task A is blocked before committing delta A, apply newer update (cursor 20,
+        // machine "new") and poll task B directly to `Pending` on `persist_lock`.
+        let new_page = Page {
+            origin: origin.clone(),
+            epoch: 2,
+            build: "dev".into(),
+            after: 10,
+            through: 20,
+            last: 20,
+            frames: inventory_frames(
+                &origin,
+                "op_01M6G4SN3EDVQ0Q013B49P0003",
+                17,
+                &["new"],
+                at(30),
+            ),
+            artifacts: Vec::new(),
+        };
+        replicas.apply_page_for_test(&origin, &new_page, &registry, ME, HEARTBEAT);
+
+        {
+            let mut fut_b = std::pin::pin!(replicas.save(&origin));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                std::future::Future::poll(fut_b.as_mut(), &mut cx).is_pending(),
+                "task B must park on persist_lock while task A is committing delta A"
+            );
+            assert_eq!(
+                replicas.store_writes.load(Ordering::Relaxed),
+                2,
+                "task B must wait on persist_lock until task A commits"
+            );
+            assert!(
+                replicas
+                    .held
+                    .lock()
+                    .unwrap()
+                    .get(&origin)
+                    .unwrap()
+                    .needs_store_write(),
+                "task B must not extract delta B before task A finishes committing delta A"
+            );
+
+            // Release store lock and let both saves complete in strict order.
+            release_tx.send(()).unwrap();
+            blocker.join().unwrap();
+            task_a.await.unwrap();
+            fut_b.await;
+        }
+        assert_eq!(replicas.store_writes(), 3);
+        drop(replicas);
+
+        // Reopen from disk and confirm cursor 20 and "new" persisted (no regression).
+        let mut reopened_store = store::Replicas::open(&db_path).unwrap();
+        let loaded = reopened_store.load(&empty).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let r = &loaded[0];
+        assert_eq!(r.ask(), Ask::Page { after: 20 });
+        let (_, latest) = r.fold().view("machines").unwrap();
+        let names: Vec<&str> = latest.values().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, vec!["new"]);
+    }
 }

@@ -218,12 +218,22 @@ impl ReplicaFold {
         entry: Entry,
         artifact: &dyn Fn(EvidenceId) -> Option<Value>,
     ) -> Result<(), Unreadable> {
+        self.apply_tracking(registry, entry, artifact).map(|_| ())
+    }
+
+    /// Same as [`Self::apply`], returning the names of Views whose folded state changed.
+    pub fn apply_tracking(
+        &mut self,
+        registry: &Registry,
+        entry: Entry,
+        artifact: &dyn Fn(EvidenceId) -> Option<Value>,
+    ) -> Result<Vec<String>, Unreadable> {
         let operation = entry.operation;
         let (seq, at) = (entry.seq, entry.at);
         let folds = matches!(entry.body, Body::Result(_) | Body::Settled(_));
         let journal = self.journals.entry(operation).or_default();
         if journal.iter().any(|e| e.seq == entry.seq) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let out_of_order = journal.last().is_some_and(|last| entry.seq < last.seq);
         journal.push(entry);
@@ -231,9 +241,10 @@ impl ReplicaFold {
             journal.sort_by_key(|e| e.seq);
         }
         if !folds {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let record = fold(journal)?;
+        let mut changed = Vec::new();
         if let Some(Body::Result(result)) = journal.last().map(|e| &e.body) {
             let began = began(journal);
             fold_views(
@@ -244,12 +255,38 @@ impl ReplicaFold {
                 result,
                 (at, seq, began, &BTreeMap::new()),
                 artifact,
+                Some(&mut changed),
             );
         }
         if record.settled() && !crate::schedule::recurs(&record) {
             self.journals.remove(&operation);
         }
-        Ok(())
+        Ok(changed)
+    }
+
+    /// Prunes expired observer claims, old ended claims, orphaned sources, and observer
+    /// `previous` trees across dynamic Views (both default and per-context partitions),
+    /// returning the names of Views that changed.
+    pub fn prune_expired(&mut self, now: jiff::Timestamp) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (name, folded) in &mut self.views {
+            if folded.decl.dynamic.is_none() {
+                continue;
+            }
+            let mut pruned = crate::claims_fold::prune_expired_dynamic_claims(
+                &folded.decl,
+                &mut folded.default,
+                now,
+            );
+            for ctx_latest in folded.contexts.values_mut() {
+                pruned +=
+                    crate::claims_fold::prune_expired_dynamic_claims(&folded.decl, ctx_latest, now);
+            }
+            if pruned > 0 {
+                changed.push(name.clone());
+            }
+        }
+        changed
     }
 
     /// Applies a compaction's tombstone: the entries of `operation` it deleted leave the
@@ -277,6 +314,16 @@ impl ReplicaFold {
             .collect()
     }
 
+    /// One View's state, cloned without touching sibling Views.
+    pub fn state(&self, name: &str) -> Option<ViewState> {
+        let folded = self.views.get(name)?;
+        Some(ViewState {
+            view: name.to_owned(),
+            fold: folded.decl.fold.digest().ok()?.to_string(),
+            state: folded.default.clone(),
+        })
+    }
+
     /// One View's fold and state.
     pub fn view(&self, name: &str) -> Option<(&FoldSpec, &KeyedLatest<String, Value>)> {
         self.views
@@ -297,5 +344,91 @@ impl ReplicaFold {
     /// The journal held of one Operation.
     pub fn journal(&self, operation: OperationId) -> &[Entry] {
         self.journals.get(&operation).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::json;
+
+    use super::*;
+    use crate::fold::{CoverageStatus, SourceRead};
+
+    #[test]
+    fn prune_expired_prunes_non_default_context_partitions() {
+        let decl = ViewDecl {
+            fold: FoldSpec {
+                view: "claims".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            capability: CapabilityName::new("claims.assert.v1").unwrap(),
+            rows: "/claims".into(),
+            source: None,
+            updates: Vec::new(),
+            completeness: None,
+            resources: None,
+            dynamic: Some(crate::DynamicFeed {
+                rows: "/claims".into(),
+                subjects: None,
+                principal_capabilities: vec![CapabilityName::new("claims.assert.v1").unwrap()],
+            }),
+            index: Some("/object_key".into()),
+            partition: sw_kernel_types::ViewPartition::Context,
+        };
+        let mut replica_fold = ReplicaFold::new([decl]);
+        let now: Timestamp = "2026-12-26T12:00:00Z".parse().unwrap();
+        let expired = now - SignedDuration::from_hours(25);
+        let fresh = now - SignedDuration::from_hours(2);
+
+        let ctx = crate::context::ContextId::new("project-a").unwrap();
+        let ctx_latest = replica_fold
+            .views
+            .get_mut("claims")
+            .unwrap()
+            .for_context_mut(&ctx);
+        ctx_latest.apply(SourceRead {
+            source: "observer:git.observe.v1|m_old".into(),
+            observed_at: expired,
+            received_at: expired,
+            status: CoverageStatus::Checked,
+            complete: true,
+            rows: vec![(
+                "old_ctx_key".into(),
+                json!({"object_key": "value:old", "stale_at": expired}),
+            )],
+            detail: None,
+            evidence: None,
+        });
+        ctx_latest.apply(SourceRead {
+            source: "observer:git.observe.v1|m_fresh".into(),
+            observed_at: fresh,
+            received_at: fresh,
+            status: CoverageStatus::Checked,
+            complete: true,
+            rows: vec![(
+                "fresh_ctx_key".into(),
+                json!({"object_key": "value:fresh", "stale_at": fresh}),
+            )],
+            detail: None,
+            evidence: None,
+        });
+
+        let changed = replica_fold.prune_expired(now);
+        assert_eq!(changed, vec!["claims".to_owned()]);
+        let ctx_after = replica_fold
+            .views
+            .get("claims")
+            .unwrap()
+            .contexts
+            .get(&ctx)
+            .unwrap();
+        assert!(ctx_after.get(&"old_ctx_key".to_owned()).is_none());
+        assert!(ctx_after.get(&"fresh_ctx_key".to_owned()).is_some());
+        assert!(ctx_after.index_lookup("value:old").is_none());
+        assert!(ctx_after.index_lookup("value:fresh").is_some());
     }
 }

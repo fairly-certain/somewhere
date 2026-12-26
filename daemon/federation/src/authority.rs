@@ -222,6 +222,12 @@ impl Served {
         after: u64,
         bytes: usize,
     ) -> Result<Page, EffectError> {
+        if let Ok(mut all) = self.held.lock()
+            && !all.is_empty()
+        {
+            let now = daemon.now();
+            all.retain(|_, h| now.duration_since(h.taken) < HELD_FOR);
+        }
         let reader = self.reader(daemon).await?;
         let dedupe_state = match catalogue {
             Some(cat) => Some(self.dedupe.lock().map_err(store)?.advance(cat, after)),
@@ -272,6 +278,11 @@ impl Served {
         bytes: usize,
     ) -> Result<SnapshotPage, EffectError> {
         if offset == 0 {
+            if let Ok(mut all) = self.held.lock() {
+                let now = daemon.now();
+                all.remove(catalogue);
+                all.retain(|_, h| now.duration_since(h.taken) < HELD_FOR);
+            }
             self.dedupe.lock().map_err(store)?.reset(catalogue);
             let snapshot = daemon
                 .replication_snapshot(
@@ -348,9 +359,10 @@ impl Served {
         let info = daemon.info();
         let (origin, build) = (info.id.to_string(), info.build.clone());
         let mut work = JoinSet::new();
+        let held_for_page = Arc::clone(&held);
         work.spawn_blocking(move || {
             let reader = reader.lock().map_err(store)?;
-            snapshot_page(&reader, &held, origin, build, offset, bytes)
+            snapshot_page(&reader, &held_for_page, origin, build, offset, bytes)
         });
         let page = work
             .join_next()
@@ -359,6 +371,9 @@ impl Served {
             .map_err(store)??;
         if page.next == 0
             && let Ok(mut all) = self.held.lock()
+            && all
+                .get(catalogue)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &held))
         {
             all.remove(catalogue);
         }
@@ -389,12 +404,12 @@ fn known(
     operation: OperationId,
     permit: &Permit,
 ) -> Result<Known, EffectError> {
-    let journal = reader.operation(operation).map_err(store)?;
+    let head = reader.operation_head(operation, 2).map_err(store)?;
     let mut capability = None;
     let mut target = None;
     let mut carried = false;
     let mut opening = Vec::new();
-    for logged in journal.iter().take(2) {
+    for logged in &head {
         if let Ok(entry) = &logged.entry {
             let open_epoch = logged.cursor.epoch.get();
             match &entry.body {
@@ -429,6 +444,7 @@ fn known(
             .as_ref()
             .is_some_and(|c| !permit.capabilities.contains(c))
     {
+        let journal = reader.operation(operation).map_err(store)?;
         for logged in &journal {
             if let Ok(entry) = &logged.entry
                 && let Body::Result(result) = &entry.body

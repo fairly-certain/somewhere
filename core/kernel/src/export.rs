@@ -66,7 +66,7 @@ pub(crate) fn tree(core: &Core, id: OperationId) -> Result<Tree, Refusal> {
     let mut evidence = BTreeMap::new();
     let mut stack = vec![id];
     while let Some(next) = stack.pop() {
-        let record = core.operation_of(next).ok_or_else(|| {
+        let record = core.operation_of_cow(next).ok_or_else(|| {
             Refusal::new(
                 Code::Failed,
                 reason::SW_OPERATION_UNKNOWN,
@@ -74,8 +74,8 @@ pub(crate) fn tree(core: &Core, id: OperationId) -> Result<Tree, Refusal> {
             )
             .with_hint("Name the op_ ID a tool result or the operation View gives.")
         })?;
-        entries.extend(core.journal_of(next).iter().cloned());
-        let refs: Vec<Evidence> = crate::resume::evidence_of(core, record)
+        entries.extend(core.journal_of_cow(next).iter().cloned());
+        let refs: Vec<Evidence> = crate::resume::evidence_of(core, record.as_ref())
             .into_iter()
             .map(|r| {
                 let bytes = record
@@ -103,7 +103,7 @@ pub(crate) fn tree(core: &Core, id: OperationId) -> Result<Tree, Refusal> {
                 stack.push(child);
             }
         }
-        operations.push(record.clone());
+        operations.push(record.into_owned());
     }
     entries.sort_by_key(|e| e.seq);
     Ok(Tree {

@@ -28,7 +28,7 @@ impl Replica {
     /// persisted to the store.
     pub fn needs_store_write(&self) -> bool {
         self.dirty.reset
-            || self.dirty.views
+            || !self.dirty.views.is_empty()
             || !self.dirty.journals.is_empty()
             || !self.dirty.proxied.is_empty()
             || !self.dirty.artifact_blobs.is_empty()
@@ -47,7 +47,19 @@ impl Replica {
             return None;
         }
         let reset = self.dirty.reset;
-        let views = (reset || self.dirty.views).then(|| self.fold.states());
+        let views = if reset {
+            Some(self.fold.states())
+        } else if !self.dirty.views.is_empty() {
+            Some(
+                self.dirty
+                    .views
+                    .iter()
+                    .filter_map(|name| self.fold.state(name))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let journals = if reset {
             self.fold
                 .journals()

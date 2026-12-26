@@ -58,6 +58,9 @@ pub(crate) struct RetentionState {
     record_cache: ReadCache<OperationId, Operation>,
     journal_cache: ReadCache<OperationId, Vec<Entry>>,
     pub(crate) last_seq: Seq,
+    /// Latest committed log entry timestamp observed during replay/absorb, used for
+    /// deterministic `Kernel::open` pruning without depending on wall-clock `now`.
+    pub(crate) last_entry_at: Option<jiff::Timestamp>,
     /// Highest `last_seq` among settled Operations evicted from `Core::records` by F202.
     /// Any `operations` View query with `after_seq >= evicted_max_seq` (or when `Seq::ZERO`)
     /// is guaranteed to be served completely from in-memory `Core::records`.
@@ -94,6 +97,7 @@ impl RetentionState {
             record_cache: ReadCache::default(),
             journal_cache: ReadCache::default(),
             last_seq: Seq::ZERO,
+            last_entry_at: None,
             evicted_max_seq: Seq::ZERO,
             by_last_seq: BTreeSet::new(),
             live_by_bundle: BTreeMap::new(),
@@ -103,6 +107,13 @@ impl RetentionState {
     pub(crate) fn clear_read_cache(&mut self) {
         self.record_cache.clear();
         self.journal_cache.clear();
+    }
+
+    pub(crate) fn trim_read_caches(&mut self) {
+        self.record_cache
+            .clear_if_over(keys::MAX_READ_CACHE_ENTRIES);
+        self.journal_cache
+            .clear_if_over(keys::MAX_READ_CACHE_ENTRIES);
     }
 
     #[cfg(test)]
@@ -177,6 +188,28 @@ impl Core {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// One Operation's journal, serving settled Operations transparently from SQLite and
+    /// returning `Cow::Owned` once `journal_cache` reaches `MAX_READ_CACHE_ENTRIES`.
+    pub(crate) fn journal_of_cow(&self, id: OperationId) -> std::borrow::Cow<'_, [Entry]> {
+        if let Some(journal) = self.journals.get(&id) {
+            return std::borrow::Cow::Borrowed(journal.as_slice());
+        }
+        match self.retention.journal_cache.get_or_load_capped(
+            id,
+            keys::MAX_READ_CACHE_ENTRIES,
+            || {
+                self.retention
+                    .with_reader(|conn| keys::load_journal_conn(conn, id))
+                    .ok()
+                    .flatten()
+            },
+        ) {
+            Some(std::borrow::Cow::Borrowed(v)) => std::borrow::Cow::Borrowed(v.as_slice()),
+            Some(std::borrow::Cow::Owned(v)) => std::borrow::Cow::Owned(v),
+            None => std::borrow::Cow::Borrowed(&[]),
+        }
+    }
+
     /// One Operation's record, reconstructing evicted settled Operations from SQLite.
     pub(crate) fn operation_of(&self, id: OperationId) -> Option<&Operation> {
         if let Some(record) = self.records.get(&id) {
@@ -191,6 +224,28 @@ impl Core {
                 .ok()
                 .flatten()
         })
+    }
+
+    /// One Operation's record, returning `Cow::Owned` once `record_cache` reaches
+    /// `MAX_READ_CACHE_ENTRIES` so bulk read traversals never grow the cache unboundedly.
+    pub(crate) fn operation_of_cow(
+        &self,
+        id: OperationId,
+    ) -> Option<std::borrow::Cow<'_, Operation>> {
+        if let Some(record) = self.records.get(&id) {
+            return Some(std::borrow::Cow::Borrowed(record));
+        }
+        if self.unreadable.contains_key(&id) {
+            return None;
+        }
+        self.retention
+            .record_cache
+            .get_or_load_capped(id, keys::MAX_READ_CACHE_ENTRIES, || {
+                self.retention
+                    .with_reader(|conn| keys::load_operation_conn(conn, id))
+                    .ok()
+                    .flatten()
+            })
     }
 
     /// One Operation's record inside an active SQLite connection/transaction, reconstructing
@@ -306,8 +361,20 @@ impl Core {
                 after = logged.cursor.seq;
                 match logged.entry {
                     Ok(entry) if refused.contains(&entry.operation) => {
-                        for folded in self.views.values_mut() {
-                            folded.skip(logged.cursor.seq);
+                        self.retention.last_seq = self.retention.last_seq.max(logged.cursor.seq);
+                        self.retention.last_entry_at = Some(
+                            self.retention
+                                .last_entry_at
+                                .map_or(entry.at, |prev| prev.max(entry.at)),
+                        );
+                        for (name, folded) in &mut self.views {
+                            if self
+                                .views_through
+                                .get(name)
+                                .is_none_or(|&through| logged.cursor.seq > through)
+                            {
+                                folded.skip(logged.cursor.seq);
+                            }
                         }
                     }
                     Ok(entry) => {
@@ -317,6 +384,7 @@ impl Core {
                         }
                     }
                     Err(unreadable) => {
+                        self.retention.last_seq = self.retention.last_seq.max(logged.cursor.seq);
                         if let Some(op) = unreadable.operation {
                             self.unreadable.insert(op, unreadable);
                             let removed_parent = if let Some(removed) = self.remove_record(op) {
@@ -334,8 +402,14 @@ impl Core {
                             self.retention.latest_confirmed.remove(&op);
                             self.prune_borrowed_by(op);
                         }
-                        for folded in self.views.values_mut() {
-                            folded.skip(logged.cursor.seq);
+                        for (name, folded) in &mut self.views {
+                            if self
+                                .views_through
+                                .get(name)
+                                .is_none_or(|&through| logged.cursor.seq > through)
+                            {
+                                folded.skip(logged.cursor.seq);
+                            }
                         }
                     }
                 }
@@ -352,6 +426,11 @@ impl Core {
     pub(crate) fn absorb_entry(&mut self, cursor: Cursor, entry: Entry, artifact: &Artifacts<'_>) {
         let op = entry.operation;
         self.retention.last_seq = self.retention.last_seq.max(cursor.seq);
+        self.retention.last_entry_at = Some(
+            self.retention
+                .last_entry_at
+                .map_or(entry.at, |prev| prev.max(entry.at)),
+        );
         let is_reopen = matches!(entry.body, Body::Admitted(Admitted::Reopen { .. }));
         let is_resnapshot = matches!(entry.body, Body::Resnapshot(_));
 
@@ -533,6 +612,7 @@ impl Core {
                         result,
                         (entry.at, cursor.seq, begun_seq, &self.views_through),
                         artifact,
+                        None,
                     );
                 }
                 let journal_slice = self.journals.get(&op).map_or(&[][..], Vec::as_slice);
@@ -1312,6 +1392,811 @@ mod wave2a_soak_tests {
                 .iter()
                 .any(|w| w.operation == waiter && w.subject == subject && w.failed),
             "reopened late waiter must still receive failed wake, got {reopened_pending:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave5_review_tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::json;
+
+    use crate::cursor::{Epoch, Seq};
+    use crate::effect::{Effect, EffectCall, EffectFuture, Execute, Receipt};
+    use crate::entry::{Body, EffectBegun, NewEntry, ResultRecorded};
+    use crate::id::{OperationId, RngIds};
+    use crate::intent::Intent;
+    use crate::kernel::{Kernel, KernelConfig};
+    use crate::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+    use crate::principal::{CapabilityName, IntentKey, Principal};
+    use crate::registry::{CapabilityDecl, RegistryBuilder};
+    use crate::schema::SchemaDoc;
+    use crate::state::TerminalKind;
+    use crate::{DynamicFeed, FoldSpec, ViewDecl};
+    use sw_kernel_types::{
+        LeaseDecl, LeaseOn, LeaseScope, Mode, ResourceAt, ResourceKind, RestartCount,
+    };
+
+    const OBS_CAP: &str = "git.observe.v1";
+    const DEL_CAP: &str = "machine.delete.v1";
+
+    struct NoopExecute;
+    impl Execute for NoopExecute {
+        fn execute<'a>(
+            &'a self,
+            _call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, crate::EffectError>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    fn policy() -> Policy {
+        let allow = Layer::parse(
+            "user",
+            "layer: user\nversion: 1\nstatements:\n  - {id: allow-git, when: {action: 'git.*'}, effect: allow}\n  - {id: allow-machine, when: {action: 'machine.*'}, effect: allow}\n",
+        )
+        .unwrap();
+        Policy {
+            layers: vec![Layer::shipped("test").unwrap(), allow],
+            ceilings: BTreeMap::new(),
+            saved: Saved::new(
+                "saved",
+                vec![SavedPattern {
+                    scope: LayerName::User,
+                    principal: "*@*".into(),
+                    action: "*".into(),
+                    resources: vec!["*".into()],
+                    context: Default::default(),
+                }],
+            )
+            .unwrap(),
+            evaluator: sw_digest::digest("{}").unwrap(),
+        }
+    }
+
+    fn claims_view() -> ViewDecl {
+        ViewDecl {
+            fold: FoldSpec {
+                view: "claims".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            capability: CapabilityName::new("claims.assert.v1").unwrap(),
+            rows: "/claims".into(),
+            source: None,
+            updates: Vec::new(),
+            completeness: None,
+            resources: None,
+            dynamic: Some(DynamicFeed {
+                rows: "/claims".into(),
+                subjects: Some("/claim_subjects".into()),
+                principal_capabilities: vec![CapabilityName::new("claims.assert.v1").unwrap()],
+            }),
+            index: Some("/object_key".into()),
+            partition: sw_kernel_types::ViewPartition::Context,
+        }
+    }
+
+    fn open_claims(path: &Path, seed: u64, now: Timestamp) -> Kernel {
+        let mut builder = RegistryBuilder::new(1);
+        let schema = SchemaDoc::parse(r#"{"type":"object"}"#).unwrap();
+        builder
+            .register(CapabilityDecl::new(
+                CapabilityName::new(OBS_CAP).unwrap(),
+                schema.clone(),
+                schema.clone(),
+                Effect::RepeatableRead(Arc::new(NoopExecute)),
+                "fake",
+            ))
+            .unwrap();
+        builder
+            .register(CapabilityDecl::new(
+                CapabilityName::new("claims.assert.v1").unwrap(),
+                schema.clone(),
+                schema.clone(),
+                Effect::IdempotentWrite(Arc::new(NoopExecute)),
+                "fake",
+            ))
+            .unwrap();
+        let mut delete_decl = CapabilityDecl::new(
+            CapabilityName::new(DEL_CAP).unwrap(),
+            schema.clone(),
+            schema,
+            Effect::IdempotentWrite(Arc::new(NoopExecute)),
+            "fake",
+        );
+        delete_decl.leases.push(LeaseDecl {
+            kind: ResourceKind::Resource,
+            mode: Mode::ExclusiveWrite,
+            on: LeaseOn::Member("/machine".into()),
+            ttl: SignedDuration::from_mins(5),
+            names: "machine".into(),
+            waits: false,
+            owned: true,
+            scope: LeaseScope::Host,
+        });
+        delete_decl.releases = true;
+        delete_decl.resource = Some(ResourceAt::Member("/machine".into()));
+        builder.register(delete_decl).unwrap();
+        let config = KernelConfig {
+            views: vec![claims_view()],
+            ..KernelConfig::default()
+        };
+        let (kernel, _) = Kernel::open(
+            path,
+            builder.build().unwrap(),
+            policy(),
+            config,
+            Box::new(RngIds::seeded(seed)),
+            now,
+        )
+        .unwrap();
+        kernel
+    }
+
+    fn submit_only(
+        kernel: &mut Kernel,
+        cap: &str,
+        key: &str,
+        arguments: serde_json::Value,
+        at: Timestamp,
+    ) -> OperationId {
+        kernel
+            .submit(
+                Intent {
+                    principal: Principal::Person("alice@workstation".into()),
+                    delegation: None,
+                    key: IntentKey::new(key).unwrap(),
+                    capability: CapabilityName::new(cap).unwrap(),
+                    arguments,
+                    parent: None,
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: Default::default(),
+                },
+                at,
+            )
+            .unwrap()
+            .operation()
+    }
+
+    fn append_entry(kernel: &mut Kernel, entry: NewEntry) {
+        let committed = kernel
+            .store
+            .full(|tx| kernel.core.writer.append(tx, &[entry]))
+            .unwrap();
+        for (cursor, entry) in committed {
+            kernel.core.absorb_entry(cursor, entry, &|_| None);
+        }
+    }
+
+    fn emit_result(kernel: &mut Kernel, op: OperationId, output: serde_json::Value, at: Timestamp) {
+        let output = output.as_object().unwrap().clone();
+        let res = NewEntry::new(
+            op,
+            at,
+            Body::Result(ResultRecorded {
+                state: TerminalKind::Succeeded,
+                summary: String::new(),
+                artifacts: Vec::new(),
+                error: None,
+                last_entry: None,
+                sealed: None,
+                output_artifact: None,
+                diagnostic_artifact: None,
+                output,
+            }),
+        )
+        .unwrap();
+        append_entry(kernel, res);
+    }
+
+    fn emit_claim(
+        kernel: &mut Kernel,
+        key: &str,
+        value: &str,
+        at: Timestamp,
+        stale_at: Timestamp,
+    ) -> OperationId {
+        let op = submit_only(kernel, OBS_CAP, key, json!({}), at);
+        emit_result(
+            kernel,
+            op,
+            json!({
+                "claims": [{
+                    "subject": "m1",
+                    "resource": "m1",
+                    "type": "branch",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": value},
+                    "stale_at": stale_at,
+                }]
+            }),
+            at,
+        );
+        op
+    }
+
+    fn claim_rows_summary(kernel: &Kernel) -> Vec<(String, u64, u64, serde_json::Value)> {
+        kernel
+            .core
+            .views
+            .get("claims")
+            .unwrap()
+            .default
+            .values()
+            .map(|(k, row)| (k.clone(), row.runs, row.changes, row.current.clone()))
+            .collect()
+    }
+
+    /// P1 #3: Refreshing an expired observer claim (>24h past `stale_at`) resets it to
+    /// `runs = 1, changes = 0` identically in an uninterrupted authority, a reopened authority
+    /// (pruned deterministically using `last_entry_at`), and a raw-log refold.
+    #[test]
+    fn expired_claim_refresh_is_deterministic_across_live_reopen_and_refold() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_path = dir.path().join("live.db");
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t_refresh = t0 + SignedDuration::from_hours(26);
+
+        // Uninterrupted authority: emit claim at t0 (stale at t0 + 1h), refresh at t0 + 26h.
+        let mut live = open_claims(&live_path, 10, t0);
+        emit_claim(
+            &mut live,
+            "obs-1",
+            "v1",
+            t0,
+            t0 + SignedDuration::from_hours(1),
+        );
+        emit_claim(
+            &mut live,
+            "obs-2",
+            "v2",
+            t_refresh,
+            t_refresh + SignedDuration::from_hours(1),
+        );
+        let live_rows = claim_rows_summary(&live);
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0].1, 1, "expired key refresh must reset runs=1");
+        assert_eq!(
+            live_rows[0].2, 0,
+            "expired key refresh must reset changes=0"
+        );
+        assert!(
+            live.views_differing_from_the_log().unwrap().is_empty(),
+            "live fold must match raw-log refold"
+        );
+        drop(live);
+
+        // Reopen with a rolled-back wall clock (t0 - 10h): `Kernel::open` must still prune
+        // deterministically using `last_entry_at` (t_refresh), matching uninterrupted live fold!
+        let reopened = open_claims(&live_path, 11, t0 - SignedDuration::from_hours(10));
+        let reopened_rows = claim_rows_summary(&reopened);
+        assert_eq!(reopened_rows, live_rows);
+        assert!(
+            reopened.views_differing_from_the_log().unwrap().is_empty(),
+            "reopened fold must match raw-log refold"
+        );
+        drop(reopened);
+
+        // Now verify the split case: emit at t0, reopen at t0 + 30h (with log only at t0, so
+        // `last_entry_at == t0` and open does NOT prune prematurely), then emit refresh at
+        // t_refresh -> STILL produces identical runs=1, changes=0!
+        let split_path = dir.path().join("split.db");
+        let mut k1 = open_claims(&split_path, 10, t0);
+        emit_claim(
+            &mut k1,
+            "obs-1",
+            "v1",
+            t0,
+            t0 + SignedDuration::from_hours(1),
+        );
+        drop(k1);
+        let mut k2 = open_claims(&split_path, 12, t0 + SignedDuration::from_hours(30));
+        // Still present before refresh because last_entry_at is t0 (no wall-clock drift!).
+        assert_eq!(claim_rows_summary(&k2).len(), 1);
+        emit_claim(
+            &mut k2,
+            "obs-2",
+            "v2",
+            t_refresh,
+            t_refresh + SignedDuration::from_hours(1),
+        );
+        let split_rows = claim_rows_summary(&k2);
+        assert_eq!(split_rows, live_rows);
+        assert!(k2.views_differing_from_the_log().unwrap().is_empty());
+    }
+
+    /// P2 #4: An unreadable entry before the snapshot boundary must not be double-counted in
+    /// `skipped` during `replay_log` or `views_differing_from_the_log` when `Kernel::open`
+    /// prunes expired claims and saves a snapshot.
+    #[test]
+    fn unreadable_entry_before_snapshot_boundary_is_not_double_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.db");
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t_fresh = t0 + SignedDuration::from_hours(10);
+        let t_later = t0 + SignedDuration::from_hours(26);
+
+        let mut kernel = open_claims(&path, 20, t0);
+        // Emit a claim that expires at t0 + 1h (still within 24h retention at t_fresh, expired at t_later).
+        let old_op = submit_only(&mut kernel, OBS_CAP, "obs-old", json!({}), t0);
+        emit_result(
+            &mut kernel,
+            old_op,
+            json!({
+                "claims": [{
+                    "subject": "m-old",
+                    "resource": "m-old",
+                    "type": "branch",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "old"},
+                    "stale_at": t0 + SignedDuration::from_hours(1),
+                }]
+            }),
+            t0,
+        );
+        // Inject an unreadable log entry directly into SQLite under its own OperationId so
+        // `old_op` is actually folded and later pruned on first reopen.
+        let bogus_seq = kernel.core.retention.last_seq.get() + 1;
+        let bogus_op = OperationId::from_parts(t0, 9_999);
+        kernel
+            .store
+            .full(|tx| {
+                tx.execute(
+                    "INSERT INTO entries (seq, epoch, operation, kind, at, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    (
+                        i64::try_from(bogus_seq).unwrap(),
+                        i64::try_from(Epoch::new(1).get()).unwrap(),
+                        bogus_op.to_string(),
+                        "future_unknown_kind",
+                        t0.to_string(),
+                        "{}",
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Emit a fresh claim at t_fresh (before `obs-old` exceeds 24h past stale_at, so folding
+        // `obs-fresh` does not prune `obs-old` prematurely; `Kernel::open` will do the pruning).
+        let fresh_op = submit_only(&mut kernel, OBS_CAP, "obs-fresh", json!({}), t_fresh);
+        emit_result(
+            &mut kernel,
+            fresh_op,
+            json!({
+                "claims": [{
+                    "subject": "m-fresh",
+                    "resource": "m-fresh",
+                    "type": "branch",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "fresh"},
+                    "stale_at": t0 + SignedDuration::from_hours(20),
+                }]
+            }),
+            t_fresh,
+        );
+        // Advance `last_entry_at` to `t_later` without folding dynamic claims so `reopened1`
+        // performs the expiry prune and writes the `claims` view snapshot.
+        let _ = submit_only(&mut kernel, OBS_CAP, "obs-tick", json!({}), t_later);
+        drop(kernel);
+
+        // First reopen replays from scratch, skips the unreadable entry once, prunes `obs-old`
+        // using `last_entry_at == t_later`, and saves the snapshot at `last_seq`.
+        let reopened1 = open_claims(&path, 21, t_later);
+        let rows1 = claim_rows_summary(&reopened1);
+        assert_eq!(rows1.len(), 1, "only obs-fresh should remain after prune");
+        assert_eq!(rows1[0].3.get("subject"), Some(&json!("m-fresh")));
+        assert_eq!(rows1[0].3.pointer("/object/value"), Some(&json!("fresh")));
+        let has_snapshot: i64 = reopened1
+            .store
+            .reader()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM views WHERE name = 'claims'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_snapshot > 0,
+            "first reopen must write a claims view snapshot"
+        );
+        assert!(
+            reopened1.views_differing_from_the_log().unwrap().is_empty(),
+            "first reopen with unreadable entry + expired claims must agree with log"
+        );
+        let skips_after_first: Vec<Seq> = reopened1
+            .core
+            .views
+            .get("claims")
+            .unwrap()
+            .default
+            .skipped()
+            .to_vec();
+        assert_eq!(skips_after_first, vec![Seq::new(bogus_seq)]);
+        drop(reopened1);
+
+        // Second reopen loads the snapshot containing `skipped` and MUST NOT double-count any
+        // unreadable entry with `seq <= views_through`.
+        let reopened2 = open_claims(&path, 22, t_later);
+        assert_eq!(
+            reopened2
+                .core
+                .views
+                .get("claims")
+                .unwrap()
+                .default
+                .skipped(),
+            skips_after_first.as_slice(),
+            "reopen across snapshot boundary must not duplicate skipped entries"
+        );
+        assert!(
+            reopened2.views_differing_from_the_log().unwrap().is_empty(),
+            "second reopen must agree with log"
+        );
+    }
+
+    /// P1 regression: When an expired observer claim for a resource is pruned before a
+    /// `releases: true` operation deletes that resource at `seq_del`, an overlapping older
+    /// observer read with `began < seq_del` must NOT resurrect the claim (nor wipe unrelated
+    /// claims on the same subject), and live, reopened, and raw-log-refolded views agree.
+    #[test]
+    fn p1_delete_fence_blocks_overlapping_read_after_expired_claim_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p1-fence.db");
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t_del = t0 + SignedDuration::from_hours(26);
+
+        let mut kernel = open_claims(&path, 30, t0);
+        // Emit expired claim on resource `m1` plus an unrelated fresh claim on subject `m1`.
+        let seed_op = submit_only(&mut kernel, OBS_CAP, "obs-seed", json!({}), t0);
+        emit_result(
+            &mut kernel,
+            seed_op,
+            json!({
+                "claims": [
+                    {
+                        "subject": "m1",
+                        "resource": "m1",
+                        "type": "branch",
+                        "cardinality": "one",
+                        "object": {"kind": "value", "value": "stale-main"},
+                        "stale_at": t0 + SignedDuration::from_hours(1),
+                    },
+                    {
+                        "subject": "m1",
+                        "resource": "other",
+                        "type": "note",
+                        "cardinality": "one",
+                        "object": {"kind": "value", "value": "keep-me"},
+                        "stale_at": t0 + SignedDuration::from_hours(48),
+                    }
+                ]
+            }),
+            t0,
+        );
+
+        // Start an overlapping observer read BEFORE delete (`began_seq < del_seq`).
+        let stale_read_op = submit_only(
+            &mut kernel,
+            OBS_CAP,
+            "obs-overlapping",
+            json!({}),
+            t0 + SignedDuration::from_hours(2),
+        );
+        let begun = NewEntry::new(
+            stale_read_op,
+            t0 + SignedDuration::from_hours(2),
+            Body::EffectBegun(EffectBegun {
+                provider: "fake".into(),
+                worker: "w1".into(),
+                restart: RestartCount::new(0),
+            }),
+        )
+        .unwrap();
+        append_entry(&mut kernel, begun);
+
+        // Delete resource `m1` at `t_del`: prunes expired `m1` claim and records resource fence.
+        let del_op = submit_only(
+            &mut kernel,
+            DEL_CAP,
+            "del-m1",
+            json!({"machine": "m1"}),
+            t_del,
+        );
+        emit_result(&mut kernel, del_op, json!({"machine": "m1"}), t_del);
+
+        // Overlapping read finishes after delete returning the deleted resource's claim AND
+        // advertising `claim_subjects: ["m1"]` (production DynamicFeed configuration): the
+        // fenced read must NOT resurrect `m1` and must NOT wipe unrelated `keep-me`.
+        emit_result(
+            &mut kernel,
+            stale_read_op,
+            json!({
+                "claim_subjects": ["m1"],
+                "claims": [{
+                    "subject": "m1",
+                    "resource": "m1",
+                    "type": "branch",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "resurrected"},
+                    "stale_at": t_del + SignedDuration::from_hours(1),
+                }]
+            }),
+            t_del + SignedDuration::from_secs(1),
+        );
+
+        let live_rows = claim_rows_summary(&kernel);
+        assert_eq!(live_rows.len(), 1, "only unrelated claim should remain");
+        assert_eq!(live_rows[0].3.get("resource"), Some(&json!("other")));
+        assert_eq!(
+            live_rows[0].3.pointer("/object/value"),
+            Some(&json!("keep-me"))
+        );
+        let live_fences = kernel
+            .core
+            .views
+            .get("claims")
+            .unwrap()
+            .default
+            .resource_fences()
+            .clone();
+        assert!(live_fences.contains_key("m1"));
+        assert!(
+            kernel.views_differing_from_the_log().unwrap().is_empty(),
+            "live fold must match raw-log refold"
+        );
+        drop(kernel);
+
+        // Reopen with rolled-back wall clock: rows, fences, and refold must match exactly.
+        let reopened = open_claims(&path, 31, t0 - SignedDuration::from_hours(10));
+        assert_eq!(claim_rows_summary(&reopened), live_rows);
+        assert_eq!(
+            reopened
+                .core
+                .views
+                .get("claims")
+                .unwrap()
+                .default
+                .resource_fences(),
+            &live_fences
+        );
+        assert!(
+            reopened.views_differing_from_the_log().unwrap().is_empty(),
+            "reopened fold must match raw-log refold"
+        );
+    }
+
+    /// P2 regression: When an observer parent link `parent -> parent/child` expires while
+    /// `parent/child` is still fresh, reopening/pruning preserves the link, and refreshing
+    /// `parent` without `parent/child` retires `parent/child` and prunes the old link.
+    #[test]
+    fn p2_expired_parent_link_preserved_until_dropped_then_retires_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p2-link.db");
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t_child = t0 + SignedDuration::from_hours(20);
+        let t_prune = t0 + SignedDuration::from_hours(26);
+        let t_refresh = t0 + SignedDuration::from_hours(27);
+
+        let mut kernel = open_claims(&path, 40, t0);
+        // Emit parent -> parent/child link at t0 (expires >24h after t0 + 1h).
+        let parent_op = submit_only(&mut kernel, OBS_CAP, "obs-parent", json!({}), t0);
+        emit_result(
+            &mut kernel,
+            parent_op,
+            json!({
+                "claims": [{
+                    "subject": "parent",
+                    "resource": "parent",
+                    "type": "child",
+                    "cardinality": "many",
+                    "object": {"kind": "subject", "subject": "parent/child"},
+                    "stale_at": t0 + SignedDuration::from_hours(1),
+                }]
+            }),
+            t0,
+        );
+        // Emit fresh descendant claim on parent/child at t_child (still within 24h at t_prune).
+        let child_op = submit_only(&mut kernel, OBS_CAP, "obs-child", json!({}), t_child);
+        emit_result(
+            &mut kernel,
+            child_op,
+            json!({
+                "claims": [{
+                    "subject": "parent/child",
+                    "resource": "parent",
+                    "type": "status",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "running"},
+                    "stale_at": t0 + SignedDuration::from_hours(30),
+                }]
+            }),
+            t_child,
+        );
+        // Advance `last_entry_at` to `t_prune` without folding claims so reopen prunes.
+        let _ = submit_only(&mut kernel, OBS_CAP, "obs-tick", json!({}), t_prune);
+        drop(kernel);
+
+        // Reopen at `t_prune`: parent link is expired (>24h past stale_at), child is fresh.
+        // Pruning MUST preserve the parent link to guard future subtree reconciliation.
+        let mut reopened = open_claims(&path, 41, t_prune);
+        let before_drop = claim_rows_summary(&reopened);
+        assert_eq!(
+            before_drop.len(),
+            2,
+            "expired parent link and live child must both stay"
+        );
+        assert!(
+            reopened.views_differing_from_the_log().unwrap().is_empty(),
+            "reopened view with protected expired link must match log"
+        );
+
+        // Refresh `parent` WITHOUT the `parent/child` link: subtree reconciliation runs first
+        // and retires `parent/child`, then expiry pruning removes the old link before insert.
+        let refresh_op = submit_only(&mut reopened, OBS_CAP, "obs-refresh", json!({}), t_refresh);
+        emit_result(
+            &mut reopened,
+            refresh_op,
+            json!({
+                "claims": [{
+                    "subject": "parent",
+                    "resource": "parent",
+                    "type": "status",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "updated"},
+                    "stale_at": t_refresh + SignedDuration::from_hours(1),
+                }]
+            }),
+            t_refresh,
+        );
+
+        let after_drop = claim_rows_summary(&reopened);
+        assert_eq!(
+            after_drop.len(),
+            1,
+            "child and old parent link must both be gone"
+        );
+        assert_eq!(after_drop[0].3.get("subject"), Some(&json!("parent")));
+        assert_eq!(after_drop[0].3.get("type"), Some(&json!("status")));
+        assert_eq!(
+            after_drop[0].3.pointer("/object/value"),
+            Some(&json!("updated"))
+        );
+        assert!(
+            reopened.views_differing_from_the_log().unwrap().is_empty(),
+            "after dropping link, live fold must match raw-log refold"
+        );
+    }
+
+    /// Multi-level P2 regression (`A -> B -> C`): when `A -> B` and `B -> C` are expired while
+    /// `C` is live, refreshing `B` with a fresh status (omitting `C`) retires `C` and prunes
+    /// `B -> C` while preserving `A -> B` because `B` is incoming-live, so a subsequent refresh
+    /// dropping `A -> B` still retires `B`. Also checks release-only observer `previous` cleanup.
+    #[test]
+    fn p2_multilevel_parent_link_and_release_only_previous_match_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p2-multilevel.db");
+        let t0: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let t_c = t0 + SignedDuration::from_hours(20);
+        let t_refresh_b = t0 + SignedDuration::from_hours(26);
+        let t_drop_a = t0 + SignedDuration::from_hours(27);
+        let t_del = t0 + SignedDuration::from_hours(28);
+
+        let mut kernel = open_claims(&path, 50, t0);
+        let ab_op = submit_only(&mut kernel, OBS_CAP, "obs-ab", json!({}), t0);
+        emit_result(
+            &mut kernel,
+            ab_op,
+            json!({
+                "claims": [
+                    {
+                        "subject": "a",
+                        "resource": "a",
+                        "type": "child",
+                        "cardinality": "many",
+                        "object": {"kind": "subject", "subject": "a/b"},
+                        "stale_at": t0 + SignedDuration::from_hours(1),
+                    },
+                    {
+                        "subject": "a/b",
+                        "resource": "a",
+                        "type": "child",
+                        "cardinality": "many",
+                        "object": {"kind": "subject", "subject": "a/b/c"},
+                        "stale_at": t0 + SignedDuration::from_hours(1),
+                    }
+                ]
+            }),
+            t0,
+        );
+        let c_op = submit_only(&mut kernel, OBS_CAP, "obs-c", json!({}), t_c);
+        emit_result(
+            &mut kernel,
+            c_op,
+            json!({
+                "claims": [{
+                    "subject": "a/b/c",
+                    "resource": "a",
+                    "type": "status",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "live-c"},
+                    "stale_at": t0 + SignedDuration::from_hours(30),
+                }]
+            }),
+            t_c,
+        );
+
+        // Refresh `a/b` with fresh status and drop `a/b/c`: `a/b/c` retires, `a/b -> a/b/c`
+        // prunes, and `a -> a/b` MUST stay protected by incoming live `a/b`.
+        let b_op = submit_only(&mut kernel, OBS_CAP, "obs-b", json!({}), t_refresh_b);
+        emit_result(
+            &mut kernel,
+            b_op,
+            json!({
+                "claims": [{
+                    "subject": "a/b",
+                    "resource": "a",
+                    "type": "status",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "fresh-b"},
+                    "stale_at": t_refresh_b + SignedDuration::from_hours(10),
+                }]
+            }),
+            t_refresh_b,
+        );
+        let after_b = claim_rows_summary(&kernel);
+        assert_eq!(after_b.len(), 2, "a->a/b link and fresh a/b must both stay");
+
+        // Now refresh `a` dropping `a/b`: `a/b` MUST be retired!
+        let a_drop_op = submit_only(&mut kernel, OBS_CAP, "obs-a-drop", json!({}), t_drop_a);
+        emit_result(
+            &mut kernel,
+            a_drop_op,
+            json!({
+                "claims": [{
+                    "subject": "a",
+                    "resource": "a",
+                    "type": "status",
+                    "cardinality": "one",
+                    "object": {"kind": "value", "value": "alone"},
+                    "stale_at": t_drop_a + SignedDuration::from_hours(10),
+                }]
+            }),
+            t_drop_a,
+        );
+        let after_a_drop = claim_rows_summary(&kernel);
+        assert_eq!(after_a_drop.len(), 1, "a/b must be retired when a drops it");
+        assert_eq!(after_a_drop[0].3.get("subject"), Some(&json!("a")));
+
+        // Release-only delete on live observer claim `a` must clear `row.previous` immediately
+        // so live and reopened folds match with zero diff.
+        let del_op = submit_only(
+            &mut kernel,
+            DEL_CAP,
+            "del-a",
+            json!({"machine": "a"}),
+            t_del,
+        );
+        emit_result(&mut kernel, del_op, json!({"machine": "a"}), t_del);
+        let live_default = kernel.core.views.get("claims").unwrap().default.clone();
+        assert!(
+            live_default.values().all(|(_, r)| r.previous.is_none()),
+            "release-only delete must clear observer row.previous"
+        );
+        drop(kernel);
+
+        let reopened = open_claims(&path, 51, t_del);
+        assert_eq!(
+            reopened.core.views.get("claims").unwrap().default,
+            live_default,
+            "live fold after release-only delete must match reopened fold byte-for-byte"
         );
     }
 }

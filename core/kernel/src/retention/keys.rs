@@ -511,11 +511,17 @@ impl ReaderCell {
     }
 }
 
+/// Maximum entries retained in a single `ReadCache` before idle maintenance clears it so
+/// read-heavy stretches without settling operations never grow unboundedly.
+pub(crate) const MAX_READ_CACHE_ENTRIES: usize = 256;
+
 /// Append-only per-borrow cache for `&self` SQLite fallbacks (`Kernel::operation`,
-/// `Kernel::journal`). Safe without `unsafe`, `Send + !Sync` (matching `Kernel`), and cleared
-/// on every committed transaction so transient reads never grow memory unboundedly.
+/// `Kernel::journal`). Safe without `unsafe`, `Send + !Sync` (matching `Kernel`), cleared
+/// on every committed transaction, and trimmed on idle steps once it reaches
+/// [`MAX_READ_CACHE_ENTRIES`] so transient reads never grow memory unboundedly.
 pub(crate) struct ReadCache<K, V> {
     head: OnceCell<Box<CacheNode<K, V>>>,
+    len: std::cell::Cell<usize>,
 }
 
 struct CacheNode<K, V> {
@@ -528,6 +534,7 @@ impl<K, V> Default for ReadCache<K, V> {
     fn default() -> Self {
         Self {
             head: OnceCell::new(),
+            len: std::cell::Cell::new(0),
         }
     }
 }
@@ -544,6 +551,21 @@ impl<K, V> ReadCache<K, V> {
         while let Some(mut node) = cursor {
             cursor = node.next.take();
         }
+        self.len.set(0);
+    }
+
+    pub(crate) fn clear_if_over(&mut self, max: usize) -> bool {
+        if self.len.get() >= max {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len.get()
     }
 }
 
@@ -558,6 +580,7 @@ impl<K: Eq, V> ReadCache<K, V> {
         }
         let value = load()?;
         let node = slot.get_or_init(|| {
+            self.len.set(self.len.get().saturating_add(1));
             Box::new(CacheNode {
                 key,
                 value,
@@ -565,5 +588,90 @@ impl<K: Eq, V> ReadCache<K, V> {
             })
         });
         Some(&node.value)
+    }
+
+    /// Looks up `key`, inserting into the cache only while `len < max`. Once the cache is
+    /// full, returns `Cow::Owned` so bulk read traversals never grow the cache past `max`.
+    pub(crate) fn get_or_load_capped(
+        &self,
+        key: K,
+        max: usize,
+        load: impl FnOnce() -> Option<V>,
+    ) -> Option<std::borrow::Cow<'_, V>>
+    where
+        V: Clone,
+    {
+        let mut slot = &self.head;
+        while let Some(node) = slot.get() {
+            if node.key == key {
+                return Some(std::borrow::Cow::Borrowed(&node.value));
+            }
+            slot = &node.next;
+        }
+        let value = load()?;
+        if self.len.get() >= max {
+            return Some(std::borrow::Cow::Owned(value));
+        }
+        let node = slot.get_or_init(|| {
+            self.len.set(self.len.get().saturating_add(1));
+            Box::new(CacheNode {
+                key,
+                value,
+                next: OnceCell::new(),
+            })
+        });
+        Some(std::borrow::Cow::Borrowed(&node.value))
+    }
+}
+
+#[cfg(test)]
+mod read_cache_tests {
+    use super::*;
+
+    #[test]
+    fn read_cache_tracks_entries_and_clears_when_full() {
+        let mut cache: ReadCache<usize, usize> = ReadCache::default();
+        for i in 0..MAX_READ_CACHE_ENTRIES {
+            assert_eq!(cache.get_or_load(i, || Some(i * 10)), Some(&(i * 10)));
+        }
+        assert_eq!(cache.len(), MAX_READ_CACHE_ENTRIES);
+        // Existing hit does not increase length.
+        assert_eq!(cache.get_or_load(0, || Some(999)), Some(&0));
+        assert_eq!(cache.len(), MAX_READ_CACHE_ENTRIES);
+
+        assert!(cache.clear_if_over(MAX_READ_CACHE_ENTRIES));
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.clear_if_over(MAX_READ_CACHE_ENTRIES));
+
+        // Re-inserting below cap works and stays below threshold.
+        assert_eq!(cache.get_or_load(42, || Some(420)), Some(&420));
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.clear_if_over(MAX_READ_CACHE_ENTRIES));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn read_cache_capped_never_exceeds_max_across_300_distinct_lookups() {
+        let cache: ReadCache<usize, usize> = ReadCache::default();
+        for i in 0..300 {
+            let val = cache.get_or_load_capped(i, MAX_READ_CACHE_ENTRIES, || Some(i * 7));
+            assert_eq!(val.as_deref(), Some(&(i * 7)));
+            assert!(
+                cache.len() <= MAX_READ_CACHE_ENTRIES,
+                "ReadCache grew past {MAX_READ_CACHE_ENTRIES} at i={i}: {}",
+                cache.len()
+            );
+        }
+        assert_eq!(cache.len(), MAX_READ_CACHE_ENTRIES);
+        // Cached hit returns Borrowed; overflow lookup returns Owned without growing.
+        assert!(matches!(
+            cache.get_or_load_capped(0, MAX_READ_CACHE_ENTRIES, || Some(999)),
+            Some(std::borrow::Cow::Borrowed(&0))
+        ));
+        assert!(matches!(
+            cache.get_or_load_capped(299, MAX_READ_CACHE_ENTRIES, || Some(299 * 7)),
+            Some(std::borrow::Cow::Owned(v)) if v == 299 * 7
+        ));
+        assert_eq!(cache.len(), MAX_READ_CACHE_ENTRIES);
     }
 }

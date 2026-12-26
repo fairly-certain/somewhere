@@ -206,6 +206,18 @@ impl LogReader {
         )
     }
 
+    /// The first `limit` entries of one Operation, in log order.
+    pub fn operation_head(
+        &self,
+        id: OperationId,
+        limit: usize,
+    ) -> Result<Vec<Logged>, KernelError> {
+        self.rows(
+            "SELECT seq, epoch, operation, kind, at, body FROM entries WHERE operation = ?1 ORDER BY seq LIMIT ?2",
+            (id.to_string(), int(limit as u64)),
+        )
+    }
+
     /// Reads and decodes every entry of `id` directly from an active SQLite connection (such
     /// as an in-flight `Txn<Full>`), returning `None` when absent or unreadable.
     pub(crate) fn operation_entries_conn(

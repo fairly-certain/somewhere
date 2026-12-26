@@ -3,9 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value, json};
 use sw_digest::Payload;
+
+/// How long expired observer claims and ended claims remain folded before deterministic pruning.
+pub(crate) const OBSERVER_CLAIM_RETENTION: SignedDuration = SignedDuration::from_hours(24);
 
 use crate::DynamicFeed;
 use crate::cursor::Seq;
@@ -291,6 +294,19 @@ fn released_resources(
     targets
 }
 
+fn resource_matches_target(res: &str, target: &str) -> bool {
+    if res == target {
+        return true;
+    }
+    // Also match `res_<kind>_<name>` or `<instance>/<name>` against bare machine name or vice versa.
+    if let Some(suffix) = res.strip_prefix("res_")
+        && suffix.ends_with(&format!("_{target}"))
+    {
+        return true;
+    }
+    res.ends_with(&format!("/{target}"))
+}
+
 fn resource_matches(row: &Value, released: &BTreeSet<String>) -> bool {
     let Some(res) = row.get("resource").and_then(Value::as_str) else {
         return false;
@@ -298,18 +314,29 @@ fn resource_matches(row: &Value, released: &BTreeSet<String>) -> bool {
     if released.contains(res) {
         return true;
     }
-    // Also match `res_<kind>_<name>` or `<instance>/<name>` against bare machine name or vice versa.
-    for target in released {
-        if let Some(suffix) = res.strip_prefix("res_")
-            && suffix.ends_with(&format!("_{target}"))
-        {
-            return true;
-        }
-        if res.ends_with(&format!("/{target}")) {
-            return true;
-        }
-    }
-    false
+    released
+        .iter()
+        .any(|target| resource_matches_target(res, target))
+}
+
+fn is_resource_fenced(
+    row: &Value,
+    latest: &KeyedLatest<String, Value>,
+    began: Seq,
+    at: Timestamp,
+) -> bool {
+    let Some(res) = row.get("resource").and_then(Value::as_str) else {
+        return false;
+    };
+    let cutoff = at.checked_sub(OBSERVER_CLAIM_RETENTION).ok();
+    latest
+        .resource_fences()
+        .iter()
+        .any(|(target, &(released_at, release_seq))| {
+            cutoff.is_none_or(|c| released_at >= c)
+                && release_seq > began
+                && resource_matches_target(res, target)
+        })
 }
 
 /// Normalizes legacy `observer:<cap>@<digest>|<subject>` sources and keys in a restored
@@ -432,7 +459,116 @@ pub(crate) fn rebuild_view_index(decl: &ViewDecl, latest: &mut KeyedLatest<Strin
     });
 }
 
-/// Folds a result into a View declaring `DynamicFeed`.
+fn parse_timestamp(val: Option<&Value>) -> Option<Timestamp> {
+    val?.as_str()?.parse::<Timestamp>().ok()
+}
+
+fn is_expired_dynamic_claim(source: &str, current: &Value, cutoff: Timestamp) -> bool {
+    if let Some(ended) = current.get("ended_at").filter(|v| !v.is_null()) {
+        return parse_timestamp(Some(ended)).is_some_and(|t| t < cutoff);
+    }
+    parse_observer_source(source).is_some()
+        && parse_timestamp(current.get("stale_at")).is_some_and(|t| t < cutoff)
+}
+
+/// Retires expired observer claims (> [`OBSERVER_CLAIM_RETENTION`] past `stale_at`), old ended
+/// claims (> [`OBSERVER_CLAIM_RETENTION`] past `ended_at`), expired resource write fences, and
+/// orphaned `sources` entries backing those retired rows, and drops duplicate `previous` trees
+/// on remaining observer rows. Expired observer parent links (without `ended_at`) are
+/// preserved while any descendant under their linked child subject remains live.
+/// Never retires `principal:*` claims without an expired `ended_at`.
+/// Returns `(removed_rows_sources_and_fences, cleared_previous_rows)`.
+type SubjectRows = BTreeMap<String, Vec<(String, Value)>>;
+
+fn prune_expired_dynamic_claims_no_reindex(
+    decl: &ViewDecl,
+    latest: &mut KeyedLatest<String, Value>,
+    now: Timestamp,
+    incoming_live: Option<(&str, &SubjectRows)>,
+) -> (usize, usize) {
+    if decl.dynamic.is_none() {
+        return (0, 0);
+    }
+    let Ok(cutoff) = now.checked_sub(OBSERVER_CLAIM_RETENTION) else {
+        return (0, 0);
+    };
+    let mut live_descendant_prefixes: BTreeSet<(String, String)> = BTreeSet::new();
+    let record_live_prefixes =
+        |prefixes: &mut BTreeSet<(String, String)>, cap: &str, subject: &str| {
+            prefixes.insert((cap.to_owned(), subject.to_owned()));
+            for (i, _) in subject.match_indices('/') {
+                prefixes.insert((cap.to_owned(), subject[..i].to_owned()));
+            }
+        };
+    for (_, row) in latest.values() {
+        if row.current.get("ended_at").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let Some((cap, _, subject)) = parse_observer_source(&row.source) else {
+            continue;
+        };
+        if is_expired_dynamic_claim(&row.source, &row.current, cutoff) {
+            continue;
+        }
+        record_live_prefixes(&mut live_descendant_prefixes, cap, subject);
+    }
+    if let Some((cap, by_subject)) = incoming_live {
+        for (subject, rows) in by_subject {
+            let source = format!("observer:{cap}|{subject}");
+            let has_live_incoming = rows.iter().any(|(_, val)| {
+                val.get("ended_at").is_none_or(Value::is_null)
+                    && !is_expired_dynamic_claim(&source, val, cutoff)
+            });
+            if has_live_incoming {
+                record_live_prefixes(&mut live_descendant_prefixes, cap, subject);
+            }
+        }
+    }
+    let is_protected = |row: &crate::fold::Latest<Value>| {
+        row.current.get("ended_at").is_none_or(Value::is_null)
+            && parse_observer_source(&row.source).is_some_and(|(cap, _, subject)| {
+                child_subject_of(subject, &row.current).is_some_and(|child| {
+                    live_descendant_prefixes.contains(&(cap.to_owned(), child.to_owned()))
+                })
+            })
+    };
+    let mut prunable_keys: BTreeSet<String> = BTreeSet::new();
+    let mut retired_sources: BTreeSet<String> = BTreeSet::new();
+    for (key, row) in latest.values() {
+        if is_expired_dynamic_claim(&row.source, &row.current, cutoff) && !is_protected(row) {
+            prunable_keys.insert(key.clone());
+            retired_sources.insert(row.source.clone());
+        }
+    }
+    let mut removed = if prunable_keys.is_empty() {
+        0
+    } else {
+        latest.retire_where(
+            |key, _| prunable_keys.contains(key),
+            |src| retired_sources.contains(src),
+        )
+    };
+    removed += latest.prune_resource_fences(cutoff);
+    let cleared_prev =
+        latest.clear_previous_where(|_, row| parse_observer_source(&row.source).is_some());
+    (removed, cleared_prev)
+}
+
+/// Prunes expired observer claims, old ended claims, orphaned sources, and observer `previous`
+/// snapshots, rebuilding the View's secondary index when rows were retired.
+pub(crate) fn prune_expired_dynamic_claims(
+    decl: &ViewDecl,
+    latest: &mut KeyedLatest<String, Value>,
+    now: Timestamp,
+) -> usize {
+    let (removed, cleared_prev) = prune_expired_dynamic_claims_no_reindex(decl, latest, now, None);
+    if removed > 0 {
+        rebuild_view_index(decl, latest);
+    }
+    removed + cleared_prev
+}
+
+/// Folds a result into a View declaring `DynamicFeed`. Returns `true` when the fold changed.
 #[expect(
     clippy::too_many_arguments,
     reason = "matches fold_views context cleanly without a one-off wrapper struct"
@@ -446,16 +582,27 @@ pub(crate) fn fold_dynamic(
     result: &ResultRecorded,
     (at, seq, began): (Timestamp, Seq, Option<Seq>),
     artifact: &Artifacts<'_>,
-) {
+) -> bool {
     if result.state != TerminalKind::Succeeded {
-        return;
+        return false;
     }
     let mut mutated = false;
 
-    // 1. If this succeeded Operation released a resource (e.g. machine.delete.v1), end all live
-    // claims owned by that resource.
+    // 1. If this succeeded Operation released a resource (e.g. machine.delete.v1), prune
+    // already-expired claims first (so live, reopened, and raw-log-refolded authorities agree
+    // on which rows are still live), record resource-level write fences so overlapping older
+    // reads cannot resurrect pruned claims, and end any still-live matching claims.
+    let mut pre_cleared_prev = 0usize;
     let released = released_resources(registry, record, result);
     if !released.is_empty() {
+        let (removed, cleared) = prune_expired_dynamic_claims_no_reindex(decl, latest, at, None);
+        if removed > 0 {
+            mutated = true;
+        }
+        pre_cleared_prev += cleared;
+        if latest.record_resource_fences(released.iter().cloned(), at, seq) {
+            mutated = true;
+        }
         let ended = latest.update_where(
             |_, row| {
                 row.current.get("ended_at").is_none_or(Value::is_null)
@@ -471,6 +618,10 @@ pub(crate) fn fold_dynamic(
         );
         if ended > 0 {
             mutated = true;
+            // Clear `previous` trees created by `update_where` on observer rows so release-only
+            // results match reopened and raw-log-refolded folds identically.
+            pre_cleared_prev +=
+                latest.clear_previous_where(|_, row| parse_observer_source(&row.source).is_some());
         }
     }
 
@@ -489,7 +640,7 @@ pub(crate) fn fold_dynamic(
         if mutated {
             rebuild_view_index(decl, latest);
         }
-        return;
+        return mutated || pre_cleared_prev > 0;
     }
 
     let (writer, stamp_id, is_principal) = authoritative_writer(feed, record);
@@ -499,6 +650,7 @@ pub(crate) fn fold_dynamic(
             by_subject.entry(subject).or_default();
         }
     }
+    let mut fenced_subjects: BTreeSet<String> = BTreeSet::new();
     if let Some(rows) = raw_rows {
         for mut row in rows {
             let Some(obj) = row.as_object_mut() else {
@@ -507,14 +659,46 @@ pub(crate) fn fold_dynamic(
             let Some((subject, key)) = stamp_row(obj, &writer, &stamp_id, at) else {
                 continue;
             };
+            if !is_principal
+                && let Some(began_seq) = began
+                && !latest.written_after(&key, began_seq)
+                && is_resource_fenced(&row, latest, began_seq, at)
+            {
+                fenced_subjects.insert(subject);
+                continue;
+            }
             by_subject.entry(subject).or_default().push((key, row));
         }
     }
+    // If every emitted row for a subject was filtered out by a delete fence, drop any empty
+    // placeholder seeded from `feed.subjects` so a stale fenced read cannot become a complete
+    // empty replacement and wipe unrelated claims on that subject.
+    for subject in fenced_subjects {
+        if by_subject.get(&subject).is_some_and(Vec::is_empty) {
+            by_subject.remove(&subject);
+        }
+    }
 
+    // Reconcile dropped observer subtrees BEFORE expiry pruning so an expired parent link
+    // retained to guard live descendants can retire those descendants first, and only then
+    // become eligible for pruning before inserting `by_subject`.
     if !is_principal {
         mutated |=
             retire_dropped_observer_subtrees(latest, record.capability.as_str(), &by_subject);
     }
+
+    // Prune expired claims BEFORE inserting/updating the new `by_subject` rows so refreshing a
+    // key that expired >24h ago resets to `runs = 1, changes = 0` identically in live,
+    // reopened, and raw-log-refolded authorities. Newly stamped `ended_at = at` rows from step 1
+    // keep their write-fence because `ended_at` takes precedence over `stale_at`, and incoming
+    // live observer subjects keep their ancestor parent links protected across subtree updates.
+    let incoming_live = (!is_principal).then_some((record.capability.as_str(), &by_subject));
+    let (pre_removed, cleared_before_insert) =
+        prune_expired_dynamic_claims_no_reindex(decl, latest, at, incoming_live);
+    if pre_removed > 0 {
+        mutated = true;
+    }
+    pre_cleared_prev += cleared_before_insert;
 
     mutated |= !by_subject.is_empty();
     let reads = by_subject
@@ -574,9 +758,15 @@ pub(crate) fn fold_dynamic(
         }
     }
 
+    // Clear `previous` trees created by updates in this fold on observer rows so live fold,
+    // reopen pruning, and raw-log refold remain identical.
+    let post_cleared_prev =
+        latest.clear_previous_where(|_, row| parse_observer_source(&row.source).is_some());
+
     if mutated {
         rebuild_view_index(decl, latest);
     }
+    mutated || pre_cleared_prev > 0 || post_cleared_prev > 0
 }
 
 /// Builds the packet's `HeldView::by_index` map from the View's maintained secondary index.
@@ -710,5 +900,574 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    fn dynamic_decl() -> ViewDecl {
+        ViewDecl {
+            fold: crate::FoldSpec {
+                view: "claims".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            capability: crate::CapabilityName::new("claims.assert.v1").unwrap(),
+            rows: "/claims".into(),
+            source: None,
+            updates: Vec::new(),
+            completeness: None,
+            resources: None,
+            dynamic: Some(DynamicFeed {
+                rows: "/claims".into(),
+                subjects: Some("/subjects".into()),
+                principal_capabilities: vec![
+                    crate::CapabilityName::new("claims.assert.v1").unwrap(),
+                ],
+            }),
+            index: Some("/object_key".into()),
+            partition: sw_kernel_types::ViewPartition::Context,
+        }
+    }
+
+    #[test]
+    fn prune_expired_dynamic_claims_respects_retention_and_preserves_principals() {
+        let decl = dynamic_decl();
+        let mut latest = KeyedLatest::new(decl.fold.spec());
+        let now: Timestamp = "2026-12-26T12:00:00Z".parse().unwrap();
+        let fresh_stale = now - SignedDuration::from_hours(23);
+        let expired_stale = now - SignedDuration::from_hours(25);
+        let fresh_ended = now - SignedDuration::from_hours(12);
+        let expired_ended = now - SignedDuration::from_hours(48);
+
+        let put = |latest: &mut KeyedLatest<String, Value>, source: &str, key: &str, val: Value| {
+            latest.apply(SourceRead {
+                source: source.to_owned(),
+                observed_at: expired_ended,
+                received_at: expired_ended,
+                status: CoverageStatus::Checked,
+                complete: true,
+                rows: vec![(key.to_owned(), val)],
+                detail: None,
+                evidence: None,
+            });
+        };
+
+        // 1. Fresh observer claim (< 24h past stale_at) stays intact.
+        put(
+            &mut latest,
+            "observer:git.observe.v1|m1",
+            "obs_fresh",
+            json!({"object_key": "value:fresh", "stale_at": fresh_stale}),
+        );
+        // 2. Observer claim > 24h past stale_at retires along with its orphaned source.
+        put(
+            &mut latest,
+            "observer:git.observe.v1|m_old",
+            "obs_expired",
+            json!({"object_key": "value:old", "stale_at": expired_stale}),
+        );
+        // 3. Observer claim updated twice so `previous` is populated; pruning clears `previous`.
+        put(
+            &mut latest,
+            "observer:git.observe.v1|m_mut",
+            "obs_mut",
+            json!({"object_key": "value:v1", "stale_at": fresh_stale}),
+        );
+        put(
+            &mut latest,
+            "observer:git.observe.v1|m_mut",
+            "obs_mut",
+            json!({"object_key": "value:v2", "stale_at": fresh_stale}),
+        );
+        // 4. Ended claims: fresh stays, expired retires.
+        put(
+            &mut latest,
+            "principal:alice@mac|m_end_fresh",
+            "end_fresh",
+            json!({"object_key": "value:ef", "ended_at": fresh_ended}),
+        );
+        put(
+            &mut latest,
+            "principal:alice@mac|m_end_old",
+            "end_old",
+            json!({"object_key": "value:eo", "ended_at": expired_ended}),
+        );
+        // 5. Principal claim without ended_at NEVER retires even if stale_at is ancient.
+        put(
+            &mut latest,
+            "principal:alice@mac|m_keep",
+            "prin_v1",
+            json!({"object_key": "value:p1", "stale_at": expired_stale}),
+        );
+        put(
+            &mut latest,
+            "principal:alice@mac|m_keep",
+            "prin_v1",
+            json!({"object_key": "value:p2", "stale_at": expired_stale}),
+        );
+        // 6. Deliberately empty observed source stays intact.
+        latest.apply(SourceRead {
+            source: "observer:git.observe.v1|m_empty".to_owned(),
+            observed_at: now,
+            received_at: now,
+            status: CoverageStatus::Checked,
+            complete: true,
+            rows: vec![],
+            detail: None,
+            evidence: None,
+        });
+
+        let pruned = prune_expired_dynamic_claims(&decl, &mut latest, now);
+        assert!(pruned > 0);
+        assert!(latest.get(&"obs_fresh".to_owned()).is_some());
+        assert!(latest.get(&"obs_expired".to_owned()).is_none());
+        assert!(latest.get(&"end_fresh".to_owned()).is_some());
+        assert!(latest.get(&"end_old".to_owned()).is_none());
+        assert!(latest.get(&"prin_v1".to_owned()).is_some());
+
+        // Observer `previous` cleared; principal `previous` preserved.
+        assert!(
+            latest
+                .get(&"obs_mut".to_owned())
+                .unwrap()
+                .previous
+                .is_none()
+        );
+        assert!(
+            latest
+                .get(&"prin_v1".to_owned())
+                .unwrap()
+                .previous
+                .is_some()
+        );
+
+        // Orphaned sources retired, active and empty sources retained.
+        let coverage = latest.coverage(now);
+        assert!(
+            coverage
+                .iter()
+                .any(|c| c.source == "observer:git.observe.v1|m1")
+        );
+        assert!(
+            !coverage
+                .iter()
+                .any(|c| c.source == "observer:git.observe.v1|m_old")
+        );
+        assert!(
+            coverage
+                .iter()
+                .any(|c| c.source == "principal:alice@mac|m_end_fresh")
+        );
+        assert!(
+            !coverage
+                .iter()
+                .any(|c| c.source == "principal:alice@mac|m_end_old")
+        );
+        assert!(
+            coverage
+                .iter()
+                .any(|c| c.source == "principal:alice@mac|m_keep")
+        );
+        assert!(
+            coverage
+                .iter()
+                .any(|c| c.source == "observer:git.observe.v1|m_empty")
+        );
+
+        // Secondary index rebuilt without retired keys.
+        assert!(latest.index_lookup("value:old").is_none());
+        assert!(latest.index_lookup("value:fresh").is_some());
+        assert!(latest.index_lookup("value:p2").is_some());
+    }
+
+    #[test]
+    fn ended_at_takes_precedence_over_stale_at_and_preserves_delete_write_fence() {
+        use std::sync::Arc;
+
+        use crate::effect::{Effect, EffectCall, EffectFuture, Execute, Receipt};
+        use crate::entry::{Body, Entry};
+        use crate::registry::{CapabilityDecl, RegistryBuilder};
+        use crate::schema::SchemaDoc;
+        use sw_kernel_types::ResourceAt;
+
+        struct Noop;
+        impl Execute for Noop {
+            fn execute<'a>(
+                &'a self,
+                _call: EffectCall<'a>,
+            ) -> EffectFuture<'a, Result<Receipt, crate::EffectError>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        let decl = dynamic_decl();
+        let feed = decl.dynamic.as_ref().unwrap().clone();
+        let mut latest = KeyedLatest::new(decl.fold.spec());
+
+        let schema = SchemaDoc::parse(r#"{"type":"object"}"#).unwrap();
+        let mut delete_decl = CapabilityDecl::new(
+            crate::CapabilityName::new("machine.delete.v1").unwrap(),
+            schema.clone(),
+            schema.clone(),
+            Effect::IdempotentWrite(Arc::new(Noop)),
+            "fake",
+        );
+        delete_decl.leases.push(sw_kernel_types::LeaseDecl {
+            kind: sw_kernel_types::ResourceKind::Resource,
+            mode: sw_kernel_types::Mode::ExclusiveWrite,
+            on: sw_kernel_types::LeaseOn::Member("/machine".into()),
+            ttl: SignedDuration::from_mins(5),
+            names: "machine".into(),
+            waits: false,
+            owned: true,
+            scope: sw_kernel_types::LeaseScope::Host,
+        });
+        delete_decl.releases = true;
+        delete_decl.resource = Some(ResourceAt::Member("/machine".into()));
+        let mut builder = RegistryBuilder::new(1);
+        builder.register(delete_decl).unwrap();
+        builder
+            .register(CapabilityDecl::new(
+                crate::CapabilityName::new("git.observe.v1").unwrap(),
+                schema.clone(),
+                schema,
+                Effect::RepeatableRead(Arc::new(Noop)),
+                "fake",
+            ))
+            .unwrap();
+        let registry = builder.build().unwrap();
+
+        let t0: Timestamp = "2026-12-26T12:00:00Z".parse().unwrap();
+        let make_op = |op_id: &str, cap: &str, effect: &str, args: Value| {
+            let digest = format!("sha256:{}", "0".repeat(64));
+            let accepted = Entry::from_json(json!({
+                "seq": 1,
+                "operation": op_id,
+                "kind": "accepted",
+                "at": t0.to_string(),
+                "decision": "dec_01M6G4SN3EDVQ0Q013B4DMDYM3",
+                "principal": "dmn_01M6G4SN3EDVQ0Q013B4DMDYMW",
+                "key": op_id,
+                "capability": cap,
+                "payload_digest": digest,
+            }))
+            .unwrap();
+            let intent = Entry::from_json(json!({
+                "seq": 2,
+                "operation": op_id,
+                "kind": "intent",
+                "at": t0.to_string(),
+                "effect": effect,
+                "arguments": args,
+                "parent": null,
+            }))
+            .unwrap();
+            crate::operation::fold(&[accepted, intent]).unwrap()
+        };
+        let make_result = |output: Value| {
+            let entry = Entry::from_json(json!({
+                "seq": 3,
+                "operation": "op_01M6G4SN3EDVQ0Q013B4DMDYM1",
+                "kind": "result",
+                "at": t0.to_string(),
+                "state": "succeeded",
+                "artifacts": [],
+            }))
+            .unwrap();
+            let Body::Result(mut res) = entry.body else {
+                unreachable!()
+            };
+            res.output = output.as_object().unwrap().clone();
+            res
+        };
+
+        let old_observed = t0 - SignedDuration::from_hours(48);
+        let old_stale = t0 - SignedDuration::from_hours(30); // >24h stale at t0!
+
+        let obs_op = make_op(
+            "op_01M6G4SN3EDVQ0Q013B4DMDYM1",
+            "git.observe.v1",
+            "repeatable_read",
+            json!({}),
+        );
+        let obs_res = make_result(json!({
+            "claims": [{
+                "subject": "m1",
+                "resource": "m1",
+                "type": "branch",
+                "cardinality": "one",
+                "object": {"kind": "value", "value": "main"},
+                "stale_at": old_stale,
+            }]
+        }));
+        let no_artifact = |_: crate::id::EvidenceId| None;
+        assert!(fold_dynamic(
+            &decl,
+            &feed,
+            &mut latest,
+            &registry,
+            &obs_op,
+            &obs_res,
+            (old_observed, Seq::new(1), Some(Seq::new(1))),
+            &no_artifact,
+        ));
+        let (key, _) = latest.values().next().unwrap();
+        let key = key.clone();
+
+        // 1. Already-expired claim on m1 (>24h stale at t0): deleting m1 prunes it first AND
+        // records a resource-level write fence so an overlapping older refresh (began=5 < 10)
+        // cannot resurrect it.
+        let del_op = make_op(
+            "op_01M6G4SN3EDVQ0Q013B4DMDYM2",
+            "machine.delete.v1",
+            "idempotent_write",
+            json!({"machine": "m1"}),
+        );
+        let del_res = make_result(json!({"machine": "m1"}));
+        assert!(fold_dynamic(
+            &decl,
+            &feed,
+            &mut latest,
+            &registry,
+            &del_op,
+            &del_res,
+            (t0, Seq::new(10), Some(Seq::new(9))),
+            &no_artifact,
+        ));
+        assert!(
+            latest.get(&key).is_none(),
+            "already-expired claim should be pruned before delete stamps ended_at"
+        );
+        assert_eq!(
+            latest.resource_fences().get("m1"),
+            Some(&(t0, Seq::new(10))),
+            "delete must record a resource write fence even when prior rows were pruned"
+        );
+
+        // Stale overlapping refresh (began at seq 5 < 10) arrives at t0 + 1s (seq 11).
+        let refresh_res = make_result(json!({
+            "claims": [{
+                "subject": "m1",
+                "resource": "m1",
+                "type": "branch",
+                "cardinality": "one",
+                "object": {"kind": "value", "value": "resurrected"},
+                "stale_at": t0 + SignedDuration::from_hours(1),
+            }]
+        }));
+        let _ = fold_dynamic(
+            &decl,
+            &feed,
+            &mut latest,
+            &registry,
+            &obs_op,
+            &refresh_res,
+            (
+                t0 + SignedDuration::from_secs(1),
+                Seq::new(11),
+                Some(Seq::new(5)),
+            ),
+            &no_artifact,
+        );
+        assert!(
+            latest.get(&key).is_none(),
+            "stale refresh must not resurrect pruned deleted resource claim"
+        );
+
+        // 2. Live (non-expired) claim on m2: deleting m2 stamps ended_at = t0, which takes
+        // precedence over stale_at (even once stale_at ages >24h) until >24h past ended_at.
+        let m2_res = make_result(json!({
+            "claims": [{
+                "subject": "m2",
+                "resource": "m2",
+                "type": "branch",
+                "cardinality": "one",
+                "object": {"kind": "value", "value": "release"},
+                "stale_at": t0 - SignedDuration::from_hours(1),
+            }]
+        }));
+        assert!(fold_dynamic(
+            &decl,
+            &feed,
+            &mut latest,
+            &registry,
+            &obs_op,
+            &m2_res,
+            (
+                t0 - SignedDuration::from_hours(2),
+                Seq::new(12),
+                Some(Seq::new(12))
+            ),
+            &no_artifact,
+        ));
+        let (m2_key, _) = latest.values().next().unwrap();
+        let m2_key = m2_key.clone();
+        let del_m2_op = make_op(
+            "op_01M6G4SN3EDVQ0Q013B4DMDYM3",
+            "machine.delete.v1",
+            "idempotent_write",
+            json!({"machine": "m2"}),
+        );
+        let del_m2_res = make_result(json!({"machine": "m2"}));
+        assert!(fold_dynamic(
+            &decl,
+            &feed,
+            &mut latest,
+            &registry,
+            &del_m2_op,
+            &del_m2_res,
+            (t0, Seq::new(13), Some(Seq::new(12))),
+            &no_artifact,
+        ));
+        let ended_row = latest
+            .get(&m2_key)
+            .expect("ended live claim kept for write-fence");
+        assert_eq!(ended_row.current.get("ended_at"), Some(&json!(t0)));
+        assert_eq!(ended_row.written_seq(), Some(Seq::new(13)));
+        assert_eq!(
+            prune_expired_dynamic_claims_no_reindex(&decl, &mut latest, t0, None).0,
+            0
+        );
+
+        // Unparseable non-null ended_at also does not fall back to stale_at pruning.
+        let _ = latest.update_where(
+            |k, _| k == &m2_key,
+            |v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("ended_at".into(), json!("not-a-timestamp"));
+            },
+            t0,
+            Seq::new(14),
+        );
+        // `update_where` populates `previous` on the observer row, so check `removed == 0`.
+        assert_eq!(
+            prune_expired_dynamic_claims_no_reindex(&decl, &mut latest, t0, None).0,
+            0
+        );
+        assert!(latest.get(&m2_key).is_some());
+
+        // Restore valid ended_at = t0; once >24h past ended_at, row and resource fences prune cleanly.
+        let _ = latest.update_where(
+            |k, _| k == &m2_key,
+            |v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("ended_at".into(), json!(t0));
+            },
+            t0,
+            Seq::new(15),
+        );
+        assert!(
+            prune_expired_dynamic_claims(&decl, &mut latest, t0 + SignedDuration::from_hours(25))
+                > 0
+        );
+        assert!(latest.get(&m2_key).is_none());
+        assert!(latest.resource_fences().is_empty());
+    }
+
+    #[test]
+    fn expired_parent_link_preserved_while_descendant_live_and_retired_on_drop() {
+        let decl = dynamic_decl();
+        let mut latest = KeyedLatest::new(decl.fold.spec());
+        let now: Timestamp = "2026-12-26T12:00:00Z".parse().unwrap();
+        let expired_stale = now - SignedDuration::from_hours(25);
+        let fresh_stale = now + SignedDuration::from_hours(1);
+
+        let put = |latest: &mut KeyedLatest<String, Value>, source: &str, key: &str, val: Value| {
+            latest.apply(SourceRead {
+                source: source.to_owned(),
+                observed_at: expired_stale,
+                received_at: expired_stale,
+                status: CoverageStatus::Checked,
+                complete: true,
+                rows: vec![(key.to_owned(), val)],
+                detail: None,
+                evidence: None,
+            });
+        };
+
+        // Expired parent link (no ended_at), expired ended link, and expired non-link row all
+        // on `observer:git.observe.v1|parent` (one complete SourceRead so `replace: true` keeps
+        // them together before pruning).
+        latest.apply(SourceRead {
+            source: "observer:git.observe.v1|parent".to_owned(),
+            observed_at: expired_stale,
+            received_at: expired_stale,
+            status: CoverageStatus::Checked,
+            complete: true,
+            rows: vec![
+                (
+                    "link_child".to_owned(),
+                    json!({
+                        "object": {"kind": "subject", "subject": "parent/child"},
+                        "stale_at": expired_stale,
+                    }),
+                ),
+                (
+                    "link_ended".to_owned(),
+                    json!({
+                        "object": {"kind": "subject", "subject": "parent/child"},
+                        "stale_at": expired_stale,
+                        "ended_at": expired_stale,
+                    }),
+                ),
+                (
+                    "expired_note".to_owned(),
+                    json!({
+                        "object": {"kind": "value", "value": "old"},
+                        "stale_at": expired_stale,
+                    }),
+                ),
+            ],
+            detail: None,
+            evidence: None,
+        });
+        // Expired parent link under a different capability must NOT be protected by git.observe.v1's child.
+        put(
+            &mut latest,
+            "observer:other.observe.v1|parent",
+            "link_other_cap",
+            json!({
+                "object": {"kind": "subject", "subject": "parent/child"},
+                "stale_at": expired_stale,
+            }),
+        );
+        // Live grandchild keeps parent -> parent/child protected!
+        put(
+            &mut latest,
+            "observer:git.observe.v1|parent/child/grandchild",
+            "gc_row",
+            json!({
+                "object": {"kind": "value", "value": "alive"},
+                "stale_at": fresh_stale,
+            }),
+        );
+
+        let _ = prune_expired_dynamic_claims(&decl, &mut latest, now);
+        assert!(
+            latest.get(&"link_child".to_owned()).is_some(),
+            "expired parent link must stay while descendant is live"
+        );
+        assert!(latest.get(&"gc_row".to_owned()).is_some());
+        assert!(latest.get(&"link_other_cap".to_owned()).is_none());
+        assert!(latest.get(&"link_ended".to_owned()).is_none());
+        assert!(latest.get(&"expired_note".to_owned()).is_none());
+
+        // Reconciling parent without the link retires the grandchild subtree BEFORE expiry pruning
+        // removes the now-unprotected expired link.
+        let by_subject = BTreeMap::from([("parent".to_owned(), vec![])]);
+        assert!(retire_dropped_observer_subtrees(
+            &mut latest,
+            "git.observe.v1",
+            &by_subject
+        ));
+        assert!(latest.get(&"gc_row".to_owned()).is_none());
+
+        let _ = prune_expired_dynamic_claims(&decl, &mut latest, now);
+        assert!(
+            latest.get(&"link_child".to_owned()).is_none(),
+            "unprotected expired parent link must prune once descendants are retired"
+        );
     }
 }

@@ -139,7 +139,8 @@ pub struct Receipt {
 pub struct Dirty {
     /// The whole replica: a snapshot replaced it.
     pub reset: bool,
-    pub views: bool,
+    /// Names of individual Views whose folded state changed since the last save.
+    pub views: BTreeSet<String>,
     pub journals: BTreeSet<OperationId>,
     /// The proxied journals that changed.
     pub proxied: BTreeSet<OperationId>,
@@ -157,7 +158,7 @@ impl Dirty {
     pub fn any(&self, position: bool) -> bool {
         position
             || self.reset
-            || self.views
+            || !self.views.is_empty()
             || !self.journals.is_empty()
             || !self.proxied.is_empty()
             || !self.artifact_blobs.is_empty()
@@ -429,6 +430,18 @@ impl Replica {
         self.dirty.any(self.moved)
     }
 
+    /// Prunes expired observer claims, old ended claims, orphaned sources, and observer
+    /// `previous` trees across dynamic Views, marking only changed Views dirty.
+    pub fn prune_expired(&mut self, now: Timestamp) -> bool {
+        let changed = self.fold.prune_expired(now);
+        if changed.is_empty() {
+            return false;
+        }
+        self.dirty.views.extend(changed);
+        self.fold_revision = self.fold_revision.wrapping_add(1);
+        true
+    }
+
     /// The store wrote the replica.
     pub fn saved(&mut self) {
         self.dirty = Dirty::default();
@@ -635,7 +648,6 @@ impl Replica {
             return Ok(());
         }
         let operation = frame.operation;
-        let result = matches!(frame.entry.body, Body::Result(_));
         let ingested =
             artifacts::ingest_frame_artifacts(&mut self.artifacts, frame, page_artifacts);
         if let Some(missing) = ingested.missing_required {
@@ -655,22 +667,29 @@ impl Replica {
         let lookup = |reference| {
             artifacts::resolve_artifact(artifacts_ref, frame, page_artifacts, reference)
         };
-        if let Err(unreadable) = self.fold.apply(registry, frame.entry.clone(), &lookup) {
-            if self.unreadable_warned.len() >= 4096 {
-                self.unreadable_warned.clear();
+        match self
+            .fold
+            .apply_tracking(registry, frame.entry.clone(), &lookup)
+        {
+            Ok(changed_views) => {
+                if !changed_views.is_empty() {
+                    self.dirty.views.extend(changed_views);
+                    self.fold_revision = self.fold_revision.wrapping_add(1);
+                }
             }
-            if self
-                .unreadable_warned
-                .insert((self.origin.clone(), operation))
-            {
-                tracing::warn!(origin = %self.origin, %unreadable, "federation.replica: an Operation this build cannot fold");
-            } else {
-                tracing::debug!(origin = %self.origin, %unreadable, "federation.replica: an Operation this build cannot fold");
+            Err(unreadable) => {
+                if self.unreadable_warned.len() >= 4096 {
+                    self.unreadable_warned.clear();
+                }
+                if self
+                    .unreadable_warned
+                    .insert((self.origin.clone(), operation))
+                {
+                    tracing::warn!(origin = %self.origin, %unreadable, "federation.replica: an Operation this build cannot fold");
+                } else {
+                    tracing::debug!(origin = %self.origin, %unreadable, "federation.replica: an Operation this build cannot fold");
+                }
             }
-        }
-        if result {
-            self.dirty.views = true;
-            self.fold_revision = self.fold_revision.wrapping_add(1);
         }
         self.dirty.journals.insert(operation);
         if !is_backfill

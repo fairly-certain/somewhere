@@ -262,6 +262,7 @@ fn refold_views(kernel: &crate::Kernel, target: &mut Views) -> Result<(), crate:
                 result,
                 (entry.at, logged.cursor.seq, began(journal), &empty_through),
                 &artifact,
+                None,
             );
         }
     }

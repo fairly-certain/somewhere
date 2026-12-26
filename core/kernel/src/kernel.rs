@@ -591,6 +591,10 @@ pub(crate) use crate::views::began;
 /// effect began, at `began`, stay as the write left them, in the View and the resource
 /// fold alike: the read listed the source before that write's effect, however late its own
 /// result was recorded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches fold_dynamic context and optional changed-view tracking without a wrapper struct"
+)]
 pub(crate) fn fold_views(
     views: &mut Views,
     mut resources: Option<&mut Resources>,
@@ -599,6 +603,7 @@ pub(crate) fn fold_views(
     result: &crate::entry::ResultRecorded,
     (at, seq, began, through): (Timestamp, Seq, Option<Seq>, &BTreeMap<String, Seq>),
     artifact: &Artifacts<'_>,
+    mut changed: Option<&mut Vec<String>>,
 ) {
     // A read's source is the provider instance its receipt names, so one capability reading
     // several instances keeps each instance's rows and coverage apart; a result with no
@@ -619,7 +624,7 @@ pub(crate) fn fold_views(
         let decl = folded.decl.clone();
         let latest = folded.for_context_mut(&record.context);
         if let Some(feed) = &decl.dynamic {
-            crate::claims_fold::fold_dynamic(
+            if crate::claims_fold::fold_dynamic(
                 &decl,
                 feed,
                 latest,
@@ -628,7 +633,10 @@ pub(crate) fn fold_views(
                 result,
                 (at, seq, began),
                 artifact,
-            );
+            ) && let Some(out) = changed.as_deref_mut()
+            {
+                out.push(name.clone());
+            }
             continue;
         }
         let source = decl
@@ -658,6 +666,9 @@ pub(crate) fn fold_views(
                 } else {
                     latest.update(read, seq);
                 }
+                if let Some(out) = changed.as_deref_mut() {
+                    out.push(name.clone());
+                }
             }
             continue;
         }
@@ -675,6 +686,9 @@ pub(crate) fn fold_views(
                 detail: result.error.as_ref().map(|e| e.message.clone()),
                 evidence: None,
             });
+            if let Some(out) = changed.as_deref_mut() {
+                out.push(name.clone());
+            }
             continue;
         }
         let rows = rows_at(result, &decl.rows, artifact);
@@ -718,6 +732,9 @@ pub(crate) fn fold_views(
             }
             let whole = decl.fold.replace && read.complete;
             latest.apply_since(read, began);
+            if let Some(out) = changed.as_deref_mut() {
+                out.push(name.clone());
+            }
             reconcile_resources |= whole && decl.resources.is_some();
         }
     }
@@ -1318,6 +1335,10 @@ impl Kernel {
         }
         let log = LogReader::new(reader, daemon);
         core.replay_log(&log)?;
+        // Capture the committed log's latest entry timestamp BEFORE `lifetime::begin` appends
+        // epoch-start entries at wall-clock `now`, so `Kernel::open` pruning depends strictly
+        // on the committed log and never drifts with wall-clock time.
+        let replayed_last_at = core.retention.last_entry_at;
         // Load decision IDs and pinned policy generations only for resident Operations
         // (unsettled + bounded settled window), using the `decisions_operation` index so
         // boot does not scan or retain historical decisions for settled/evicted Operations.
@@ -1374,6 +1395,52 @@ impl Kernel {
         }
         sw_store::durable::remove(&marker)?;
         kernel.core.authority = crate::restore::Authority::of(&kernel.core);
+        if matches!(kernel.core.authority, crate::restore::Authority::Exclusive)
+            && let Some(prune_at) = replayed_last_at
+        {
+            let pruned_views: Vec<String> = kernel
+                .core
+                .views
+                .iter_mut()
+                .filter_map(|(name, folded)| {
+                    folded.decl.dynamic.as_ref()?;
+                    let mut changed = crate::claims_fold::prune_expired_dynamic_claims(
+                        &folded.decl,
+                        &mut folded.default,
+                        prune_at,
+                    );
+                    for ctx_latest in folded.contexts.values_mut() {
+                        changed += crate::claims_fold::prune_expired_dynamic_claims(
+                            &folded.decl,
+                            ctx_latest,
+                            prune_at,
+                        );
+                    }
+                    (changed > 0).then(|| name.clone())
+                })
+                .collect();
+            if !pruned_views.is_empty() && kernel.core.retention.last_seq > Seq::ZERO {
+                let through = kernel.core.retention.last_seq;
+                kernel.store.full(|tx| {
+                    for name in &pruned_views {
+                        crate::snapshot::save_view(&kernel.core, tx, name, through).map_err(
+                            |abort| match abort {
+                                Abort::Store(e) => e,
+                                Abort::Refused(r) => {
+                                    StoreError::Statement(rusqlite::Error::ToSqlConversionFailure(
+                                        Box::new(std::io::Error::other(r.message)),
+                                    ))
+                                }
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                for name in pruned_views {
+                    kernel.core.views_through.insert(name, through);
+                }
+            }
+        }
         let transfer = match kernel.core.authority {
             crate::restore::Authority::Transferring { transfer, .. } => Some(transfer),
             crate::restore::Authority::Exclusive => None,
@@ -1960,6 +2027,7 @@ impl Kernel {
     /// run, publish, settle or recover.
     pub fn step(&mut self, now: Timestamp) -> Result<Step, KernelError> {
         if idle::step_definitely_idle(&self.core, now) {
+            self.core.retention.trim_read_caches();
             return Ok(Step {
                 effects: Vec::new(),
                 interrupts: std::mem::take(&mut self.core.interrupts),
@@ -2519,8 +2587,10 @@ impl Kernel {
             let entry = match logged.entry {
                 Ok(entry) if !refused.contains(&entry.operation) => entry,
                 Ok(_) | Err(_) => {
-                    for folded in rebuilt.values_mut() {
-                        folded.skip(logged.cursor.seq);
+                    for (name, folded) in &mut rebuilt {
+                        if through.get(name).is_none_or(|&t| logged.cursor.seq > t) {
+                            folded.skip(logged.cursor.seq);
+                        }
                     }
                     continue;
                 }
@@ -2540,6 +2610,7 @@ impl Kernel {
                     result,
                     (entry.at, logged.cursor.seq, began(journal), &through),
                     &artifact,
+                    None,
                 );
             }
             fold_notifications(

@@ -143,10 +143,17 @@ fn rusqlite_error(e: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(e))
 }
 
+/// Number of replica store writes between passive WAL checkpoints when no view or reset wrote.
+const WAL_CHECKPOINT_EVERY: u32 = 8;
+
+/// Maximum freelist pages reclaimed per maintenance pass on `swd.replicas.db`.
+const RECLAIM_PAGES: u32 = 256;
+
 /// The replicas' store.
 #[derive(Debug)]
 pub struct Replicas {
     store: Store,
+    writes_since_checkpoint: u32,
 }
 
 impl Replicas {
@@ -160,7 +167,10 @@ impl Replicas {
                 "federation.replicas: rebuilt stale replica cache for current schema; each authority will be snapshotted again"
             );
         }
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            writes_since_checkpoint: 0,
+        })
     }
 
     /// Every replica the store holds, each with empty folds of `empty`'s Views restored
@@ -280,13 +290,27 @@ impl Replicas {
 
     /// Writes what changed of `replica` since it was last written.
     pub fn save(&mut self, replica: &Replica) -> Result<(), StoreError> {
-        self.store.normal(|tx| write(tx, replica))
+        let should_reclaim = replica.dirty.reset
+            || !replica.dirty.views.is_empty()
+            || !replica.dirty.artifact_tombstones.is_empty()
+            || !replica.dirty.dropped_artifact_ops.is_empty();
+        let should_checkpoint = replica.dirty.reset || !replica.dirty.views.is_empty();
+        self.store.normal(|tx| write(tx, replica))?;
+        self.after_write(should_reclaim, should_checkpoint);
+        Ok(())
     }
 
     /// Writes a pre-extracted [`crate::replica::SaveDelta`] without requiring a full
     /// `Replica` clone.
     pub fn save_delta(&mut self, delta: &crate::replica::SaveDelta) -> Result<(), StoreError> {
-        self.store.normal(|tx| write_delta(tx, delta))
+        let should_reclaim = delta.reset
+            || delta.views.is_some()
+            || !delta.artifact_tombstones.is_empty()
+            || !delta.dropped_artifact_ops.is_empty();
+        let should_checkpoint = delta.reset || delta.views.is_some();
+        self.store.normal(|tx| write_delta(tx, delta))?;
+        self.after_write(should_reclaim, should_checkpoint);
+        Ok(())
     }
 
     /// Forgets everything replicated from `origin`, garbage-collecting unreferenced artifact blobs.
@@ -297,7 +321,24 @@ impl Replicas {
             }
             gc_orphan_blobs(tx)?;
             Ok(())
-        })
+        })?;
+        self.after_write(true, true);
+        Ok(())
+    }
+
+    fn after_write(&mut self, should_reclaim: bool, should_checkpoint: bool) {
+        if should_reclaim && let Err(error) = self.store.reclaim_pages(RECLAIM_PAGES) {
+            tracing::warn!(%error, "federation.replicas: reclaim_pages failed");
+        }
+        self.writes_since_checkpoint = self.writes_since_checkpoint.saturating_add(1);
+        if should_checkpoint || self.writes_since_checkpoint >= WAL_CHECKPOINT_EVERY {
+            match self.store.checkpoint_passive() {
+                Ok(()) => self.writes_since_checkpoint = 0,
+                Err(error) => {
+                    tracing::warn!(%error, "federation.replicas: checkpoint_passive failed");
+                }
+            }
+        }
     }
 
     /// Reads content-addressed artifact and SQLite page statistics from `swd.replicas.db` (F28).
@@ -545,7 +586,7 @@ fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), StoreError> 
             serde_json::to_string(&replica.stored()).map_err(encode)?,
         ),
     )?;
-    if dirty.reset || dirty.views {
+    if dirty.reset {
         for state in replica.fold().states() {
             tx.execute(
                 "INSERT INTO views (origin, view, body) VALUES (?1, ?2, ?3)
@@ -556,6 +597,20 @@ fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), StoreError> 
                     serde_json::to_string(&state).map_err(encode)?,
                 ),
             )?;
+        }
+    } else if !dirty.views.is_empty() {
+        for name in &dirty.views {
+            if let Some(state) = replica.fold().state(name) {
+                tx.execute(
+                    "INSERT INTO views (origin, view, body) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (origin, view) DO UPDATE SET body = excluded.body",
+                    (
+                        origin,
+                        state.view.as_str(),
+                        serde_json::to_string(&state).map_err(encode)?,
+                    ),
+                )?;
+            }
         }
     }
     let journals: Vec<(OperationId, &[Entry])> = if dirty.reset {
