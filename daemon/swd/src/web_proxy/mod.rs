@@ -27,6 +27,8 @@ mod tests;
 #[cfg(test)]
 mod tests_grant;
 #[cfg(test)]
+mod tests_hostdir;
+#[cfg(test)]
 mod tests_ingress;
 #[cfg(test)]
 mod tests_persona;

@@ -656,7 +656,7 @@ impl WebProxy {
         let Some(address) = machine.address else {
             return Err(Refusal::Unavailable(format!("{name} has no address yet")));
         };
-        if !guest_address(address, self.loopback_guests) {
+        if !guest_address(address, self.loopback_guests || machine.allow_loopback) {
             return Err(Refusal::Unroutable(format!(
                 "{name}'s provider reports the address {address}, which is not a machine's"
             )));

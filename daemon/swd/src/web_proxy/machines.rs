@@ -30,6 +30,11 @@ pub(crate) struct Listed {
     pub(crate) running: bool,
     /// The provider's word for its state.
     pub(crate) state: String,
+    /// Whether this instance's provider uses `Isolation::Process`, permitting loopback targets
+    /// and host-local per-enrolment routes files.
+    pub(crate) allow_loopback: bool,
+    /// Optional per-enrolment routes file read directly from disk when `allow_loopback` is true.
+    pub(crate) routes_file: Option<std::path::PathBuf>,
     pub(crate) address: Option<IpAddr>,
 }
 
@@ -58,6 +63,7 @@ struct Entry {
     id: InstanceId,
     inventory: Arc<dyn Inventory>,
     executor: Option<Arc<dyn Executor>>,
+    allow_loopback: bool,
 }
 
 /// The local instances that keep an inventory, in configuration order.
@@ -92,6 +98,7 @@ impl Instances {
                         id: i.id.clone(),
                         inventory: i.inventory.clone()?,
                         executor: i.executor.clone(),
+                        allow_loopback: i.constraints.isolation == sw_compute::Isolation::Process,
                     })
                 })
                 .collect(),
@@ -122,13 +129,14 @@ impl Machines for Instances {
                     (
                         index,
                         &entry.id,
+                        entry.allow_loopback,
                         entry.inventory.observe(InventoryQuery::default()).await,
                     )
                 },
             ))
             .await;
             let mut listing = Listing::default();
-            for (index, id, observed) in results {
+            for (index, id, allow_loopback, observed) in results {
                 match observed {
                     Ok(page) => {
                         if !page.complete() {
@@ -159,6 +167,12 @@ impl Machines for Instances {
                                 provider_instance: id.as_str().to_owned(),
                                 name: r.name,
                                 instance: index,
+                                allow_loopback,
+                                routes_file: if allow_loopback {
+                                    r.metadata.get("routes_file").map(std::path::PathBuf::from)
+                                } else {
+                                    None
+                                },
                             }));
                     }
                     Err(error) => listing.failed.push(format!("{id}: {error}")),
@@ -197,9 +211,52 @@ fn read_command(fallback: Option<&str>) -> Vec<String> {
     vec!["sh".into(), "-c".into(), script]
 }
 
+/// Reads a host-local per-enrolment routes file directly from disk without following symlinks,
+/// rejecting non-regular files, and bounding reads to [`routes::MAX_FILE_BYTES`].
+fn read_local_routes_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read-only O_NOFOLLOW open of per-enrolment hostdir routes file"
+    )]
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("reading {} failed: {error}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("reading {} failed: {error}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "reading {} failed: routes file must be a regular file",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(routes::MAX_FILE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("reading {} failed: {error}", path.display()))?;
+    Ok(bytes)
+}
+
 impl ReadRoutes for InOperation<'_> {
     fn read<'a>(&'a self, machine: &'a Listed) -> EffectFuture<'a, Result<Vec<u8>, String>> {
         Box::pin(async move {
+            if machine.allow_loopback {
+                return match machine.routes_file.as_deref() {
+                    Some(path) => read_local_routes_file(path),
+                    None => Ok(Vec::new()),
+                };
+            }
             let entry = self
                 .instances
                 .entries
@@ -380,5 +437,161 @@ mod tests {
             "{:?}",
             listing.failed
         );
+    }
+
+    #[tokio::test]
+    async fn process_isolation_sets_allow_loopback_and_reads_routes_file_without_executor() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use sw_compute::{
+            Allocation, Constraints, Factory, Instance, InstanceId, InventoryPage, Isolation,
+            LookupContext, Persistence, Platform, ProviderError, ProviderKind, Resource,
+            ResourceGeneration, ResourceId,
+        };
+        use sw_kernel::{Disposition, ProviderClass, SchemaDoc};
+
+        struct OneResourceInventory {
+            name: &'static str,
+            routes_file: String,
+        }
+        impl Inventory for OneResourceInventory {
+            fn observe(
+                &self,
+                _query: InventoryQuery,
+            ) -> EffectFuture<'_, Result<InventoryPage, ProviderError>> {
+                let mut metadata = BTreeMap::new();
+                metadata.insert("routes_file".into(), self.routes_file.clone());
+                let resource = Resource {
+                    id: ResourceId(format!("res_{}", self.name)),
+                    name: self.name.into(),
+                    external_id: None,
+                    generation: ResourceGeneration(1),
+                    state: MachineState::Running,
+                    platform: Platform::default(),
+                    memory_mib: None,
+                    actions: BTreeSet::new(),
+                    idle_since: None,
+                    provenance: None,
+                    channel: None,
+                    address: Some("127.0.0.1".into()),
+                    metadata,
+                };
+                Box::pin(async move {
+                    Ok(InventoryPage {
+                        resources: vec![resource],
+                        coverage: Vec::new(),
+                        etag: None,
+                        not_modified: false,
+                    })
+                })
+            }
+        }
+
+        struct PanicExecutor;
+        impl Executor for PanicExecutor {
+            fn run<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _request: RunRequest,
+            ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+                panic!("executor must not run for allow_loopback process instances");
+            }
+            fn reconcile<'a>(
+                &'a self,
+                _at: &'a LookupContext,
+                _request: &'a RunRequest,
+            ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+                panic!("executor must not reconcile for allow_loopback process instances");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let routes_path = dir.path().join("routes");
+        std::fs::write(&routes_path, b"web 3000\n").unwrap();
+        let symlink_path = dir.path().join("routes-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&routes_path, &symlink_path).unwrap();
+
+        let make_instance = |id: &str, name: &'static str, isolation: Isolation| {
+            let factory = Factory {
+                kind: ProviderKind::new("docker").unwrap(),
+                schema: SchemaDoc::parse(r#"{"type":"object"}"#).unwrap(),
+                verbs: BTreeSet::new(),
+                constraints: Constraints {
+                    architectures: vec!["x86_64".into()],
+                    isolation,
+                    persistence: Persistence::Persistent,
+                    max_memory_mib: None,
+                    allocation: Allocation::Enroll,
+                    hosts: vec!["linux/amd64".into()],
+                    channel: true,
+                },
+                class: ProviderClass::EvidenceOnly,
+                build: Arc::new(|_, _, _| unreachable!()),
+            };
+            let mut instance = Instance::new(InstanceId::new(id).unwrap(), &factory);
+            instance.inventory = Some(Arc::new(OneResourceInventory {
+                name,
+                routes_file: routes_path.display().to_string(),
+            }));
+            instance.executor = Some(Arc::new(PanicExecutor));
+            instance
+        };
+
+        let host_svc = make_instance("host-svc", "svc", Isolation::Process);
+        let guest_vm = make_instance("guest-vm", "vm", Isolation::Vm);
+        let instances = Instances::of([&host_svc, &guest_vm].into_iter(), None);
+        let listing = instances.list().await;
+        assert_eq!(listing.machines.len(), 2);
+
+        let svc = listing.machines.iter().find(|m| m.name == "svc").unwrap();
+        assert!(svc.allow_loopback);
+        assert_eq!(svc.routes_file.as_deref(), Some(routes_path.as_path()));
+
+        let vm = listing.machines.iter().find(|m| m.name == "vm").unwrap();
+        assert!(!vm.allow_loopback);
+        assert!(vm.routes_file.is_none());
+
+        let at = jiff::Timestamp::UNIX_EPOCH;
+        let fence: sw_kernel::Fence = serde_json::from_value(serde_json::json!(1)).unwrap();
+        let identity = sw_kernel::DaemonIdentity::alone(sw_kernel::DaemonId::from_parts(at, 0));
+        let attempt = sw_kernel::Attempt {
+            operation: sw_kernel::OperationId::from_parts(at, 1),
+            restart: sw_kernel::RestartCount::ZERO,
+            fence,
+        };
+        let capability = sw_kernel::CapabilityName::new("ingress.observe.v1").unwrap();
+        let op = OperationContext::new(attempt, identity, capability, None);
+        let reader = instances.reader(&op);
+
+        assert_eq!(reader.read(svc).await.unwrap(), b"web 3000\n");
+
+        let mut none_svc = svc.clone();
+        none_svc.routes_file = None;
+        assert_eq!(reader.read(&none_svc).await.unwrap(), b"");
+
+        let mut missing_svc = svc.clone();
+        missing_svc.routes_file = Some(dir.path().join("does-not-exist"));
+        assert_eq!(reader.read(&missing_svc).await.unwrap(), b"");
+
+        let oversized_path = dir.path().join("oversized-routes");
+        std::fs::write(&oversized_path, vec![b'a'; routes::MAX_FILE_BYTES + 256]).unwrap();
+        let mut oversized_svc = svc.clone();
+        oversized_svc.routes_file = Some(oversized_path);
+        assert_eq!(
+            reader.read(&oversized_svc).await.unwrap().len(),
+            routes::MAX_FILE_BYTES
+        );
+
+        #[cfg(unix)]
+        {
+            let mut link_svc = svc.clone();
+            link_svc.routes_file = Some(symlink_path);
+            let err = reader
+                .read(&link_svc)
+                .await
+                .expect_err("symlink routes_file must be refused");
+            assert!(err.contains("failed"), "{err}");
+        }
     }
 }

@@ -300,11 +300,14 @@ async fn bare_localhost_pin_routes_fences_conflicts_and_invalidates_on_generatio
     assert_eq!(pinned.pin.machine, "int-1");
     assert_eq!(pinned.pin.machine_generation.as_deref(), Some("res-a:1"));
     let snap = proxy.ingress_snapshot("dmn_local");
-    assert!(
-        snap.endpoints
-            .iter()
-            .any(|e| e.machine == "int-1" && e.port == port && e.pinned_localhost)
-    );
+    let ep = snap
+        .endpoints
+        .iter()
+        .find(|e| e.machine == "int-1" && e.port == port)
+        .expect("int-1 endpoint present");
+    assert!(ep.pinned_localhost);
+    assert_eq!(ep.key, "dmn_local/local/int-1/web");
+    assert!(ep.incarnation.is_none());
     let (status, body) = through(proxy.clone(), port, |at| async move {
         get(at, &format!("localhost:{port}")).await
     })

@@ -92,8 +92,8 @@
     "input": "{\"additionalProperties\":false,\"properties\":{\"share_id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"share_id\"],\"type\":\"object\"}",
     "input_digest": "sha256:84de2ed90fb33a30f4d5dfd1022308c6bedfd9c6e67fdfee91639337b40435db",
     "name": "ingress.revoke.v1",
-    "output": "{\"properties\":{\"revoked\":{\"type\":\"boolean\"},\"rows\":{\"type\":\"array\"},\"share_id\":{\"type\":\"string\"}},\"type\":\"object\"}",
-    "output_digest": "sha256:e4a4b5220a27d8de9fc29c8ba148aca0b1542c42546eab886e1bac5793e54f7c"
+    "output": "{\"properties\":{\"external_revoke_error\":{\"type\":\"string\"},\"revoked\":{\"type\":\"boolean\"},\"rows\":{\"type\":\"array\"},\"share_id\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:efc66bc1e2602f7639b187f9c46d660ddd11cede21f87485bea2c5cd75b8a17b"
   },
   {
     "class": "idempotent_write",

@@ -79,7 +79,17 @@ pub(super) fn machine_with_gen(
         realm: None,
         running,
         state: if running { "running" } else { "stopped" }.into(),
+        allow_loopback: false,
+        routes_file: None,
         address: running.then_some(address),
+    }
+}
+
+impl Listed {
+    pub(super) fn with_host_loopback(mut self, routes_file: Option<std::path::PathBuf>) -> Self {
+        self.allow_loopback = true;
+        self.routes_file = routes_file;
+        self
     }
 }
 

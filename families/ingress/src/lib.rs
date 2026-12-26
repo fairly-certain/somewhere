@@ -624,7 +624,7 @@ mod tests {
                         .iter()
                         .any(|p| p.port == *port && p.machine == *name && !p.stale);
                     endpoints.push(ServiceEndpoint {
-                        key: format!("dmn_local/{name}/{service}"),
+                        key: format!("dmn_local/local/{name}/{service}"),
                         authority: "dmn_local".into(),
                         provider_instance: "local".into(),
                         machine: name.clone(),
@@ -636,6 +636,7 @@ mod tests {
                         host_rewrite: HostRewrite::Preserve,
                         state: if m.running { "running" } else { "stopped" }.into(),
                         pinned_localhost: pinned,
+                        incarnation: None,
                         exposure: Exposure::LocalOnly,
                     });
                 }

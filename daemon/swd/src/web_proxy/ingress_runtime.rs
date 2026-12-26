@@ -363,7 +363,10 @@ impl WebProxy {
                     .iter()
                     .any(|p| p.port == route.port && p.machine == *machine && !p.stale);
                 endpoints.push(ServiceEndpoint {
-                    key: format!("{authority}/{machine}/{}", route.name),
+                    key: format!(
+                        "{authority}/{}/{machine}/{}",
+                        known.provider_instance, route.name
+                    ),
                     authority: authority.to_owned(),
                     provider_instance: known.provider_instance.clone(),
                     machine: machine.clone(),
@@ -375,6 +378,7 @@ impl WebProxy {
                     host_rewrite: route.host_rewrite,
                     state: known.state.clone(),
                     pinned_localhost,
+                    incarnation: None,
                     exposure: Exposure::LocalOnly,
                 });
             }
@@ -511,10 +515,7 @@ impl IngressRuntime for WebProxyIngress {
     fn sweep_shares(&self) -> EffectFuture<'_, Result<SweepOutcome, IngressError>> {
         Box::pin(async move {
             let Some(shares) = self.shares.as_deref() else {
-                return Ok(SweepOutcome {
-                    revoked_ids: Vec::new(),
-                    rows: Vec::new(),
-                });
+                return Ok(SweepOutcome::default());
             };
             Ok(shares.sweep_expired().await)
         })

@@ -349,14 +349,26 @@ impl ShareManager {
             owner_attempt: live.record.owner_attempt.clone(),
             https_port: live.record.https_port,
         };
-        let _ = self
+        let external_revoke_error = match self
             .backend
             .revoke(
                 &live.record.provider,
                 &live.record.owner_attempt,
                 &revoke_req,
             )
-            .await;
+            .await
+        {
+            Ok(()) => None,
+            Err(err) => {
+                tracing::warn!(
+                    share_id = %live.record.share_id,
+                    provider = %live.record.provider,
+                    %err,
+                    "web-proxy.share-external-revoke-failed"
+                );
+                Some(err.to_string())
+            }
+        };
         let now = self.clock.now();
         let rows = {
             let map = self.lock_shares();
@@ -365,6 +377,7 @@ impl ShareManager {
         Ok(RevokeOutcome {
             share_id: share_id.to_owned(),
             revoked: true,
+            external_revoke_error,
             rows,
         })
     }
@@ -485,6 +498,7 @@ impl ShareManager {
             removed
         };
         let mut revoked_ids = Vec::with_capacity(to_revoke.len());
+        let mut external_revoke_errors = BTreeMap::new();
         for mut live in to_revoke {
             if let Some(tx) = live.shutdown.take() {
                 let _ = tx.send(());
@@ -494,20 +508,33 @@ impl ShareManager {
                 owner_attempt: live.record.owner_attempt.clone(),
                 https_port: live.record.https_port,
             };
-            let _ = self
+            if let Err(err) = self
                 .backend
                 .revoke(
                     &live.record.provider,
                     &live.record.owner_attempt,
                     &revoke_req,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    share_id = %live.record.share_id,
+                    provider = %live.record.provider,
+                    %err,
+                    "web-proxy.share-external-revoke-failed"
+                );
+                external_revoke_errors.insert(live.record.share_id.clone(), err.to_string());
+            }
             revoked_ids.push(live.record.share_id);
         }
         let rows = {
             let map = self.lock_shares();
             self.active_rows(&map, now)
         };
-        SweepOutcome { revoked_ids, rows }
+        SweepOutcome {
+            revoked_ids,
+            external_revoke_errors,
+            rows,
+        }
     }
 }

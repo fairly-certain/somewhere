@@ -200,6 +200,9 @@ pub(crate) struct Revoked {
     #[schemars(schema_with = "string")]
     pub(crate) share_id: String,
     pub(crate) revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "string")]
+    pub(crate) external_revoke_error: Option<String>,
     #[schemars(schema_with = "array")]
     pub(crate) rows: Vec<ActiveShare>,
 }
@@ -242,19 +245,26 @@ impl Verb for Revoke {
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         let id = args.share_id.trim();
         let outcome = self.runtime.revoke(id).await?;
-        let summary = if outcome.revoked {
-            format!("revoked ingress share {}", outcome.share_id)
-        } else {
-            format!("ingress share {} was already inactive", outcome.share_id)
+        let summary = match (outcome.revoked, &outcome.external_revoke_error) {
+            (true, Some(err)) => format!(
+                "revoked ingress share {} locally; external teardown failed: {err}",
+                outcome.share_id
+            ),
+            (true, None) => format!("revoked ingress share {}", outcome.share_id),
+            (false, _) => format!("ingress share {} was already inactive", outcome.share_id),
         };
-        let native = json!({
+        let mut native = json!({
             "share_id": outcome.share_id,
             "revoked": outcome.revoked,
         });
+        if let Some(err) = &outcome.external_revoke_error {
+            native["external_revoke_error"] = json!(err);
+        }
         Ok(Ran::new(
             Revoked {
                 share_id: outcome.share_id,
                 revoked: outcome.revoked,
+                external_revoke_error: outcome.external_revoke_error,
                 rows: outcome.rows,
             },
             native,

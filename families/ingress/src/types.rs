@@ -50,7 +50,7 @@ pub enum Exposure {
 /// URL string or secret credential—so viewers project the right URL locally (closing F201).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceEndpoint {
-    /// Stable fold key: `<authority>/<machine>/<service>`.
+    /// Stable fold key: `<authority>/<provider_instance>/<machine>/<service>`.
     pub key: String,
     /// Owning daemon ID (or host label when standalone).
     pub authority: String,
@@ -78,6 +78,9 @@ pub struct ServiceEndpoint {
     /// Whether bare `localhost:<port>` is currently pinned to this machine and generation.
     #[serde(default)]
     pub pinned_localhost: bool,
+    /// Optional listener incarnation identity (changes when a service restarts on the same port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
     /// Current exposure scope.
     #[serde(default)]
     pub exposure: Exposure,
@@ -214,6 +217,10 @@ pub struct ShareOutcome {
 pub struct RevokeOutcome {
     pub share_id: String,
     pub revoked: bool,
+    /// Error returned by the external share provider during teardown, if any.
+    /// Local listener shutdown and removal still succeed when this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_revoke_error: Option<String>,
     pub rows: Vec<ActiveShare>,
 }
 
@@ -221,6 +228,9 @@ pub struct RevokeOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepOutcome {
     pub revoked_ids: Vec<String>,
+    /// External provider teardown errors keyed by `share_id`, if any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_revoke_errors: BTreeMap<String, String>,
     pub rows: Vec<ActiveShare>,
 }
 

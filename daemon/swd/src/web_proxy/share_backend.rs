@@ -209,9 +209,52 @@ impl ShareBackend for HostShareBackend {
                 && let Some(port) = request.https_port
             {
                 let https_flag = format!("--https={port}");
-                let _ = self.run_tailscale(&["serve", &https_flag, "off"]).await;
+                self.run_tailscale(&["serve", &https_flag, "off"]).await?;
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_compute::{ProcessError, ProcessOutput};
+
+    #[derive(Debug)]
+    struct FailingTailscaleRunner;
+
+    impl ProcessRunner for FailingTailscaleRunner {
+        fn run(
+            &self,
+            _request: ProcessRequest,
+        ) -> EffectFuture<'_, Result<ProcessOutput, ProcessError>> {
+            Box::pin(async {
+                Ok(ProcessOutput {
+                    status: 1,
+                    stdout: Vec::new(),
+                    stderr: b"tailscale daemon unreachable".to_vec(),
+                    truncated: 0,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tailscale_revoke_propagates_cli_error() {
+        let backend = HostShareBackend::new(Roles::default(), Arc::new(FailingTailscaleRunner));
+        let req = IngressRevokeRequest {
+            share_id: "shr_1".into(),
+            owner_attempt: "op_1:0".into(),
+            https_port: Some(8443),
+        };
+        let err = backend
+            .revoke("tailscale-serve", "op_1:0", &req)
+            .await
+            .expect_err("tailscale revoke failure must propagate");
+        assert!(
+            matches!(err, IngressError::ProviderUnavailable(ref msg) if msg.contains("tailscale daemon unreachable")),
+            "unexpected error: {err:?}"
+        );
     }
 }
