@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::ArgumentsRedact;
+use crate::bucket::Rate;
 use crate::effect::{Effect, EffectCall, EffectFuture, Execute, Receipt};
 use crate::error::EffectError;
 use crate::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
