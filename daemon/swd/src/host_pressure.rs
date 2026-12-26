@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -35,6 +35,10 @@ pub const HEAVY_CAPABILITIES: &[&str] = &[
     sw_names::WORKSPACE_RUN_V1,
     sw_names::MACHINE_EXEC_V1,
 ];
+
+/// Background [`monitor`] sleep interval while pressure is [`PressureBand::Quiet`] and no heavy
+/// operations are active.
+const IDLE_MONITOR_INTERVAL: SignedDuration = SignedDuration::from_secs(30);
 
 /// Returns true if `capability` counts as an active heavy job for [`HostPressure`].
 pub fn is_heavy_capability(capability: &str) -> bool {
@@ -163,6 +167,7 @@ pub struct HostPressureTracker {
     probe: Arc<dyn MetricsProbe>,
     state: Mutex<TrackerState>,
     transitions_tx: watch::Sender<u64>,
+    monitor_wake: tokio::sync::Notify,
 }
 
 impl HostPressureTracker {
@@ -182,6 +187,7 @@ impl HostPressureTracker {
             probe,
             state: Mutex::new(TrackerState::default()),
             transitions_tx,
+            monitor_wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -202,6 +208,19 @@ impl HostPressureTracker {
     /// Subscribes to [`PressureBand`] transition sequence changes.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.transitions_tx.subscribe()
+    }
+
+    /// Returns the sleep interval [`monitor`] should wait before the next sample:
+    /// [`IDLE_MONITOR_INTERVAL`] (at least `cache_ttl`) while quiet with no active heavy jobs, or
+    /// `cache_ttl` (at least 1 s) whenever pressure is elevated or heavy work is running.
+    fn next_monitor_interval(&self) -> SignedDuration {
+        let active_interval = self.thresholds.cache_ttl.max(SignedDuration::from_secs(1));
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.band == PressureBand::Quiet && state.active_heavy_ops.is_empty() {
+            active_interval.max(IDLE_MONITOR_INTERVAL)
+        } else {
+            active_interval
+        }
     }
 
     /// Returns the 5-second-cached [`HostPressure`], sampling the OS only when the cache has
@@ -288,6 +307,10 @@ impl ActivitySink for HostPressureTracker {
         };
         if changed {
             state.cached_at = None;
+        }
+        drop(state);
+        if changed {
+            self.monitor_wake.notify_one();
         }
     }
 }
@@ -406,12 +429,15 @@ pub async fn monitor(tracker: Arc<HostPressureTracker>, daemon: Daemon, no_sched
         return;
     }
     let mut last_seq = tracker.transition_seq();
-    let interval = tracker
-        .thresholds
-        .cache_ttl
-        .max(SignedDuration::from_secs(1));
     loop {
-        tracker.clock.sleep(interval).await;
+        let notified = tracker.monitor_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let interval = tracker.next_monitor_interval();
+        tokio::select! {
+            _ = notified => {}
+            _ = tracker.clock.sleep(interval) => {}
+        }
         let _ = tracker.pressure();
         let seq = tracker.transition_seq();
         if seq != last_seq {
@@ -423,27 +449,76 @@ pub async fn monitor(tracker: Arc<HostPressureTracker>, daemon: Daemon, no_sched
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const CGROUP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[cfg(target_os = "linux")]
+static SELF_CGROUP_V2_REL: Mutex<Option<(std::time::Instant, PathBuf)>> = Mutex::new(None);
+
+#[cfg(any(target_os = "linux", test))]
+fn cached_cgroup_v2_rel(
+    cache: &Mutex<Option<(std::time::Instant, PathBuf)>>,
+    cgroup_file: &Path,
+    now: std::time::Instant,
+) -> Option<PathBuf> {
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached_at, ref rel)) = *guard
+            && now.saturating_duration_since(cached_at) < CGROUP_CACHE_TTL
+        {
+            return Some(rel.clone());
+        }
+    }
+    // Never cache `None` permanently so transient read failures retry on the next sample.
+    let fresh = read_cgroup_v2_rel(cgroup_file);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    *guard = fresh.as_ref().map(|rel| (now, rel.clone()));
+    fresh
+}
+
 #[cfg(target_os = "linux")]
 fn probe_os() -> RawHostSample {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get() as f64)
         .unwrap_or(1.0);
-    probe_linux_at(Path::new("/proc"), Path::new("/sys/fs/cgroup"), cpus)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded monotonic TTL for refreshing /proc/self/cgroup path"
+    )]
+    let now = std::time::Instant::now();
+    let cgroup_rel = cached_cgroup_v2_rel(&SELF_CGROUP_V2_REL, Path::new("/proc/self/cgroup"), now);
+    probe_linux_with_cgroup(
+        Path::new("/proc"),
+        Path::new("/sys/fs/cgroup"),
+        cpus,
+        cgroup_rel.as_deref(),
+    )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(test)]
 fn probe_linux_at(proc_root: &Path, cgroup_root: &Path, host_cpus: f64) -> RawHostSample {
+    let cgroup_rel = read_cgroup_v2_rel(&proc_root.join("self/cgroup"));
+    probe_linux_with_cgroup(proc_root, cgroup_root, host_cpus, cgroup_rel.as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_linux_with_cgroup(
+    proc_root: &Path,
+    cgroup_root: &Path,
+    host_cpus: f64,
+    cgroup_rel: Option<&Path>,
+) -> RawHostSample {
     let mut effective_cpus = host_cpus.max(1.0);
     let (mut mem_total_mib, mut mem_available_mib) = read_proc_meminfo(&proc_root.join("meminfo"));
     let load1 = read_proc_load1(&proc_root.join("loadavg"));
 
-    if let Some(rel) = read_cgroup_v2_rel(&proc_root.join("self/cgroup")) {
+    if let Some(rel) = cgroup_rel {
         let mut cursor = rel;
         loop {
             let dir = if cursor.as_os_str() == "." {
                 cgroup_root.to_path_buf()
             } else {
-                cgroup_root.join(&cursor)
+                cgroup_root.join(cursor)
             };
             if let Some(quota_cpus) = read_cgroup_cpu_max(&dir.join("cpu.max")) {
                 effective_cpus = effective_cpus.min(quota_cpus);
@@ -459,10 +534,10 @@ fn probe_linux_at(proc_root: &Path, cgroup_root: &Path, host_cpus: f64) -> RawHo
             if cursor.as_os_str() == "." {
                 break;
             }
-            match cursor.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => cursor = parent.to_path_buf(),
-                _ => cursor = PathBuf::from("."),
-            }
+            cursor = match cursor.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
         }
     }
 
@@ -474,7 +549,7 @@ fn probe_linux_at(proc_root: &Path, cgroup_root: &Path, host_cpus: f64) -> RawHo
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn read_proc_meminfo(path: &Path) -> (u64, u64) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return (0, 0);
@@ -501,7 +576,7 @@ fn read_proc_meminfo(path: &Path) -> (u64, u64) {
     (total_kib / 1024, avail_kib / 1024)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn read_proc_load1(path: &Path) -> f64 {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0.0;
@@ -513,7 +588,7 @@ fn read_proc_load1(path: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn read_cgroup_v2_rel(path: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
@@ -532,7 +607,7 @@ fn read_cgroup_v2_rel(path: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn read_cgroup_cpu_max(path: &Path) -> Option<f64> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut parts = text.split_whitespace();
@@ -545,7 +620,7 @@ fn read_cgroup_cpu_max(path: &Path) -> Option<f64> {
     (limit > 0).then_some(limit as f64 / period as f64)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn read_cgroup_memory(dir: &Path) -> Option<(u64, u64)> {
     let max_raw = std::fs::read_to_string(dir.join("memory.max")).ok()?;
     let trimmed = max_raw.trim();
@@ -918,7 +993,6 @@ mod tests {
         assert_eq!(tracker.pressure().band, PressureBand::Quiet);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn linux_probe_parses_proc_and_cgroup_v2_limits() {
         let dir = tempfile::tempdir().unwrap();
@@ -951,6 +1025,171 @@ mod tests {
         assert!((sample.cpu_load_ratio - 0.75).abs() < 1e-9);
         assert_eq!(sample.mem_total_mib, 16384);
         assert_eq!(sample.mem_available_mib, 12288);
+    }
+
+    #[test]
+    fn cached_cgroup_path_is_read_once_and_probe_linux_at_remains_dynamic() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path().join("proc");
+        let cg_dir = dir.path().join("cgroup");
+        std::fs::create_dir_all(proc_dir.join("self")).unwrap();
+        std::fs::create_dir_all(cg_dir.join("user.slice/forge")).unwrap();
+        std::fs::create_dir_all(cg_dir.join("user.slice/other")).unwrap();
+
+        std::fs::write(
+            proc_dir.join("meminfo"),
+            "MemTotal:       67108864 kB\nMemAvailable:   33554432 kB\n",
+        )
+        .unwrap();
+        std::fs::write(proc_dir.join("loadavg"), "2.00 1.50 1.00 2/400 12345\n").unwrap();
+        let cg_file = proc_dir.join("self/cgroup");
+        std::fs::write(&cg_file, "0::/user.slice/forge\n").unwrap();
+        std::fs::write(cg_dir.join("user.slice/forge/cpu.max"), "400000 100000\n").unwrap();
+        std::fs::write(cg_dir.join("user.slice/other/cpu.max"), "200000 100000\n").unwrap();
+
+        let cache = Mutex::new(None);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test monotonic clock for cgroup cache TTL verification"
+        )]
+        let t0 = std::time::Instant::now();
+        let first = cached_cgroup_v2_rel(&cache, &cg_file, t0);
+        assert_eq!(first.as_deref(), Some(Path::new("user.slice/forge")));
+
+        // Updating self/cgroup within the TTL window uses the cached path.
+        std::fs::write(&cg_file, "0::/user.slice/other\n").unwrap();
+        let second =
+            cached_cgroup_v2_rel(&cache, &cg_file, t0 + std::time::Duration::from_secs(60));
+        assert_eq!(second.as_deref(), Some(Path::new("user.slice/forge")));
+
+        let cached_sample = probe_linux_with_cgroup(&proc_dir, &cg_dir, 16.0, second.as_deref());
+        // load 2.0 / 4.0 CPUs from cached forge cgroup = 0.5
+        assert!((cached_sample.cpu_load_ratio - 0.5).abs() < 1e-9);
+
+        // After TTL expiry, cgroup migration is picked up cleanly.
+        let refreshed = cached_cgroup_v2_rel(
+            &cache,
+            &cg_file,
+            t0 + CGROUP_CACHE_TTL + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(refreshed.as_deref(), Some(Path::new("user.slice/other")));
+
+        // Missing file is never cached permanently, so subsequent recovery succeeds immediately.
+        std::fs::remove_file(&cg_file).unwrap();
+        assert_eq!(
+            cached_cgroup_v2_rel(
+                &cache,
+                &cg_file,
+                t0 + CGROUP_CACHE_TTL + CGROUP_CACHE_TTL + std::time::Duration::from_secs(2),
+            ),
+            None
+        );
+        std::fs::write(&cg_file, "0::/user.slice/other\n").unwrap();
+        assert_eq!(
+            cached_cgroup_v2_rel(
+                &cache,
+                &cg_file,
+                t0 + CGROUP_CACHE_TTL + CGROUP_CACHE_TTL + std::time::Duration::from_secs(3),
+            )
+            .as_deref(),
+            Some(Path::new("user.slice/other"))
+        );
+
+        // Uncached probe_linux_at observes the live file directly.
+        let fresh_sample = probe_linux_at(&proc_dir, &cg_dir, 16.0);
+        // load 2.0 / 2.0 CPUs from other cgroup = 1.0
+        assert!((fresh_sample.cpu_load_ratio - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn monitor_interval_widens_when_idle_and_tightens_for_active_or_elevated_pressure() {
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let probe = Arc::new(StubProbe::new(RawHostSample {
+            cpu_load_ratio: 0.10,
+            mem_available_mib: 32768,
+            mem_total_mib: 65536,
+        }));
+        let tracker = HostPressureTracker::with_probe(
+            clock.clone(),
+            HostPressureThresholds::default(),
+            probe.clone(),
+        );
+
+        // Initial quiet state with zero heavy jobs widens to IDLE_MONITOR_INTERVAL (30s).
+        assert_eq!(tracker.next_monitor_interval(), IDLE_MONITOR_INTERVAL);
+        assert_eq!(tracker.pressure().band, PressureBand::Quiet);
+        assert_eq!(tracker.next_monitor_interval(), IDLE_MONITOR_INTERVAL);
+
+        // Elevated pressure (Moderate) tightens to cache_ttl (5s).
+        clock.advance(SignedDuration::from_secs(6));
+        probe.set(RawHostSample {
+            cpu_load_ratio: 0.55,
+            mem_available_mib: 32768,
+            mem_total_mib: 65536,
+        });
+        assert_eq!(tracker.pressure().band, PressureBand::Moderate);
+        assert_eq!(
+            tracker.next_monitor_interval(),
+            SignedDuration::from_secs(5)
+        );
+
+        // Returning to Quiet with no heavy jobs widens back to 30s.
+        clock.advance(SignedDuration::from_secs(6));
+        probe.set(RawHostSample {
+            cpu_load_ratio: 0.10,
+            mem_available_mib: 32768,
+            mem_total_mib: 65536,
+        });
+        assert_eq!(tracker.pressure().band, PressureBand::Quiet);
+        assert_eq!(tracker.next_monitor_interval(), IDLE_MONITOR_INTERVAL);
+
+        // An active heavy job immediately tightens to cache_ttl (5s) even before re-sampling.
+        tracker.on_operation_activity(&heavy_event(
+            1,
+            sw_names::BUILD_RUN_V1,
+            ActivityPhase::Begun,
+            clock.now(),
+        ));
+        assert_eq!(
+            tracker.next_monitor_interval(),
+            SignedDuration::from_secs(5)
+        );
+        tracker.on_operation_activity(&heavy_event(
+            1,
+            sw_names::BUILD_RUN_V1,
+            ActivityPhase::Settled(TerminalKind::Succeeded),
+            clock.now(),
+        ));
+        assert_eq!(tracker.next_monitor_interval(), IDLE_MONITOR_INTERVAL);
+
+        // A cache_ttl longer than IDLE_MONITOR_INTERVAL is respected.
+        let slow = HostPressureTracker::with_probe(
+            clock.clone(),
+            HostPressureThresholds {
+                cache_ttl: SignedDuration::from_secs(45),
+                ..HostPressureThresholds::default()
+            },
+            probe.clone(),
+        );
+        assert_eq!(slow.next_monitor_interval(), SignedDuration::from_secs(45));
+
+        // A small cache_ttl uses cache_ttl when active and IDLE_MONITOR_INTERVAL when idle.
+        let fast = HostPressureTracker::with_probe(
+            clock.clone(),
+            HostPressureThresholds {
+                cache_ttl: SignedDuration::from_secs(2),
+                ..HostPressureThresholds::default()
+            },
+            probe,
+        );
+        assert_eq!(fast.next_monitor_interval(), IDLE_MONITOR_INTERVAL);
+        fast.on_operation_activity(&heavy_event(
+            2,
+            sw_names::TEST_RUN_V1,
+            ActivityPhase::Begun,
+            clock.now(),
+        ));
+        assert_eq!(fast.next_monitor_interval(), SignedDuration::from_secs(2));
     }
 
     #[test]

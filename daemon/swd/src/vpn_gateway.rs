@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::SignedDuration;
 use serde_json::json;
@@ -35,15 +35,56 @@ use crate::vpn_profiles_helper::{
     HelperVersionResponse, evaluate_helper_version_response, query_helper_version_response,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StateFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl StateFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }
+    }
+}
+
+/// Upper bound on trusting cached `gateway.json` metadata against same-len/same-mtime rewrites.
+const MAX_STATE_CACHE_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct CachedGatewayState {
+    stamp: StateFileStamp,
+    cached_at: std::time::Instant,
+    state: StoredGatewayState,
+}
+
 /// Host controller backing `vpn.gateway.reconcile.v1` and `vpn.gateway.verify.v1`.
 #[derive(Debug)]
 pub(crate) struct HostVpnGatewayController {
     home: PathBuf,
     state_file: PathBuf,
+    state_cache: Mutex<Option<CachedGatewayState>>,
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
     profile_store: Arc<HostVpnProfileStore>,
     ts: TailscaleClient,
+    #[cfg(test)]
+    pub(crate) state_file_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     candidate_override: Option<Vec<PathBuf>>,
 }
@@ -65,10 +106,13 @@ impl HostVpnGatewayController {
         Self {
             home: home.to_path_buf(),
             state_file,
+            state_cache: Mutex::new(None),
             runner,
             clock,
             profile_store,
             ts: TailscaleClient::new(api_base),
+            #[cfg(test)]
+            state_file_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             candidate_override: None,
         }
@@ -147,11 +191,131 @@ impl HostVpnGatewayController {
         }
     }
 
+    fn load_state_cached(&self) -> Result<StoredGatewayState, String> {
+        let meta = match std::fs::metadata(&self.state_file) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self
+                    .state_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                return Ok(StoredGatewayState {
+                    schema_version: GATEWAY_STATE_SCHEMA_VERSION,
+                    ..StoredGatewayState::default()
+                });
+            }
+            Err(e) => {
+                *self
+                    .state_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                return Err(format!("stat {}: {e}", self.state_file.display()));
+            }
+        };
+        let stamp = StateFileStamp::from_metadata(&meta);
+        if stamp.modified.is_some() {
+            let guard = self
+                .state_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.stamp == stamp
+                && cached.cached_at.elapsed() < MAX_STATE_CACHE_AGE
+            {
+                return Ok(cached.state.clone());
+            }
+        }
+        let mut file = match std::fs::File::open(&self.state_file) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self
+                    .state_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                return Ok(StoredGatewayState {
+                    schema_version: GATEWAY_STATE_SCHEMA_VERSION,
+                    ..StoredGatewayState::default()
+                });
+            }
+            Err(e) => {
+                *self
+                    .state_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                return Err(format!("open {}: {e}", self.state_file.display()));
+            }
+        };
+        #[cfg(test)]
+        self.state_file_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let read_stamp = file
+            .metadata()
+            .ok()
+            .map(|m| StateFileStamp::from_metadata(&m));
+        let mut raw = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut file, &mut raw) {
+            *self
+                .state_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            return Err(format!("read {}: {e}", self.state_file.display()));
+        }
+        let state = match serde_json::from_str::<StoredGatewayState>(&raw) {
+            Ok(state) => state,
+            Err(e) => {
+                *self
+                    .state_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                return Err(format!(
+                    "refusing to overwrite unreadable gateway state {}: {e}",
+                    self.state_file.display()
+                ));
+            }
+        };
+        if let Some(stamp) = read_stamp
+            && stamp.modified.is_some()
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "bounded monotonic TTL for gateway.json metadata cache"
+            )]
+            let cached_at = std::time::Instant::now();
+            *self
+                .state_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(CachedGatewayState {
+                stamp,
+                cached_at,
+                state: state.clone(),
+            });
+        }
+        Ok(state)
+    }
+
+    /// Returns the configured gateway placement and advertised prefix when sharing is configured
+    /// for this host, avoiding file reads/JSON parsing when `gateway.json` is unchanged or absent.
+    pub(crate) fn local_sharing_target(&self) -> Option<(GatewayPlacement, Option<String>)> {
+        let state = self.load_state_cached().ok()?;
+        let here = if cfg!(target_os = "macos") {
+            GatewayPlacement::LocalMacos
+        } else {
+            GatewayPlacement::LocalLinux
+        };
+        (state.placement == here).then_some((state.placement, state.advertised_prefix))
+    }
+
     fn save_state(&self, state: &StoredGatewayState) -> Result<(), String> {
         let body = serde_json::to_string_pretty(state)
             .map_err(|e| format!("serialize gateway state: {e}"))?;
         crate::approvals::replace_private(&self.state_file, format!("{body}\n").as_bytes())
-            .map_err(|e| format!("write {}: {e}", self.state_file.display()))
+            .map_err(|e| format!("write {}: {e}", self.state_file.display()))?;
+        *self
+            .state_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.profile_store.notify_keeper();
+        Ok(())
     }
 
     async fn run_cmd(&self, program: &str, args: &[&str], timeout_secs: i64, cap: usize) -> String {

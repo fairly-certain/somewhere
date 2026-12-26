@@ -23,6 +23,9 @@ use crate::vpn_gateway::HostVpnGatewayController;
 use crate::vpn_profiles::HostVpnProfileStore;
 
 const TICK: Duration = Duration::from_secs(5);
+/// When no tunnel is up or returning, all known profiles are stopped, and local sharing is not
+/// configured for this host, back off so the daemon stops waking the helper socket every 5 seconds.
+const IDLE_TICK: Duration = Duration::from_secs(30);
 /// While a tunnel is being brought back, so its code request is answered as soon as it is made.
 const BUSY_TICK: Duration = Duration::from_secs(1);
 const FIRST_RETRY: SignedDuration = SignedDuration::from_secs(15);
@@ -67,6 +70,8 @@ struct Memory {
     lost: BTreeMap<String, Backoff>,
     /// Code requests already answered.
     answered: BTreeSet<String>,
+    /// Whether gateway sharing is configured for this host.
+    local_sharing_configured: bool,
     sharing_retry: Backoff,
 }
 
@@ -78,25 +83,30 @@ enum Code {
     Unreadable(String),
 }
 
+/// Outcome of checking local gateway sharing without touching the bridge socket when unconfigured.
+#[derive(Debug, PartialEq, Eq)]
+enum SharingProbe {
+    NotConfigured,
+    RunningOrUnavailable,
+    Stopped(GatewayPlacement, Option<String>),
+}
+
 impl HostVpnGatewayController {
-    /// The placement and address range of sharing that is on for this computer while the helper is
-    /// answering but not running it, as after the helper restarts.
-    async fn stopped_local_sharing(&self) -> Option<(GatewayPlacement, Option<String>)> {
-        let state = self.load_state_strict().ok()?;
-        let here = if cfg!(target_os = "macos") {
-            GatewayPlacement::LocalMacos
-        } else {
-            GatewayPlacement::LocalLinux
+    /// Checks sharing that is on for this computer while the helper is answering but not running
+    /// it, as after the helper restarts. Returns [`SharingProbe::NotConfigured`] without touching
+    /// the bridge socket if `gateway.json` is absent or does not target this host.
+    async fn stopped_local_sharing(&self) -> SharingProbe {
+        let Some((placement, advertised_prefix)) = self.local_sharing_target() else {
+            return SharingProbe::NotConfigured;
         };
-        if state.placement != here {
-            return None;
+        let Ok(bridge) = self.query_bridge("GET", "/v1/gateway", None, 2).await else {
+            return SharingProbe::RunningOrUnavailable;
+        };
+        if !bridge.running && bridge.auth_url.is_none() {
+            SharingProbe::Stopped(placement, advertised_prefix)
+        } else {
+            SharingProbe::RunningOrUnavailable
         }
-        let bridge = self
-            .query_bridge("GET", "/v1/gateway", None, 2)
-            .await
-            .ok()?;
-        (!bridge.running && bridge.auth_url.is_none())
-            .then_some((state.placement, state.advertised_prefix))
     }
 }
 
@@ -158,6 +168,11 @@ impl Keeper {
     async fn watch(self, daemon: Daemon) {
         let mut memory = Memory::default();
         loop {
+            // Register wake before ticking so any manual connect or gateway placement save
+            // that lands during the tick or sleep interrupts IDLE_TICK immediately.
+            let wake = self.store.keeper_wake().notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
             if self.tick(&mut memory).await {
                 // The VPN View is otherwise read once a minute, long enough to show a tunnel as
                 // up after it dropped.
@@ -169,16 +184,32 @@ impl Keeper {
                     tracing::warn!(%error, "could not refresh the VPN status");
                 }
             }
-            let pause = if memory.lost.is_empty() && !self.is_returning(&memory) {
-                TICK
-            } else {
-                BUSY_TICK
-            };
+            let pause = self.poll_interval(&memory);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the keeper watches for wakes and restarts on a real-time interval"
             )]
-            tokio::time::sleep(pause).await;
+            let sleep = tokio::time::sleep(pause);
+            tokio::select! {
+                _ = wake => {}
+                _ = sleep => {}
+            }
+        }
+    }
+
+    fn poll_interval(&self, memory: &Memory) -> Duration {
+        if !memory.lost.is_empty() || self.is_returning(memory) {
+            BUSY_TICK
+        } else if memory.up.is_empty()
+            && !memory.local_sharing_configured
+            && memory
+                .states
+                .values()
+                .all(|state| state == "disconnected" || state == "off")
+        {
+            IDLE_TICK
+        } else {
+            TICK
         }
     }
 
@@ -351,13 +382,35 @@ impl Keeper {
     }
 
     async fn keep_sharing(&self, memory: &mut Memory) -> bool {
-        let Some((placement, synthetic_prefix)) = self.gateway.stopped_local_sharing().await else {
-            memory.sharing_retry = Backoff::default();
-            return false;
+        let placement = match self.gateway.stopped_local_sharing().await {
+            SharingProbe::NotConfigured => {
+                memory.local_sharing_configured = false;
+                memory.sharing_retry = Backoff::default();
+                return false;
+            }
+            SharingProbe::RunningOrUnavailable => {
+                memory.local_sharing_configured = true;
+                memory.sharing_retry = Backoff::default();
+                return false;
+            }
+            SharingProbe::Stopped(placement, _) => {
+                memory.local_sharing_configured = true;
+                placement
+            }
         };
         if !memory.sharing_retry.is_due(self.clock.now()) {
             return false;
         }
+        // Strictly confirm persisted intent right before restoring sharing so a stale cache entry
+        // can never revive sharing that was just turned off.
+        let Ok(strict) = self.gateway.load_state_strict() else {
+            return false;
+        };
+        if strict.placement != placement {
+            memory.local_sharing_configured = false;
+            return false;
+        }
+        let synthetic_prefix = strict.advertised_prefix;
         match self.restore_sharing(placement, synthetic_prefix).await {
             Ok(true) => {
                 tracing::info!("restored VPN sharing after the VPN helper restarted");
@@ -790,6 +843,111 @@ mod tests {
             bench.engine.state(),
             "needs_auth",
             "a person can still answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_interval_backs_off_when_idle_and_speeds_up_for_active_or_returning_tunnels() {
+        let mut bench = Bench::connected().await;
+        // Active connected tunnel keeps the 5s tick.
+        assert_eq!(bench.keeper.poll_interval(&bench.memory), TICK);
+
+        // Helper restart marks the tunnel lost -> 1s busy tick.
+        bench.engine.restart();
+        bench.tick().await;
+        assert_eq!(bench.keeper.poll_interval(&bench.memory), BUSY_TICK);
+
+        // Returning tunnel waiting for code stays on 1s busy tick.
+        assert!(bench.keeper.is_returning(&bench.memory));
+        assert_eq!(bench.keeper.poll_interval(&bench.memory), BUSY_TICK);
+
+        // Turning the tunnel off drops back to 30s idle tick even though the profile row remains
+        // in `memory.states` as "disconnected".
+        bench.keeper.store.disconnect("work").await.unwrap();
+        bench.tick().await;
+        assert!(bench.memory.up.is_empty());
+        assert!(bench.memory.lost.is_empty());
+        assert!(!bench.memory.local_sharing_configured);
+        assert_eq!(bench.keeper.poll_interval(&bench.memory), IDLE_TICK);
+
+        // Completely empty state is also idle.
+        let mut empty = Memory::default();
+        assert_eq!(bench.keeper.poll_interval(&empty), IDLE_TICK);
+
+        // Local sharing configured for this host keeps the 5s tick.
+        empty.local_sharing_configured = true;
+        assert_eq!(bench.keeper.poll_interval(&empty), TICK);
+
+        // Non-idle state even without `up` keeps the 5s tick.
+        empty.local_sharing_configured = false;
+        empty.states.insert("work".into(), "connecting".into());
+        assert_eq!(bench.keeper.poll_interval(&empty), TICK);
+    }
+
+    #[tokio::test]
+    async fn stopped_local_sharing_fast_paths_and_caches_unchanged_gateway_state() {
+        let bench = Bench::connected().await;
+        let state_dir = crate::vpn::multi_state_dir(bench._home.path());
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let state_file = state_dir.join("gateway.json");
+
+        // Missing file returns NotConfigured without reading or touching any bridge socket.
+        assert_eq!(
+            bench.keeper.gateway.stopped_local_sharing().await,
+            SharingProbe::NotConfigured
+        );
+        assert_eq!(
+            bench.keeper.gateway.state_file_reads.load(Ordering::SeqCst),
+            0
+        );
+
+        // Non-local placement ("off") is read once, then served from cache while unchanged.
+        std::fs::write(&state_file, r#"{"schema_version":1,"placement":"off"}"#).unwrap();
+        assert_eq!(
+            bench.keeper.gateway.stopped_local_sharing().await,
+            SharingProbe::NotConfigured
+        );
+        assert_eq!(
+            bench.keeper.gateway.stopped_local_sharing().await,
+            SharingProbe::NotConfigured
+        );
+        assert_eq!(
+            bench.keeper.gateway.state_file_reads.load(Ordering::SeqCst),
+            1
+        );
+
+        // Replacing with the other OS's local placement invalidates the cache (new inode/len) and
+        // still skips the bridge socket.
+        let other = if cfg!(target_os = "macos") {
+            "local-linux"
+        } else {
+            "local-macos"
+        };
+        let tmp = state_dir.join("gateway.json.tmp");
+        std::fs::write(
+            &tmp,
+            format!(r#"{{"schema_version":1,"placement":"{other}"}}"#),
+        )
+        .unwrap();
+        std::fs::rename(&tmp, &state_file).unwrap();
+        assert_eq!(
+            bench.keeper.gateway.stopped_local_sharing().await,
+            SharingProbe::NotConfigured
+        );
+        assert_eq!(
+            bench.keeper.gateway.state_file_reads.load(Ordering::SeqCst),
+            2
+        );
+
+        // Deleting the file clears the cache and returns NotConfigured with no extra read.
+        std::fs::remove_file(&state_file).unwrap();
+        assert_eq!(
+            bench.keeper.gateway.stopped_local_sharing().await,
+            SharingProbe::NotConfigured
+        );
+        assert_eq!(
+            bench.keeper.gateway.state_file_reads.load(Ordering::SeqCst),
+            2
         );
     }
 }

@@ -2,7 +2,7 @@
 //! original ViewedScreenLink fields from the flattened cleanup record.
 use super::{SeatGrantStore, ViewedScreenLink, screen_cleanup_key, store_error};
 use crate::serve::devices_agent::HostedScreenLink;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_kernel::EffectError;
@@ -100,9 +100,11 @@ impl Cleanup {
 /// Every host record with its key. `None` is a record this version cannot read.
 type HostRow = (String, Option<HostedScreenLink>);
 
-fn hosts(tx: &Transaction<'_>) -> Result<Vec<HostRow>, EffectError> {
-    let mut query = tx
-        .prepare("SELECT key,value FROM seat_state WHERE key=?1 OR key GLOB ?1||':*' ORDER BY key")
+fn hosts(conn: &Connection) -> Result<Vec<HostRow>, EffectError> {
+    let mut query = conn
+        .prepare_cached(
+            "SELECT key,value FROM seat_state WHERE key=?1 OR key GLOB ?1||':*' ORDER BY key",
+        )
         .map_err(store_error)?;
     let rows = query
         .query_map([HOST], |row| {
@@ -124,9 +126,11 @@ fn remove(tx: &Transaction<'_>, key: &str) -> Result<(), EffectError> {
         .map_err(store_error)
 }
 
-fn cleanups(tx: &Transaction<'_>) -> Result<Vec<Option<Cleanup>>, EffectError> {
-    let mut query = tx
-        .prepare("SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*' ORDER BY key")
+fn cleanups(conn: &Connection) -> Result<Vec<Option<Cleanup>>, EffectError> {
+    let mut query = conn
+        .prepare_cached(
+            "SELECT value FROM seat_state WHERE key GLOB 'screen-cleanup:*' ORDER BY key",
+        )
         .map_err(store_error)?;
     let rows = query
         .query_map([], |row| row.get::<_, String>(0))
@@ -142,30 +146,60 @@ impl SeatGrantStore {
     pub(in crate::serve) fn hosted(&self) -> Result<Vec<HostedScreenLink>, EffectError> {
         // An unreadable owner cannot authorise a scoped stop. Admission still
         // probes the agent, and a local caller can stop an unknown host.
-        self.with(|tx| {
-            Ok(hosts(tx)?
-                .into_iter()
-                .filter_map(|(_, link)| link)
-                .collect())
-        })
+        let res = self.with_reader_post(
+            |conn| {
+                let rows: Vec<HostedScreenLink> = hosts(conn)?
+                    .into_iter()
+                    .filter_map(|(_, link)| link)
+                    .collect();
+                Ok(rows)
+            },
+            |result| match result {
+                Ok(rows) => self.set_hosted_count(rows.len()),
+                Err(_) => self
+                    .hosted_unknown
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+            },
+        );
+        if res.is_err() {
+            self.host_recovery_notify.notify_one();
+        }
+        res
     }
 
     pub(in crate::serve) fn save_hosted(&self, link: &HostedScreenLink) -> Result<(), EffectError> {
         let value = serde_json::to_string(&Hosted(link.clone())).map_err(store_error)?;
-        self.with(|tx| {
-            // The same session's older record goes, whichever key holds it.
-            for (key, saved) in hosts(tx)? {
-                if saved.is_some_and(|s| s.session_id == link.session_id) {
-                    remove(tx, &key)?;
+        let res = self.with_post(
+            |tx| {
+                // The same session's older record goes, whichever key holds it.
+                let mut remaining = 0usize;
+                for (key, saved) in hosts(tx)? {
+                    if saved
+                        .as_ref()
+                        .is_some_and(|s| s.session_id == link.session_id)
+                    {
+                        remove(tx, &key)?;
+                    } else if saved.is_some() {
+                        remaining += 1;
+                    }
                 }
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO seat_state (key,value) VALUES (?1,?2)",
-                params![format!("{HOST}:{}", link.session_id), value],
-            )
-            .map(drop)
-            .map_err(store_error)
-        })
+                tx.execute(
+                    "INSERT OR REPLACE INTO seat_state (key,value) VALUES (?1,?2)",
+                    params![format!("{HOST}:{}", link.session_id), value],
+                )
+                .map(drop)
+                .map_err(store_error)?;
+                Ok(remaining + 1)
+            },
+            |result| match result {
+                Ok(count) => self.set_hosted_count(*count),
+                Err(_) => self
+                    .hosted_unknown
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+            },
+        );
+        self.host_recovery_notify.notify_one();
+        res.map(drop)
     }
 
     pub(in crate::serve) fn clear_hosted(&self, epoch: u64) -> Result<(), EffectError> {
@@ -180,14 +214,29 @@ impl SeatGrantStore {
         &self,
         gone: impl Fn(Option<&HostedScreenLink>) -> bool,
     ) -> Result<(), EffectError> {
-        self.with(|tx| {
-            for (key, link) in hosts(tx)? {
-                if gone(link.as_ref()) {
-                    remove(tx, &key)?;
+        let res = self.with_post(
+            |tx| {
+                let mut remaining = 0usize;
+                for (key, link) in hosts(tx)? {
+                    if gone(link.as_ref()) {
+                        remove(tx, &key)?;
+                    } else if link.is_some() {
+                        remaining += 1;
+                    }
                 }
-            }
-            Ok(())
-        })
+                Ok(remaining)
+            },
+            |result| match result {
+                Ok(remaining) => self.set_hosted_count(*remaining),
+                Err(_) => self
+                    .hosted_unknown
+                    .store(true, std::sync::atomic::Ordering::SeqCst),
+            },
+        );
+        if res.is_err() {
+            self.host_recovery_notify.notify_one();
+        }
+        res.map(drop)
     }
 
     pub(super) fn upgrade_cleanups(&self, now: i64) -> Result<(), EffectError> {
@@ -233,8 +282,8 @@ impl SeatGrantStore {
     pub(in crate::serve) fn pending_screen_cleanups(
         &self,
     ) -> Result<Vec<ViewedScreenLink>, EffectError> {
-        self.with(|tx| {
-            Ok(cleanups(tx)?
+        self.with_reader(|conn| {
+            Ok(cleanups(conn)?
                 .into_iter()
                 .flatten()
                 .filter(|r| r.required_action.is_none())
@@ -249,8 +298,8 @@ impl SeatGrantStore {
         &self,
         session_id: &str,
     ) -> Result<bool, EffectError> {
-        self.with(|tx| {
-            Ok(cleanups(tx)?
+        self.with_reader(|conn| {
+            Ok(cleanups(conn)?
                 .into_iter()
                 .flatten()
                 .any(|r| r.link.session_id == session_id))
@@ -272,8 +321,8 @@ impl SeatGrantStore {
     }
 
     pub(in crate::serve) fn cleanup_status(&self, now: i64) -> Result<Vec<Value>, EffectError> {
-        self.with(|tx| {
-            let rows = cleanups(tx)?.into_iter().map(|r| {
+        self.with_reader(|conn| {
+            let rows = cleanups(conn)?.into_iter().map(|r| {
                 let Some(r) = r else {
                     return json!({"required_action":"malformed", "terminal":true, "next_due":null});
                 };

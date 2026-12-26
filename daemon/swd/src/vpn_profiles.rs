@@ -39,6 +39,7 @@ pub struct HostVpnProfileStore {
     connect_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     pub(crate) local_watchdog: Arc<local::LocalWatchdogState>,
     progress: progress::AttemptProgress,
+    keeper_wake: Arc<tokio::sync::Notify>,
 }
 
 impl HostVpnProfileStore {
@@ -70,7 +71,16 @@ impl HostVpnProfileStore {
             connect_tasks: std::sync::Mutex::default(),
             local_watchdog: Arc::default(),
             progress: progress::AttemptProgress::default(),
+            keeper_wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(crate) fn keeper_wake(&self) -> &Arc<tokio::sync::Notify> {
+        &self.keeper_wake
+    }
+
+    pub(crate) fn notify_keeper(&self) {
+        self.keeper_wake.notify_one();
     }
 
     /// Attaches declarative `[vpns.<id>]` profiles resolved from host config so they appear in
@@ -495,6 +505,7 @@ impl VpnProfileStore for HostVpnProfileStore {
             // From here the engine reports the attempt itself.
             self.note_phase(&req.id, None);
             started?;
+            self.notify_keeper();
             if let Some(code) = req.code.as_deref() {
                 self.progress.mark_used(&req.id, code, self.clock.now());
             }

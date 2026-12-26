@@ -48,8 +48,18 @@ pub(super) fn step_definitely_idle(core: &Core, now: Timestamp) -> bool {
         let Some(waiting) = &record.waiting else {
             return false;
         };
-        if waiting.ask.is_some() || waiting.interaction.is_some() {
-            return false;
+        if waiting.ask.is_some() {
+            // `step()` skips `step_composite` for asks and interactions, calls `ask::expire`
+            // (a no-op unless `deadline <= now`), and continues immediately.
+            if core.wake.ask_deadline(op).is_some_and(|d| d <= now) {
+                return false;
+            }
+            continue;
+        }
+        if waiting.interaction.is_some() {
+            // Interaction deadlines are indexed as `WaitSubject::Time(deadline)` in `WakeIndex`;
+            // while `waiting.interaction` is set and no wake is due, `step()` does nothing.
+            continue;
         }
         if core.decl_for(record).is_some_and(|d| d.composite.is_some())
             && record.result.is_none()

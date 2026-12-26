@@ -1960,18 +1960,18 @@ impl Kernel {
     /// Due wakes, the expiry sweep, asks past their deadline, and every Operation ready to
     /// run, publish, settle or recover.
     pub fn step(&mut self, now: Timestamp) -> Result<Step, KernelError> {
-        // Read before the step appends the wakes, which take them out of the index.
-        let overdue = self.core.wake.overdue(now);
-        self.core.headroom = self.store.headroom();
         if idle::step_definitely_idle(&self.core, now) {
             return Ok(Step {
                 effects: Vec::new(),
                 interrupts: std::mem::take(&mut self.core.interrupts),
                 published: std::mem::take(&mut self.core.published),
                 exit: false,
-                overdue,
+                overdue: Vec::new(),
             });
         }
+        // Read before the step appends the wakes, which take them out of the index.
+        let overdue = self.core.wake.overdue(now);
+        self.core.headroom = self.store.headroom();
         let (started, handled, replan, exit) = self.transact(|core, tx| step(core, tx, now))?;
         if let crate::restore::Authority::Transferring { .. } = self.core.authority
             && crate::restore::Authority::of(&self.core) == crate::restore::Authority::Exclusive
@@ -2171,23 +2171,18 @@ impl Kernel {
 
     /// The earliest stored wake instant, including ask deadlines and contested Lease expiries.
     pub fn next_wake(&self) -> Option<Timestamp> {
-        let asks = self.core.records.values().filter_map(|r| {
-            r.waiting
-                .as_ref()?
-                .ask
-                .as_ref()?
-                .get("deadline")?
-                .as_str()?
-                .parse()
-                .ok()
+        let next_ask = self.core.wake.next_ask_deadline(|op| {
+            self.core.records.get(&op).is_some_and(|r| {
+                !r.settled() && r.waiting.as_ref().is_some_and(|w| w.ask.is_some())
+            })
         });
         [
             self.core.wake.next_wake(),
             self.core.leases.next_fence_wake(),
+            next_ask,
         ]
         .into_iter()
         .flatten()
-        .chain(asks)
         .min()
     }
 
@@ -4239,5 +4234,232 @@ mod tests {
             )
         );
         assert_eq!(kernel.take_breaches(), [], "each breach is taken once");
+    }
+
+    #[derive(Debug)]
+    struct CountingVolume {
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl sw_store::Volume for CountingVolume {
+        fn free(&self, _path: &Path) -> std::io::Result<u64> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(1 << 40)
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopExec;
+
+    impl crate::effect::Execute for NoopExec {
+        fn execute<'a>(
+            &'a self,
+            _call: crate::effect::EffectCall<'a>,
+        ) -> crate::effect::EffectFuture<'a, Result<crate::Receipt, crate::EffectError>> {
+            Box::pin(async {
+                Ok(crate::Receipt {
+                    provider: "test".into(),
+                    native: json!({}),
+                    output: Map::new(),
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn idle_step_does_not_call_headroom_or_write_txn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swd.db");
+        let now: Timestamp = "2026-11-03T15:00:00Z".parse().unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = KernelConfig {
+            headroom: Some(sw_store::Gauge {
+                floor: sw_store::Gauge::FLOOR,
+                volume: std::sync::Arc::new(CountingVolume {
+                    reads: reads.clone(),
+                }),
+            }),
+            ..KernelConfig::default()
+        };
+        let (mut kernel, _) = open_with(&path, 1, now, config);
+        // Drain entries published during `Kernel::open` so the idle check observes only `step()`.
+        kernel.core.published.clear();
+        let before_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let before_seq = kernel.core.retention.last_seq;
+        let before_version: i64 = kernel
+            .store
+            .with_reader(|conn| {
+                conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+                    .map_err(StoreError::Statement)
+            })
+            .unwrap();
+
+        assert!(idle::step_definitely_idle(&kernel.core, now));
+        let stepped = kernel.step(now).unwrap();
+        assert!(stepped.effects.is_empty());
+        assert!(stepped.published.is_empty());
+        assert!(stepped.overdue.is_empty());
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            before_reads,
+            "idle step must not call store.headroom()"
+        );
+        assert_eq!(kernel.core.retention.last_seq, before_seq);
+        let after_version: i64 = kernel
+            .store
+            .with_reader(|conn| {
+                conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+                    .map_err(StoreError::Statement)
+            })
+            .unwrap();
+        assert_eq!(after_version, before_version);
+    }
+
+    #[test]
+    fn step_definitely_idle_skips_future_ask_and_expires_due_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swd.db");
+        let now: Timestamp = "2026-11-03T15:00:00Z".parse().unwrap();
+        let deadline = now + SignedDuration::from_mins(5);
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let schema = crate::schema::SchemaDoc::parse(r#"{"type":"object"}"#).unwrap();
+        let mut builder = RegistryBuilder::new(1);
+        builder
+            .register(crate::registry::CapabilityDecl::new(
+                CapabilityName::new("test.ask.v1").unwrap(),
+                schema.clone(),
+                schema,
+                crate::Effect::IdempotentWrite(std::sync::Arc::new(NoopExec)),
+                "test",
+            ))
+            .unwrap();
+        let policy = Policy {
+            layers: vec![Layer::shipped("test").unwrap()],
+            ceilings: BTreeMap::new(),
+            saved: Saved::new("saved", Vec::new()).unwrap(),
+            evaluator: sw_digest::digest("{}").unwrap(),
+        };
+        let config = KernelConfig {
+            headroom: Some(sw_store::Gauge {
+                floor: sw_store::Gauge::FLOOR,
+                volume: std::sync::Arc::new(CountingVolume {
+                    reads: reads.clone(),
+                }),
+            }),
+            ..KernelConfig::default()
+        };
+        let (mut kernel, _) = Kernel::open(
+            &path,
+            builder.build().unwrap(),
+            policy,
+            config,
+            Box::new(RngIds::seeded(41)),
+            now,
+        )
+        .unwrap();
+
+        let ask_op = kernel
+            .transact(|core, tx| {
+                let operation: OperationId = core.new_id(now);
+                let attempt = crate::attempt::AttemptNo::new(std::num::NonZeroU32::new(1).unwrap());
+                let entries = vec![
+                    NewEntry::new(
+                        operation,
+                        now,
+                        Body::Accepted(Box::new(crate::entry::Accepted {
+                            decision: core.new_id(now),
+                            pinned: lifetime::kernel_generations(core, None),
+                            principal: Principal::Daemon(core.daemon),
+                            delegation: None,
+                            key: kernel_key("ask-idle-test")?,
+                            capability: CapabilityName::new("test.ask.v1").map_err(malformed)?,
+                            payload_digest: sw_digest::digest("{}").map_err(malformed)?,
+                            context: Default::default(),
+                            cause_cursor: None,
+                            hops: None,
+                            borrowed_leases: Vec::new(),
+                        })),
+                    )?,
+                    NewEntry::new(
+                        operation,
+                        now,
+                        Body::Intent(crate::entry::IntentRecorded {
+                            effect: EffectClass::IdempotentWrite,
+                            arguments: json!({}),
+                            parent: None,
+                            expires: None,
+                            leases: Vec::new(),
+                            restart_limit: None,
+                            retention: crate::state::Retention::Full,
+                            background: false,
+                            schedule: None,
+                            owner: None,
+                        }),
+                    )?,
+                    NewEntry::new(
+                        operation,
+                        now,
+                        Body::Admitted(Admitted::Wait {
+                            subjects: vec![WaitSubject::Attempt(operation, attempt)],
+                            policy: WaitPolicy::Any,
+                            until: None,
+                            ask: Some(json!({
+                                "deadline": deadline,
+                                "on_expiry": "deny",
+                            })),
+                            interaction: None,
+                            deadline: None,
+                            purpose: None,
+                        }),
+                    )?,
+                ];
+                core.append(tx, entries)?;
+                Ok(operation)
+            })
+            .unwrap();
+
+        assert_eq!(kernel.next_wake(), Some(deadline));
+        // Drain entries published by `Kernel::open` and setup `transact` before the idle step.
+        kernel.core.published.clear();
+        let before_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let before_len = kernel.journal(ask_op).len();
+
+        // While the ask deadline is in the future, step_definitely_idle must be true and
+        // Kernel::step must neither call headroom() nor append any entries.
+        assert!(idle::step_definitely_idle(
+            &kernel.core,
+            now + SignedDuration::from_mins(1)
+        ));
+        let idle_step = kernel.step(now + SignedDuration::from_mins(1)).unwrap();
+        assert!(idle_step.published.is_empty());
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            before_reads,
+            "idle step with future ask must not call store.headroom()"
+        );
+        assert_eq!(kernel.journal(ask_op).len(), before_len);
+        assert!(!kernel.operation(ask_op).unwrap().settled());
+
+        // Once now >= deadline, step_definitely_idle must be false and step must expire the ask.
+        assert!(!idle::step_definitely_idle(&kernel.core, deadline));
+        let expired_step = kernel.step(deadline).unwrap();
+        assert!(!expired_step.published.is_empty());
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) > before_reads,
+            "non-idle step refreshes headroom"
+        );
+        let settled = kernel.operation(ask_op).unwrap();
+        assert!(settled.settled());
+        assert_eq!(
+            settled
+                .result
+                .as_ref()
+                .and_then(|r| r.error.as_ref())
+                .map(|e| e.reason.clone()),
+            Some(reason::SW_DECISION_EXPIRED)
+        );
+        assert_ne!(kernel.next_wake(), Some(deadline));
     }
 }

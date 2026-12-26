@@ -7,7 +7,7 @@
 //! `standing_unattended` controller connects with no click on the host.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rusqlite::{OptionalExtension, params};
@@ -16,6 +16,7 @@ use sw_kernel::{Code, EffectError};
 use sw_store::{Catalogue, RecordType, Store, StoreError};
 use sw_transport::seat_crypto;
 use sw_transport::seat_wire::SeatCapabilities;
+use tokio::sync::Notify;
 
 use super::seat_model::{
     ANY_SEAT, HOST_SEAT, PrincipalKind, SW_SEAT_PAIR_TOKEN, SW_SEAT_STORE, SeatAccessGrant,
@@ -108,6 +109,9 @@ pub(crate) struct SeatGrantStore {
     store: Option<Mutex<Store>>,
     path: PathBuf,
     locked_down: AtomicBool,
+    hosted_count: AtomicUsize,
+    hosted_unknown: AtomicBool,
+    host_recovery_notify: Notify,
 }
 
 impl std::fmt::Debug for SeatGrantStore {
@@ -281,6 +285,28 @@ fn upsert_in(
     .map_err(store_error)
 }
 
+fn select_active_grant(
+    conn: &rusqlite::Connection,
+    kind: PrincipalKind,
+    principal_id: &str,
+    seat: &str,
+    now: i64,
+) -> Result<Option<SeatAccessGrant>, EffectError> {
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM seat_grants WHERE principal_kind = ?1 AND principal_id = ?2 AND revoked_at_unix_s IS NULL"
+        ))
+        .map_err(store_error)?;
+    let mut grants = stmt
+        .query_map(params![kind.as_str(), principal_id], read_row)
+        .map_err(store_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store_error)?;
+    grants.retain(|g| g.is_active(now) && g.covers(seat));
+    grants.sort_by_key(|g| g.target_seat == ANY_SEAT);
+    Ok(grants.into_iter().next())
+}
+
 /// Whether `principal_id` holds an active grant covering `seat` at `now` within `tx`.
 pub(super) fn has_active_grant_in(
     tx: &rusqlite::Transaction<'_>,
@@ -339,8 +365,27 @@ impl SeatGrantStore {
             store,
             path: path.to_path_buf(),
             locked_down: AtomicBool::new(false),
+            hosted_count: AtomicUsize::new(0),
+            hosted_unknown: AtomicBool::new(true),
+            host_recovery_notify: Notify::new(),
         };
-        let locked = this.state(LOCKED_DOWN).ok().flatten().as_deref() == Some("1");
+        // Initialise lockdown through the writer so a reader-open hiccup can never fail open.
+        let locked = match this.with(|tx| {
+            tx.query_row(
+                "SELECT value FROM seat_state WHERE key = ?1",
+                [LOCKED_DOWN],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(store_error)
+        }) {
+            Ok(Some(v)) => v == "1",
+            Ok(None) => false,
+            Err(error) => {
+                tracing::error!(error = %error.message, "seat grants: could not read lockdown state on open; failing closed");
+                true
+            }
+        };
         this.locked_down.store(locked, Ordering::SeqCst);
         if let Err(error) = this.import_legacy(legacy_grants, now) {
             tracing::warn!(error = %error.message, "seat grants: device_grants.json was not imported");
@@ -348,16 +393,38 @@ impl SeatGrantStore {
         if let Err(error) = this.upgrade_cleanups(now) {
             tracing::warn!(error = %error.message, "seat.screen: cleanup upgrade failed");
         }
+        // Populate hosted_count (or keep hosted_unknown = true on read failure, fail-closed).
+        if let Err(error) = this.hosted() {
+            tracing::warn!(error = %error.message, "seat.screen: could not inspect hosted sessions on open");
+        }
         restrict(path);
         this
     }
 
-    fn with<T>(
+    fn set_hosted_count(&self, count: usize) {
+        self.hosted_count.store(count, Ordering::SeqCst);
+        self.hosted_unknown.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_hosted(&self) -> bool {
+        self.store.is_none()
+            || self.hosted_unknown.load(Ordering::SeqCst)
+            || self.hosted_count.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn host_recovery_notify(&self) -> &Notify {
+        &self.host_recovery_notify
+    }
+
+    fn with_post<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, EffectError>,
+        post: impl FnOnce(&Result<T, EffectError>),
     ) -> Result<T, EffectError> {
         let Some(store) = &self.store else {
-            return Err(store_error("not open"));
+            let err = Err(store_error("not open"));
+            post(&err);
+            return err;
         };
         let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
@@ -368,21 +435,67 @@ impl SeatGrantStore {
                 Err(StoreError::Statement(rusqlite::Error::QueryReturnedNoRows))
             }
         });
-        match (out, failure) {
+        let result = match (out, failure) {
             (_, Some(refusal)) => Err(refusal),
             (Ok(Some(out)), None) => Ok(out),
             (Ok(None), None) => Err(store_error("no answer")),
             (Err(e), None) => Err(store_error(e)),
-        }
+        };
+        post(&result);
+        result
+    }
+
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, EffectError>,
+    ) -> Result<T, EffectError> {
+        self.with_post(f, |_| {})
+    }
+
+    fn with_reader_post<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, EffectError>,
+        post: impl FnOnce(&Result<T, EffectError>),
+    ) -> Result<T, EffectError> {
+        let Some(store) = &self.store else {
+            let err = Err(store_error("not open"));
+            post(&err);
+            return err;
+        };
+        let store = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut failure = None;
+        let out = store.with_reader(|conn| match f(conn) {
+            Ok(out) => Ok(Some(out)),
+            Err(e) => {
+                failure = Some(e);
+                Err(StoreError::Statement(rusqlite::Error::QueryReturnedNoRows))
+            }
+        });
+        let result = match (out, failure) {
+            (_, Some(refusal)) => Err(refusal),
+            (Ok(Some(out)), None) => Ok(out),
+            (Ok(None), None) => Err(store_error("no answer")),
+            (Err(e), None) => Err(store_error(e)),
+        };
+        post(&result);
+        result
+    }
+
+    fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, EffectError>,
+    ) -> Result<T, EffectError> {
+        self.with_reader_post(f, |_| {})
     }
 
     fn state(&self, key: &str) -> Result<Option<String>, EffectError> {
-        self.with(|tx| {
-            tx.query_row("SELECT value FROM seat_state WHERE key = ?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(store_error)
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT value FROM seat_state WHERE key = ?1")
+                .map_err(store_error)?;
+            stmt.query_row([key], |r| r.get(0))
+                .optional()
+                .map_err(store_error)
         })
     }
 
@@ -435,16 +548,32 @@ impl SeatGrantStore {
 
     /// Persists the lockdown flag before answering.
     pub(crate) fn set_locked_down(&self, locked: bool) -> Result<(), EffectError> {
-        self.set_state(LOCKED_DOWN, if locked { "1" } else { "0" })?;
-        self.locked_down.store(locked, Ordering::SeqCst);
+        self.with_post(
+            |tx| {
+                tx.execute(
+                    "INSERT INTO seat_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![LOCKED_DOWN, if locked { "1" } else { "0" }],
+                )
+                .map(drop)
+                .map_err(store_error)
+            },
+            |result| {
+                if result.is_ok() {
+                    self.locked_down.store(locked, Ordering::SeqCst);
+                }
+            },
+        )?;
+        if locked {
+            self.host_recovery_notify.notify_one();
+        }
         Ok(())
     }
 
     /// Every grant, revoked ones included, newest first.
     pub(crate) fn list(&self) -> Result<Vec<SeatAccessGrant>, EffectError> {
-        self.with(|tx| {
-            let mut stmt = tx
-                .prepare(&format!(
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM seat_grants ORDER BY created_at_unix_s DESC, grant_id"
                 ))
                 .map_err(store_error)?;
@@ -537,23 +666,15 @@ impl SeatGrantStore {
         now: i64,
         renew: bool,
     ) -> Result<Option<SeatAccessGrant>, EffectError> {
+        if !renew {
+            return self
+                .with_reader(|conn| select_active_grant(conn, kind, principal_id, seat, now));
+        }
         self.with(|tx| {
-            let mut stmt = tx
-                .prepare(&format!(
-                    "SELECT {COLUMNS} FROM seat_grants WHERE principal_kind = ?1 AND principal_id = ?2 AND revoked_at_unix_s IS NULL"
-                ))
-                .map_err(store_error)?;
-            let mut grants = stmt
-                .query_map(params![kind.as_str(), principal_id], read_row)
-                .map_err(store_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(store_error)?;
-            grants.retain(|g| g.is_active(now) && g.covers(seat));
-            grants.sort_by_key(|g| g.target_seat == ANY_SEAT);
-            let Some(mut grant) = grants.into_iter().next() else {
+            let Some(mut grant) = select_active_grant(tx, kind, principal_id, seat, now)? else {
                 return Ok(None);
             };
-            if renew && now > grant.last_authenticated_unix_s {
+            if now > grant.last_authenticated_unix_s {
                 tx.execute(
                     "UPDATE seat_grants SET last_authenticated_unix_s = ?2 WHERE grant_id = ?1",
                     params![grant.grant_id, now],
@@ -572,9 +693,9 @@ impl SeatGrantStore {
         principal_id: &str,
         now: i64,
     ) -> Result<bool, EffectError> {
-        self.with(|tx| {
-            let mut stmt = tx
-                .prepare(&format!(
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
                     "SELECT {COLUMNS} FROM seat_grants WHERE principal_kind = ?1 AND principal_id = ?2 AND revoked_at_unix_s IS NULL"
                 ))
                 .map_err(store_error)?;
@@ -589,14 +710,15 @@ impl SeatGrantStore {
 
     /// The SPKI recorded for the device `key_id` on any unrevoked grant.
     pub(crate) fn spki_for(&self, key_id: &str) -> Option<String> {
-        self.with(|tx| {
-            tx.query_row(
-                "SELECT principal_spki_b64 FROM seat_grants WHERE principal_kind = 'device' AND principal_id = ?1 AND principal_spki_b64 IS NOT NULL AND revoked_at_unix_s IS NULL LIMIT 1",
-                [key_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(store_error)
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT principal_spki_b64 FROM seat_grants WHERE principal_kind = 'device' AND principal_id = ?1 AND principal_spki_b64 IS NOT NULL AND revoked_at_unix_s IS NULL LIMIT 1",
+                )
+                .map_err(store_error)?;
+            stmt.query_row([key_id], |r| r.get(0))
+                .optional()
+                .map_err(store_error)
         })
         .ok()
         .flatten()
@@ -667,5 +789,221 @@ impl SeatGrantStore {
             upsert_in(tx, make(terms), None)
         })?;
         Ok(grant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::devices_agent::HostedScreenLink;
+
+    fn sample_host(session_id: &str, generation: u64) -> HostedScreenLink {
+        HostedScreenLink {
+            daemon: "dmn_viewer".into(),
+            node: "node-viewer".into(),
+            session_id: session_id.into(),
+            viewer_node_id: "cc".into(),
+            owner_client_device_id: None,
+            controller_key_id: None,
+            generation,
+            pending: false,
+            seat: Some("host".into()),
+            allow_input: Some(true),
+        }
+    }
+
+    fn sample_viewed(session_id: &str) -> ViewedScreenLink {
+        ViewedScreenLink {
+            daemon: "dmn_host".into(),
+            node: "node-host".into(),
+            session_id: session_id.into(),
+            owner_client_device_id: None,
+            agent_owned: true,
+            generation: 1,
+        }
+    }
+
+    fn sample_grant(now: i64) -> SeatAccessGrant {
+        SeatAccessGrant {
+            grant_id: "g_reader_test".into(),
+            principal_kind: PrincipalKind::Device,
+            principal_id: "p256:reader-test".into(),
+            principal_spki_b64: Some("spki-b64".into()),
+            label: "reader test".into(),
+            target_seat: HOST_SEAT.into(),
+            capabilities: SeatCapabilities::VIEW_AND_INPUT,
+            presence: "standing_unattended".into(),
+            context_kind: "personal".into(),
+            created_at_unix_s: now,
+            last_authenticated_unix_s: now,
+            inactivity_ttl_s: super::super::seat_model::PERSONAL_INACTIVITY_TTL_S,
+            hard_expires_at_unix_s: None,
+            revoked_at_unix_s: None,
+        }
+    }
+
+    #[test]
+    fn read_only_queries_bypass_write_transactions_and_sqlite_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("swd.seat-grants.db");
+        let legacy = dir.path().join("device_grants.json");
+        let now = 1_700_000_000;
+        let store = SeatGrantStore::open(&db_path, &legacy, now);
+
+        let host = sample_host("screen-1", 1);
+        let viewed = sample_viewed("screen-v1");
+        store.save_hosted(&host).unwrap();
+        let _ = store.record_cleanup(&viewed, now, None).unwrap();
+        let _ = store.upsert(sample_grant(now)).unwrap();
+
+        // Hold SQLite's single writer lock on a separate connection. Any SeatGrantStore
+        // method that still used Store::full / BEGIN IMMEDIATE would block and fail BUSY.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        assert_eq!(store.hosted().unwrap().len(), 1);
+        assert!(store.cleanup_due(&viewed, now).unwrap());
+        assert_eq!(store.pending_screen_cleanups().unwrap().len(), 1);
+        assert!(store.has_screen_cleanup(&viewed.session_id).unwrap());
+        assert_eq!(store.cleanup_status(now).unwrap().len(), 1);
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(store.state(LOCKED_DOWN).unwrap().is_none());
+        assert!(
+            store
+                .authorize(
+                    PrincipalKind::Device,
+                    "p256:reader-test",
+                    HOST_SEAT,
+                    now,
+                    false
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .has_any_active_device_grant("p256:reader-test", now)
+                .unwrap()
+        );
+        assert_eq!(
+            store.spki_for("p256:reader-test").as_deref(),
+            Some("spki-b64")
+        );
+
+        writer.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[tokio::test]
+    async fn has_hosted_and_notify_track_lifecycle_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("swd.seat-grants.db");
+        let legacy = dir.path().join("device_grants.json");
+        let now = 1_700_000_000;
+
+        // Closed store fails closed: has_hosted() is true and reads return errors.
+        let closed = SeatGrantStore {
+            store: None,
+            path: db_path.clone(),
+            locked_down: AtomicBool::new(false),
+            hosted_count: AtomicUsize::new(0),
+            hosted_unknown: AtomicBool::new(false),
+            host_recovery_notify: Notify::new(),
+        };
+        assert!(closed.has_hosted());
+        assert!(closed.hosted().is_err());
+        assert!(closed.cleanup_due(&sample_viewed("x"), now).is_err());
+
+        let store = SeatGrantStore::open(&db_path, &legacy, now);
+        assert!(!store.has_hosted());
+        assert_eq!(store.hosted_count.load(Ordering::SeqCst), 0);
+        assert!(!store.hosted_unknown.load(Ordering::SeqCst));
+
+        // save_hosted increments count and notifies.
+        store.save_hosted(&sample_host("screen-a", 1)).unwrap();
+        assert!(store.has_hosted());
+        assert_eq!(store.hosted_count.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            store.host_recovery_notify().notified(),
+        )
+        .await
+        .expect("save_hosted notifies");
+
+        // Replacing the same session_id keeps hosted_count exact (1, not 2).
+        store.save_hosted(&sample_host("screen-a", 2)).unwrap();
+        assert_eq!(store.hosted_count.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            store.host_recovery_notify().notified(),
+        )
+        .await
+        .expect("replace save_hosted notifies");
+
+        // A second distinct session raises count to 2.
+        store.save_hosted(&sample_host("screen-b", 3)).unwrap();
+        assert_eq!(store.hosted_count.load(Ordering::SeqCst), 2);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            store.host_recovery_notify().notified(),
+        )
+        .await
+        .expect("second save_hosted notifies");
+
+        // Clearing epoch 2 leaves 1; clearing epoch 3 leaves 0.
+        store.clear_hosted(2).unwrap();
+        assert!(store.has_hosted());
+        assert_eq!(store.hosted_count.load(Ordering::SeqCst), 1);
+        store.clear_hosted(3).unwrap();
+        assert!(!store.has_hosted());
+        assert_eq!(store.hosted_count.load(Ordering::SeqCst), 0);
+
+        // set_locked_down(true) notifies; set_locked_down(false) does not spuriously notify.
+        store.set_locked_down(true).unwrap();
+        assert!(store.is_locked_down());
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            store.host_recovery_notify().notified(),
+        )
+        .await
+        .expect("set_locked_down(true) notifies");
+
+        store.set_locked_down(false).unwrap();
+        assert!(!store.is_locked_down());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                store.host_recovery_notify().notified(),
+            )
+            .await
+            .is_err(),
+            "set_locked_down(false) must not notify"
+        );
+
+        // hosted() self-heals hosted_unknown back to the exact committed count.
+        store.hosted_unknown.store(true, Ordering::SeqCst);
+        assert!(store.has_hosted());
+        assert!(store.hosted().unwrap().is_empty());
+        assert!(!store.hosted_unknown.load(Ordering::SeqCst));
+        assert!(!store.has_hosted());
+
+        // Malformed row does not falsely mark has_hosted true, and clear_unknown_host removes it.
+        drop(store);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO seat_state (key, value) VALUES ('hosted-screen:bad', '{')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reopened = SeatGrantStore::open(&db_path, &legacy, now);
+        assert!(!reopened.has_hosted());
+        assert_eq!(reopened.hosted_count.load(Ordering::SeqCst), 0);
+        reopened.clear_unknown_host().unwrap();
+        assert!(!reopened.has_hosted());
+        assert_eq!(reopened.hosted_count.load(Ordering::SeqCst), 0);
     }
 }

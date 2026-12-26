@@ -129,6 +129,10 @@ pub struct WakeIndex {
     waits: BTreeMap<OperationId, Wait>,
     by_subject: HashMap<WaitSubject, BTreeSet<OperationId>>,
     by_time: BTreeMap<Timestamp, BTreeSet<OperationId>>,
+    /// Ask deadlines parsed once when an `Admitted::Wait { ask: Some(..), .. }` is applied,
+    /// indexed by deadline instant so `Kernel::next_wake()` does not scan `core.records`.
+    by_ask_deadline: BTreeMap<Timestamp, BTreeSet<OperationId>>,
+    ask_deadline_by_op: HashMap<OperationId, Timestamp>,
     /// Subjects that happened, with whether they failed.
     happened: BTreeMap<WaitSubject, bool>,
     /// Operations whose result names a failure and that have not settled yet.
@@ -152,9 +156,17 @@ impl WakeIndex {
     pub fn apply(&mut self, entry: &Entry) {
         match &entry.body {
             Body::Admitted(Admitted::Wait {
-                subjects, policy, ..
+                subjects,
+                policy,
+                ask,
+                ..
             }) => {
                 self.remove(entry.operation);
+                let ask_deadline = ask
+                    .as_ref()
+                    .and_then(|a| a.get("deadline"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|d| d.parse::<Timestamp>().ok());
                 self.add(
                     entry.operation,
                     Wait {
@@ -164,6 +176,13 @@ impl WakeIndex {
                         failed: false,
                     },
                 );
+                if let Some(deadline) = ask_deadline {
+                    self.ask_deadline_by_op.insert(entry.operation, deadline);
+                    self.by_ask_deadline
+                        .entry(deadline)
+                        .or_default()
+                        .insert(entry.operation);
+                }
             }
             Body::Admitted(Admitted::NextRead { at, cause, .. }) => {
                 if *cause != crate::schedule::ReadCause::BudgetEmpty {
@@ -251,6 +270,14 @@ impl WakeIndex {
 
     fn remove(&mut self, operation: OperationId) {
         self.reads.retain(|w| w.operation != operation);
+        if let Some(deadline) = self.ask_deadline_by_op.remove(&operation)
+            && let Some(waiters) = self.by_ask_deadline.get_mut(&deadline)
+        {
+            waiters.remove(&operation);
+            if waiters.is_empty() {
+                self.by_ask_deadline.remove(&deadline);
+            }
+        }
         let Some(wait) = self.waits.remove(&operation) else {
             return;
         };
@@ -301,6 +328,15 @@ impl WakeIndex {
             .retain(|w| !(w.operation == operation && &w.subject == subject));
         if wait.woken() {
             self.remove(operation);
+        } else if let Some(at) = subject.instant()
+            && let Some(waiters) = self.by_time.get_mut(&at)
+        {
+            // Keep `next_wake()` and `due()` in agreement: a satisfied `time:` subject
+            // inside an unwoken multi-subject wait must not linger in `by_time`.
+            waiters.remove(&operation);
+            if waiters.is_empty() {
+                self.by_time.remove(&at);
+            }
         }
     }
 
@@ -391,6 +427,24 @@ impl WakeIndex {
         self.by_time.keys().next().copied()
     }
 
+    /// The stored ask deadline for `operation`, if it waits on one with a valid deadline.
+    pub(crate) fn ask_deadline(&self, operation: OperationId) -> Option<Timestamp> {
+        self.ask_deadline_by_op.get(&operation).copied()
+    }
+
+    /// The earliest stored ask deadline for which `keep` accepts the waiting Operation.
+    pub(crate) fn next_ask_deadline(
+        &self,
+        mut keep: impl FnMut(OperationId) -> bool,
+    ) -> Option<Timestamp> {
+        for (&at, ops) in &self.by_ask_deadline {
+            if ops.iter().copied().any(&mut keep) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
     /// An Operation's wait, if it waits.
     pub fn wait(&self, operation: OperationId) -> Option<&Wait> {
         self.waits.get(&operation)
@@ -408,13 +462,15 @@ impl WakeIndex {
     }
 
     /// Whether every subject `op` waits on, if it waits, is indexed by subject, and every
-    /// `time:` subject by instant: [`WakeIndex::indexes_every_subject`] for one waiter.
+    /// unsatisfied `time:` subject by instant: [`WakeIndex::indexes_every_subject`] for one waiter.
     pub(crate) fn indexes_subjects_of(&self, op: OperationId) -> bool {
         self.waits.get(&op).is_none_or(|wait| {
             wait.subjects.iter().all(|s| {
                 self.by_subject.get(s).is_some_and(|w| w.contains(&op))
-                    && s.instant()
-                        .is_none_or(|at| self.by_time.get(&at).is_some_and(|w| w.contains(&op)))
+                    && (wait.satisfied.contains(s)
+                        || s.instant().is_none_or(|at| {
+                            self.by_time.get(&at).is_some_and(|w| w.contains(&op))
+                        }))
             })
         })
     }
@@ -1067,6 +1123,116 @@ mod tests {
         assert_eq!(index.pending().len(), 1);
     }
 
+    #[test]
+    fn satisfied_time_subject_in_multi_subject_wait_does_not_linger_in_next_wake() {
+        let mut ids = RngIds::seeded(17);
+        let waiter = OperationId::from_parts(at(0), ids.random());
+        let other = OperationId::from_parts(at(0), ids.random());
+        let time_subject = WaitSubject::Time(at(5));
+        let settled_subject = WaitSubject::OperationSettled(other);
+        let later_time = WaitSubject::Time(at(20));
+
+        for policy in [WaitPolicy::AllSettled, WaitPolicy::FailFast] {
+            let mut index = WakeIndex::default();
+            let log = [
+                entry(
+                    1,
+                    waiter,
+                    wait(
+                        vec![
+                            time_subject.clone(),
+                            settled_subject.clone(),
+                            later_time.clone(),
+                        ],
+                        policy,
+                    ),
+                ),
+                entry(2, waiter, event(time_subject.clone(), false)),
+            ];
+            index.apply(&log[0]);
+            assert_eq!(index.next_wake(), Some(at(5)));
+            index.apply(&log[1]);
+
+            assert!(index.wait(waiter).is_some(), "still waiting on {policy:?}");
+            assert!(
+                index.due(at(10)).next().is_none(),
+                "time wake already satisfied"
+            );
+            assert_eq!(
+                index.next_wake(),
+                Some(at(20)),
+                "satisfied time subject must leave by_time so next_wake() and due() agree"
+            );
+            assert!(index.indexes_every_subject());
+            assert_eq!(WakeIndex::fold(&log), index);
+        }
+
+        // With no remaining time subject, next_wake() must become None (never <= now).
+        let mut index = WakeIndex::default();
+        let log = [
+            entry(
+                1,
+                waiter,
+                wait(
+                    vec![time_subject.clone(), settled_subject],
+                    WaitPolicy::AllSettled,
+                ),
+            ),
+            entry(2, waiter, event(time_subject, false)),
+        ];
+        index.apply(&log[0]);
+        index.apply(&log[1]);
+        assert!(index.wait(waiter).is_some());
+        assert!(index.due(at(10)).next().is_none());
+        assert_eq!(index.next_wake(), None);
+        assert!(index.indexes_every_subject());
+        assert_eq!(WakeIndex::fold(&log), index);
+    }
+
+    #[test]
+    fn ask_deadline_index_tracks_wait_replacement_and_removal() {
+        let mut ids = RngIds::seeded(23);
+        let op1 = OperationId::from_parts(at(0), ids.random());
+        let op2 = OperationId::from_parts(at(0), ids.random());
+        let ask_wait = |deadline: Timestamp, attempt: u32| {
+            let attempt =
+                crate::attempt::AttemptNo::new(std::num::NonZeroU32::new(attempt).unwrap());
+            Body::Admitted(Admitted::Wait {
+                subjects: vec![WaitSubject::Attempt(op1, attempt)],
+                policy: WaitPolicy::Any,
+                until: None,
+                ask: Some(serde_json::json!({ "deadline": deadline })),
+                interaction: None,
+                deadline: None,
+                purpose: None,
+            })
+        };
+        let mut index = WakeIndex::default();
+        index.apply(&entry(1, op1, ask_wait(at(10), 1)));
+        index.apply(&entry(2, op2, ask_wait(at(20), 1)));
+        assert_eq!(index.ask_deadline(op1), Some(at(10)));
+        assert_eq!(index.ask_deadline(op2), Some(at(20)));
+        assert_eq!(index.next_ask_deadline(|_| true), Some(at(10)));
+        assert_eq!(index.next_ask_deadline(|op| op != op1), Some(at(20)));
+
+        // Replacing op1's wait updates its deadline in place.
+        index.apply(&entry(3, op1, ask_wait(at(30), 2)));
+        assert_eq!(index.ask_deadline(op1), Some(at(30)));
+        assert_eq!(index.next_ask_deadline(|_| true), Some(at(20)));
+
+        // Settling op2 removes its deadline.
+        index.apply(&entry(
+            4,
+            op2,
+            Body::Settled(crate::entry::Settled {
+                leases_released: vec![],
+                resource_generation: None,
+            }),
+        ));
+        assert_eq!(index.ask_deadline(op2), None);
+        assert_eq!(index.next_ask_deadline(|_| true), Some(at(30)));
+    }
+
     // ast-grep-ignore: proptest-names-an-invariant -- debt(invariant): indexes_every_subject is the invariant every_wait_subject_indexed; to name it
     proptest! {
         #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
@@ -1097,6 +1263,9 @@ mod tests {
                 incremental.apply(&e);
                 log.push(e);
                 prop_assert!(incremental.indexes_every_subject());
+                if let Some(t) = incremental.next_wake() {
+                    prop_assert!(incremental.due(t).next().is_some());
+                }
             }
             prop_assert_eq!(WakeIndex::fold(&log), incremental);
         }
