@@ -663,6 +663,12 @@ impl Replica {
         }
         self.dirty.artifact_blobs.extend(ingested.new_blobs);
         self.dirty.artifact_refs.extend(ingested.new_refs);
+        if !is_backfill && let Some(tombstone) = &frame.tombstone {
+            let entry_seq = frame.entry.seq;
+            self.fold.tombstone(operation, |seq: Seq| {
+                seq < entry_seq && tombstone.deleted(seq)
+            });
+        }
         let artifacts_ref = &self.artifacts;
         let lookup = |reference| {
             artifacts::resolve_artifact(artifacts_ref, frame, page_artifacts, reference)
@@ -700,8 +706,6 @@ impl Replica {
             self.dirty.dropped_artifact_ops.insert(operation);
         }
         if !is_backfill && let Some(tombstone) = &frame.tombstone {
-            self.fold
-                .tombstone(operation, |seq: Seq| tombstone.deleted(seq));
             self.artifacts
                 .tombstone(operation, |seq: Seq| tombstone.deleted(seq));
             self.dirty

@@ -487,3 +487,77 @@ proptest! {
         prop_assert_eq!(w.reloaded(), w.table);
     }
 }
+
+#[test]
+fn fences_stay_bounded_in_memory_and_monotonic_across_release_and_reopen() {
+    let mut w = World::new();
+    let holder = w.op();
+    let reader = w.op();
+    let resources: Vec<ResourceRef> = (0..500)
+        .map(|i| ResourceRef {
+            kind: ResourceKind::Resource,
+            id: format!("res-{i:04}"),
+            generation: 1,
+        })
+        .collect();
+
+    for res in &resources {
+        let held = w
+            .acquire(request(res.clone(), holder, Mode::ExclusiveWrite))
+            .unwrap();
+        assert_eq!(held.fence.get(), 1);
+        assert_eq!(w.table.fences_len(), 1);
+        w.with(|tx, t| t.release(tx, held.lease, holder)).unwrap();
+        assert_eq!(w.table.fences_len(), 0);
+    }
+
+    // All 500 historical fences remain durably in SQLite while RAM holds zero.
+    let db_count: i64 = w
+        .store
+        .with_reader(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM fences", [], |r| r.get(0))
+                .map_err(sw_store::StoreError::from)
+        })
+        .unwrap();
+    assert_eq!(db_count, 500);
+    assert_eq!(w.table.fences_len(), 0);
+
+    // Reload from SQLite: still zero in-memory fences.
+    let mut reloaded = w.reloaded();
+    assert_eq!(reloaded.fences_len(), 0);
+
+    // Re-acquire a released resource live and after reload: fence advances monotonically to 2.
+    let target = resources[42].clone();
+    let held_again = w
+        .acquire(request(target.clone(), holder, Mode::ExclusiveWrite))
+        .unwrap();
+    assert_eq!(held_again.fence.get(), 2);
+    assert_eq!(w.table.fences_len(), 1);
+    let read_lease = w
+        .acquire(request(target.clone(), reader, Mode::CompatibleRead))
+        .unwrap();
+    assert_eq!(read_lease.fence.get(), 3);
+    assert_eq!(w.table.fences_len(), 1);
+    // Releasing the writer while the reader remains keeps the fence cached.
+    w.with(|tx, t| t.release(tx, held_again.lease, holder))
+        .unwrap();
+    assert_eq!(w.table.fences_len(), 1);
+    assert_eq!(
+        w.table.last_fence(target.kind, &target.id).map(|f| f.get()),
+        Some(3)
+    );
+    w.with(|tx, t| t.release(tx, read_lease.lease, reader))
+        .unwrap();
+    assert_eq!(w.table.fences_len(), 0);
+
+    // Reloaded table also advances monotonically via on-demand PK lookup.
+    let id = LeaseId::from_parts(t0(), w.ids.random());
+    let req = request(resources[7].clone(), holder, Mode::ExclusiveWrite);
+    let held_reloaded = w
+        .store
+        .full(|tx| reloaded.acquire(tx, id, req, t0()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(held_reloaded.fence.get(), 2);
+    assert_eq!(reloaded.fences_len(), 1);
+}

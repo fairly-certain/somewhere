@@ -399,6 +399,8 @@ pub(crate) struct Core {
     /// memory to drop once it commits, before it takes the resnapshot that replaces them
     /// (F197).
     deleted: Vec<(OperationId, Vec<Seq>)>,
+    /// Notification expiry prune deferred until the surrounding SQLite transaction commits.
+    pub(crate) pending_router_prune: Option<Timestamp>,
     published: Vec<(Cursor, Entry)>,
     /// The `Commit` invariants' breaches kept under `OnBreach::Report` (crate::invariant).
     #[cfg(feature = "faults")]
@@ -1314,12 +1316,16 @@ impl Kernel {
             pending_decisions: Vec::new(),
             pending: Vec::new(),
             deleted: Vec::new(),
+            pending_router_prune: None,
             published: Vec::new(),
             #[cfg(feature = "faults")]
             breaches: Default::default(),
         };
         // A compaction's snapshots stand in for the reads it deleted.
-        core.views_through = crate::snapshot::load(&reader, &mut core.views, core.router.as_mut())?;
+        let loaded_snapshots =
+            crate::snapshot::load(&reader, &mut core.views, core.router.as_mut())?;
+        core.views_through = loaded_snapshots.through;
+        let notifications_digest = loaded_snapshots.notifications_digest;
         for folded in core.views.values() {
             if let Some(named) = &folded.decl.resources
                 && core.views_through.contains_key(&folded.decl.fold.view)
@@ -1395,39 +1401,49 @@ impl Kernel {
         }
         sw_store::durable::remove(&marker)?;
         kernel.core.authority = crate::restore::Authority::of(&kernel.core);
-        if matches!(kernel.core.authority, crate::restore::Authority::Exclusive)
-            && let Some(prune_at) = replayed_last_at
-        {
-            let pruned_views: Vec<String> = kernel
-                .core
-                .views
-                .iter_mut()
-                .filter_map(|(name, folded)| {
-                    folded.decl.dynamic.as_ref()?;
-                    let mut changed = crate::claims_fold::prune_expired_dynamic_claims(
-                        &folded.decl,
-                        &mut folded.default,
-                        prune_at,
-                    );
-                    for ctx_latest in folded.contexts.values_mut() {
-                        changed += crate::claims_fold::prune_expired_dynamic_claims(
+        if matches!(kernel.core.authority, crate::restore::Authority::Exclusive) {
+            let (pruned_views, pruned_notifications) = if let Some(prune_at) = replayed_last_at {
+                let pruned_views: Vec<String> = kernel
+                    .core
+                    .views
+                    .iter_mut()
+                    .filter_map(|(name, folded)| {
+                        folded.decl.dynamic.as_ref()?;
+                        let mut changed = crate::claims_fold::prune_expired_dynamic_claims(
                             &folded.decl,
-                            ctx_latest,
+                            &mut folded.default,
                             prune_at,
                         );
-                    }
-                    (changed > 0).then(|| name.clone())
-                })
-                .collect();
-            let pruned_notifications = kernel
-                .core
-                .router
-                .as_mut()
-                .is_some_and(|router| router.prune_expired(prune_at) > 0);
-            if (!pruned_views.is_empty() || pruned_notifications)
-                && kernel.core.retention.last_seq > Seq::ZERO
-            {
-                let through = kernel.core.retention.last_seq;
+                        for ctx_latest in folded.contexts.values_mut() {
+                            changed += crate::claims_fold::prune_expired_dynamic_claims(
+                                &folded.decl,
+                                ctx_latest,
+                                prune_at,
+                            );
+                        }
+                        (changed > 0).then(|| name.clone())
+                    })
+                    .collect();
+                let pruned_notifications = kernel
+                    .core
+                    .router
+                    .as_mut()
+                    .is_some_and(|router| router.prune_expired(prune_at) > 0);
+                (pruned_views, pruned_notifications)
+            } else {
+                (Vec::new(), false)
+            };
+            let save_notifications = pruned_notifications
+                || notifications_digest == crate::snapshot::NotificationDigest::Legacy;
+            let through = kernel.core.retention.last_seq.max(
+                kernel
+                    .core
+                    .views_through
+                    .get(crate::notify::VIEW)
+                    .copied()
+                    .unwrap_or(Seq::ZERO),
+            );
+            if (!pruned_views.is_empty() || save_notifications) && through > Seq::ZERO {
                 let map_abort = |abort| match abort {
                     Abort::Store(e) => e,
                     Abort::Refused(r) => {
@@ -1441,7 +1457,7 @@ impl Kernel {
                         crate::snapshot::save_view(&kernel.core, tx, name, through)
                             .map_err(map_abort)?;
                     }
-                    if pruned_notifications {
+                    if save_notifications {
                         crate::snapshot::save_notifications(&kernel.core, tx, through)
                             .map_err(map_abort)?;
                     }
@@ -1450,7 +1466,7 @@ impl Kernel {
                 for name in pruned_views {
                     kernel.core.views_through.insert(name, through);
                 }
-                if pruned_notifications {
+                if save_notifications {
                     kernel
                         .core
                         .views_through
@@ -1562,9 +1578,15 @@ impl Kernel {
             Ok(value)
         });
         let deleted = std::mem::take(&mut core.deleted);
+        let pending_router_prune = core.pending_router_prune.take();
         match result {
             Ok(value) => {
                 idle::apply_compacted_deletes(core, deleted);
+                if let Some(prune_at) = pending_router_prune
+                    && let Some(router) = core.router.as_mut()
+                {
+                    router.prune_expired(prune_at);
+                }
                 let committed = std::mem::take(&mut core.pending);
                 let verified = std::mem::take(&mut core.pending_verified);
                 let decisions = std::mem::take(&mut core.pending_decisions);
@@ -1618,6 +1640,22 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transact_for_test<T>(
+        &mut self,
+        f: impl FnOnce(&mut Core, &mut Txn<'_, Full>) -> Result<T, Abort>,
+    ) -> Result<T, KernelError> {
+        self.transact(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_for_test(&mut self, entries: Vec<NewEntry>) -> Result<(), KernelError> {
+        self.transact(|core, tx| {
+            core.append(tx, entries)?;
+            Ok(())
+        })
     }
 
     /// Admits an Intent through Admit, Decide, Pin, Acquire and Record in one transaction.
@@ -2593,7 +2631,7 @@ impl Kernel {
             fresh
         });
         let snapshots = self.store.reader()?;
-        let through = crate::snapshot::load(&snapshots, &mut rebuilt, router.as_mut())?;
+        let through = crate::snapshot::load(&snapshots, &mut rebuilt, router.as_mut())?.through;
         let log = self.reader()?;
         let mut journals: BTreeMap<OperationId, Vec<Entry>> = BTreeMap::new();
         let logged = log.after(Seq::ZERO, usize::MAX)?;

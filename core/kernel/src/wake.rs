@@ -460,6 +460,26 @@ impl WakeIndex {
         self.deferred_prune.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn waits_len(&self) -> usize {
+        self.waits.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn by_subject_len(&self) -> usize {
+        self.by_subject.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn by_time_len(&self) -> usize {
+        self.by_time.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn by_ask_deadline_len(&self) -> usize {
+        self.by_ask_deadline.len()
+    }
+
     /// The `time:` subjects due at `now`, earliest first.
     pub fn due(&self, now: Timestamp) -> impl Iterator<Item = Wake> + '_ {
         self.by_time

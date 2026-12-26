@@ -91,6 +91,39 @@ pub(crate) fn save_view(
     Ok(())
 }
 
+/// Writes `router`'s fold (including per-Context partitions) as it holds every entry
+/// through `through`.
+pub(crate) fn save_notifications_for(
+    router: &Router,
+    tx: &mut Txn<'_, Full>,
+    through: Seq,
+) -> Result<(), Abort> {
+    let digest = |e: sw_digest::CanonicalError| crate::kernel::malformed(e.to_string());
+    let base = router.digest().map_err(digest)?.to_string();
+    let fold = snapshot_fold_digest(base, true);
+    put(
+        tx,
+        crate::notify::VIEW,
+        &Row {
+            fold: fold.clone(),
+            through,
+            state: router.fold.clone(),
+        },
+    )?;
+    for (ctx, latest) in &router.contexts {
+        put(
+            tx,
+            &format!("{}@ctx:{}", crate::notify::VIEW, ctx.as_str()),
+            &Row {
+                fold: fold.clone(),
+                through,
+                state: latest.clone(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Writes the notification router's fold (including per-Context partitions) as it holds
 /// every entry through `through`.
 pub(crate) fn save_notifications(
@@ -98,43 +131,35 @@ pub(crate) fn save_notifications(
     tx: &mut Txn<'_, Full>,
     through: Seq,
 ) -> Result<(), Abort> {
-    let digest = |e: sw_digest::CanonicalError| crate::kernel::malformed(e.to_string());
     if let Some(router) = &core.router {
-        let base = router.digest().map_err(digest)?.to_string();
-        let fold = snapshot_fold_digest(base, true);
-        put(
-            tx,
-            crate::notify::VIEW,
-            &Row {
-                fold: fold.clone(),
-                through,
-                state: router.fold.clone(),
-            },
-        )?;
-        for (ctx, latest) in &router.contexts {
-            put(
-                tx,
-                &format!("{}@ctx:{}", crate::notify::VIEW, ctx.as_str()),
-                &Row {
-                    fold: fold.clone(),
-                    through,
-                    state: latest.clone(),
-                },
-            )?;
-        }
+        save_notifications_for(router, tx, through)?;
+    }
+    Ok(())
+}
+
+/// Writes every View's fold and the provided notification `router` (including per-Context
+/// partitions) as they hold every entry through `through`.
+pub(crate) fn save_with_router(
+    core: &Core,
+    tx: &mut Txn<'_, Full>,
+    through: Seq,
+    router: Option<&Router>,
+) -> Result<(), Abort> {
+    let names: Vec<String> = core.views.keys().cloned().collect();
+    for name in &names {
+        save_view(core, tx, name, through)?;
+    }
+    if let Some(router) = router {
+        save_notifications_for(router, tx, through)?;
     }
     Ok(())
 }
 
 /// Writes every View's fold (including per-Context partitions) as it holds every entry
 /// through `through`.
-pub(crate) fn save(core: &mut Core, tx: &mut Txn<'_, Full>, through: Seq) -> Result<(), Abort> {
-    let names: Vec<String> = core.views.keys().cloned().collect();
-    for name in &names {
-        save_view(core, tx, name, through)?;
-    }
-    save_notifications(core, tx, through)?;
-    Ok(())
+#[cfg(test)]
+pub(crate) fn save(core: &Core, tx: &mut Txn<'_, Full>, through: Seq) -> Result<(), Abort> {
+    save_with_router(core, tx, through, core.router.as_ref())
 }
 
 /// Whether SQLite `entries` records any compaction (`resnapshot`) at or before `through`.
@@ -382,6 +407,20 @@ fn row_context(
     ContextId::default()
 }
 
+/// Whether the loaded `notifications` snapshot already used the canonical digest or was
+/// accepted from the pre-Wave-6C legacy digest and needs rewriting on open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationDigest {
+    Current,
+    Legacy,
+}
+
+/// Outcome of loading persisted View and notification snapshots.
+pub(crate) struct Loaded {
+    pub(crate) through: BTreeMap<String, Seq>,
+    pub(crate) notifications_digest: NotificationDigest,
+}
+
 /// The snapshots a store holds, by View name, each restored into its fold (and any per-Context
 /// partitions) when its digest is this build's. When a partitioned View or router sees a legacy
 /// unsalted snapshot (`fold == base`) with no `@ctx:` rows, it skips the snapshot if the log is
@@ -391,7 +430,7 @@ pub(crate) fn load(
     connection: &rusqlite::Connection,
     views: &mut Views,
     router: Option<&mut Router>,
-) -> Result<BTreeMap<String, Seq>, StoreError> {
+) -> Result<Loaded, StoreError> {
     let mut statement = connection.prepare("SELECT name, body FROM views")?;
     let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut stored = BTreeMap::new();
@@ -404,6 +443,7 @@ pub(crate) fn load(
     }
     let mut op_infos_cache: Option<BTreeMap<String, (String, ContextId)>> = None;
     let mut through = BTreeMap::new();
+    let mut notifications_digest = NotificationDigest::Current;
     for (name, folded) in views.iter_mut() {
         let Ok(base) = folded.decl.fold.digest().map(|d| d.to_string()) else {
             continue;
@@ -484,11 +524,17 @@ pub(crate) fn load(
         let prefix = format!("{}@ctx:", crate::notify::VIEW);
         if let Some(row) = stored.remove(crate::notify::VIEW) {
             if matches_expected(&row.fold) {
+                if row.fold != expected {
+                    notifications_digest = NotificationDigest::Legacy;
+                }
                 router.fold = row.state;
                 through.insert(crate::notify::VIEW.to_owned(), row.through);
             } else if matches_unpartitioned_base(&row.fold)
                 && has_compaction_through(connection, row.through)?
             {
+                if row.fold != base {
+                    notifications_digest = NotificationDigest::Legacy;
+                }
                 let op_infos = match &mut op_infos_cache {
                     Some(map) => map,
                     slot @ None => slot.insert(accepted_operations(connection)?),
@@ -524,6 +570,9 @@ pub(crate) fn load(
                 && let Ok(ctx) = ctx_str.parse::<ContextId>()
                 && !ctx.is_default()
             {
+                if row.fold != expected && row.fold != base {
+                    notifications_digest = NotificationDigest::Legacy;
+                }
                 router.contexts.insert(ctx, row.state);
                 through
                     .entry(crate::notify::VIEW.to_owned())
@@ -531,5 +580,8 @@ pub(crate) fn load(
             }
         }
     }
-    Ok(through)
+    Ok(Loaded {
+        through,
+        notifications_digest,
+    })
 }

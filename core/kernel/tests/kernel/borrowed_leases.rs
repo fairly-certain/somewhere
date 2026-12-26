@@ -720,13 +720,20 @@ fn make_non_replayable_resource_decl(
 /// sub-Leases even after a descendant advances the sub-Lease's generation.
 #[test]
 fn owner_fence_check_catches_fenced_owner_even_after_generation_advance() {
-    struct NoopStore;
-    impl sw_kernel_types::LeaseStore for NoopStore {
+    #[derive(Default)]
+    struct MemoryStore {
+        fences: std::collections::BTreeMap<(String, String), u64>,
+    }
+    impl sw_kernel_types::LeaseStore for MemoryStore {
         type Error = String;
+        fn read_fence(&self, kind: &str, id: &str) -> Result<Option<u64>, String> {
+            Ok(self.fences.get(&(kind.to_owned(), id.to_owned())).copied())
+        }
         fn write_lease(&mut self, _: sw_kernel::LeaseId, _: &str) -> Result<(), String> {
             Ok(())
         }
-        fn write_fence(&mut self, _: &str, _: &str, _: u64) -> Result<(), String> {
+        fn write_fence(&mut self, kind: &str, id: &str, fence: u64) -> Result<(), String> {
+            self.fences.insert((kind.to_owned(), id.to_owned()), fence);
             Ok(())
         }
         fn delete_lease(&mut self, _: sw_kernel::LeaseId) -> Result<(), String> {
@@ -739,7 +746,7 @@ fn owner_fence_check_catches_fenced_owner_even_after_generation_advance() {
 
     let now: Timestamp = "2026-11-28T10:00:00Z".parse().expect("test");
     let mut state = sw_kernel_types::LeaseState::default();
-    let mut store = NoopStore;
+    let mut store = MemoryStore::default();
     let owner_op = OperationId::from_parts(now, 1);
     let sub_op = OperationId::from_parts(now, 2);
     let owner_lease_id = sw_kernel::LeaseId::from_parts(now, 10);

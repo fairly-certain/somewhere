@@ -33,11 +33,28 @@ pub(crate) fn fold_with_state(entries: &[Entry]) -> Result<(Operation, EffectSta
     fold_each(entries, |_, _| {})
 }
 
+/// Folds a replicated open journal in log order while a `latest_only` Operation may still be
+/// waiting for a later compaction `Resnapshot` frame: allows strictly monotonic forward
+/// restart jumps (`restart >= op.restarts`) after the last seen resnapshot on `latest_only`
+/// journals so `Result` entries fold at their true log sequence instead of being deferred past
+/// newer entries. Decreasing restarts and `Retention::Full` jumps are still rejected.
+pub(crate) fn fold_for_replica(entries: &[Entry]) -> Result<Operation, Unreadable> {
+    fold_each_inner(entries, |_, _| {}, true).map(|(op, _)| op)
+}
+
 /// [`fold`], showing `before` the record as it stands before each entry after the first two:
 /// what a check of a step reads, such as whether a begin follows a woken wait.
 pub(crate) fn fold_each(
     entries: &[Entry],
+    before: impl FnMut(&Operation, &Entry),
+) -> Result<(Operation, EffectStart), Unreadable> {
+    fold_each_inner(entries, before, false)
+}
+
+fn fold_each_inner(
+    entries: &[Entry],
     mut before: impl FnMut(&Operation, &Entry),
+    allow_compacted_restart_jump: bool,
 ) -> Result<(Operation, EffectStart), Unreadable> {
     let mut iter = entries.iter();
     let (Some(first), Some(second)) = (iter.next(), iter.next()) else {
@@ -116,22 +133,30 @@ pub(crate) fn fold_each(
             }),
         entry_count: 2,
     };
-    // A resnapshot is the base the fold starts from in place of the entries it replaced, so
-    // its restart count holds from the start of what was kept.
-    let mut begun = EffectStart::Not;
-    if let Some(base) = entries.iter().rev().find_map(|e| {
+    // A resnapshot is the base the fold starts from in place of the entries it replaced.
+    // Record it as a ceiling for the first surviving pre-resnapshot begin without seeding
+    // `op.restarts` early, so strict monotonicity is enforced between surviving begins and
+    // `run_restarts` stays exact.
+    let resnapshot_base = entries.iter().rev().find_map(|e| {
         if let Body::Resnapshot(base) = &e.body {
-            Some(base)
+            Some((e.seq, base.restarts))
         } else {
             None
         }
-    }) {
-        begun = EffectStart::Begun;
-        op.restarts = base.restarts;
-    }
+    });
+    let mut begun = EffectStart::Not;
+    let mut seen_restart_anchor = false;
+    let pre_resnapshot = resnapshot_base;
     for entry in iter {
         before(&op, entry);
-        fold_step(&mut op, entry, &mut begun)?;
+        fold_step_with_base(
+            &mut op,
+            entry,
+            &mut begun,
+            &mut seen_restart_anchor,
+            pre_resnapshot,
+            allow_compacted_restart_jump,
+        )?;
     }
     Ok((op, begun))
 }
@@ -142,7 +167,26 @@ pub(crate) fn fold_step(
     entry: &Entry,
     begun: &mut EffectStart,
 ) -> Result<(), Unreadable> {
-    apply(op, entry, begun)?;
+    let mut seen_restart_anchor = *begun != EffectStart::Not;
+    fold_step_with_base(op, entry, begun, &mut seen_restart_anchor, None, false)
+}
+
+fn fold_step_with_base(
+    op: &mut Operation,
+    entry: &Entry,
+    begun: &mut EffectStart,
+    seen_restart_anchor: &mut bool,
+    pre_resnapshot: Option<(crate::cursor::Seq, RestartCount)>,
+    allow_compacted_restart_jump: bool,
+) -> Result<(), Unreadable> {
+    apply(
+        op,
+        entry,
+        begun,
+        seen_restart_anchor,
+        pre_resnapshot,
+        allow_compacted_restart_jump,
+    )?;
     op.entry_count = op.entry_count.saturating_add(1);
     op.last = EntryRef {
         seq: entry.seq,
@@ -153,7 +197,14 @@ pub(crate) fn fold_step(
 }
 
 /// Folds one entry after the first two.
-fn apply(op: &mut Operation, entry: &Entry, begun: &mut EffectStart) -> Result<(), Unreadable> {
+fn apply(
+    op: &mut Operation,
+    entry: &Entry,
+    begun: &mut EffectStart,
+    seen_restart_anchor: &mut bool,
+    pre_resnapshot: Option<(crate::cursor::Seq, RestartCount)>,
+    allow_compacted_restart_jump: bool,
+) -> Result<(), Unreadable> {
     if entry.operation != op.id {
         return Err(order(entry, "an entry of another Operation"));
     }
@@ -199,7 +250,7 @@ fn apply(op: &mut Operation, entry: &Entry, begun: &mut EffectStart) -> Result<(
             if matches!(admitted, Admitted::Resume { .. }) && *begun == EffectStart::Not {
                 *begun = EffectStart::Resumed;
             }
-            admit(op, entry, admitted)?;
+            admit(op, entry, admitted, seen_restart_anchor)?;
         }
         Body::EffectBegun(begun_entry) => {
             if settled || op.result.is_some() && op.retention.is_full() {
@@ -208,8 +259,21 @@ fn apply(op: &mut Operation, entry: &Entry, begun: &mut EffectStart) -> Result<(
             // A resume after process loss counts one up; a recurring read's next run keeps
             // the count, since a read is not a restart.
             let restart = begun_entry.restart.get();
-            // A composite's first effect begins at the count its resumes reached.
-            let expected = if *begun == EffectStart::Begun {
+            // A composite's first effect begins at the count its resumes reached. Before a
+            // resnapshot that stands in for later compacted runs (such as unchanged polls
+            // that restarted after the kept result), the first surviving begin may sit at
+            // or below the resnapshot's restart count; every subsequent surviving begin is
+            // checked strictly against the preceding restart count.
+            let is_first_pre_snap = !*seen_restart_anchor
+                && pre_resnapshot.is_some_and(|(snap_seq, _)| entry.seq < snap_seq);
+            let expected = if is_first_pre_snap && let Some((_, snap_restarts)) = pre_resnapshot {
+                0..=snap_restarts.get()
+            } else if allow_compacted_restart_jump
+                && op.retention == crate::state::Retention::LatestOnly
+                && pre_resnapshot.is_none_or(|(snap_seq, _)| entry.seq > snap_seq)
+            {
+                op.restarts.get()..=u32::MAX
+            } else if *begun == EffectStart::Begun {
                 op.restarts.get()..=op.restarts.get() + 1
             } else {
                 op.restarts.get()..=op.restarts.get()
@@ -218,10 +282,15 @@ fn apply(op: &mut Operation, entry: &Entry, begun: &mut EffectStart) -> Result<(
                 return Err(order(entry, "an effect begun with the wrong restart count"));
             }
             *begun = EffectStart::Begun;
-            if begun_entry.restart > op.restarts {
-                op.run_restarts = RestartCount::new(op.run_restarts.get() + 1);
+            if is_first_pre_snap {
+                op.restarts = begun_entry.restart;
+            } else {
+                if begun_entry.restart > op.restarts {
+                    op.run_restarts = RestartCount::new(op.run_restarts.get() + 1);
+                }
+                op.restarts = begun_entry.restart;
             }
-            op.restarts = begun_entry.restart;
+            *seen_restart_anchor = true;
             op.reopened = None;
             op.effect_open = true;
             op.awaiting = false;
@@ -315,6 +384,7 @@ fn apply(op: &mut Operation, entry: &Entry, begun: &mut EffectStart) -> Result<(
         Body::Resnapshot(base) => {
             op.restarts = op.restarts.max(base.restarts);
             *begun = EffectStart::Begun;
+            *seen_restart_anchor = true;
             if let Some(retained) = &base.retained {
                 op.runs = retained.runs;
                 op.changes = retained.changes;
@@ -331,7 +401,12 @@ pub(crate) fn same_read(a: &ResultRecorded, b: &ResultRecorded) -> bool {
 }
 
 /// Folds an admitted entry.
-fn admit(op: &mut Operation, entry: &Entry, admitted: &Admitted) -> Result<(), Unreadable> {
+fn admit(
+    op: &mut Operation,
+    entry: &Entry,
+    admitted: &Admitted,
+    seen_restart_anchor: &mut bool,
+) -> Result<(), Unreadable> {
     match admitted {
         Admitted::Wait {
             subjects,
@@ -526,6 +601,7 @@ fn admit(op: &mut Operation, entry: &Entry, admitted: &Admitted) -> Result<(), U
                 op.run_restarts = RestartCount::new(op.run_restarts.get() + 1);
             }
             op.restarts = op.restarts.max(*restart);
+            *seen_restart_anchor = true;
         }
         Admitted::NextRead {
             at,

@@ -22,6 +22,15 @@ struct TxnLeaseStore<'a, 'b>(&'a mut Txn<'b, Full>);
 impl LeaseStore for TxnLeaseStore<'_, '_> {
     type Error = StoreError;
 
+    fn read_fence(&self, kind: &str, id: &str) -> Result<Option<u64>, StoreError> {
+        use rusqlite::OptionalExtension;
+        let mut statement = self
+            .0
+            .prepare_cached("SELECT fence FROM fences WHERE kind = ?1 AND id = ?2")?;
+        let fence: Option<i64> = statement.query_row((kind, id), |r| r.get(0)).optional()?;
+        Ok(fence.map(|f| u64::try_from(f).unwrap_or(0)))
+    }
+
     fn write_lease(&mut self, id: LeaseId, body: &str) -> Result<(), StoreError> {
         self.0.execute(
             "INSERT INTO leases (id, body) VALUES (?1, ?2)
@@ -58,25 +67,32 @@ pub struct LeaseTable {
 }
 
 impl LeaseTable {
-    /// The table a store holds.
+    /// The table a store holds. Only fences for currently active Leases are loaded into
+    /// memory; historical fences remain in SQLite and are queried by primary key on demand.
     pub fn load(connection: &rusqlite::Connection) -> Result<LeaseTable, StoreError> {
+        use rusqlite::OptionalExtension;
         let mut state = LeaseState::default();
-        let mut statement = connection.prepare("SELECT kind, id, fence FROM fences")?;
-        for row in statement.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })? {
-            let (kind, id, fence) = row?;
-            let kind: ResourceKind =
-                serde_json::from_value(serde_json::Value::String(kind)).map_err(corrupt)?;
-            state.load_fence(kind, id, u64::try_from(fence).unwrap_or(0));
-        }
         let mut statement = connection.prepare("SELECT body FROM leases")?;
         for body in statement.query_map([], |r| r.get::<_, String>(0))? {
             state.load_lease_json(&body?).map_err(corrupt)?;
+        }
+        let active: std::collections::BTreeSet<(ResourceKind, String)> =
+            state.active_keys().collect();
+        if !active.is_empty() {
+            let mut fence_stmt = connection
+                .prepare_cached("SELECT fence FROM fences WHERE kind = ?1 AND id = ?2")?;
+            for (kind, id) in active {
+                let kind_str = serde_json::to_value(kind)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let fence: Option<i64> = fence_stmt
+                    .query_row((kind_str.as_str(), id.as_str()), |r| r.get(0))
+                    .optional()?;
+                if let Some(fence) = fence {
+                    state.load_fence(kind, id, u64::try_from(fence).unwrap_or(0));
+                }
+            }
         }
         Ok(LeaseTable { state })
     }
@@ -245,9 +261,15 @@ impl LeaseTable {
         self.state.reissue(&mut TxnLeaseStore(tx))
     }
 
-    /// The last fence a resource took.
+    /// The last fence a resource took (when currently cached for an active Lease).
     pub fn last_fence(&self, kind: ResourceKind, id: &str) -> Option<Fence> {
         self.state.last_fence(kind, id)
+    }
+
+    /// Number of fence entries currently held in memory.
+    #[cfg(test)]
+    pub(crate) fn fences_len(&self) -> usize {
+        self.state.fences_len()
     }
 }
 

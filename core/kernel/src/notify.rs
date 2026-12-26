@@ -298,6 +298,16 @@ impl Router {
         Some((subject, json!({"rule": rule.rule.id, "value": kept})))
     }
 
+    /// Whether pruning at `at` would remove any expired rows or rowless source coverage.
+    pub(crate) fn has_expired(&self, at: Timestamp) -> bool {
+        let rules = &self.rules;
+        has_expired_in_fold(rules, &self.fold, at)
+            || self
+                .contexts
+                .values()
+                .any(|fold| has_expired_in_fold(rules, fold, at))
+    }
+
     /// Retires rows whose matching rule specifies `retain` and whose age at `at` exceeds
     /// that limit (preserving non-terminal `RuleSource::Operations` rows until settlement),
     /// and bounds rowless source coverage entries across both the default fold and every
@@ -739,11 +749,11 @@ fn is_terminal_operation_state(row: &Value) -> bool {
     )
 }
 
-fn prune_expired_in_fold(
+fn expired_sources_in_fold(
     rules: &[CompiledRule],
-    fold: &mut KeyedLatest<String, Value>,
+    fold: &KeyedLatest<String, Value>,
     at: Timestamp,
-) -> usize {
+) -> Option<BTreeSet<String>> {
     let is_expired = |row: &crate::fold::Latest<Value>| {
         let Some(rule_id) = row.current.get("rule").and_then(Value::as_str) else {
             return false;
@@ -790,8 +800,44 @@ fn prune_expired_in_fold(
         }
     }
     if !has_expired_rows && retired_sources.is_empty() {
-        return 0;
+        return None;
     }
+    Some(retired_sources)
+}
+
+fn has_expired_in_fold(
+    rules: &[CompiledRule],
+    fold: &KeyedLatest<String, Value>,
+    at: Timestamp,
+) -> bool {
+    expired_sources_in_fold(rules, fold, at).is_some()
+}
+
+fn prune_expired_in_fold(
+    rules: &[CompiledRule],
+    fold: &mut KeyedLatest<String, Value>,
+    at: Timestamp,
+) -> usize {
+    let Some(retired_sources) = expired_sources_in_fold(rules, fold, at) else {
+        return 0;
+    };
+    let is_expired = |row: &crate::fold::Latest<Value>| {
+        let Some(rule_id) = row.current.get("rule").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(compiled) = rules.iter().find(|c| c.rule.id == rule_id) else {
+            return false;
+        };
+        if compiled.rule.source == RuleSource::Operations
+            && !is_terminal_operation_state(&row.current)
+        {
+            return false;
+        }
+        compiled
+            .rule
+            .retain
+            .is_some_and(|limit| at.duration_since(row.observed_at) > limit)
+    };
     fold.retire_where(
         |_, row| is_expired(row),
         |src| retired_sources.contains(src),

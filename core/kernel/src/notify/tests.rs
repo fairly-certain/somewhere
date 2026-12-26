@@ -831,45 +831,264 @@ fn expired_notifications_prune_deterministically_on_reopen_and_match_log() {
         reopened.views_differing_from_the_log().unwrap().is_empty(),
         "reopened notifications view must match raw log"
     );
-    let reopened_fold = reopened.core.router.as_ref().unwrap().fold.clone();
     drop(reopened);
 
-    // True raw-log equivalence check on the exact same post-snapshot log: compare opening
-    // WITH the persisted notifications snapshot vs opening a copy with the snapshot stripped.
-    let raw_copy = dir.path().join("notify-raw.db");
-    std::fs::copy(&path, &raw_copy).unwrap();
-    let conn = rusqlite::Connection::open(&raw_copy).unwrap();
-    conn.execute("DELETE FROM views WHERE name LIKE 'notifications%'", [])
-        .unwrap();
-    drop(conn);
-    let reopened2 = Kernel::open(
-        &path,
+    // Use a fresh database path so `eq_live` is the original live kernel (never reopened),
+    // ensuring the oracle catches any divergence introduced by the very first reopen.
+    let eq_live_path = dir.path().join("notify-eq-live.db");
+    let mut eq_cfg = make_config();
+    eq_cfg.own.compaction = true;
+    let (mut eq_live, _) = Kernel::open(
+        &eq_live_path,
         make_registry(vec![]),
         allow_all(),
-        make_config(),
+        eq_cfg,
         Box::new(RngIds::seeded(3)),
-        at(100),
+        at(0),
     )
-    .unwrap()
-    .0;
-    let from_raw = Kernel::open(
-        &raw_copy,
-        make_registry(vec![]),
-        allow_all(),
-        make_config(),
-        Box::new(RngIds::seeded(3)),
-        at(100),
-    )
-    .unwrap()
-    .0;
-    assert_eq!(
-        from_raw.core.router.as_ref().unwrap().fold,
-        reopened2.core.router.as_ref().unwrap().fold,
-        "snapshot-reopened notifications must match raw-log replay byte-for-byte"
+    .unwrap();
+    run_read(
+        &mut eq_live,
+        "gitlab.pipelines.observe.v1",
+        "eq-r1",
+        json!({"pipelines": [{"project": "p", "pipeline": 1, "status": "running"}]}),
+        at(0),
     );
-    // And verify the non-empty post-prune fold (`reopened_fold`) matches raw-log replay of
-    // the log with `last_entry_at == at(100)`.
-    assert_eq!(reopened_fold.len(), 1);
+    run_read(
+        &mut eq_live,
+        "gitlab.pipelines.observe.v1",
+        "eq-r2",
+        json!({"pipelines": [{"project": "p", "pipeline": 2, "status": "running"}]}),
+        at(50),
+    );
+    run_read(
+        &mut eq_live,
+        "gitlab.pipelines.observe.v1",
+        "eq-r3",
+        json!({"pipelines": [{"project": "p", "pipeline": 2, "status": "success"}]}),
+        at(100),
+    );
+    assert_eq!(eq_live.core.router.as_ref().unwrap().fold.len(), 1);
+    let through = eq_live.core.retention.last_seq;
+    eq_live
+        .transact_for_test(|core, tx| crate::snapshot::save_notifications(core, tx, through))
+        .unwrap();
+    let seed = std::cell::Cell::new(4u64);
+    let eq_reopened = crate::wave7a_migration_tests::assert_views_match_snapshot_and_raw_log(
+        &eq_live_path,
+        eq_live,
+        |p| {
+            let s = seed.get();
+            seed.set(s + 1);
+            Kernel::open(
+                p,
+                make_registry(vec![]),
+                allow_all(),
+                make_config(),
+                Box::new(RngIds::seeded(s)),
+                at(100),
+            )
+            .unwrap()
+            .0
+        },
+    );
+    assert_eq!(eq_reopened.core.router.as_ref().unwrap().fold.len(), 1);
+}
+
+#[test]
+fn failed_compaction_transaction_does_not_mutate_live_router() {
+    use crate::effect::{
+        Effect, EffectCall, EffectDone, EffectFuture, EffectOutcome, Execute, Receipt,
+    };
+    use crate::error::EffectError;
+    use crate::id::RngIds;
+    use crate::intent::Intent;
+    use crate::kernel::{Kernel, KernelConfig};
+    use crate::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+    use crate::principal::IntentKey;
+    use crate::registry::{CapabilityDecl, RegistryBuilder, SchemaDoc};
+
+    struct Dummy;
+    impl Execute for Dummy {
+        fn execute<'a>(
+            &'a self,
+            _call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            Box::pin(async {
+                Err(EffectError::new(
+                    crate::error::Code::Failed,
+                    crate::reason::SW_EFFECT_FAILED,
+                    "unused",
+                ))
+            })
+        }
+    }
+
+    let allow_all = || {
+        Policy {
+        layers: vec![
+            Layer::shipped("test").unwrap(),
+            Layer::parse(
+                "policy.yaml",
+                "layer: user\nversion: 1\nstatements:\n  - {id: allow, when: {principal: '*', action: '*'}, effect: allow}\n",
+            )
+            .unwrap(),
+        ],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new(
+            "approvals",
+            vec![SavedPattern {
+                scope: LayerName::User,
+                principal: "*@*".into(),
+                action: "*".into(),
+                resources: vec!["*".into()],
+                context: Default::default(),
+            }],
+        )
+        .unwrap(),
+        evaluator: sw_digest::digest("{}").unwrap(),
+    }
+    };
+
+    let make_registry = || {
+        let schema = SchemaDoc::parse(r#"{"type":"object","additionalProperties":true}"#).unwrap();
+        let mut b = RegistryBuilder::new(1);
+        b.register(CapabilityDecl::new(
+            CapabilityName::new("gitlab.pipelines.observe.v1").unwrap(),
+            schema.clone(),
+            schema,
+            Effect::RepeatableRead(Arc::new(Dummy)),
+            "gitlab",
+        ))
+        .unwrap();
+        b.build().unwrap()
+    };
+    let make_config = || KernelConfig {
+        notifications: vec![NotificationRule {
+            id: "pipeline-finished".into(),
+            source: RuleSource::Capability(
+                CapabilityName::new("gitlab.pipelines.observe.v1").unwrap(),
+            ),
+            key: "{project}:pipeline:{pipeline}".into(),
+            rows: "/pipelines".into(),
+            alert_when: finished(),
+            keep: Vec::new(),
+            show: Vec::new(),
+            refetch: None,
+            message: None,
+            retain: Some(SignedDuration::from_secs(60)),
+        }],
+        own: crate::own::OwnSchedules {
+            heartbeat: false,
+            compaction: true,
+        },
+        ..KernelConfig::default()
+    };
+
+    let at = |s: i64| {
+        "2026-11-03T15:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_secs(s)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.db");
+    let (mut kernel, _) = Kernel::open(
+        &path,
+        make_registry(),
+        allow_all(),
+        make_config(),
+        Box::new(RngIds::seeded(42)),
+        at(0),
+    )
+    .unwrap();
+    let compact_op = kernel
+        .core
+        .records
+        .values()
+        .find(|r| r.capability.as_str() == crate::compact::CAPABILITY)
+        .map(|r| r.id)
+        .expect("compaction operation must exist");
+
+    let sub = kernel
+        .submit(
+            Intent {
+                principal: "person@test".parse().unwrap(),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new("p1").unwrap(),
+                capability: CapabilityName::new("gitlab.pipelines.observe.v1").unwrap(),
+                arguments: json!({}),
+                expires: None,
+                preconditions: Vec::new(),
+                context: ContextId::default(),
+            },
+            at(0),
+        )
+        .unwrap();
+    let req = kernel
+        .step(at(0))
+        .unwrap()
+        .effects
+        .into_iter()
+        .find(|r| r.attempt.operation == sub.operation())
+        .unwrap();
+    kernel
+        .effect_done(
+            EffectDone {
+                attempt: req.attempt,
+                outcome: EffectOutcome::Ran(Ok(Receipt {
+                    provider: "test".into(),
+                    native: json!({}),
+                    output:
+                        json!({"pipelines": [{"project": "p", "pipeline": 1, "status": "running"}]})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })),
+            },
+            at(0),
+        )
+        .unwrap();
+    assert_eq!(kernel.core.router.as_ref().unwrap().fold.len(), 1);
+
+    // Trigger compaction due at t=120 (row from t=0 has expired past 60s retain), then abort
+    // the transaction before commit: live `core.router` MUST NOT be mutated!
+    let trigger = crate::entry::NewEntry::new(
+        compact_op,
+        at(120),
+        crate::entry::Body::Admitted(crate::entry::Admitted::Trigger {
+            key: None,
+            subject: crate::state::WaitSubject::OperationTrigger(compact_op),
+        }),
+    )
+    .unwrap();
+    kernel.append_for_test(vec![trigger]).unwrap();
+    let err = kernel.transact_for_test::<()>(|core, tx| {
+        let _ = crate::own::compact(core, tx, compact_op, at(120))?;
+        Err(crate::kernel::Abort::Refused(Box::new(
+            crate::error::Refusal::new(
+                crate::error::Code::Failed,
+                crate::reason::SW_EFFECT_FAILED,
+                "forced rollback after own::compact",
+            ),
+        )))
+    });
+    assert!(err.is_err(), "transaction must roll back");
+    assert_eq!(
+        kernel.core.router.as_ref().unwrap().fold.len(),
+        1,
+        "aborted compaction must leave live router untouched"
+    );
+
+    // Re-running compaction with a clean commit prunes the expired row from live `core.router`.
+    let _ = kernel
+        .transact_for_test(|core, tx| crate::own::compact(core, tx, compact_op, at(120)))
+        .unwrap();
+    assert_eq!(
+        kernel.core.router.as_ref().unwrap().fold.len(),
+        0,
+        "committed compaction must prune expired router rows"
+    );
 }
 
 #[test]

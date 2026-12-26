@@ -810,12 +810,14 @@ sw_kernel_types::LeaseScope: enum LeaseScope  #[derive(Clone, Copy, Debug, Defau
 sw_kernel_types::LeaseScope::Context: Context
 sw_kernel_types::LeaseScope::Host: Host
 sw_kernel_types::LeaseState: impl LeaseState :: fn acquire<S: LeaseStore>(&mut self, store: &mut S, id: LeaseId, request: LeaseRequest, now: Timestamp) -> Result<Result<Held, LeaseError>, S::Error>
+sw_kernel_types::LeaseState: impl LeaseState :: fn active_keys(&self) -> impl Iterator<Item = (ResourceKind, String)> + '_
 sw_kernel_types::LeaseState: impl LeaseState :: fn advance<S: LeaseStore>(&mut self, store: &mut S, id: LeaseId, generation: u64) -> Result<(), S::Error>
 sw_kernel_types::LeaseState: impl LeaseState :: fn all(&self) -> impl Iterator<Item = &Lease>
 sw_kernel_types::LeaseState: impl LeaseState :: fn bindings(&self, held: &[LeaseId], generation_of: impl Fn(&ResourceRef) -> Option<u64>) -> Vec<LeaseBinding>
 sw_kernel_types::LeaseState: impl LeaseState :: fn check(&self, presented: &[Presented]) -> Result<(), LeaseError>
 sw_kernel_types::LeaseState: impl LeaseState :: fn due_fences(&self, now: Timestamp) -> impl Iterator<Item = &Lease> + '_
 sw_kernel_types::LeaseState: impl LeaseState :: fn fence<S: LeaseStore>(&mut self, store: &mut S, id: LeaseId) -> Result<(), S::Error>
+sw_kernel_types::LeaseState: impl LeaseState :: fn fences_len(&self) -> usize
 sw_kernel_types::LeaseState: impl LeaseState :: fn find(&self, id: LeaseId) -> Option<&Lease>
 sw_kernel_types::LeaseState: impl LeaseState :: fn forget<S: LeaseStore>(&mut self, store: &mut S, waiter: OperationId) -> Result<(), S::Error>
 sw_kernel_types::LeaseState: impl LeaseState :: fn holder(&self, kind: ResourceKind, id: &str) -> Option<&Lease>
@@ -836,6 +838,7 @@ sw_kernel_types::LeaseState: struct LeaseState {..}  #[derive(Clone, Debug, Defa
 sw_kernel_types::LeaseStore: trait LeaseStore
 sw_kernel_types::LeaseStore: trait item fn delete_lease(&mut self, id: LeaseId) -> Result<(), Self::Error>
 sw_kernel_types::LeaseStore: trait item fn encode_error(&self, error: serde_json::Error) -> Self::Error
+sw_kernel_types::LeaseStore: trait item fn read_fence(&self, kind: &str, id: &str) -> Result<Option<u64>, Self::Error>
 sw_kernel_types::LeaseStore: trait item fn write_fence(&mut self, kind: &str, id: &str, fence: u64) -> Result<(), Self::Error>
 sw_kernel_types::LeaseStore: trait item fn write_lease(&mut self, id: LeaseId, body: &str) -> Result<(), Self::Error>
 sw_kernel_types::LeaseStore: trait item type Error

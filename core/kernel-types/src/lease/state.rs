@@ -20,6 +20,9 @@ type Key = (ResourceKind, String);
 pub trait LeaseStore {
     type Error;
 
+    /// Looks up the highest persisted fence for `(kind, id)` when it is not cached in
+    /// memory (for example after release or restart).
+    fn read_fence(&self, kind: &str, id: &str) -> Result<Option<u64>, Self::Error>;
     fn write_lease(&mut self, id: LeaseId, body: &str) -> Result<(), Self::Error>;
     fn write_fence(&mut self, kind: &str, id: &str, fence: u64) -> Result<(), Self::Error>;
     fn delete_lease(&mut self, id: LeaseId) -> Result<(), Self::Error>;
@@ -113,6 +116,35 @@ impl LeaseState {
         Ok(())
     }
 
+    fn has_active_lease(&self, key: &Key) -> bool {
+        self.held.contains_key(key) || self.subs.contains_key(key) || self.readers.contains_key(key)
+    }
+
+    /// Resource keys that currently hold at least one active Lease (holder, sub-Lease, or
+    /// reader). Used on boot to load only active fences into memory.
+    pub fn active_keys(&self) -> impl Iterator<Item = (ResourceKind, String)> + '_ {
+        self.held
+            .keys()
+            .chain(self.subs.keys())
+            .chain(self.readers.keys())
+            .cloned()
+    }
+
+    /// Number of fence counters currently cached in memory (bounded to active Leases).
+    pub fn fences_len(&self) -> usize {
+        self.fences.len()
+    }
+
+    fn next_fence<S: LeaseStore>(&self, store: &S, key: &Key) -> Result<Fence, S::Error> {
+        let prior = match self.fences.get(key).copied() {
+            Some(fence) => Some(fence),
+            None => store
+                .read_fence(&kind_text(key.0), key.1.as_str())?
+                .map(Fence::stored),
+        };
+        Ok(prior.map_or(Fence::FIRST, |f| f.following()))
+    }
+
     fn put(&mut self, lease: Lease) {
         let key = lease.resource.key();
         if lease.mode == Mode::CompatibleRead {
@@ -165,10 +197,7 @@ impl LeaseState {
                 None => return Ok(Err(LeaseError::Unknown(owner))),
             },
         };
-        let fence = self
-            .fences
-            .get(&key)
-            .map_or(Fence::FIRST, |f| f.following());
+        let fence = self.next_fence(store, &key)?;
         let lease = Lease {
             id,
             resource: request.resource,
@@ -345,6 +374,9 @@ impl LeaseState {
         } else {
             self.held.remove(&key);
         }
+        if !self.has_active_lease(&key) {
+            self.fences.remove(&key);
+        }
         Ok(Ok(lease))
     }
 
@@ -520,10 +552,7 @@ impl LeaseState {
             let Some(key) = self.find(*id).map(|l| l.resource.key()) else {
                 continue;
             };
-            let fence = self
-                .fences
-                .get(&key)
-                .map_or(Fence::FIRST, |f| f.following());
+            let fence = self.next_fence(store, &key)?;
             store.write_fence(&kind_text(key.0), key.1.as_str(), fence.get())?;
             self.fences.insert(key, fence);
             let owner = self

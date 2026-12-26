@@ -117,6 +117,8 @@ mod journal_tests;
 mod snapshot_migration_tests;
 #[cfg(test)]
 mod view_context_tests;
+#[cfg(test)]
+mod wave7a_migration_tests;
 
 pub use ask::remote_row as remote_decision_row;
 pub use bucket::Buckets;

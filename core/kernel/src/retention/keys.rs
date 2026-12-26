@@ -488,15 +488,22 @@ impl ReaderCell {
         store_path: &Path,
         f: impl FnOnce(&Connection) -> T,
     ) -> Result<T, StoreError> {
+        let open = || -> Result<Reader, StoreError> {
+            let reader = Reader::inspect(store_path)?;
+            reader
+                .pragma_update(None, "cache_size", -256_i64)
+                .map_err(StoreError::from)?;
+            Ok(reader)
+        };
         if let Ok(mut slot) = self.0.try_borrow_mut() {
             if slot.is_none() {
-                *slot = Some(Reader::inspect(store_path)?);
+                *slot = Some(open()?);
             }
             if let Some(reader) = slot.as_ref() {
                 return Ok(f(reader));
             }
         }
-        let transient = Reader::inspect(store_path)?;
+        let transient = open()?;
         Ok(f(&transient))
     }
 

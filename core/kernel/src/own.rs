@@ -425,7 +425,7 @@ pub(crate) fn compact(
     let plans: Vec<crate::compact::Plan> = core
         .records
         .values()
-        .filter(|r| r.retention == Retention::LatestOnly && !r.effect_open)
+        .filter(|r| r.retention == Retention::LatestOnly && !r.effect_open && !r.awaiting)
         .filter_map(|r| crate::compact::plan(r, core.journal_of(r.id)))
         .collect();
     let journals: std::collections::BTreeMap<OperationId, Vec<Entry>> = plans
@@ -447,8 +447,21 @@ pub(crate) fn compact(
     })?;
     core.taken(appended);
     core.deleted(&plans);
+    let mut pruned_router = None;
+    if core.router.as_ref().is_some_and(|r| r.has_expired(now))
+        && let Some(mut cloned) = core.router.clone()
+        && cloned.prune_expired(now) > 0
+    {
+        pruned_router = Some(cloned);
+    }
+    if pruned_router.is_some() {
+        core.pending_router_prune = Some(now);
+    }
+    let router_for_snapshot = pruned_router.as_ref().or(core.router.as_ref());
     if deleted.entries > 0 {
-        crate::snapshot::save(core, tx, through)?;
+        crate::snapshot::save_with_router(core, tx, through, router_for_snapshot)?;
+    } else if let Some(router) = pruned_router.as_ref() {
+        crate::snapshot::save_notifications_for(router, tx, through)?;
     }
     let mut output = Map::new();
     // A result's own members, such as its artifacts, sit beside its output, so the counts

@@ -37,42 +37,45 @@ pub struct Plan {
 }
 
 /// The plan for one Operation, or `None` when it is not `latest_only`, has an effect in
-/// flight, or holds nothing older than its newest run.
+/// flight or awaiting a non-scheduled wait, or holds nothing older than its newest run.
 pub fn plan(record: &Operation, entries: &[Entry]) -> Option<Plan> {
-    if record.retention != Retention::LatestOnly || record.effect_open {
+    if record.retention != Retention::LatestOnly || record.effect_open || record.awaiting {
         return None;
     }
     let newest = record.result_seq?;
-    // The newest run starts at the effect_begun before its result.
-    let run_start = entries
+    // Do not compact while an effect run started after the latest Result or NextRead is
+    // still unfinished (including EffectOutcome::Awaited or interaction waits where
+    // effect_open is cleared while the handler is still waiting to resume).
+    let last_conclusion = entries
         .iter()
-        .filter(|e| e.seq < newest && matches!(e.body, Body::EffectBegun(_)))
-        .map(|e| e.seq)
-        .next_back()
-        .unwrap_or(newest);
-    let mut delete: Vec<Seq> = entries
-        .iter()
-        .filter(|e| e.seq > record.cursor && e.seq < run_start)
-        .filter(|e| Some(e.seq) != record.previous)
-        // A note is never compacted, and a trigger a client sent keeps its key, so the
-        // same key delivered again is still the same trigger.
-        .filter(|e| {
-            !matches!(
+        .rfind(|e| {
+            matches!(
                 e.body,
-                Body::Note(_)
-                    | Body::Admitted(
-                        Admitted::Trigger { key: Some(_), .. } | Admitted::Repin { .. }
-                    )
+                Body::Result(_) | Body::Admitted(Admitted::NextRead { .. })
             )
         })
-        .map(|e| e.seq)
-        .collect();
+        .map(|e| e.seq);
+    if let Some(done_seq) = last_conclusion
+        && entries
+            .iter()
+            .any(|e| e.seq > done_seq && matches!(e.body, Body::EffectBegun(_)))
+    {
+        return None;
+    }
+    let mut delete = delete_candidates(
+        entries,
+        record.cursor,
+        newest,
+        record.previous,
+        record.acquisition == crate::operation::Acquisition::Taken,
+    );
     if delete.is_empty() {
         return None;
     }
     // The resnapshot this plan appends replaces every earlier one, wherever it sits: the
     // compaction's own resnapshot lands inside the run that wrote it, and would name a
     // previous read a later compaction deleted.
+    let run_start = newest_run_start(entries, newest);
     delete.extend(
         entries
             .iter()
@@ -80,14 +83,29 @@ pub fn plan(record: &Operation, entries: &[Entry]) -> Option<Plan> {
             .map(|e| e.seq),
     );
     delete.sort();
-    let (first, last) = (delete.first().copied()?, delete.last().copied()?);
+    delete.dedup();
+    let (mut first, mut last) = (delete.first().copied()?, delete.last().copied()?);
+    let mut replaced_entries = 0u64;
+    for entry in entries {
+        if delete.binary_search(&entry.seq).is_ok() {
+            if let Body::Resnapshot(prev) = &entry.body {
+                if let Some(prev_replaced) = prev.replaced {
+                    first = first.min(prev_replaced.from);
+                    last = last.max(prev_replaced.through);
+                    replaced_entries = replaced_entries.saturating_add(prev_replaced.entries);
+                }
+            } else {
+                replaced_entries = replaced_entries.saturating_add(1);
+            }
+        }
+    }
     Some(Plan {
         target: record.id,
         resnapshot: Resnapshot {
             replaced: Some(Replaced {
                 from: first,
                 through: last,
-                entries: u64::try_from(delete.len()).unwrap_or(u64::MAX),
+                entries: replaced_entries,
             }),
             retained: Some(RetainedBase {
                 runs: record.runs,
@@ -98,6 +116,266 @@ pub fn plan(record: &Operation, entries: &[Entry]) -> Option<Plan> {
         },
         delete,
     })
+}
+
+fn newest_run_start(entries: &[Entry], newest: Seq) -> Seq {
+    entries
+        .iter()
+        .filter(|e| e.seq < newest && matches!(e.body, Body::EffectBegun(_)))
+        .map(|e| e.seq)
+        .next_back()
+        .unwrap_or(newest)
+}
+
+fn is_failure_terminal(state: crate::state::TerminalKind) -> bool {
+    matches!(
+        state,
+        crate::state::TerminalKind::Failed
+            | crate::state::TerminalKind::Faulted
+            | crate::state::TerminalKind::OutcomeUnknown
+    )
+}
+
+/// Shared deletion selection for [`plan`] and [`prune_replaced_range`] so authority
+/// compaction and replica fallback pruning never diverge.
+fn delete_candidates(
+    entries: &[Entry],
+    cursor: Seq,
+    newest: Seq,
+    previous: Option<Seq>,
+    acquisition_taken: bool,
+) -> Vec<Seq> {
+    let run_start = newest_run_start(entries, newest);
+    // Keep only the latest pin-setting entry (`Repin` or `Answer { pinned: Some(_) }`) so
+    // long-lived recurring operations do not accumulate hundreds of superseded repins.
+    let latest_pin = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.body,
+                Body::Admitted(
+                    Admitted::Repin { .. }
+                        | Admitted::Answer {
+                            pinned: Some(_),
+                            ..
+                        }
+                )
+            )
+        })
+        .map(|e| e.seq)
+        .next_back();
+    // Preserve up to `FAILING_SCHEDULE_THRESHOLD - 1` trailing failed Results before
+    // `run_start` when the newest Result is itself a failure, so compaction never drops
+    // `consecutive_failures` below `FAILING_SCHEDULE_THRESHOLD` while staying O(1) bounded.
+    let mut kept_trailing_failures = std::collections::BTreeSet::new();
+    let newest_is_failure = entries
+        .iter()
+        .find(|e| e.seq == newest)
+        .is_some_and(|e| matches!(&e.body, Body::Result(r) if is_failure_terminal(r.state)));
+    if newest_is_failure {
+        let keep_prior =
+            usize::try_from(crate::schedule::FAILING_SCHEDULE_THRESHOLD.saturating_sub(1))
+                .unwrap_or(0);
+        if keep_prior > 0 {
+            for e in entries.iter().rev() {
+                if e.seq >= run_start {
+                    continue;
+                }
+                if let Body::Result(r) = &e.body {
+                    if is_failure_terminal(r.state) {
+                        kept_trailing_failures.insert(e.seq);
+                        if kept_trailing_failures.len() == keep_prior {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let has_interaction = entries.iter().any(|e| {
+        matches!(
+            e.body,
+            Body::Admitted(Admitted::Wait {
+                interaction: Some(_),
+                ..
+            })
+        )
+    });
+    // For recurring scheduled operations whose unchanged polls append
+    // `(Event, EffectBegun, NextRead)` without a new `Result`, keep the active tail starting
+    // at the newest `Admitted::NextRead` and compact earlier superseded cycles.
+    let tail_next_read = entries
+        .iter()
+        .rfind(|e| e.seq > newest && matches!(e.body, Body::Admitted(Admitted::NextRead { .. })));
+    let tail_start = tail_next_read.map(|e| e.seq);
+    // Preserve one non-BudgetEmpty `NextRead` if the active tail is `BudgetEmpty` so
+    // `WakeIndex` replay notifies `OperationRead` waiters identically to live execution.
+    let kept_non_budget_next_read = tail_next_read.and_then(|tail| {
+        let is_budget_empty = matches!(
+            tail.body,
+            Body::Admitted(Admitted::NextRead {
+                cause: crate::schedule::ReadCause::BudgetEmpty,
+                ..
+            })
+        );
+        if !is_budget_empty {
+            return None;
+        }
+        entries
+            .iter()
+            .filter(|e| {
+                e.seq > newest
+                    && e.seq < tail.seq
+                    && matches!(
+                        e.body,
+                        Body::Admitted(Admitted::NextRead { cause, .. })
+                            if cause != crate::schedule::ReadCause::BudgetEmpty
+                    )
+            })
+            .map(|e| e.seq)
+            .next_back()
+    });
+    entries
+        .iter()
+        .filter(|e| {
+            if e.seq <= cursor {
+                return false;
+            }
+            if matches!(e.body, Body::Admitted(Admitted::Repin { .. })) && Some(e.seq) != latest_pin
+            {
+                return true;
+            }
+            if e.seq < run_start {
+                if Some(e.seq) == previous || kept_trailing_failures.contains(&e.seq) {
+                    return false;
+                }
+                // A note is never compacted, a trigger a client sent keeps its key so the
+                // same key delivered again is still the same trigger, an approval answer
+                // keeps the pinned generations, leases, borrowed leases, and owner recorded
+                // when the Operation resumed, acquire/cancel keep lease ownership and
+                // cancellation state, and steer/queue keep both steered arguments and
+                // IntentKey idempotency.
+                return !matches!(
+                    e.body,
+                    Body::Note(_)
+                        | Body::Admitted(
+                            Admitted::Trigger { key: Some(_), .. }
+                                | Admitted::Repin { .. }
+                                | Admitted::Answer { .. }
+                                | Admitted::Acquire { .. }
+                                | Admitted::Cancel { .. }
+                                | Admitted::Steer { .. }
+                                | Admitted::Queue { .. }
+                        )
+                );
+            }
+            if let Some(tail_seq) = tail_start
+                && e.seq > newest
+                && e.seq < tail_seq
+            {
+                return match &e.body {
+                    Body::EffectBegun(_) => true,
+                    Body::Admitted(Admitted::NextRead { .. }) => {
+                        Some(e.seq) != kept_non_budget_next_read
+                    }
+                    Body::Admitted(Admitted::Wait {
+                        subjects,
+                        ask: None,
+                        interaction: None,
+                        purpose,
+                        ..
+                    }) if !has_interaction => {
+                        purpose.as_deref() != Some(crate::pipeline::BORROWER_WAIT_PURPOSE)
+                            && !subjects.iter().any(|s| {
+                                matches!(
+                                    s,
+                                    crate::state::WaitSubject::LeaseReleased(_)
+                                        | crate::state::WaitSubject::Attempt(_, _)
+                                )
+                            })
+                    }
+                    Body::Admitted(Admitted::Event { subject, .. }) => {
+                        matches!(
+                            subject,
+                            crate::state::WaitSubject::Time(_)
+                                | crate::state::WaitSubject::OperationTrigger(_)
+                        ) || (!has_interaction
+                            && acquisition_taken
+                            && !matches!(
+                                subject,
+                                crate::state::WaitSubject::LeaseReleased(_)
+                                    | crate::state::WaitSubject::Attempt(_, _)
+                            ))
+                    }
+                    Body::Admitted(Admitted::Trigger { key: None, .. }) => true,
+                    Body::Accepted(_)
+                    | Body::Intent(_)
+                    | Body::Admitted(_)
+                    | Body::Receipt(_)
+                    | Body::Result(_)
+                    | Body::Published(_)
+                    | Body::Settled(_)
+                    | Body::Note(_)
+                    | Body::Resnapshot(_) => false,
+                };
+            }
+            false
+        })
+        .map(|e| e.seq)
+        .collect()
+}
+
+/// Prunes entries within `from..=through` from an unfoldable replica journal using the same
+/// deletion selection rules as [`plan`], returning whether any entry was deleted.
+pub(crate) fn prune_replaced_range(
+    journal: &mut Vec<Entry>,
+    from: Seq,
+    through: Seq,
+    previous: Option<Seq>,
+) -> bool {
+    let Some(cursor) = journal.get(1).map(|e| e.seq) else {
+        return false;
+    };
+    let Some(newest) = journal
+        .iter()
+        .rfind(|e| matches!(e.body, Body::Result(_)))
+        .map(|e| e.seq)
+    else {
+        return false;
+    };
+    let acquisition_taken = !journal.iter().any(|e| {
+        matches!(
+            &e.body,
+            Body::Admitted(Admitted::Wait {
+                purpose,
+                subjects,
+                ..
+            }) if purpose.as_deref() == Some(crate::pipeline::BORROWER_WAIT_PURPOSE)
+                || subjects
+                    .iter()
+                    .any(|s| matches!(s, crate::state::WaitSubject::LeaseReleased(_)))
+        ) || matches!(&e.body, Body::Admitted(Admitted::Reopen { .. }))
+    });
+    let prune: std::collections::BTreeSet<Seq> =
+        delete_candidates(journal, cursor, newest, previous, acquisition_taken)
+            .into_iter()
+            .filter(|s| *s >= from && *s <= through)
+            .collect();
+    if prune.is_empty() {
+        return false;
+    }
+    journal.retain(|e| !prune.contains(&e.seq));
+    shrink_journal(journal);
+    true
+}
+
+/// Releases excess backing `Vec<Entry>` capacity after compaction retains a small tail.
+pub(crate) fn shrink_journal(journal: &mut Vec<Entry>) {
+    if journal.capacity() > journal.len().saturating_mul(4).max(32) {
+        journal.shrink_to(journal.len().max(16));
+    }
 }
 
 /// A compaction entry that cannot be built: a payload over the limit. Nothing is written.
@@ -148,12 +426,12 @@ pub(crate) fn delete(
         };
         let mut gone: Vec<crate::id::EvidenceId> = journal
             .iter()
-            .filter(|e| plan.delete.contains(&e.seq))
+            .filter(|e| plan.delete.binary_search(&e.seq).is_ok())
             .flat_map(named)
             .collect();
         let kept: Vec<crate::id::EvidenceId> = journal
             .iter()
-            .filter(|e| !plan.delete.contains(&e.seq))
+            .filter(|e| plan.delete.binary_search(&e.seq).is_err())
             .flat_map(named)
             .collect();
         gone.retain(|r| !kept.contains(r));

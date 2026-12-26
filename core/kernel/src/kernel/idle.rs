@@ -99,7 +99,10 @@ pub(super) fn apply_compacted_deletes(
     // it folds the journal the store holds (F197).
     for (operation, seqs) in deleted {
         if let Some(journal) = core.journals.get_mut(&operation) {
-            journal.retain(|e| !seqs.contains(&e.seq));
+            let removed: std::collections::BTreeSet<crate::cursor::Seq> =
+                seqs.into_iter().collect();
+            journal.retain(|e| !removed.contains(&e.seq));
+            crate::compact::shrink_journal(journal);
         }
     }
 }

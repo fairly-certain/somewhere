@@ -1672,11 +1672,18 @@ mod wave5_review_tests {
             live.views_differing_from_the_log().unwrap().is_empty(),
             "live fold must match raw-log refold"
         );
-        drop(live);
-
+        // Save a snapshot from the original live kernel (before any reopen) so the oracle
+        // catches any divergence introduced by the very first reopen.
+        let through = live.core.retention.last_seq;
+        live.transact_for_test(|core, tx| crate::snapshot::save_view(core, tx, "claims", through))
+            .unwrap();
         // Reopen with a rolled-back wall clock (t0 - 10h): `Kernel::open` must still prune
         // deterministically using `last_entry_at` (t_refresh), matching uninterrupted live fold!
-        let reopened = open_claims(&live_path, 11, t0 - SignedDuration::from_hours(10));
+        let reopened = crate::wave7a_migration_tests::assert_views_match_snapshot_and_raw_log(
+            &live_path,
+            live,
+            |p| open_claims(p, 11, t0 - SignedDuration::from_hours(10)),
+        );
         let reopened_rows = claim_rows_summary(&reopened);
         assert_eq!(reopened_rows, live_rows);
         assert!(
@@ -1820,11 +1827,13 @@ mod wave5_review_tests {
             .skipped()
             .to_vec();
         assert_eq!(skips_after_first, vec![Seq::new(bogus_seq)]);
-        drop(reopened1);
-
         // Second reopen loads the snapshot containing `skipped` and MUST NOT double-count any
         // unreadable entry with `seq <= views_through`.
-        let reopened2 = open_claims(&path, 22, t_later);
+        let reopened2 = crate::wave7a_migration_tests::assert_views_match_snapshot_and_raw_log(
+            &path,
+            reopened1,
+            |p| open_claims(p, 22, t_later),
+        );
         assert_eq!(
             reopened2
                 .core
@@ -2197,6 +2206,716 @@ mod wave5_review_tests {
             reopened.core.views.get("claims").unwrap().default,
             live_default,
             "live fold after release-only delete must match reopened fold byte-for-byte"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave7a_soak_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Map, json};
+
+    use super::DEFAULT_SETTLED_WINDOW;
+    use super::keys::MAX_READ_CACHE_ENTRIES;
+    use crate::EffectError;
+    use crate::context::ContextId;
+    use crate::effect::{
+        Effect, EffectCall, EffectDone, EffectFuture, EffectOutcome, Execute, Receipt,
+    };
+    use crate::fold::FoldSpec;
+    use crate::id::{LeaseId, OperationId, RngIds};
+    use crate::intent::Intent;
+    use crate::kernel::{Kernel, KernelConfig, ViewDecl};
+    use crate::lease::{Mode, ResourceRef};
+    use crate::log::Tail;
+    use crate::notify::{
+        Clause, MAX_NOTIFICATION_ROWS, NotificationRule, Predicate, RuleSource, Side,
+    };
+    use crate::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
+    use crate::principal::{CapabilityName, IntentKey};
+    use crate::registry::{CapabilityDecl, RegistryBuilder, SchemaDoc};
+    use crate::schedule::{Recurrence, SourceBudget, UNCHANGED_KEY};
+
+    const WRITE_CAP: &str = "test.soak.v1";
+    const POLL_CAP: &str = "test.poll.v1";
+    const CLAIMS_CAP: &str = "test.claims.observe.v1";
+    const NOTIFY_CAP: &str = "test.notify.v1";
+
+    struct NoopExecute;
+    impl Execute for NoopExecute {
+        fn execute<'a>(
+            &'a self,
+            _call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            Box::pin(async {
+                Ok(Receipt {
+                    provider: "fake".into(),
+                    native: json!({}),
+                    output: Map::new(),
+                    summary: "ok".into(),
+                    resource_generation: None,
+                })
+            })
+        }
+    }
+
+    fn policy() -> Policy {
+        let allow = Layer::parse(
+            "user",
+            "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: 'test.*'}, effect: allow}\n",
+        )
+        .unwrap();
+        Policy {
+            layers: vec![Layer::shipped("test").unwrap(), allow],
+            ceilings: BTreeMap::new(),
+            saved: Saved::new(
+                "saved",
+                vec![SavedPattern {
+                    scope: LayerName::User,
+                    principal: "*@*".into(),
+                    action: "*".into(),
+                    resources: vec!["*".into()],
+                    context: Default::default(),
+                }],
+            )
+            .unwrap(),
+            evaluator: sw_digest::digest("{}").unwrap(),
+        }
+    }
+
+    fn open_soak(path: &std::path::Path, now: Timestamp) -> Kernel {
+        let schema = SchemaDoc::parse(r#"{"type":"object","additionalProperties":true}"#).unwrap();
+        let mut builder = RegistryBuilder::new(1);
+        builder
+            .register(CapabilityDecl::new(
+                CapabilityName::new(WRITE_CAP).unwrap(),
+                schema.clone(),
+                schema.clone(),
+                Effect::IdempotentWrite(Arc::new(NoopExecute)),
+                "fake",
+            ))
+            .unwrap();
+        let mut poll = CapabilityDecl::new(
+            CapabilityName::new(POLL_CAP).unwrap(),
+            schema.clone(),
+            schema.clone(),
+            Effect::RepeatableRead(Arc::new(NoopExecute)),
+            "fake",
+        );
+        poll.retention = crate::state::Retention::LatestOnly;
+        poll.schedule = Some(Recurrence {
+            interval: SignedDuration::from_secs(60),
+            jitter: SignedDuration::ZERO,
+            while_failing: None,
+            source: Arc::new(|_| Ok("inv".to_owned())),
+            budget: SourceBudget {
+                capacity: 1000,
+                refill: crate::bucket::Rate {
+                    tokens_per_hour: 100_000.0,
+                },
+            },
+        });
+        builder.register(poll).unwrap();
+        builder
+            .register(CapabilityDecl::new(
+                CapabilityName::new(CLAIMS_CAP).unwrap(),
+                schema.clone(),
+                schema.clone(),
+                Effect::RepeatableRead(Arc::new(NoopExecute)),
+                "fake",
+            ))
+            .unwrap();
+        builder
+            .register(CapabilityDecl::new(
+                CapabilityName::new(NOTIFY_CAP).unwrap(),
+                schema.clone(),
+                schema,
+                Effect::RepeatableRead(Arc::new(NoopExecute)),
+                "fake",
+            ))
+            .unwrap();
+
+        let claims_view = ViewDecl {
+            fold: FoldSpec {
+                view: "claims".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            capability: CapabilityName::new(CLAIMS_CAP).unwrap(),
+            rows: "/claims".into(),
+            source: None,
+            updates: Vec::new(),
+            completeness: None,
+            resources: None,
+            dynamic: Some(crate::DynamicFeed {
+                rows: "/claims".into(),
+                subjects: None,
+                principal_capabilities: Vec::new(),
+            }),
+            index: Some("/object_key".into()),
+            partition: sw_kernel_types::ViewPartition::Context,
+        };
+        let notify_rule = NotificationRule {
+            id: "soak-alert".into(),
+            source: RuleSource::Capability(CapabilityName::new(NOTIFY_CAP).unwrap()),
+            key: "item:{id}".into(),
+            rows: "/items".into(),
+            alert_when: Predicate(vec![
+                Clause::Exists(Side::Previous),
+                Clause::is_in(Side::Previous, "status", &["running"]),
+                Clause::is_in(Side::Current, "status", &["done"]),
+            ]),
+            keep: Vec::new(),
+            show: Vec::new(),
+            refetch: None,
+            message: None,
+            retain: Some(SignedDuration::from_hours(24)),
+        };
+        let config = KernelConfig {
+            views: vec![claims_view],
+            notifications: vec![notify_rule],
+            own: crate::own::OwnSchedules {
+                heartbeat: false,
+                compaction: true,
+            },
+            ..KernelConfig::default()
+        };
+        Kernel::open(
+            path,
+            builder.build().unwrap(),
+            policy(),
+            config,
+            Box::new(RngIds::seeded(777)),
+            now,
+        )
+        .unwrap()
+        .0
+    }
+
+    fn finish_with_output(
+        kernel: &mut Kernel,
+        op: OperationId,
+        output: Map<String, serde_json::Value>,
+        poll_op: Option<OperationId>,
+        poll_output: &Map<String, serde_json::Value>,
+        now: Timestamp,
+    ) {
+        let reqs = kernel.step(now).unwrap().effects;
+        for req in reqs {
+            let out = if req.attempt.operation == op {
+                output.clone()
+            } else if Some(req.attempt.operation) == poll_op {
+                poll_output.clone()
+            } else {
+                Map::new()
+            };
+            kernel
+                .effect_done(
+                    EffectDone {
+                        attempt: req.attempt,
+                        outcome: EffectOutcome::Ran(Ok(Receipt {
+                            provider: "fake".into(),
+                            native: json!({}),
+                            output: out,
+                            summary: "ok".into(),
+                            resource_generation: None,
+                        })),
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+    }
+
+    fn run_compact(
+        kernel: &mut Kernel,
+        compact_op: OperationId,
+        poll_op: OperationId,
+        poll_output: &Map<String, serde_json::Value>,
+        now: Timestamp,
+    ) {
+        // Trigger compaction and let step() execute `own::compact`, completing any effects
+        // dispatched alongside it so no operation is left open.
+        let trigger = crate::entry::NewEntry::new(
+            compact_op,
+            now,
+            crate::entry::Body::Admitted(crate::entry::Admitted::Trigger {
+                key: None,
+                subject: crate::state::WaitSubject::OperationTrigger(compact_op),
+            }),
+        )
+        .unwrap();
+        kernel.append_for_test(vec![trigger]).unwrap();
+        let reqs = kernel.step(now).unwrap().effects;
+        for req in reqs {
+            let out = if req.attempt.operation == poll_op {
+                poll_output.clone()
+            } else {
+                Map::new()
+            };
+            kernel
+                .effect_done(
+                    EffectDone {
+                        attempt: req.attempt,
+                        outcome: EffectOutcome::Ran(Ok(Receipt {
+                            provider: "fake".into(),
+                            native: json!({}),
+                            output: out,
+                            summary: "ok".into(),
+                            resource_generation: None,
+                        })),
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn soak_10k_mixed_operations_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("soak10k.db");
+        let mut now: Timestamp = "2026-12-26T00:00:00Z".parse().unwrap();
+        let mut kernel = open_soak(&path, now);
+
+        // Find the daemon's built-in compaction operation.
+        let compact_op = kernel
+            .core
+            .records
+            .values()
+            .find(|r| r.capability.as_str() == crate::compact::CAPABILITY)
+            .map(|r| r.id)
+            .expect("kernel.log.compact.v1 must exist");
+
+        // Start one recurring latest_only read (produces 1 Result, then 250+ unchanged polls).
+        let poll_op = kernel
+            .submit(
+                Intent {
+                    principal: "person@test".parse().unwrap(),
+                    delegation: None,
+                    parent: None,
+                    key: IntentKey::new("poll-main").unwrap(),
+                    capability: CapabilityName::new(POLL_CAP).unwrap(),
+                    arguments: json!({}),
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: ContextId::default(),
+                },
+                now,
+            )
+            .unwrap()
+            .operation();
+        let unchanged_out: Map<String, serde_json::Value> =
+            Map::from_iter([(UNCHANGED_KEY.into(), json!(true))]);
+        finish_with_output(
+            &mut kernel,
+            poll_op,
+            json!({"items": [{"id": "inv-1", "status": "ok"}]})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            None,
+            &unchanged_out,
+            now,
+        );
+
+        let total_writes = 9_600usize;
+        let wave_size = 64usize;
+        let mut written = 0usize;
+        let mut poll_cycles = 0usize;
+        let mut lease_counter = 0usize;
+        let mut claim_counter = 0usize;
+        let mut notify_counter = 0usize;
+
+        while written < total_writes {
+            let batch = wave_size.min(total_writes - written);
+            for j in 0..batch {
+                let idx = written + j;
+                kernel
+                    .submit(
+                        Intent {
+                            principal: "person@test".parse().unwrap(),
+                            delegation: None,
+                            parent: None,
+                            key: IntentKey::new(format!("w-{idx}")).unwrap(),
+                            capability: CapabilityName::new(WRITE_CAP).unwrap(),
+                            arguments: json!({}),
+                            expires: None,
+                            preconditions: Vec::new(),
+                            context: ContextId::default(),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            written += batch;
+            let reqs = kernel.step(now).unwrap().effects;
+            for req in reqs {
+                let out = if req.attempt.operation == poll_op {
+                    unchanged_out.clone()
+                } else {
+                    Map::new()
+                };
+                kernel
+                    .effect_done(
+                        EffectDone {
+                            attempt: req.attempt,
+                            outcome: EffectOutcome::Ran(Ok(Receipt {
+                                provider: "fake".into(),
+                                native: json!({}),
+                                output: out,
+                                summary: "ok".into(),
+                                resource_generation: None,
+                            })),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+
+            // Every wave, exercise 8 distinct acquire+release lease cycles (1,200 distinct resources).
+            kernel
+                .store
+                .full(|tx| {
+                    for _ in 0..8 {
+                        let res = ResourceRef {
+                            kind: crate::lease::ResourceKind::Resource,
+                            id: format!("soak-res-{lease_counter}"),
+                            generation: 1,
+                        };
+                        lease_counter += 1;
+                        let lid: LeaseId = kernel.core.new_id(now);
+                        let req = crate::lease::LeaseRequest {
+                            resource: res,
+                            holder: poll_op,
+                            mode: Mode::ExclusiveWrite,
+                            ttl: SignedDuration::from_secs(60),
+                            under: None,
+                        };
+                        let held = kernel
+                            .core
+                            .leases
+                            .acquire(tx, lid, req, now)?
+                            .expect("acquire");
+                        kernel
+                            .core
+                            .leases
+                            .release(tx, held.lease, poll_op)?
+                            .expect("release");
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            // Periodically inject dynamic claims and notifications so expiry pruning runs under load.
+            if poll_cycles.is_multiple_of(3) {
+                let c_op = kernel
+                    .submit(
+                        Intent {
+                            principal: "person@test".parse().unwrap(),
+                            delegation: None,
+                            parent: None,
+                            key: IntentKey::new(format!("claim-{claim_counter}")).unwrap(),
+                            capability: CapabilityName::new(CLAIMS_CAP).unwrap(),
+                            arguments: json!({}),
+                            expires: None,
+                            preconditions: Vec::new(),
+                            context: ContextId::default(),
+                        },
+                        now,
+                    )
+                    .unwrap()
+                    .operation();
+                let c_out = json!({
+                    "claims": [{
+                        "subject": format!("m-{claim_counter}"),
+                        "resource": format!("m-{claim_counter}"),
+                        "type": "status",
+                        "cardinality": "one",
+                        "object": {"kind": "value", "value": "up"},
+                        "stale_at": now + SignedDuration::from_hours(1),
+                    }]
+                })
+                .as_object()
+                .cloned()
+                .unwrap();
+                claim_counter += 1;
+                finish_with_output(&mut kernel, c_op, c_out, Some(poll_op), &unchanged_out, now);
+
+                let n_op = kernel
+                    .submit(
+                        Intent {
+                            principal: "person@test".parse().unwrap(),
+                            delegation: None,
+                            parent: None,
+                            key: IntentKey::new(format!("notif-{notify_counter}")).unwrap(),
+                            capability: CapabilityName::new(NOTIFY_CAP).unwrap(),
+                            arguments: json!({}),
+                            expires: None,
+                            preconditions: Vec::new(),
+                            context: ContextId::default(),
+                        },
+                        now,
+                    )
+                    .unwrap()
+                    .operation();
+                let n_out = json!({
+                    "items": [{
+                        "id": notify_counter,
+                        "status": "running",
+                    }]
+                })
+                .as_object()
+                .cloned()
+                .unwrap();
+                notify_counter += 1;
+                finish_with_output(&mut kernel, n_op, n_out, Some(poll_op), &unchanged_out, now);
+            }
+
+            // Periodically append a Repin to the recurring poll and run compaction while
+            // `poll_op` is idle (before advancing `now` past its next scheduled read).
+            if poll_cycles > 0 && poll_cycles.is_multiple_of(10) {
+                let pinned = crate::generation::Generations {
+                    registry: Some(u64::try_from(poll_cycles).unwrap()),
+                    ..Default::default()
+                };
+                let repin = crate::entry::NewEntry::new(
+                    poll_op,
+                    now,
+                    crate::entry::Body::Admitted(crate::entry::Admitted::Repin {
+                        epoch: kernel.core.epoch,
+                        pinned: Box::new(pinned),
+                    }),
+                )
+                .unwrap();
+                kernel.append_for_test(vec![repin]).unwrap();
+                run_compact(&mut kernel, compact_op, poll_op, &unchanged_out, now);
+            }
+
+            // Advance 120s so the recurring poll runs an unchanged cycle each wave (~150 waves).
+            now += SignedDuration::from_secs(120);
+            poll_cycles += 1;
+        }
+
+        // One final overdue poll + compaction + expiry pass at `now + 26h`.
+        now += SignedDuration::from_hours(26);
+        finish_with_output(
+            &mut kernel,
+            poll_op,
+            unchanged_out.clone(),
+            Some(poll_op),
+            &unchanged_out,
+            now,
+        );
+        // Trigger production claims pruning through normal `claims_fold` folding of a fresh
+        // observation at `now` (no manual `prune_expired_dynamic_claims` shortcut) before
+        // the final compaction trims `outbox`.
+        let final_c_op = kernel
+            .submit(
+                Intent {
+                    principal: "person@test".parse().unwrap(),
+                    delegation: None,
+                    parent: None,
+                    key: IntentKey::new(format!("claim-{claim_counter}")).unwrap(),
+                    capability: CapabilityName::new(CLAIMS_CAP).unwrap(),
+                    arguments: json!({}),
+                    expires: None,
+                    preconditions: Vec::new(),
+                    context: ContextId::default(),
+                },
+                now,
+            )
+            .unwrap()
+            .operation();
+        let final_c_out = json!({
+            "claims": [{
+                "subject": format!("m-{claim_counter}"),
+                "resource": format!("m-{claim_counter}"),
+                "type": "status",
+                "cardinality": "one",
+                "object": {"kind": "value", "value": "up"},
+                "stale_at": now + SignedDuration::from_hours(1),
+            }]
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        claim_counter += 1;
+        finish_with_output(
+            &mut kernel,
+            final_c_op,
+            final_c_out,
+            None,
+            &unchanged_out,
+            now,
+        );
+        // Advance 600s after `poll_op` settles? No: `poll_op` is due in 60s, so check
+        // `outbox` after triggering `compact_op` while `poll_op` is idle.
+        run_compact(&mut kernel, compact_op, poll_op, &unchanged_out, now);
+
+        let total_ops = written + poll_cycles + claim_counter + notify_counter;
+        assert!(
+            total_ops >= 9_800,
+            "expected ~10k mixed ops, got {total_ops}"
+        );
+        assert!(
+            lease_counter >= 1_000,
+            "expected >= 1000 distinct leases, got {lease_counter}"
+        );
+
+        // 1. Settled window & records.
+        assert!(
+            kernel.settled_in_memory() <= DEFAULT_SETTLED_WINDOW,
+            "settled_in_memory {} > {DEFAULT_SETTLED_WINDOW}",
+            kernel.settled_in_memory()
+        );
+        assert!(
+            kernel.core.records.len() <= DEFAULT_SETTLED_WINDOW + 16,
+            "records.len() {} > {}",
+            kernel.core.records.len(),
+            DEFAULT_SETTLED_WINDOW + 16
+        );
+
+        // 2. Journals: only active open ops, and recurring latest_only op compacted small!
+        let open_count = kernel
+            .core
+            .records
+            .values()
+            .filter(|r| !r.settled())
+            .count();
+        assert!(
+            kernel.core.journals.len() <= open_count + 16,
+            "journals.len() {} > open {} + 16",
+            kernel.core.journals.len(),
+            open_count
+        );
+        let poll_journal_len = kernel.core.journal_of(poll_op).len();
+        let kinds: Vec<String> = kernel
+            .core
+            .journal_of(poll_op)
+            .iter()
+            .map(|e| format!("{}:{}", e.seq.get(), e.kind().as_str()))
+            .collect();
+        let rec = kernel.core.records.get(&poll_op).unwrap();
+        let p = crate::compact::plan(rec, kernel.core.journal_of(poll_op));
+        assert!(
+            poll_journal_len <= 32,
+            "recurring latest_only poll journal grew to {poll_journal_len} (> 32), effect_open={}, result_seq={:?}, plan={:?}, kinds={kinds:?}",
+            rec.effect_open,
+            rec.result_seq,
+            p.as_ref().map(|x| x.delete.len())
+        );
+
+        // 3. Log tail.
+        assert!(
+            kernel.core.tail.len() <= 512,
+            "tail.len() {}",
+            kernel.core.tail.len()
+        );
+        assert!(
+            kernel.core.tail.estimated_bytes() <= Tail::DEFAULT_MAX_BYTES,
+            "tail bytes {}",
+            kernel.core.tail.estimated_bytes()
+        );
+
+        // 4. Keys & decision_policy.
+        assert!(
+            kernel.core.keys.len() <= DEFAULT_SETTLED_WINDOW + 64,
+            "keys.len() {}",
+            kernel.core.keys.len()
+        );
+        assert!(
+            kernel.core.decision_policy.len() <= DEFAULT_SETTLED_WINDOW + 16,
+            "decision_policy.len() {}",
+            kernel.core.decision_policy.len()
+        );
+
+        // 5. WakeIndex maps.
+        assert!(
+            kernel.core.wake.happened_len() <= DEFAULT_SETTLED_WINDOW + 16,
+            "wake.happened_len() {}",
+            kernel.core.wake.happened_len()
+        );
+        assert!(
+            kernel.core.wake.released_by_len() <= DEFAULT_SETTLED_WINDOW + 16,
+            "wake.released_by_len() {}",
+            kernel.core.wake.released_by_len()
+        );
+        assert!(
+            kernel.core.wake.waits_len() <= open_count + 16,
+            "wake.waits_len() {}",
+            kernel.core.wake.waits_len()
+        );
+        assert!(
+            kernel.core.wake.by_subject_len() <= (open_count + 16) * 4,
+            "wake.by_subject_len() {}",
+            kernel.core.wake.by_subject_len()
+        );
+        assert!(
+            kernel.core.wake.by_time_len() <= open_count + 16,
+            "wake.by_time_len() {}",
+            kernel.core.wake.by_time_len()
+        );
+        assert_eq!(kernel.core.wake.by_ask_deadline_len(), 0);
+
+        // 6. On-demand lease fences: bounded strictly to currently active leases
+        // (all 1,200 released soak resources occupy 0 entries; only the daemon's own active
+        // lease(s) remain cached).
+        let active_leases = kernel.core.leases.all().count();
+        assert_eq!(
+            kernel.core.leases.fences_len(),
+            active_leases,
+            "RAM fences must match active leases ({active_leases}), not all {lease_counter} historical resources"
+        );
+        assert!(
+            active_leases <= 2,
+            "expected only daemon active lease(s), got {active_leases}"
+        );
+
+        // 7. Dynamic claims view bounded after expiry pruning.
+        let claims = &kernel.core.views.get("claims").unwrap().default;
+        assert!(claims.len() <= 2, "claims rows {} not pruned", claims.len());
+        assert!(
+            claims.resource_fences().len() <= 2,
+            "claims resource_fences {}",
+            claims.resource_fences().len()
+        );
+
+        // 8. Notification router bounded.
+        let router = kernel.core.router.as_ref().unwrap();
+        assert!(
+            router.fold.len() <= MAX_NOTIFICATION_ROWS,
+            "router.fold.len() {} > {MAX_NOTIFICATION_ROWS}",
+            router.fold.len()
+        );
+        assert!(
+            router.fold.is_empty(),
+            "all notifications expired at +26h, expected 0 rows, got {}",
+            router.fold.len()
+        );
+
+        // 9. Read caches bounded.
+        assert!(kernel.core.retention.record_cache.len() <= MAX_READ_CACHE_ENTRIES);
+        assert!(kernel.core.retention.journal_cache.len() <= MAX_READ_CACHE_ENTRIES);
+
+        // 10. SQLite outbox bounded by OUTBOX_RETAIN_ROWS (4,096); allow a small margin for
+        // the `NextRead` written when `run_compact` finishes a concurrent `poll_op` right after
+        // `own::compact` commits `prune_outbox`.
+        let outbox_rows: i64 = kernel
+            .store
+            .reader()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
+            .unwrap();
+        let max_outbox = (crate::compact::OUTBOX_RETAIN_ROWS + 4) as i64;
+        assert!(
+            outbox_rows <= max_outbox,
+            "outbox rows {outbox_rows} > {max_outbox}"
         );
     }
 }
