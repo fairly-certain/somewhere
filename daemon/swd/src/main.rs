@@ -14,6 +14,7 @@ use sw_core::Exit;
 use swd::serve::{Shipped, run};
 
 fn main() -> ExitCode {
+    swd::configure_allocator();
     let flags = match swd::flags::parse(std::env::args_os().skip(1), false) {
         Ok(flags) => flags,
         Err(error) => return fail(&error),

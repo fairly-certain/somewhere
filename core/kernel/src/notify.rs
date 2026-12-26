@@ -233,13 +233,13 @@ impl Router {
         }
     }
 
-    /// The View's Generation: the digest of every rule's ID, source, key and predicate.
+    /// The View's Generation: the digest of every rule's ID, source, key, predicate and retention.
     pub(crate) fn digest(&self) -> Result<Digest<Fold>, sw_digest::CanonicalError> {
         let rules: Vec<Value> = self
             .rules
             .iter()
             .map(|c| {
-                json!({
+                let mut obj = json!({
                     "id": c.rule.id,
                     "source": match &c.rule.source {
                         RuleSource::Capability(name) => name.as_str().to_owned(),
@@ -250,10 +250,25 @@ impl Router {
                     "alert_when": c.rule.alert_when.to_string(),
                     "keep": c.rule.keep,
                     "show": c.rule.show,
-                })
+                });
+                if let Some(retain) = c.rule.retain
+                    && let Some(map) = obj.as_object_mut()
+                {
+                    map.insert("retain".into(), json!(retain.to_string()));
+                }
+                obj
             })
             .collect();
         sw_digest::digest::<Fold>(&json!({"view": VIEW, "rules": rules}).to_string())
+    }
+
+    /// Signature of per-rule `retain` TTLs so runtime rule updates detect when retention
+    /// policy changed and refold durable notification state from the log.
+    pub(crate) fn retain_signature(&self) -> BTreeMap<&str, Option<jiff::SignedDuration>> {
+        self.rules
+            .iter()
+            .map(|c| (c.rule.id.as_str(), c.rule.retain))
+            .collect()
     }
 
     /// The value the fold keeps of one row under `rule`: its subject, and the fields the
@@ -267,6 +282,20 @@ impl Router {
             .filter_map(|f| Some((f.clone(), members.get(f)?.clone())))
             .collect();
         Some((subject, json!({"rule": rule.rule.id, "value": kept})))
+    }
+
+    /// Retires rows whose matching rule specifies `retain` and whose age at `at` exceeds
+    /// that limit (preserving non-terminal `RuleSource::Operations` rows until settlement),
+    /// and bounds rowless source coverage entries across both the default fold and every
+    /// non-default context partition. Live notification rows keep their `previous` values
+    /// intact so diff alerts remain valid.
+    pub(crate) fn prune_expired(&mut self, at: Timestamp) -> usize {
+        let rules = &self.rules;
+        let mut removed = prune_expired_in_fold(rules, &mut self.fold, at);
+        for fold in self.contexts.values_mut() {
+            removed += prune_expired_in_fold(rules, fold, at);
+        }
+        removed
     }
 
     /// Folds one published result of `capability`'s Operation `operation` into the rules
@@ -322,6 +351,7 @@ impl Router {
             reads.push(read);
         }
         if !reads.is_empty() {
+            self.prune_expired(at);
             let fold = self.fold_mut(context);
             for read in reads {
                 fold.apply(read);
@@ -358,6 +388,7 @@ impl Router {
             }
         }
         if !values.is_empty() {
+            self.prune_expired(entry.at);
             let fold = self.fold_mut(context);
             for value in values {
                 // One Operation is never the whole source: a read of it updates its row and
@@ -681,6 +712,76 @@ fn operation_row(journal: &[Entry], entry: &Entry) -> Option<Value> {
         );
     }
     Some(Value::Object(row))
+}
+
+/// Maximum rowless per-operation coverage sources retained in a notification fold before
+/// older empty/superseded sources are retired.
+const MAX_NOTIFICATION_EMPTY_SOURCES: usize = 64;
+
+fn is_terminal_operation_state(row: &Value) -> bool {
+    matches!(
+        row.pointer("/value/state").and_then(Value::as_str),
+        Some("succeeded" | "failed" | "cancelled" | "faulted" | "outcome_unknown")
+    )
+}
+
+fn prune_expired_in_fold(
+    rules: &[CompiledRule],
+    fold: &mut KeyedLatest<String, Value>,
+    at: Timestamp,
+) -> usize {
+    let is_expired = |row: &crate::fold::Latest<Value>| {
+        let Some(rule_id) = row.current.get("rule").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(compiled) = rules.iter().find(|c| c.rule.id == rule_id) else {
+            return false;
+        };
+        if compiled.rule.source == RuleSource::Operations
+            && !is_terminal_operation_state(&row.current)
+        {
+            return false;
+        }
+        compiled
+            .rule
+            .retain
+            .is_some_and(|limit| at.duration_since(row.observed_at) > limit)
+    };
+    let mut retired_sources = BTreeSet::new();
+    let mut has_expired_rows = false;
+    for (_, row) in fold.values() {
+        if is_expired(row) {
+            has_expired_rows = true;
+            retired_sources.insert(row.source.clone());
+        }
+    }
+    // Also retire older rowless capability-read sources (`op_...`) once coverage grows beyond
+    // `MAX_NOTIFICATION_EMPTY_SOURCES` (or exceeds the longest configured `retain`), while
+    // `retire_where` keeps every source that still backs a live row and keeps `OPERATIONS_SOURCE`.
+    let max_retain = rules.iter().filter_map(|c| c.rule.retain).max();
+    let coverage = fold.coverage(at);
+    let non_ops: Vec<_> = coverage
+        .iter()
+        .filter(|c| c.source != OPERATIONS_SOURCE)
+        .collect();
+    let excess = non_ops.len().saturating_sub(MAX_NOTIFICATION_EMPTY_SOURCES);
+    for (idx, entry) in non_ops.iter().enumerate() {
+        let aged_out = max_retain.is_some_and(|limit| {
+            entry
+                .observed_at
+                .is_some_and(|obs| at.duration_since(obs) > limit)
+        });
+        if idx < excess || aged_out {
+            retired_sources.insert(entry.source.clone());
+        }
+    }
+    if !has_expired_rows && retired_sources.is_empty() {
+        return 0;
+    }
+    fold.retire_where(
+        |_, row| is_expired(row),
+        |src| retired_sources.contains(src),
+    )
 }
 
 #[cfg(test)]

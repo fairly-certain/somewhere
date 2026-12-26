@@ -10,20 +10,23 @@
 //! in-flight Operation.
 #![cfg_attr(
     all(target_os = "linux", target_env = "gnu"),
-    expect(unsafe_code, reason = "malloc_trim is glibc's own C function")
+    expect(
+        unsafe_code,
+        reason = "mallopt and malloc_trim are glibc's own C functions"
+    )
 )]
 #![cfg_attr(
     target_os = "macos",
     expect(
         unsafe_code,
-        reason = "proc_pid_rusage through libc for ri_phys_footprint"
+        reason = "proc_pid_rusage and malloc_zone_pressure_relief through libc"
     )
 )]
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// How often freed pages are returned.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Default Tier 0 soft-RSS high-water mark in MiB (128 MiB).
@@ -32,8 +35,23 @@ pub(crate) const DEFAULT_SOFT_RSS_MIB: u64 = 128;
 /// Number of newest settled records kept after a Tier 0 soft-RSS shed.
 pub(crate) const SHED_KEEP_SETTLED: usize = 128;
 
+/// Tunes glibc's allocator on Linux to limit per-thread arena fragmentation and return large
+/// allocations/freed heap tops promptly. Must be called at the very start of `main()` before
+/// worker threads or the Tokio runtime are spawned. No-op on other targets.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` with `M_ARENA_MAX`, `M_MMAP_THRESHOLD`, and `M_TRIM_THRESHOLD` adjusts
+    // glibc's global allocator tuning parameters. Called once at startup before any worker
+    // threads are spawned.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 131_072);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 131_072);
+    }
+}
+
 /// Asks the platform allocator to return freed heap pages to the OS (`malloc_trim(0)` on
-/// Linux glibc; no-op elsewhere).
+/// Linux glibc; `malloc_zone_pressure_relief(NULL, 0)` on macOS; no-op elsewhere).
 pub(crate) fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim takes no pointer and only gives back pages the allocator holds
@@ -41,11 +59,26 @@ pub(crate) fn trim_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        // SAFETY: Apple `<malloc/malloc.h>` specifies that passing a NULL zone relieves all
+        // malloc zones of unused reclaimable pages, and `goal = 0` releases all reclaimable
+        // pages safely from any thread.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 /// Returns freed heap pages to the system once a minute, for as long as the runtime runs.
 pub(crate) async fn return_freed_pages() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
     loop {
         #[expect(
             clippy::disallowed_methods,
@@ -433,5 +466,11 @@ mod tests {
             bytes > 0,
             "expected positive process footprint, got {bytes}"
         );
+    }
+
+    #[test]
+    fn configure_allocator_and_trim_heap_run_cleanly() {
+        configure_allocator();
+        trim_heap();
     }
 }

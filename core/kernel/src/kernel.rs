@@ -1419,25 +1419,42 @@ impl Kernel {
                     (changed > 0).then(|| name.clone())
                 })
                 .collect();
-            if !pruned_views.is_empty() && kernel.core.retention.last_seq > Seq::ZERO {
+            let pruned_notifications = kernel
+                .core
+                .router
+                .as_mut()
+                .is_some_and(|router| router.prune_expired(prune_at) > 0);
+            if (!pruned_views.is_empty() || pruned_notifications)
+                && kernel.core.retention.last_seq > Seq::ZERO
+            {
                 let through = kernel.core.retention.last_seq;
+                let map_abort = |abort| match abort {
+                    Abort::Store(e) => e,
+                    Abort::Refused(r) => {
+                        StoreError::Statement(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                            std::io::Error::other(r.message),
+                        )))
+                    }
+                };
                 kernel.store.full(|tx| {
                     for name in &pruned_views {
-                        crate::snapshot::save_view(&kernel.core, tx, name, through).map_err(
-                            |abort| match abort {
-                                Abort::Store(e) => e,
-                                Abort::Refused(r) => {
-                                    StoreError::Statement(rusqlite::Error::ToSqlConversionFailure(
-                                        Box::new(std::io::Error::other(r.message)),
-                                    ))
-                                }
-                            },
-                        )?;
+                        crate::snapshot::save_view(&kernel.core, tx, name, through)
+                            .map_err(map_abort)?;
+                    }
+                    if pruned_notifications {
+                        crate::snapshot::save_notifications(&kernel.core, tx, through)
+                            .map_err(map_abort)?;
                     }
                     Ok(())
                 })?;
                 for name in pruned_views {
                     kernel.core.views_through.insert(name, through);
+                }
+                if pruned_notifications {
+                    kernel
+                        .core
+                        .views_through
+                        .insert(crate::notify::VIEW.to_owned(), through);
                 }
             }
         }
@@ -2071,8 +2088,9 @@ impl Kernel {
             self.follow_up(parent, &spec, now)?;
         }
         for op in std::mem::take(&mut self.core.compactions_due) {
-            let deleted = self.transact(|core, tx| crate::own::compact(core, tx, op, now))?;
-            crate::own::reclaim_after_compact(&mut self.store, &deleted);
+            let (deleted, outbox_pruned) =
+                self.transact(|core, tx| crate::own::compact(core, tx, op, now))?;
+            crate::own::reclaim_after_compact(&mut self.store, &deleted, outbox_pruned);
         }
         Ok(Step {
             effects,

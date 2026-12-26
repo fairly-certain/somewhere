@@ -823,6 +823,8 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             driver,
         },
     )?;
+    // Return peak startup replay fragmentation to the OS before serving requests.
+    crate::memory::trim_heap();
     let Some(listener) = listener else {
         let exit = runtime.block_on(rebuild_catalogue(started, &federation))?;
         let _ = tailnet_stop.send(true);

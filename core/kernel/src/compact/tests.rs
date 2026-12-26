@@ -230,3 +230,49 @@ fn only_a_latest_only_read_between_effects_is_compacted() {
     busy.effect_open = true;
     assert_eq!(plan(&busy, &entries), None);
 }
+
+#[test]
+fn prune_outbox_keeps_exact_newest_rows_and_leaves_entries_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = Store::open(&dir.path().join("swd.db"), &crate::CATALOGUE).unwrap();
+    let mut writer = LogWriter::new(daemon(), Epoch::FIRST);
+    let op: OperationId = "op_01JBQ8M7A4C6E8G0J274N6Q8S0".parse().unwrap();
+    let entries: Vec<NewEntry> = (0..10)
+        .map(|i| {
+            NewEntry::new(
+                op,
+                at(i),
+                Body::Note(Note {
+                    by: "agent:claude/run-1".parse().unwrap(),
+                    text: format!("note-{i}"),
+                    key: None,
+                    revision: None,
+                }),
+            )
+            .unwrap()
+        })
+        .collect();
+    store.full(|tx| writer.append(tx, &entries)).unwrap();
+
+    // No-op when row count <= retain.
+    assert_eq!(store.full(|tx| prune_outbox(tx, 20)).unwrap(), 0);
+    assert_eq!(store.full(|tx| prune_outbox(tx, 10)).unwrap(), 0);
+
+    // Prune down to exact newest 4 rows.
+    let deleted = store.full(|tx| prune_outbox(tx, 4)).unwrap();
+    assert_eq!(deleted, 6);
+    let reader = LogReader::new(store.reader().unwrap(), daemon());
+    let kept = reader.outbox_after(0, 100).unwrap();
+    let kept_seqs: Vec<u64> = kept.iter().map(|(_, l)| l.cursor.seq.get()).collect();
+    assert_eq!(kept_seqs, vec![7, 8, 9, 10]);
+
+    // All 10 entries remain intact in the entries table.
+    let all_entries = reader.operation(op).unwrap();
+    assert_eq!(all_entries.len(), 10);
+
+    // retain == 0 empties the outbox cleanly.
+    let deleted_rest = store.full(|tx| prune_outbox(tx, 0)).unwrap();
+    assert_eq!(deleted_rest, 4);
+    assert!(reader.outbox_after(0, 100).unwrap().is_empty());
+    assert_eq!(reader.operation(op).unwrap().len(), 10);
+}

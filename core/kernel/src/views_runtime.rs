@@ -54,7 +54,15 @@ impl crate::Kernel {
         }
         let mut next = crate::notify::Router::new(merged)
             .map_err(|e| crate::KernelError::Corrupt(e.to_string()))?;
-        if let Some(prev) = self.core.router.take() {
+        let retain_changed = self
+            .core
+            .router
+            .as_ref()
+            .is_some_and(|prev| prev.retain_signature() != next.retain_signature());
+        if retain_changed {
+            refold_router(self, &mut next)?;
+            self.core.views_through.remove(crate::notify::VIEW);
+        } else if let Some(prev) = self.core.router.take() {
             next.fold = prev.fold;
             next.contexts = prev.contexts;
         }
@@ -213,9 +221,19 @@ impl crate::Kernel {
         for id in incoming_rule_ids {
             self.core.bundle_notifications.insert(id, bundle.to_owned());
         }
-        if let (Some(next), Some(prev)) = (next_router.as_mut(), self.core.router.take()) {
-            next.fold = prev.fold;
-            next.contexts = prev.contexts;
+        if let Some(next) = next_router.as_mut() {
+            let retain_changed = self
+                .core
+                .router
+                .as_ref()
+                .is_some_and(|prev| prev.retain_signature() != next.retain_signature());
+            if retain_changed {
+                refold_router(self, next)?;
+                self.core.views_through.remove(crate::notify::VIEW);
+            } else if let Some(prev) = self.core.router.take() {
+                next.fold = prev.fold;
+                next.contexts = prev.contexts;
+            }
         }
         self.core.router = next_router;
         Ok(())
@@ -265,6 +283,46 @@ fn refold_views(kernel: &crate::Kernel, target: &mut Views) -> Result<(), crate:
                 None,
             );
         }
+    }
+    Ok(())
+}
+
+fn refold_router(
+    kernel: &crate::Kernel,
+    target: &mut crate::notify::Router,
+) -> Result<(), crate::KernelError> {
+    let empty_through = BTreeMap::new();
+    let log = kernel.reader()?;
+    let logged = log.after(Seq::ZERO, usize::MAX)?;
+    let mut journals: BTreeMap<crate::id::OperationId, Vec<crate::entry::Entry>> = BTreeMap::new();
+    let mut last_at = None;
+    for logged in logged {
+        let Ok(entry) = logged.entry else {
+            target.fold.skip(logged.cursor.seq);
+            for fold in target.contexts.values_mut() {
+                fold.skip(logged.cursor.seq);
+            }
+            continue;
+        };
+        last_at = Some(last_at.map_or(entry.at, |prev: jiff::Timestamp| prev.max(entry.at)));
+        let journal = journals.entry(entry.operation).or_default();
+        journal.push(entry.clone());
+        let Ok(record) = crate::operation::fold(journal) else {
+            continue;
+        };
+        let artifact = |r| log.artifact(r).ok().flatten();
+        crate::kernel::fold_notifications(
+            Some(target),
+            &empty_through,
+            &record,
+            journal,
+            &entry,
+            logged.cursor.seq,
+            &artifact,
+        );
+    }
+    if let Some(at) = last_at {
+        let _ = target.prune_expired(at);
     }
     Ok(())
 }

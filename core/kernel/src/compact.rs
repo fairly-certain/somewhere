@@ -24,6 +24,10 @@ pub const CAPABILITY: &str = "kernel.log.compact.v1"; // ast-grep-ignore: no-cap
 /// `kernel.log.compact.v1` commits deletions (`64 MiB` at SQLite's 4 KiB page size; F206).
 pub(crate) const RECLAIM_PAGES: u32 = 16_384;
 
+/// Maximum number of newest `outbox` rows retained across compaction runs so `Retention::Full`
+/// entries never grow the publication outbox without bound.
+pub(crate) const OUTBOX_RETAIN_ROWS: usize = 4_096;
+
 /// What compacting one Operation deletes and the base that replaces it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -181,6 +185,25 @@ pub(crate) fn delete(
         deleted.artifacts += gone.len();
     }
     Ok((deleted, appended))
+}
+
+/// Retains only the newest `retain` rows in `outbox` ordered by `position` (keeping the
+/// `entries` log untouched). Returns the number of deleted outbox rows.
+pub(crate) fn prune_outbox(tx: &Txn<'_, Full>, retain: usize) -> Result<usize, StoreError> {
+    if retain == 0 {
+        return tx
+            .execute("DELETE FROM outbox", [])
+            .map_err(StoreError::from);
+    }
+    let offset = i64::try_from(retain).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM outbox
+         WHERE position <= (
+             SELECT position FROM outbox ORDER BY position DESC LIMIT 1 OFFSET ?1
+         )",
+        [offset],
+    )
+    .map_err(StoreError::from)
 }
 
 #[cfg(test)]

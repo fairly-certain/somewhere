@@ -91,13 +91,13 @@ pub(crate) fn save_view(
     Ok(())
 }
 
-/// Writes every View's fold (including per-Context partitions) as it holds every entry
-/// through `through`.
-pub(crate) fn save(core: &mut Core, tx: &mut Txn<'_, Full>, through: Seq) -> Result<(), Abort> {
-    let names: Vec<String> = core.views.keys().cloned().collect();
-    for name in &names {
-        save_view(core, tx, name, through)?;
-    }
+/// Writes the notification router's fold (including per-Context partitions) as it holds
+/// every entry through `through`.
+pub(crate) fn save_notifications(
+    core: &Core,
+    tx: &mut Txn<'_, Full>,
+    through: Seq,
+) -> Result<(), Abort> {
     let digest = |e: sw_digest::CanonicalError| crate::kernel::malformed(e.to_string());
     if let Some(router) = &core.router {
         let base = router.digest().map_err(digest)?.to_string();
@@ -123,6 +123,17 @@ pub(crate) fn save(core: &mut Core, tx: &mut Txn<'_, Full>, through: Seq) -> Res
             )?;
         }
     }
+    Ok(())
+}
+
+/// Writes every View's fold (including per-Context partitions) as it holds every entry
+/// through `through`.
+pub(crate) fn save(core: &mut Core, tx: &mut Txn<'_, Full>, through: Seq) -> Result<(), Abort> {
+    let names: Vec<String> = core.views.keys().cloned().collect();
+    for name in &names {
+        save_view(core, tx, name, through)?;
+    }
+    save_notifications(core, tx, through)?;
     Ok(())
 }
 

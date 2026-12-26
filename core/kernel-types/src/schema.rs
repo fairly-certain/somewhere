@@ -2,12 +2,14 @@
 //! dynamic envelope carries validated JSON, schemas cannot fetch remote references, and
 //! validation has size, depth and time limits; the contract's `SchemaDocument.limits`).
 //!
-//! A schema is compiled once, when it is parsed, as a JSON Schema 2020-12 document with
-//! `jsonschema`. Every reference outside the document is refused while it compiles, so a
-//! registered schema never fetches anything: a `$ref` to a URL fails the registration, and
-//! one into the document's own `$defs` resolves as written. A document over [`MAX_BYTES`]
-//! or nested deeper than [`MAX_DEPTH`] is refused before it compiles. Formats are
-//! annotations only, as 2020-12 says.
+//! A schema is validated synchronously when it is parsed, as a JSON Schema 2020-12 document
+//! with `jsonschema`, and the temporary validator is dropped immediately. Every reference
+//! outside the document is refused while it compiles, so a registered schema never fetches
+//! anything: a `$ref` to a URL fails the registration, and one into the document's own
+//! `$defs` resolves as written. A document over [`MAX_BYTES`] or nested deeper than
+//! [`MAX_DEPTH`] is refused before it compiles. Formats are annotations only, as 2020-12
+//! says. The validator is lazily compiled and cached inside a [`OnceLock`] on first
+//! [`SchemaDoc::check`].
 //!
 //! The readings picked where the design is open:
 //!
@@ -19,26 +21,33 @@
 //!   `the arguments` at the top.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use sw_digest::{Digest, Schema};
 
 use crate::registry::RegistryError;
 
-/// A JSON Schema document and its digest, the schema Generation an Operation pins, compiled
-/// once for full validation at admission ([`crate::schema`]).
+/// A JSON Schema document and its digest, the schema Generation an Operation pins.
+/// Internally `Arc`-shared so cloning is O(1); validated synchronously at parse time and
+/// lazily compiled for full validation on first [`SchemaDoc::check`] ([`crate::schema`]).
 #[derive(Debug, Clone)]
 pub struct SchemaDoc {
+    inner: Arc<SchemaDocInner>,
+}
+
+#[derive(Debug)]
+struct SchemaDocInner {
     value: Value,
+    text_len: usize,
     digest: Digest<Schema>,
-    compiled: Compiled,
+    compiled: OnceLock<Compiled>,
 }
 
 /// Two schema documents are the same Generation when their digests are.
 impl PartialEq for SchemaDoc {
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest
+        self.inner.digest == other.inner.digest
     }
 }
 
@@ -47,33 +56,46 @@ impl Eq for SchemaDoc {}
 impl SchemaDoc {
     /// A schema from its JSON text. It must be an object with a canonical form that compiles
     /// as JSON Schema 2020-12 within the size and depth limits, with no reference outside
-    /// itself.
+    /// itself. The compiled validator is dropped after validation and rebuilt lazily on the
+    /// first [`SchemaDoc::check`].
     pub fn parse(text: &str) -> Result<SchemaDoc, RegistryError> {
         let value: Value =
             serde_json::from_str(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
-        let compiled = Compiled::compile(&value, text.len())
+        let text_len = text.len();
+        let _ = Compiled::compile(&value, text_len)
             .map_err(|e| RegistryError::Schema(e.to_string()))?;
         let digest =
             sw_digest::digest::<Schema>(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
         Ok(SchemaDoc {
-            value,
-            digest,
-            compiled,
+            inner: Arc::new(SchemaDocInner {
+                value,
+                text_len,
+                digest,
+                compiled: OnceLock::new(),
+            }),
         })
     }
 
     pub fn digest(&self) -> Digest<Schema> {
-        self.digest
+        self.inner.digest
     }
 
     pub fn value(&self) -> &Value {
-        &self.value
+        &self.inner.value
     }
 
     /// Checks `arguments` against the whole schema; the reason names the first problem and
     /// where it is.
     pub fn check(&self, arguments: &Value) -> Result<(), String> {
-        self.compiled.check(arguments)
+        let compiled = match self.inner.compiled.get() {
+            Some(compiled) => compiled,
+            None => {
+                let built = Compiled::compile(&self.inner.value, self.inner.text_len)
+                    .map_err(|e| e.to_string())?;
+                self.inner.compiled.get_or_init(|| built)
+            }
+        };
+        compiled.check(arguments)
     }
 }
 
@@ -328,5 +350,51 @@ mod tests {
         let wide = json!({"type": "object", "description": "x".repeat(MAX_BYTES)});
         assert!(matches!(compiled(&wide), Err(SchemaError::TooLarge(_))));
         assert_eq!(compiled(&json!([])).err(), Some(SchemaError::NotObject));
+    }
+
+    #[test]
+    fn schema_doc_validates_synchronously_shares_arc_and_compiles_lazily() {
+        // Parse-time rejection matches Compiled::compile rules synchronously.
+        assert!(SchemaDoc::parse("not-json").is_err());
+        assert!(SchemaDoc::parse("[]").is_err());
+        assert!(SchemaDoc::parse(r#"{"$ref":"https://example.test/schema.json"}"#).is_err());
+        let mut deep = json!({"type": "string"});
+        for _ in 0..MAX_DEPTH {
+            deep = json!({"type": "object", "properties": {"a": deep}});
+        }
+        assert!(SchemaDoc::parse(&deep.to_string()).is_err());
+        let wide = json!({"type": "object", "description": "x".repeat(MAX_BYTES)});
+        assert!(SchemaDoc::parse(&wide.to_string()).is_err());
+
+        let text = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}"#;
+        let doc = SchemaDoc::parse(text).unwrap();
+        let clone = doc.clone();
+        assert!(
+            Arc::ptr_eq(&doc.inner, &clone.inner),
+            "clone must share Arc"
+        );
+        assert_eq!(doc, clone);
+        assert!(
+            doc.inner.compiled.get().is_none(),
+            "parse must drop temporary validator instead of retaining it"
+        );
+
+        assert!(doc.check(&json!({"name": "alice"})).is_ok());
+        let first = doc
+            .inner
+            .compiled
+            .get()
+            .expect("first check must compile validator");
+        let first_ptr = Arc::as_ptr(&first.0);
+
+        let err = clone.check(&json!({"name": ""})).unwrap_err();
+        assert_eq!(err, "/name: 0 characters, under the minimum of 1 by 1");
+        let second = clone.inner.compiled.get().expect("validator stays cached");
+        assert_eq!(first_ptr, Arc::as_ptr(&second.0));
+        assert!(
+            doc.check(&json!({}))
+                .unwrap_err()
+                .starts_with("the arguments: ")
+        );
     }
 }

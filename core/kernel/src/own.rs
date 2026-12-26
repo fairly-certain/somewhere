@@ -412,15 +412,15 @@ pub(crate) fn compact(
     tx: &mut Txn<'_, Full>,
     operation: OperationId,
     now: Timestamp,
-) -> Result<crate::compact::Deleted, Abort> {
+) -> Result<(crate::compact::Deleted, usize), Abort> {
     let Some(record) = core.records.get(&operation).cloned() else {
-        return Ok(crate::compact::Deleted::default());
+        return Ok((crate::compact::Deleted::default(), 0));
     };
     if ReadAt::of(&record) != Some(ReadAt::Due) {
-        return Ok(crate::compact::Deleted::default());
+        return Ok((crate::compact::Deleted::default(), 0));
     }
     if let Charged::Empty = schedule::charge(core, tx, &record, now)? {
-        return Ok(crate::compact::Deleted::default());
+        return Ok((crate::compact::Deleted::default(), 0));
     }
     let plans: Vec<crate::compact::Plan> = core
         .records
@@ -470,16 +470,18 @@ pub(crate) fn compact(
         )
     };
     conclude(core, tx, &record, output, summary, now)?;
-    Ok(deleted)
+    let outbox_pruned = crate::compact::prune_outbox(tx, crate::compact::OUTBOX_RETAIN_ROWS)?;
+    Ok((deleted, outbox_pruned))
 }
 
 /// Runs bounded incremental page reclamation on `store` once a compaction transaction
-/// that deleted entries or artifacts has committed (finding F206).
+/// that deleted entries, artifacts, or outbox rows has committed (finding F206).
 pub(crate) fn reclaim_after_compact(
     store: &mut sw_store::Store,
     deleted: &crate::compact::Deleted,
+    outbox_pruned: usize,
 ) {
-    if deleted.entries > 0 || deleted.artifacts > 0 {
+    if deleted.entries > 0 || deleted.artifacts > 0 || outbox_pruned > 0 {
         let _ = store.reclaim_pages(crate::compact::RECLAIM_PAGES);
     }
 }

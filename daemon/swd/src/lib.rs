@@ -94,6 +94,7 @@ pub mod web_proxy;
 pub use activity::MachineActivityTracker;
 pub use error::SwdError;
 pub use host_pressure::HostPressureTracker;
+pub use memory::configure_allocator;
 
 /// Held by the tests that fork a process and by the test that drops a listening socket: a
 /// child forked before its exec briefly holds every descriptor, which can keep a dropped
