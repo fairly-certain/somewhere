@@ -21,6 +21,7 @@ import (
 func init() {
 	commandClasses["mobile liveness"] = classDaemon
 	commandClasses["mobile recover"] = classDaemon
+	commandClasses["mobile revoke"] = classDaemon
 	commandClasses["mobile route add"] = classDaemon
 	commandClasses["mobile route remove"] = classDaemon
 }
@@ -74,12 +75,30 @@ func TestMobileResilienceCommands(t *testing.T) {
 	}
 	checkArgs("recover", "boot-1")
 	f.ready = strings.Replace(f.ready, "restored", "ok", 1)
-	f.run(t, "route", "add", "8081", "8888", "--target", target)
+	f.ready = strings.Replace(f.ready, `"local_port":8888`, `"local_port":8888,"relay_port":31000`, 1)
+	out = f.run(t, "route", "add", "8081", "8888", "--target", target, "-o", "table")
+	if !strings.Contains(out, "relay tcp:31000") {
+		t.Fatalf("route add table missing relay_port: %s", out)
+	}
 	checkArgs("route-add", "8081", "8888", "boot-1", target)
-	f.ready = strings.NewReplacer(`"active":true`, `"active":false`, `"status":"ok"`, `"status":"removed"`).Replace(f.ready)
-	f.run(t, "route", "remove", "8081", "--target", target)
+	f.ready = strings.NewReplacer(`"active":true`, `"active":false`, `"status":"ok"`, `"status":"removed"`, `"relay_port":31000`, `"relay_port":31000,"aborted_streams":2`).Replace(f.ready)
+	out = f.run(t, "route", "remove", "8081", "--target", target, "-o", "table")
+	if !strings.Contains(out, "aborted_streams=2") {
+		t.Fatalf("route remove table missing aborted_streams: %s", out)
+	}
 	checkArgs("route-remove", "8081", "boot-1")
-	f.ready = strings.ReplaceAll(f.ready, "boot-1", "boot-2")
+	f.ready = `{"serial":"emulator-5554","boot_id":"boot-1","routes":[],"aborted_viewers":2,"aborted_streams":3,"controller":"agent"}`
+	out = f.run(t, "revoke", "--target", target)
+	var revokeRes mobileAndroidResult
+	if err := json.Unmarshal([]byte(out), &revokeRes); err != nil || revokeRes.Action != "revoke" || len(revokeRes.Sessions) != 1 || revokeRes.Sessions[0].AbortedViewers == nil || *revokeRes.Sessions[0].AbortedViewers != 2 || revokeRes.Sessions[0].AbortedStreams == nil || *revokeRes.Sessions[0].AbortedStreams != 3 || revokeRes.Sessions[0].Controller != "agent" {
+		t.Fatalf("revoke json: %s %v", out, err)
+	}
+	checkArgs("revoke", "boot-1")
+	out = f.run(t, "revoke", "--target", target, "-o", "table")
+	if !strings.Contains(out, "ABORTED VIEWERS") || !strings.Contains(out, "ABORTED STREAMS") || !strings.Contains(out, "CONTROLLER") || !strings.Contains(out, "agent") {
+		t.Fatalf("revoke table: %s", out)
+	}
+	f.ready = `{"serial":"emulator-5554","boot_id":"boot-2","bridge_running":true,"bridge_restarted":true,"routes":[{"remote_port":8081,"local_port":8888,"owner":"demo","boot_id":"boot-2","updated_at":"2026-12-13T02:00:00Z","active":true,"status":"restored"}]}`
 	f.rejected(t, "boot changed", "recover", "--target", target)
 	checkArgs("recover", "boot-1")
 	f.flatResult = func(op *contract.Operation) (map[string]any, bool) {

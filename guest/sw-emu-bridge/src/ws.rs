@@ -83,13 +83,7 @@ pub(crate) fn split(mut socket: &TcpStream) -> io::Result<(Box<dyn Read + '_>, i
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     )?;
     output.lock = Some(Arc::default());
-    let reader = Reader {
-        input,
-        output: output.clone(),
-        fragmented: false,
-        left: 0,
-        mask: [0; 4],
-    };
+    let reader = Reader::new(input, output.clone());
     Ok((Box::new(reader), output))
 }
 
@@ -194,65 +188,321 @@ impl Write for Writer<'_> {
     }
 }
 
-struct Reader<'a> {
-    input: BufReader<&'a TcpStream>,
-    output: Writer<'a>,
-    fragmented: bool,
-    left: usize,
-    mask: [u8; 4],
+const MAX_PARTIAL_TIMEOUTS: u8 = 20;
+
+trait FrameOut {
+    fn send_frame(&mut self, opcode: u8, data: &[u8]) -> io::Result<()>;
 }
 
-impl Read for Reader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
+impl FrameOut for Writer<'_> {
+    fn send_frame(&mut self, opcode: u8, data: &[u8]) -> io::Result<()> {
+        self.frame(opcode, data)
+    }
+}
+
+enum FrameState {
+    Header {
+        buf: [u8; 2],
+        filled: usize,
+    },
+    ExtLen {
+        opcode: u8,
+        fin: bool,
+        size_code: u8,
+        buf: [u8; 8],
+        filled: usize,
+        need: usize,
+    },
+    Mask {
+        opcode: u8,
+        fin: bool,
+        len: usize,
+        buf: [u8; 4],
+        filled: usize,
+    },
+    Control {
+        opcode: u8,
+        mask: [u8; 4],
+        buf: [u8; 125],
+        filled: usize,
+        need: usize,
+    },
+    Data {
+        left: usize,
+        mask: [u8; 4],
+    },
+}
+
+struct Reader<R, O> {
+    input: R,
+    output: O,
+    fragmented: bool,
+    state: FrameState,
+    partial_timeouts: u8,
+}
+
+impl<R, O> Reader<R, O> {
+    fn new(input: R, output: O) -> Self {
+        Self {
+            input,
+            output,
+            fragmented: false,
+            state: FrameState::Header {
+                buf: [0; 2],
+                filled: 0,
+            },
+            partial_timeouts: 0,
+        }
+    }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+fn fill_frame(
+    r: &mut impl Read,
+    buf: &mut [u8],
+    filled: &mut usize,
+    partial_timeouts: &mut u8,
+    idle_before: bool,
+) -> io::Result<()> {
+    while *filled < buf.len() {
+        match r.read(&mut buf[*filled..]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => {
+                *filled += n;
+                *partial_timeouts = 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => {
+                if idle_before && *filled == 0 {
+                    *partial_timeouts = 0;
+                    return Err(e);
+                }
+                *partial_timeouts = partial_timeouts.saturating_add(1);
+                if *partial_timeouts > MAX_PARTIAL_TIMEOUTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "partial frame timeout",
+                    ));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+impl<R: Read, O: FrameOut> Read for Reader<R, O> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
             return Ok(0);
         }
-        while self.left == 0 {
-            let [tag, size] = read(&mut self.input)?;
-            let fin = tag & 128 != 0;
-            let opcode = tag & 15;
-            if tag & 0x70 != 0 || size & 128 == 0 || (opcode >= 8 && (!fin || size & 127 > 125)) {
-                return Err(invalid());
-            }
-            let len = match size & 127 {
-                126 => u64::from(u16::from_be_bytes(read(&mut self.input)?)),
-                127 => u64::from_be_bytes(read(&mut self.input)?),
-                n => u64::from(n),
-            };
-            if len > MAX_FRAME || (size == 254 && len < 126) || (size == 255 && len <= 65535) {
-                return Err(invalid());
-            }
-            self.mask = read(&mut self.input)?;
-            match opcode {
-                2 if !self.fragmented => self.fragmented = !fin,
-                0 if self.fragmented => self.fragmented = !fin,
-                8..=10 => {
-                    let mut data = [0; 125];
-                    let data = &mut data[..len as usize];
-                    self.input.read_exact(data)?;
-                    unmask(data, &mut self.mask);
+        loop {
+            match &mut self.state {
+                FrameState::Header { buf, filled } => {
+                    fill_frame(
+                        &mut self.input,
+                        buf,
+                        filled,
+                        &mut self.partial_timeouts,
+                        !self.fragmented,
+                    )?;
+                    let [tag, size] = *buf;
+                    let fin = tag & 128 != 0;
+                    let opcode = tag & 15;
+                    let size_code = size & 127;
+                    if tag & 0x70 != 0
+                        || size & 128 == 0
+                        || (opcode >= 8 && (!fin || size_code > 125))
+                    {
+                        return Err(invalid());
+                    }
+                    let valid_opcode = match opcode {
+                        2 => !self.fragmented,
+                        0 => self.fragmented,
+                        8..=10 => true,
+                        _ => false,
+                    };
+                    if !valid_opcode {
+                        return Err(invalid());
+                    }
+                    self.state = match size_code {
+                        126 => FrameState::ExtLen {
+                            opcode,
+                            fin,
+                            size_code,
+                            buf: [0; 8],
+                            filled: 0,
+                            need: 2,
+                        },
+                        127 => FrameState::ExtLen {
+                            opcode,
+                            fin,
+                            size_code,
+                            buf: [0; 8],
+                            filled: 0,
+                            need: 8,
+                        },
+                        n => FrameState::Mask {
+                            opcode,
+                            fin,
+                            len: usize::from(n),
+                            buf: [0; 4],
+                            filled: 0,
+                        },
+                    };
+                }
+                FrameState::ExtLen {
+                    opcode,
+                    fin,
+                    size_code,
+                    buf,
+                    filled,
+                    need,
+                } => {
+                    fill_frame(
+                        &mut self.input,
+                        &mut buf[..*need],
+                        filled,
+                        &mut self.partial_timeouts,
+                        false,
+                    )?;
+                    let len = match *need {
+                        2 => u64::from(u16::from_be_bytes([buf[0], buf[1]])),
+                        _ => u64::from_be_bytes(*buf),
+                    };
+                    if len > MAX_FRAME
+                        || (*size_code == 126 && len < 126)
+                        || (*size_code == 127 && len <= 65535)
+                    {
+                        return Err(invalid());
+                    }
+                    self.state = FrameState::Mask {
+                        opcode: *opcode,
+                        fin: *fin,
+                        len: len as usize,
+                        buf: [0; 4],
+                        filled: 0,
+                    };
+                }
+                FrameState::Mask {
+                    opcode,
+                    fin,
+                    len,
+                    buf,
+                    filled,
+                } => {
+                    fill_frame(
+                        &mut self.input,
+                        buf,
+                        filled,
+                        &mut self.partial_timeouts,
+                        false,
+                    )?;
+                    let mask = *buf;
+                    let opcode = *opcode;
+                    let fin = *fin;
+                    let len = *len;
+                    match opcode {
+                        2 | 0 => {
+                            self.fragmented = !fin;
+                            if len == 0 {
+                                self.state = FrameState::Header {
+                                    buf: [0; 2],
+                                    filled: 0,
+                                };
+                                self.partial_timeouts = 0;
+                            } else {
+                                self.state = FrameState::Data { left: len, mask };
+                            }
+                        }
+                        8..=10 => {
+                            self.state = FrameState::Control {
+                                opcode,
+                                mask,
+                                buf: [0; 125],
+                                filled: 0,
+                                need: len,
+                            };
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+                FrameState::Control {
+                    opcode,
+                    mask,
+                    buf,
+                    filled,
+                    need,
+                } => {
+                    fill_frame(
+                        &mut self.input,
+                        &mut buf[..*need],
+                        filled,
+                        &mut self.partial_timeouts,
+                        false,
+                    )?;
+                    let opcode = *opcode;
+                    let mut mask = *mask;
+                    let need = *need;
+                    let mut data = [0u8; 125];
+                    data[..need].copy_from_slice(&buf[..need]);
+                    unmask(&mut data[..need], &mut mask);
+                    self.state = FrameState::Header {
+                        buf: [0; 2],
+                        filled: 0,
+                    };
+                    self.partial_timeouts = 0;
                     match opcode {
                         8 => {
-                            if data.len() == 1 {
+                            if need == 1 {
                                 return Err(invalid());
                             }
-                            let _ = self.output.frame(8, data);
+                            let _ = self.output.send_frame(8, &data[..need]);
                             return Ok(0);
                         }
-                        9 => self.output.frame(10, data)?,
+                        9 => self.output.send_frame(10, &data[..need])?,
                         _ => (),
                     }
-                    continue;
                 }
-                _ => return Err(invalid()),
+                FrameState::Data { left, mask } => {
+                    let limit = (*left).min(out.len());
+                    match self.input.read(&mut out[..limit]) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                        Ok(n) => {
+                            unmask(&mut out[..n], mask);
+                            *left -= n;
+                            self.partial_timeouts = 0;
+                            if *left == 0 {
+                                self.state = FrameState::Header {
+                                    buf: [0; 2],
+                                    filled: 0,
+                                };
+                            }
+                            return Ok(n);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) if is_timeout(&e) => {
+                            self.partial_timeouts = self.partial_timeouts.saturating_add(1);
+                            if self.partial_timeouts > MAX_PARTIAL_TIMEOUTS {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "partial frame timeout",
+                                ));
+                            }
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
-            self.left = len as usize;
         }
-        let limit = self.left.min(buf.len());
-        let n = self.input.read(&mut buf[..limit])?;
-        unmask(&mut buf[..n], &mut self.mask);
-        self.left -= n;
-        Ok(n)
     }
 }
 
@@ -359,5 +609,137 @@ mod tests {
         ];
         write_all_slices(&mut writer2, &mut slices2).unwrap();
         assert_eq!(writer2.out, b"abcde");
+    }
+
+    #[test]
+    fn reader_resumes_partial_frames_and_fails_stalled_frames() {
+        use std::collections::VecDeque;
+
+        struct ScriptedRead(VecDeque<io::Result<Vec<u8>>>);
+        impl Read for ScriptedRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        if n < chunk.len() {
+                            self.0.push_front(Ok(chunk[n..].to_vec()));
+                        }
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureOut(Vec<(u8, Vec<u8>)>);
+        impl FrameOut for CaptureOut {
+            fn send_frame(&mut self, opcode: u8, data: &[u8]) -> io::Result<()> {
+                self.0.push((opcode, data.to_vec()));
+                Ok(())
+            }
+        }
+
+        fn mask_frame(fin: bool, opcode: u8, mask: [u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![
+                if fin { 0x80 } else { 0 } | opcode,
+                0x80 | payload.len() as u8,
+            ];
+            out.extend_from_slice(&mask);
+            for (i, b) in payload.iter().enumerate() {
+                out.push(b ^ mask[i % 4]);
+            }
+            out
+        }
+
+        // Single frame split mid-header, mid-mask, and mid-payload across timeouts.
+        let frame = mask_frame(true, 2, [0x11, 0x22, 0x33, 0x44], b"abcdef");
+        let input = ScriptedRead(VecDeque::from([
+            Ok(frame[..1].to_vec()),
+            Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Ok(frame[1..4].to_vec()),
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Ok(frame[4..8].to_vec()),
+            Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Ok(frame[8..].to_vec()),
+        ]));
+        let mut reader = Reader::new(input, CaptureOut::default());
+        let mut out = [0u8; 6];
+        let mut got = 0;
+        let mut timeouts = 0;
+        while got < out.len() {
+            match reader.read(&mut out[got..]) {
+                Ok(n) => got += n,
+                Err(e) if is_timeout(&e) => timeouts += 1,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert_eq!(&out, b"abcdef");
+        assert_eq!(timeouts, 3);
+
+        // Fragmented message (FIN=0, pause, FIN=1) resumes cleanly.
+        let f1 = mask_frame(false, 2, [1, 2, 3, 4], b"xy");
+        let f2 = mask_frame(true, 0, [5, 6, 7, 8], b"zw");
+        let mut frag_reader = Reader::new(
+            ScriptedRead(VecDeque::from([
+                Ok(f1),
+                Err(io::Error::from(io::ErrorKind::TimedOut)),
+                Ok(f2),
+            ])),
+            CaptureOut::default(),
+        );
+        let mut buf = [0u8; 4];
+        assert_eq!(frag_reader.read(&mut buf).unwrap(), 2);
+        assert_eq!(
+            frag_reader.read(&mut buf[2..]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(frag_reader.read(&mut buf[2..]).unwrap(), 2);
+        assert_eq!(&buf, b"xyzw");
+
+        // Clean idle frame boundary survives > 20 timeouts.
+        let ping = mask_frame(true, 9, [9, 8, 7, 6], b"hi");
+        let mut idle_reader = Reader::new(
+            ScriptedRead(
+                (0..25)
+                    .map(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+                    .chain(std::iter::once(Ok(ping)))
+                    .collect(),
+            ),
+            CaptureOut::default(),
+        );
+        for _ in 0..25 {
+            assert_eq!(
+                idle_reader.read(&mut [0u8; 4]).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(
+            idle_reader.read(&mut [0u8; 4]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(idle_reader.output.0, vec![(10, b"hi".to_vec())]);
+
+        // Stalled partial frame fails closed after > 20 consecutive idle ticks.
+        let mut stall_reader = Reader::new(
+            ScriptedRead(
+                std::iter::once(Ok(vec![0x82]))
+                    .chain((0..21).map(|_| Err(io::Error::from(io::ErrorKind::TimedOut))))
+                    .collect(),
+            ),
+            CaptureOut::default(),
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                stall_reader.read(&mut [0u8; 4]).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(
+            stall_reader.read(&mut [0u8; 4]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

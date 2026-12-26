@@ -8,10 +8,12 @@
     )
 )]
 mod annexb;
+mod control;
 mod fence;
 mod ios;
 mod process;
 mod protocol;
+mod relay;
 mod scrcpy;
 mod server;
 mod video;
@@ -21,9 +23,20 @@ use std::env;
 use std::fs;
 use std::io;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() -> io::Result<()> {
+    let mut raw_args = env::args().skip(1);
+    let first = raw_args.next();
+    if first.as_deref() == Some("ctl") {
+        let sock = raw_args.next().ok_or_else(control::usage_err)?;
+        let line = raw_args.next().ok_or_else(control::usage_err)?;
+        if raw_args.next().is_some() {
+            return Err(control::usage_err());
+        }
+        return control::client(Path::new(&sock), &line);
+    }
+
     let mut platform = "android";
     let mut dir = None;
     let mut serial = None;
@@ -31,9 +44,10 @@ fn main() -> io::Result<()> {
     let mut state = PathBuf::from("/run/somewhere/emulators.json");
     let mut address = "127.0.0.1:27183".to_owned();
     let mut ready = None;
+    let mut control_socket = None;
     let mut synthetic = false;
     let mut view_only = false;
-    let mut args = env::args().skip(1);
+    let mut args = first.into_iter().chain(raw_args);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or_else(protocol::invalid);
         match flag.as_str() {
@@ -63,11 +77,12 @@ fn main() -> io::Result<()> {
             "--listen" => address = value()?,
             "--state-file" => state = value()?.into(),
             "--ready-file" => ready = Some(PathBuf::from(value()?)),
+            "--control-socket" => control_socket = Some(PathBuf::from(value()?)),
             "--synthetic" => synthetic = true,
             "--view-only-only" => view_only = true,
             _ => {
                 return Err(io::Error::other(
-                    "usage: sw-emu-bridge [--platform android|ios] [--serial ID] [--dir PATH] [--codec h264|h265] [--listen ADDRESS] [--state-file PATH] [--ready-file PATH] [--view-only-only] [--synthetic]",
+                    "usage: sw-emu-bridge [--platform android|ios] [--serial ID] [--dir PATH] [--codec h264|h265] [--listen ADDRESS] [--state-file PATH] [--ready-file PATH] [--control-socket PATH] [--view-only-only] [--synthetic] | sw-emu-bridge ctl <SOCKET_PATH> <JSON_LINE>",
                 ));
             }
         }
@@ -108,11 +123,14 @@ fn main() -> io::Result<()> {
         None
     };
     let listener = TcpListener::bind(address)?;
+    let control_socket_path = control_socket.unwrap_or_else(|| dir.join("bridge.ctrl.sock"));
+    let control_socket = control::ControlSocket::bind(control_socket_path)?;
     if let Some(file) = ready {
         fence::publish(&file, listener.local_addr()?.to_string().as_bytes())?;
     }
     server::serve(
         listener,
+        control_socket,
         fence::Guest {
             state,
             dir,

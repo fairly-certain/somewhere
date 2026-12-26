@@ -77,6 +77,8 @@ pub(crate) fn reply(
     w.write_all(&bytes)
 }
 
+const MAX_PARTIAL_TIMEOUTS: u8 = 20;
+
 #[derive(Debug)]
 pub(crate) enum Input {
     Touch(u8, u16, u16),
@@ -85,29 +87,178 @@ pub(crate) enum Input {
     Release,
 }
 
-pub(crate) fn input(r: &mut impl Read, interactive: bool) -> io::Result<Input> {
-    // Check the grant before waiting for even one payload byte.
-    match read(r)? {
-        [0x13] => Ok(Input::Release),
-        [0x10] if interactive => {
-            let [action @ 0..=2] = read(r)? else {
-                return Err(invalid());
-            };
-            Ok(Input::Touch(
-                action,
-                u16::from_be_bytes(read(r)?),
-                u16::from_be_bytes(read(r)?),
-            ))
+#[derive(Default)]
+enum InputState {
+    #[default]
+    Opcode,
+    Touch {
+        buf: [u8; 5],
+        filled: usize,
+    },
+    Key {
+        buf: [u8; 5],
+        filled: usize,
+    },
+    TextLen {
+        buf: [u8; 2],
+        filled: usize,
+    },
+    TextBody {
+        buf: Vec<u8>,
+        filled: usize,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct InputParser {
+    state: InputState,
+    partial_timeouts: u8,
+}
+
+fn fill_input(
+    r: &mut impl Read,
+    buf: &mut [u8],
+    filled: &mut usize,
+    partial_timeouts: &mut u8,
+    idle_before: bool,
+) -> io::Result<()> {
+    while *filled < buf.len() {
+        match r.read(&mut buf[*filled..]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => {
+                *filled += n;
+                *partial_timeouts = 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if idle_before && *filled == 0 {
+                    *partial_timeouts = 0;
+                    return Err(e);
+                }
+                *partial_timeouts = partial_timeouts.saturating_add(1);
+                if *partial_timeouts > MAX_PARTIAL_TIMEOUTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "partial input timeout",
+                    ));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
         }
-        [0x11] if interactive => {
-            let [action @ 0..=1] = read(r)? else {
-                return Err(invalid());
-            };
-            Ok(Input::Key(action, u32::from_be_bytes(read(r)?)))
-        }
-        [0x12] if interactive => Ok(Input::Text(string(r, 1024)?)),
-        _ => Err(invalid()),
     }
+    Ok(())
+}
+
+impl InputParser {
+    pub(crate) fn next(&mut self, r: &mut impl Read, interactive: bool) -> io::Result<Input> {
+        loop {
+            match &mut self.state {
+                InputState::Opcode => {
+                    let mut op = [0u8; 1];
+                    let mut filled = 0;
+                    fill_input(r, &mut op, &mut filled, &mut self.partial_timeouts, true)?;
+                    // Check the grant before waiting for even one payload byte.
+                    match op[0] {
+                        0x13 => {
+                            self.partial_timeouts = 0;
+                            return Ok(Input::Release);
+                        }
+                        0x10 if interactive => {
+                            self.state = InputState::Touch {
+                                buf: [0; 5],
+                                filled: 0,
+                            };
+                        }
+                        0x11 if interactive => {
+                            self.state = InputState::Key {
+                                buf: [0; 5],
+                                filled: 0,
+                            };
+                        }
+                        0x12 if interactive => {
+                            self.state = InputState::TextLen {
+                                buf: [0; 2],
+                                filled: 0,
+                            };
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+                InputState::Touch { buf, filled } => {
+                    if !interactive {
+                        return Err(invalid());
+                    }
+                    fill_input(r, buf, filled, &mut self.partial_timeouts, false)?;
+                    let [action, x0, x1, y0, y1] = *buf;
+                    if action > 2 {
+                        return Err(invalid());
+                    }
+                    self.state = InputState::Opcode;
+                    self.partial_timeouts = 0;
+                    return Ok(Input::Touch(
+                        action,
+                        u16::from_be_bytes([x0, x1]),
+                        u16::from_be_bytes([y0, y1]),
+                    ));
+                }
+                InputState::Key { buf, filled } => {
+                    if !interactive {
+                        return Err(invalid());
+                    }
+                    fill_input(r, buf, filled, &mut self.partial_timeouts, false)?;
+                    let [action, k0, k1, k2, k3] = *buf;
+                    if action > 1 {
+                        return Err(invalid());
+                    }
+                    self.state = InputState::Opcode;
+                    self.partial_timeouts = 0;
+                    return Ok(Input::Key(action, u32::from_be_bytes([k0, k1, k2, k3])));
+                }
+                InputState::TextLen { buf, filled } => {
+                    if !interactive {
+                        return Err(invalid());
+                    }
+                    fill_input(r, buf, filled, &mut self.partial_timeouts, false)?;
+                    let len = usize::from(u16::from_be_bytes(*buf));
+                    if len > 1024 {
+                        return Err(invalid());
+                    }
+                    if len == 0 {
+                        self.state = InputState::Opcode;
+                        self.partial_timeouts = 0;
+                        return Ok(Input::Text(String::new()));
+                    }
+                    self.state = InputState::TextBody {
+                        buf: vec![0; len],
+                        filled: 0,
+                    };
+                }
+                InputState::TextBody { buf, filled } => {
+                    if !interactive {
+                        return Err(invalid());
+                    }
+                    fill_input(r, buf, filled, &mut self.partial_timeouts, false)?;
+                    let bytes = std::mem::take(buf);
+                    self.state = InputState::Opcode;
+                    self.partial_timeouts = 0;
+                    return String::from_utf8(bytes)
+                        .map(Input::Text)
+                        .map_err(|_| invalid());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn input(r: &mut impl Read, interactive: bool) -> io::Result<Input> {
+    InputParser::default().next(r, interactive)
 }
 
 #[derive(Clone, Debug)]
@@ -179,5 +330,95 @@ mod tests {
         ] {
             assert!(input(&mut &bytes[..], true).is_err());
         }
+    }
+
+    #[test]
+    fn input_parser_resumes_across_timeouts_and_caps_stalled_partials() {
+        use std::collections::VecDeque;
+
+        struct ScriptedRead(VecDeque<io::Result<Vec<u8>>>);
+        impl Read for ScriptedRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(Ok(chunk)) => {
+                        let n = chunk.len().min(buf.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        if n < chunk.len() {
+                            self.0.push_front(Ok(chunk[n..].to_vec()));
+                        }
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        // Valid Touch message split across two WouldBlock/TimedOut pauses.
+        let mut parser = InputParser::default();
+        let mut r = ScriptedRead(VecDeque::from([
+            Ok(vec![0x10, 0x00, 0x01]),
+            Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Ok(vec![0x02, 0x03]),
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Ok(vec![0x04]),
+        ]));
+        assert_eq!(
+            parser.next(&mut r, true).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            parser.next(&mut r, true).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        match parser.next(&mut r, true).unwrap() {
+            Input::Touch(0, 0x0102, 0x0304) => {}
+            other => panic!("unexpected input: {other:?}"),
+        }
+
+        // Idle boundary survives > 20 timeouts.
+        let mut idle_r = ScriptedRead(
+            (0..25)
+                .map(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+                .chain(std::iter::once(Ok(vec![0x13])))
+                .collect(),
+        );
+        for _ in 0..25 {
+            assert_eq!(
+                parser.next(&mut idle_r, true).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert!(matches!(
+            parser.next(&mut idle_r, true).unwrap(),
+            Input::Release
+        ));
+
+        // Stalled partial message fails closed after > 20 consecutive idle ticks.
+        let mut stall_r = ScriptedRead(
+            std::iter::once(Ok(vec![0x10, 0x00]))
+                .chain((0..21).map(|_| Err(io::Error::from(io::ErrorKind::TimedOut))))
+                .collect(),
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                parser.next(&mut stall_r, true).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(
+            parser.next(&mut stall_r, true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Non-interactive grant is rejected immediately without waiting for payload bytes.
+        let mut non_interactive = ScriptedRead(VecDeque::from([Ok(vec![0x10])]));
+        assert_eq!(
+            InputParser::default()
+                .next(&mut non_interactive, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

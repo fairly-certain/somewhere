@@ -14,15 +14,17 @@ import (
 )
 
 type mobileRoute struct {
-	RemotePort int       `json:"remote_port" yaml:"remote_port"`
-	LocalPort  int       `json:"local_port" yaml:"local_port"`
-	BootID     string    `json:"boot_id" yaml:"boot_id"`
-	Owner      string    `json:"owner" yaml:"owner"`
-	UpdatedAt  time.Time `json:"updated_at" yaml:"updated_at"`
-	Active     bool      `json:"active" yaml:"active"`
-	Status     string    `json:"status" yaml:"status"`
-	Conflict   string    `json:"conflict,omitempty" yaml:"conflict,omitempty"`
-	Reason     string    `json:"reason,omitempty" yaml:"reason,omitempty"`
+	RemotePort     int       `json:"remote_port" yaml:"remote_port"`
+	LocalPort      int       `json:"local_port" yaml:"local_port"`
+	RelayPort      int       `json:"relay_port,omitempty" yaml:"relay_port,omitempty"`
+	AbortedStreams *int      `json:"aborted_streams,omitempty" yaml:"aborted_streams,omitempty"`
+	BootID         string    `json:"boot_id" yaml:"boot_id"`
+	Owner          string    `json:"owner" yaml:"owner"`
+	UpdatedAt      time.Time `json:"updated_at" yaml:"updated_at"`
+	Active         bool      `json:"active" yaml:"active"`
+	Status         string    `json:"status" yaml:"status"`
+	Conflict       string    `json:"conflict,omitempty" yaml:"conflict,omitempty"`
+	Reason         string    `json:"reason,omitempty" yaml:"reason,omitempty"`
 }
 
 // Missing probes differ from failed ones. Route commands only return identity
@@ -32,6 +34,8 @@ type mobileAndroidReport struct {
 	Serial             string        `json:"serial" yaml:"serial"`
 	BootID             string        `json:"boot_id" yaml:"boot_id"`
 	Routes             []mobileRoute `json:"routes" yaml:"routes"`
+	AbortedViewers     *int          `json:"aborted_viewers,omitempty" yaml:"aborted_viewers,omitempty"`
+	AbortedStreams     *int          `json:"aborted_streams,omitempty" yaml:"aborted_streams,omitempty"`
 	BridgeRunning      *bool         `json:"bridge_running,omitempty" yaml:"bridge_running,omitempty"`
 	BridgeRestarted    *bool         `json:"bridge_restarted,omitempty" yaml:"bridge_restarted,omitempty"`
 	State              string        `json:"state,omitempty" yaml:"state,omitempty"`
@@ -69,6 +73,7 @@ func (m mobileCLI) addResilienceCommands(parent *cobra.Command) {
 	}
 	add(parent, "liveness", "Probe Android transport, boot, input, display and routes without taking control", "liveness", 0)
 	add(parent, "recover", "Restore missing Android reverse mappings and restart an exited bridge", "recover", 0)
+	add(parent, "revoke", "Revoke active viewers, human control sessions and owned reverse routes", "revoke", 0)
 	add(route, "add <remote-port> <local-port>", "Forward a device port to a sandbox port", "route-add", 2)
 	add(route, "remove <remote-port>", "Remove an owned reverse mapping", "route-remove", 1)
 }
@@ -156,6 +161,15 @@ func (res mobileAndroidResult) table(cmd *cobra.Command) error {
 			fmt.Fprintf(&b, "CHECKED\t%s\nSTATE\t%s\nCONTROLLER\t%s\nTRANSPORT OK\t%t\nBOOT OK\t%t\nINPUT PROBE OK\t%t\nFOREGROUND\t%s\nSCREEN SHA256\t%s\n",
 				s.CheckedAt.Format(time.RFC3339), s.State, s.Controller, *s.TransportOK, *s.BootOK, *s.InputProbeOK, *s.ForegroundActivity, *s.ScreenSHA256)
 		}
+		if s.Controller != "" && res.Action != "liveness" {
+			fmt.Fprintf(&b, "CONTROLLER\t%s\n", s.Controller)
+		}
+		if s.AbortedViewers != nil {
+			fmt.Fprintf(&b, "ABORTED VIEWERS\t%d\n", *s.AbortedViewers)
+		}
+		if s.AbortedStreams != nil {
+			fmt.Fprintf(&b, "ABORTED STREAMS\t%d\n", *s.AbortedStreams)
+		}
 		if s.BridgeRunning != nil {
 			fmt.Fprintf(&b, "BRIDGE RUNNING\t%t\n", *s.BridgeRunning)
 		}
@@ -163,7 +177,20 @@ func (res mobileAndroidResult) table(cmd *cobra.Command) error {
 			fmt.Fprintf(&b, "BRIDGE RESTARTED\t%t\n", *s.BridgeRestarted)
 		}
 		for _, route := range s.Routes {
-			fmt.Fprintf(&b, "ROUTE\ttcp:%d -> tcp:%d  %s  %s\n", route.RemotePort, route.LocalPort, route.Status, cmpOr(route.Reason, route.Conflict))
+			dest := fmt.Sprintf("tcp:%d", route.LocalPort)
+			if route.RelayPort != 0 {
+				dest = fmt.Sprintf("tcp:%d (relay tcp:%d)", route.LocalPort, route.RelayPort)
+			}
+			detail := cmpOr(route.Reason, route.Conflict)
+			if route.AbortedStreams != nil {
+				aborted := fmt.Sprintf("aborted_streams=%d", *route.AbortedStreams)
+				if detail != "" {
+					detail += " " + aborted
+				} else {
+					detail = aborted
+				}
+			}
+			fmt.Fprintf(&b, "ROUTE\ttcp:%d -> %s  %s  %s\n", route.RemotePort, dest, route.Status, detail)
 		}
 		if _, err := tw.Write([]byte(b.String())); err != nil {
 			return err

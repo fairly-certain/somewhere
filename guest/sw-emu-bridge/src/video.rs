@@ -141,8 +141,16 @@ impl<'s> Video<'s> {
             let display = scrcpy::header(&mut server.socket)?;
             let mut socket = server.socket.try_clone()?;
             socket.set_read_timeout(None)?;
+            let guest = guest.clone();
+            let boot = boot.to_owned();
             let reader = scope.spawn(move || {
+                let mut frames = 0u64;
                 while let Ok(frame) = scrcpy::packet(&mut socket) {
+                    if (frame.kind == 2 || frames.is_multiple_of(30)) && !guest.boot_matches(&boot)
+                    {
+                        break;
+                    }
+                    frames = frames.wrapping_add(1);
                     target.lock().expect("broadcast").send(frame);
                 }
                 target.lock().expect("broadcast").stop();

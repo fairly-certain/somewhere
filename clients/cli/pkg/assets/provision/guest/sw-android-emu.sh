@@ -19,6 +19,7 @@ fail() { echo "sw-android-emu: $*" >&2; exit 1; }
 device() { timeout 10 adb -s "$serial" "$@" 9>&- | tr -d '\r'; }
 bridge=/usr/local/bin/sw-emu-bridge
 fence="$dir/control-fence.json"
+ctrl_sock="$dir/bridge.ctrl.sock"
 bridge_running() {
     local pid address
     [[ -f $dir/bridge.pid && -f $dir/bridge.ready ]] || return 1
@@ -26,6 +27,48 @@ bridge_running() {
     address=$(<"$dir/bridge.ready")
     [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $bridge &&
         ( $address == 0.0.0.0:27183 || $address == 127.0.0.1:27183 ) ]]
+}
+
+bridge_ctl_active() {
+    bridge_running && [[ -S $ctrl_sock ]]
+}
+
+bridge_ctl() {
+    bridge_ctl_active || return 1
+    timeout 5 "$bridge" ctl "$ctrl_sock" "$1" 9>&-
+}
+
+bridge_route_add() {
+    local remote=$1 port=$2 owner=$3 req reply
+    req=$(jq -cn --argjson r "$remote" --argjson l "$port" --arg b "$boot_id" --arg o "$owner" \
+        '{cmd:"route_add",remote_port:$r,local_port:$l,boot_id:$b,owner:$o}')
+    reply=$(bridge_ctl "$req") || return 1
+    jq -er 'select(.ok == true) | .relay_port | select(type=="number" and floor==. and .>=1 and .<=65535)' <<<"$reply"
+}
+
+bridge_route_revoke() {
+    local remote=$1 req reply
+    req=$(jq -cn --argjson r "$remote" '{cmd:"route_revoke",remote_port:$r}')
+    reply=$(bridge_ctl "$req") || return 1
+    jq -er 'select(.ok == true) | .aborted_streams | select(type=="number" and floor==. and .>=0)' <<<"$reply"
+}
+
+bridge_route_revoke_all() {
+    local reply
+    reply=$(bridge_ctl '{"cmd":"route_revoke_all"}') || return 1
+    jq -er 'select(.ok == true) | .aborted_streams | select(type=="number" and floor==. and .>=0)' <<<"$reply"
+}
+
+bridge_revoke_viewers() {
+    local reply
+    reply=$(bridge_ctl '{"cmd":"revoke_viewers"}') || return 1
+    jq -er 'select(.ok == true) | .aborted_streams | select(type=="number" and floor==. and .>=0)' <<<"$reply"
+}
+
+bridge_route_list() {
+    local reply
+    reply=$(bridge_ctl '{"cmd":"route_list"}') || return 1
+    jq -ce 'select(.ok == true and (.routes | type == "array")) | .routes' <<<"$reply"
 }
 
 start_bridge() {
@@ -56,12 +99,36 @@ stop_bridge() {
         done
         if bridge_running; then fail "bridge did not exit"; fi
     fi
-    rm -f "$dir/bridge.ready" "$dir/bridge.pid"
+    rm -f "$dir/bridge.ready" "$dir/bridge.pid" "$ctrl_sock"
+}
+
+# Remove a fence left behind only when it is a regular file owned by us with a
+# positive integer PID whose process is gone or exited (Z/X). Missing/null PIDs,
+# symlinks, unreadable files, and live processes always fail closed.
+prune_stale_fence() {
+    [[ -f $fence && ! -L $fence && -O $fence ]] || return 0
+    local pid stat state_ch
+    pid=$(jq -r 'if (.pid | type) == "number" and (.pid | floor) == .pid and .pid >= 1 then (.pid | tostring) else "" end' "$fence" 2>/dev/null) || return 0
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ ! -e /proc/$pid/stat ]]; then
+        rm -f "$fence"
+        echo "sw-android-emu: warning: removed stale control fence for dead pid $pid" >&2
+        return 0
+    fi
+    if stat=$(<"/proc/$pid/stat") 2>/dev/null; then
+        state_ch=${stat##*) }
+        state_ch=${state_ch%% *}
+        if [[ $state_ch == Z || $state_ch == X ]]; then
+            rm -f "$fence"
+            echo "sw-android-emu: warning: removed stale control fence for exited pid $pid (state $state_ch)" >&2
+        fi
+    fi
 }
 
 # Keep fd 9 locked until the agent action finishes. The bridge takes this
 # same lock to grant or return control. An unreadable fence fails closed.
 fence_check() {
+    prune_stale_fence
     [[ ! -e $fence && ! -L $fence ]] || fail "human control active; release control first"
 }
 
@@ -71,6 +138,7 @@ digest=
 revision=
 state=stopped
 read_controller() {
+    prune_stale_fence
     controller=idle
     if [[ $state == ready ]]; then controller=agent; fi
     if [[ -f $fence ]] && jq -e --arg boot "$boot_id" \
@@ -171,6 +239,7 @@ load_routes() {
         select(length==1) | .[0] | select(type=="array" and
             (length == (unique_by(.remote_port) | length)) and
             all(.[]; (.remote_port|port) and (.local_port|port) and
+                (.relay_port == null or (.relay_port|port)) and
                 (.boot_id|type=="string" and length>0) and
                 (.owner|type=="string" and length>0) and (.updated_at|type=="string")))' \
         "$routes_file") || fail "invalid route file"
@@ -178,9 +247,9 @@ load_routes() {
 
 save_routes() {
     local tmp
-    tmp=$(mktemp "$routes_file.XXXXXX")
-    printf '%s\n' "$routes" >"$tmp"
-    mv -fT "$tmp" "$routes_file"
+    tmp=$(mktemp "$routes_file.XXXXXX") || fail "cannot create temporary route file"
+    printf '%s\n' "$routes" >"$tmp" || { rm -f "$tmp"; fail "cannot write temporary route file"; }
+    mv -fT "$tmp" "$routes_file" || { rm -f "$tmp"; fail "cannot persist route file"; }
 }
 
 check_port() {
@@ -223,7 +292,7 @@ route_report() {
 }
 
 add_route() {
-    local remote=$1 port=$2 owner=$4 existing current record
+    local remote=$1 port=$2 owner=$4 existing existing_relay='' relay_port='' expected_port current record bridge_routes='' relay_ok=true
     check_port "$remote"
     check_port "$port"
     require_boot "$3"
@@ -231,28 +300,58 @@ add_route() {
     read_mappings || fail "cannot list reverse mappings"
     current=$(destination "$remote")
     existing=$(jq -c --argjson r "$remote" '.[] | select(.remote_port==$r)' <<<"$routes")
-    if [[ -n $current && ( $current != "tcp:$port" || -z $existing ) ]]; then
-        fail "route conflict: tcp:$remote already maps to $current"
-    fi
     if [[ -n $existing ]]; then
         jq -e --arg o "$owner" --argjson p "$port" \
             '.owner==$o and .local_port==$p' <<<"$existing" >/dev/null ||
             fail "route conflict: owner or local port changed for tcp:$remote"
+        existing_relay=$(jq -r '.relay_port // empty' <<<"$existing")
     fi
-    record=$(jq -cn --argjson r "$remote" --argjson p "$port" --arg b "$boot_id" \
-        --arg o "$owner" --arg now "$(date -u +%FT%TZ)" \
-        '{remote_port:$r,local_port:$p,boot_id:$b,owner:$o,updated_at:$now}')
-    if [[ -z $current ]]; then
+    expected_port=${existing_relay:-$port}
+    if [[ -n $current && ( $current != "tcp:$expected_port" || -z $existing ) ]]; then
+        fail "route conflict: tcp:$remote already maps to $current"
+    fi
+    if bridge_ctl_active; then
+        if [[ -n $current && -n $existing_relay ]]; then
+            bridge_routes=$(bridge_route_list) || fail "cannot query bridge relay status for tcp:$remote"
+            if jq -e --argjson r "$remote" --argjson rp "$existing_relay" \
+                'any(.[]; .remote_port == $r and .relay_port == $rp)' <<<"$bridge_routes" >/dev/null; then
+                relay_port=$existing_relay
+            else
+                relay_ok=false
+            fi
+        elif [[ -n $current && -z $existing_relay ]]; then
+            # Existing direct route bound before the bridge control socket started.
+            relay_port=
+        fi
+        if [[ -z $current || $relay_ok == false ]]; then
+            if [[ -n $current ]]; then
+                require_boot "$boot_id"
+                device reverse --remove "tcp:$remote" >&2 || fail "cannot replace stale mapping for tcp:$remote"
+            fi
+            relay_port=$(bridge_route_add "$remote" "$port" "$owner") || fail "failed to allocate bridge relay for tcp:$remote"
+            require_boot "$boot_id"
+            if ! device reverse --no-rebind "tcp:$remote" "tcp:$relay_port" >&2; then
+                bridge_route_revoke "$remote" >/dev/null 2>&1 || true
+                fail "cannot bind tcp:$remote without replacing another route"
+            fi
+        fi
+    elif [[ -n $existing_relay ]]; then
+        fail "bridge unavailable for relay route tcp:$remote"
+    elif [[ -z $current ]]; then
         require_boot "$boot_id"
         device reverse --no-rebind "tcp:$remote" "tcp:$port" >&2 || fail "cannot bind tcp:$remote without replacing another route"
     fi
+    record=$(jq -cn --argjson r "$remote" --argjson p "$port" --arg rp "$relay_port" --arg b "$boot_id" \
+        --arg o "$owner" --arg now "$(date -u +%FT%TZ)" \
+        '{remote_port:$r,local_port:$p,boot_id:$b,owner:$o,updated_at:$now}
+         + (if $rp!="" then {relay_port:($rp|tonumber)} else {} end)')
     routes=$(jq -c --argjson row "$record" 'map(select(.remote_port!=$row.remote_port)) + [$row]' <<<"$routes")
     save_routes
     route_report "$(jq -c '[. + {active:true,status:"ok"}]' <<<"$record")"
 }
 
 remove_route() {
-    local remote=$1 record current port
+    local remote=$1 record current port relay expected_port aborted=''
     check_port "$remote"
     load_routes
     record=$(jq -ce --argjson r "$remote" '.[] | select(.remote_port==$r)' <<<"$routes") ||
@@ -262,68 +361,163 @@ remove_route() {
     read_mappings || fail "cannot list reverse mappings"
     current=$(destination "$remote")
     port=$(jq -r '.local_port' <<<"$record")
+    relay=$(jq -r '.relay_port // empty' <<<"$record")
+    expected_port=${relay:-$port}
     if [[ -n $current ]]; then
-        [[ $current == "tcp:$port" ]] || fail "route conflict: tcp:$remote now maps to $current"
+        [[ $current == "tcp:$expected_port" ]] || fail "route conflict: tcp:$remote now maps to $current"
         require_boot "$boot_id"
         device reverse --remove "tcp:$remote" >&2
     fi
+    if [[ -n $relay ]] && bridge_ctl_active; then
+        aborted=$(bridge_route_revoke "$remote") || fail "failed to revoke bridge relay for tcp:$remote"
+    fi
     routes=$(jq -c --argjson r "$remote" 'map(select(.remote_port!=$r))' <<<"$routes")
     save_routes
-    route_report "$(jq -c '[. + {active:false,status:"removed"}]' <<<"$record")"
+    route_report "$(jq -c --arg aborted "$aborted" \
+        '[. + {active:false,status:"removed"} + (if $aborted!="" then {aborted_streams:($aborted|tonumber)} else {} end)]' <<<"$record")"
 }
 
 # Liveness and recovery report the same ownership checks. Only recovery
 # may fill a missing mapping, and only after checking every recorded boot.
 inspect_routes() {
-    local action=$1 available=false remote port current status reason conflict rows recorded
+    local action=$1 available=false remote port relay recorded owner current expected_port status reason conflict rows
+    local bridge_routes='' relay_inventory_state=inactive relay_ok new_relay clear_relay
+    local entry current_record updated_record
+    local -a report_items=()
     if [[ $routes == '[]' ]]; then echo '[]'; return; fi
     if [[ $state == ready || $state == adb_ready ]] && read_mappings; then available=true; fi
-    rows=$(jq -r '.[] | [.remote_port,.local_port,.boot_id] | @tsv' <<<"$routes")
-    while read -r remote port recorded; do
+    if bridge_ctl_active; then
+        if bridge_routes=$(bridge_route_list); then
+            relay_inventory_state=active
+        else
+            relay_inventory_state=error
+            bridge_routes=''
+        fi
+    fi
+    rows=$(jq -r '.[] | [.remote_port,.local_port,(.relay_port // "-"),.boot_id,.owner] | @tsv' <<<"$routes")
+    while read -r remote port relay recorded owner; do
         status=blocked
         conflict=
         reason=
+        new_relay=
+        clear_relay=false
+        relay_ok=true
+        expected_port=$port
+        if [[ $relay != "-" ]]; then expected_port=$relay; fi
         current=$(destination "$remote")
         if [[ $available == false ]]; then
             reason="reverse mappings unavailable"
         elif [[ $recorded != "$boot_id" ]]; then
             reason="boot changed"
-        elif [[ $current == "tcp:$port" ]]; then
-            status=ok
-        elif [[ -n $current ]]; then
+        elif [[ -n $current && $current != "tcp:$expected_port" ]]; then
             conflict="tcp:$remote maps to $current"
             reason=$conflict
-        elif [[ $action == liveness ]]; then
-            reason="route missing"
-        else
-            # The emulator can reboot independently of the helper's lock.
-            require_boot "$recorded" </dev/null
-            if device reverse --no-rebind "tcp:$remote" "tcp:$port" </dev/null >&2; then
-                status=restored
+        elif [[ $relay != "-" && $relay_inventory_state == error ]]; then
+            reason="relay status unavailable"
+        elif [[ $relay != "-" && $relay_inventory_state == inactive ]]; then
+            if [[ $action == liveness ]]; then
+                reason="bridge unavailable"
             else
-                reason="adb reverse --no-rebind failed for tcp:$remote"
+                # The emulator can reboot independently of the helper's lock.
+                require_boot "$recorded" </dev/null
+                if [[ -n $current ]] && ! device reverse --remove "tcp:$remote" </dev/null >&2; then
+                    reason="failed to remove stale mapping for tcp:$remote"
+                elif device reverse --no-rebind "tcp:$remote" "tcp:$port" </dev/null >&2; then
+                    status=restored
+                    clear_relay=true
+                else
+                    reason="adb reverse --no-rebind failed for tcp:$remote"
+                fi
+            fi
+        else
+            if [[ $relay != "-" && $relay_inventory_state == active ]]; then
+                if ! jq -e --argjson r "$remote" --argjson rp "$relay" \
+                    'any(.[]; .remote_port == $r and .relay_port == $rp)' <<<"$bridge_routes" >/dev/null; then
+                    relay_ok=false
+                fi
+            fi
+            if [[ $current == "tcp:$expected_port" && $relay_ok == true ]]; then
+                status=ok
+            elif [[ $action == liveness ]]; then
+                if [[ $relay_ok == false ]]; then
+                    reason="relay missing"
+                else
+                    reason="route missing"
+                fi
+            else
+                # The emulator can reboot independently of the helper's lock.
+                require_boot "$recorded" </dev/null
+                if bridge_ctl_active && [[ $relay == "-" || $relay_ok == false ]]; then
+                    if [[ -n $current ]] && ! device reverse --remove "tcp:$remote" </dev/null >&2; then
+                        reason="failed to remove stale mapping for tcp:$remote"
+                    elif ! new_relay=$(bridge_route_add "$remote" "$port" "$owner" </dev/null); then
+                        reason="failed to allocate bridge relay for tcp:$remote"
+                    elif device reverse --no-rebind "tcp:$remote" "tcp:$new_relay" </dev/null >&2; then
+                        status=restored
+                    else
+                        bridge_route_revoke "$remote" </dev/null >/dev/null 2>&1 || true
+                        new_relay=
+                        reason="adb reverse --no-rebind failed for tcp:$remote"
+                    fi
+                elif bridge_ctl_active; then
+                    if device reverse --no-rebind "tcp:$remote" "tcp:$relay" </dev/null >&2; then
+                        status=restored
+                    else
+                        reason="adb reverse --no-rebind failed for tcp:$remote"
+                    fi
+                else
+                    if device reverse --no-rebind "tcp:$remote" "tcp:$port" </dev/null >&2; then
+                        status=restored
+                        if [[ $relay != "-" ]]; then clear_relay=true; fi
+                    else
+                        reason="adb reverse --no-rebind failed for tcp:$remote"
+                    fi
+                fi
             fi
         fi
-        jq -cn --arg status "$status" --arg reason "$reason" --arg conflict "$conflict" \
+        entry=$(jq -cn --arg status "$status" --arg reason "$reason" --arg conflict "$conflict" \
+            --arg new_relay "$new_relay" \
             '{active:($status!="blocked"),status:$status}
              + (if $reason!="" then {reason:$reason} else {} end)
-             + (if $conflict!="" then {conflict:$conflict} else {} end)'
-    done <<<"$rows" | jq -cs --argjson routes "$routes" \
-        '[range(length) as $i | $routes[$i] + .[$i]]'
+             + (if $conflict!="" then {conflict:$conflict} else {} end)
+             + (if $new_relay!="" then {relay_port:($new_relay|tonumber)} else {} end)')
+        current_record=$(jq -c --argjson r "$remote" '.[] | select(.remote_port==$r)' <<<"$routes")
+        if [[ $action == recover && $status == restored && ( -n $new_relay || $clear_relay == true ) ]]; then
+            updated_record=$(jq -c --arg new_relay "$new_relay" --argjson clear_relay "$clear_relay" \
+                'if $new_relay!="" then .relay_port=($new_relay|tonumber)
+                 elif $clear_relay then del(.relay_port)
+                 else . end' <<<"$current_record")
+            routes=$(jq -c --argjson row "$updated_record" \
+                'map(if .remote_port==$row.remote_port then $row else . end)' <<<"$routes")
+            save_routes || return 1
+            current_record=$updated_record
+        fi
+        report_items+=("$(jq -cn --argjson rec "$current_record" --argjson st "$entry" '$rec + $st')")
+    done <<<"$rows"
+    printf '%s\n' "${report_items[@]}" | jq -cs .
 }
 
+aborted_streams=0
 stop_routes() {
-    local rows remote port
+    aborted_streams=0
+    local rows remote port relay expected_port
+    if bridge_ctl_active; then
+        aborted_streams=$(bridge_route_revoke_all) || fail "failed to revoke bridge routes"
+    fi
     load_routes
-    [[ -n $boot_id && $routes != '[]' ]] || return 0
-    rows=$(jq -r --arg boot "$boot_id" '.[] | select(.boot_id==$boot) | [.remote_port,.local_port] | @tsv' <<<"$routes")
-    [[ -n $rows ]] || return 0
-    while read -r remote port; do
-        read_mappings || fail "cannot list reverse mappings"
-        if [[ $(destination "$remote") == "tcp:$port" ]]; then
-            device reverse --remove "tcp:$remote" >&2
+    if [[ -n $boot_id && $routes != '[]' ]]; then
+        rows=$(jq -r --arg boot "$boot_id" '.[] | select(.boot_id==$boot) | [.remote_port,.local_port,(.relay_port // "-")] | @tsv' <<<"$routes")
+        if [[ -n $rows ]]; then
+            while read -r remote port relay; do
+                read_mappings || fail "cannot list reverse mappings"
+                expected_port=$port
+                if [[ $relay != "-" ]]; then expected_port=$relay; fi
+                if [[ $(destination "$remote") == "tcp:$expected_port" ]]; then
+                    device reverse --remove "tcp:$remote" >&2
+                fi
+            done <<<"$rows"
         fi
-    done <<<"$rows"
+    fi
 }
 
 reconnect_transport() {
@@ -354,17 +548,44 @@ recover() {
     fi
     check_boot "$1"
     require_route_boot
-    report=$(inspect_routes recover)
-    require_boot "$boot_id"
-    restore_app
     if ! bridge_running && [[ -x $bridge ]]; then
         start_bridge
         restarted=true
     fi
+    report=$(inspect_routes recover) || fail "route recovery failed"
+    load_routes
+    require_boot "$boot_id"
+    restore_app
     if bridge_running; then running=true; fi
     publish
     route_report "$report" | jq --argjson running "$running" --argjson restarted "$restarted" \
         '. + {bridge_running:$running,bridge_restarted:$restarted}'
+}
+
+revoke() {
+    local aborted_viewers=0 controller bridge_pid fence_pid
+    probe
+    check_boot "$1"
+    restore_app
+    if bridge_ctl_active; then
+        aborted_viewers=$(bridge_revoke_viewers) || fail "failed to revoke bridge viewers"
+        if [[ -f $fence && ! -L $fence && -O $fence && -f $dir/bridge.pid ]]; then
+            bridge_pid=$(<"$dir/bridge.pid")
+            fence_pid=$(jq -r 'if (.pid|type)=="number" and (.pid|floor)==.pid then .pid else "" end' "$fence" 2>/dev/null || true)
+            if [[ -n $fence_pid && $fence_pid == "$bridge_pid" ]]; then
+                rm -f "$fence"
+            fi
+        fi
+    fi
+    prune_stale_fence
+    publish
+    stop_routes
+    routes='[]'
+    save_routes
+    read_controller
+    jq -n --arg serial "$serial" --arg boot "$boot_id" --arg controller "$controller" \
+        --argjson aborted_viewers "$aborted_viewers" --argjson aborted_streams "$aborted_streams" \
+        '{serial:$serial,boot_id:$boot,routes:[],aborted_viewers:$aborted_viewers,aborted_streams:$aborted_streams,controller:$controller}'
 }
 
 foreground() {
@@ -434,6 +655,10 @@ case ${1:-status} in
         recover "${2:-}"
         exit 0
         ;;
+    revoke)
+        revoke "${2:-}"
+        exit 0
+        ;;
     fence-check)
         fence_check
         exit 0
@@ -445,6 +670,7 @@ case ${1:-status} in
         exit $?
         ;;
     start)
+        prune_stale_fence
         fence_check
         [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || fail "accessible /dev/kvm required; enable nested KVM"
         emulator -accel-check >&2 || fail "KVM acceleration unavailable"
@@ -518,6 +744,6 @@ case ${1:-status} in
         state=stopped
         publish
         ;;
-    *) fail "usage: sw-android-emu.sh start|status|stop|liveness|recover [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
+    *) fail "usage: sw-android-emu.sh start|status|stop|liveness|recover [BOOT_ID]|revoke [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
 esac
 cat "$state_file"
