@@ -51,6 +51,8 @@ impl Proxied {
         journal.retain(|e| !deleted(e.seq));
         if !journal.iter().any(|e| matches!(e.body, Body::Accepted(_))) {
             self.journals.remove(&operation);
+        } else if journal.capacity() > journal.len().saturating_mul(4).max(32) {
+            journal.shrink_to(journal.len().max(16));
         }
         true
     }

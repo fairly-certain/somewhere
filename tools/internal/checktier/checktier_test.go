@@ -1193,3 +1193,17 @@ func TestTargetedRunsTSComputeProviderConformNotSmoke(t *testing.T) {
 	hasNot(t, noBun, "test/conform.ts", "sw-conform")
 	said(t, noBun, "Provider conform: freestyle changed, but bun is not installed; skipping test/conform.ts")
 }
+
+func TestSmokeRunsBoundaryAPICheckForSurfaceCrates(t *testing.T) {
+	// Changing a surface crate (e.g. sw-kernel) schedules `sw-boundary --test api` in smoke.
+	surface := choose(Smoke, "core/kernel/src/compact.rs")
+	has(t, surface, "cargo test --locked -p sw-boundary --test api")
+
+	// Changing a client surface crate (sw-client-core) also schedules it.
+	client := choose(Smoke, "clients/core/src/lib.rs")
+	has(t, client, "cargo test --locked -p sw-boundary --test api")
+
+	// Changing a non-surface crate (e.g. sw-family-pools) does not schedule it.
+	nonSurface := choose(Smoke, "families/pools/src/lib.rs")
+	hasNot(t, nonSurface, "cargo test --locked -p sw-boundary --test api")
+}

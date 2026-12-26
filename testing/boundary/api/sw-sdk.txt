@@ -257,6 +257,7 @@ sw_sdk::StreamResponse: impl StreamResponse :: async fn write_to<W: AsyncWrite +
 sw_sdk::StreamResponse: impl StreamResponse :: fn header(&self, name: &str) -> Option<&str>
 sw_sdk::StreamResponse: impl std::fmt::Debug for StreamResponse
 sw_sdk::StreamResponse: struct StreamResponse {..}
+sw_sdk::Target.force: bool
 sw_sdk::Target.generation: Option<ResourceGeneration>
 sw_sdk::Target.resource: String
 sw_sdk::Target: struct Target {}  #[derive(Clone, Debug, Eq, PartialEq)]

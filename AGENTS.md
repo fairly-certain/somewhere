@@ -29,6 +29,9 @@ Inside a running machine, prefer typed `workspace.*` tools (or `sw fs ...`) over
 - **Transfers:** use `sw machine cp`, `sw fs sync`, `sw transfer`, and `sw artifacts`. Never store file payload bytes in SQLite, event logs, or transcripts.
 - **Screen-share (`plugged-in-seat`):** preserve optional `max_fps` (`1..=240`, `None`/`null` = legacy 60 fps; reject `0`, `> 240`, non-integer fail-closed) without hard-clamping to `60`, and keep `seat_v2_max_fps_wire_contract_matches_plugged_in_seat` passing.
 - **Local Firecracker stale-login check:** if Firecracker socket access fails, compare `id` with `getent group sw-admin`. Missing group in `id` means a stale login: pause and ask for a fresh session rather than bypassing with `sudo`, `newgrp`, or `sg`.
+- **Exhaustive journal matches:** always use exhaustive `match` (avoid `matches!` wildcards) over `Body` and `Admitted` in compaction and replication paths so `clippy::wildcard_enum_match_arm` forces every new variant to declare its handling.
+- **Rolling-deploy schema warning:** persisted journal entry structs (such as `RetainedBase`) carry `#[serde(deny_unknown_fields)]`; adding fields breaks older readers during rolling deploys unless handled with backward-compatible versioning.
+- **Host install profile & macOS codesign:** use `DEV_PROFILE=dist` for long-running host installs (`gates` ships an un-LTO ~72 MB binary adding ~25 MiB `Pss_File` on Linux), and run `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed` on macOS.
 
 ### Local Rust builds (Ohm) & cache hygiene
 
@@ -58,6 +61,8 @@ Use remote sandboxes for heavy Rust/Go compiles, release builds, `targeted` suit
   2. **End of a feature (`make targeted`):** adds crash-sweep, transitive Go importers, and subsystem `swd-rust` gates (`dev` profile); prints reachable live gates for owner approval.
   3. **Milestone cuts only (with owner approval):** `make pre-push`, `make live-docker-kill`, Mac/Firecracker live gates. Resume failed gates instead of restarting (`SOMEWHERE_DOCKER_KILL_FRESH=1` only for fresh cuts).
 - **Keep the loop fast:** docs-only changes need only `make doc-links spellcheck`; never build `dist`/LTO in non-release checks (use `gates` or `dev`); trigger `somewhere-ci.yml` once at the end of a batch rather than per small push; stress a new test 200x once when written; tell the owner before starting any check taking 30+ minutes.
+- **Structural rules & deterministic tests:** run `AST_GREP_VERSION=0.51.1 ./tools/scripts/ast-grep.sh` (and `./tools/scripts/ast-grep_test.sh` when editing rules or the script). `no-real-time-in-tests` and `no-real-timeout-in-tests` ban real wall-clock reads, sleeps, and timeouts in tests; use deterministic `Notify`/manual polling or `#[tokio::test(start_paused = true)]`.
+- **Public API listings:** surface crate API changes require `cargo test -p sw-boundary --locked` (regenerate with `SOMEWHERE_API_BLESS=1 cargo test -p sw-boundary --test api` and review the `testing/boundary/api/*.txt` diff).
 - Catch repeated defect classes with a static check (`ast-grep`, type, or structural test) in the same commit. Run `go mod tidy` after Go dependency changes and preserve fuzz seeds under `testdata/fuzz/`. See the [contributor guide](docs/contributing/README.md).
 
 ## Agent evaluation suite

@@ -1,18 +1,19 @@
 //! The Operation record as a fold of its entries (fixtures decision 29): nothing on the
 //! record exists outside its journal, so the record is a pure function of it.
 
+mod admit;
 mod types;
 
+use admit::admit;
 pub(crate) use types::EffectStart;
 pub use types::{Acquisition, Operation, Pending, Progress, SubjectState, Waiting};
 
 use crate::attempt::RestartCount;
 use crate::entry::{Admitted, Body, Entry, EntryKind, EntryRef, ResultRecorded, Unreadable};
-use crate::interaction::{InteractionEvent, InteractionState};
 use crate::reason;
-use crate::state::{Live, OperationState, Terminal, TerminalKind, WaitSubject};
+use crate::state::{Live, OperationState, Terminal, TerminalKind};
 
-fn order(entry: &Entry, detail: impl Into<String>) -> Unreadable {
+pub(super) fn order(entry: &Entry, detail: impl Into<String>) -> Unreadable {
     Unreadable {
         seq: Some(entry.seq),
         operation: Some(entry.operation),
@@ -33,13 +34,25 @@ pub(crate) fn fold_with_state(entries: &[Entry]) -> Result<(Operation, EffectSta
     fold_each(entries, |_, _| {})
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartJumpMode {
+    /// Strict authority fold: no restart gap without a preceding `Resnapshot` boundary.
+    Strict,
+    /// Replica live-folding before a newer `Resnapshot` arrives: allows monotonic forward
+    /// jumps on `latest_only` journals after the last seen resnapshot.
+    PostResnapshotOnly,
+    /// Replica fallback pruning after a new `Resnapshot` was appended to an unpruned journal:
+    /// allows monotonic forward jumps across stale pre-resnapshot begins on `latest_only`.
+    AnyLatestOnly,
+}
+
 /// Folds a replicated open journal in log order while a `latest_only` Operation may still be
 /// waiting for a later compaction `Resnapshot` frame: allows strictly monotonic forward
 /// restart jumps (`restart >= op.restarts`) after the last seen resnapshot on `latest_only`
 /// journals so `Result` entries fold at their true log sequence instead of being deferred past
 /// newer entries. Decreasing restarts and `Retention::Full` jumps are still rejected.
 pub(crate) fn fold_for_replica(entries: &[Entry]) -> Result<Operation, Unreadable> {
-    fold_each_inner(entries, |_, _| {}, true).map(|(op, _)| op)
+    fold_each_inner(entries, |_, _| {}, RestartJumpMode::PostResnapshotOnly).map(|(op, _)| op)
 }
 
 /// [`fold`], showing `before` the record as it stands before each entry after the first two:
@@ -48,13 +61,22 @@ pub(crate) fn fold_each(
     entries: &[Entry],
     before: impl FnMut(&Operation, &Entry),
 ) -> Result<(Operation, EffectStart), Unreadable> {
-    fold_each_inner(entries, before, false)
+    fold_each_inner(entries, before, RestartJumpMode::Strict)
+}
+
+/// [`fold_each`] allowing monotonic forward restart jumps across stale pre-resnapshot begins
+/// on `latest_only` journals during replica fallback pruning before those begins are removed.
+pub(crate) fn fold_each_for_replica(
+    entries: &[Entry],
+    before: impl FnMut(&Operation, &Entry),
+) -> Result<(Operation, EffectStart), Unreadable> {
+    fold_each_inner(entries, before, RestartJumpMode::AnyLatestOnly)
 }
 
 fn fold_each_inner(
     entries: &[Entry],
     mut before: impl FnMut(&Operation, &Entry),
-    allow_compacted_restart_jump: bool,
+    restart_jump_mode: RestartJumpMode,
 ) -> Result<(Operation, EffectStart), Unreadable> {
     let mut iter = entries.iter();
     let (Some(first), Some(second)) = (iter.next(), iter.next()) else {
@@ -155,7 +177,7 @@ fn fold_each_inner(
             &mut begun,
             &mut seen_restart_anchor,
             pre_resnapshot,
-            allow_compacted_restart_jump,
+            restart_jump_mode,
         )?;
     }
     Ok((op, begun))
@@ -168,7 +190,14 @@ pub(crate) fn fold_step(
     begun: &mut EffectStart,
 ) -> Result<(), Unreadable> {
     let mut seen_restart_anchor = *begun != EffectStart::Not;
-    fold_step_with_base(op, entry, begun, &mut seen_restart_anchor, None, false)
+    fold_step_with_base(
+        op,
+        entry,
+        begun,
+        &mut seen_restart_anchor,
+        None,
+        RestartJumpMode::Strict,
+    )
 }
 
 fn fold_step_with_base(
@@ -177,7 +206,7 @@ fn fold_step_with_base(
     begun: &mut EffectStart,
     seen_restart_anchor: &mut bool,
     pre_resnapshot: Option<(crate::cursor::Seq, RestartCount)>,
-    allow_compacted_restart_jump: bool,
+    restart_jump_mode: RestartJumpMode,
 ) -> Result<(), Unreadable> {
     apply(
         op,
@@ -185,7 +214,7 @@ fn fold_step_with_base(
         begun,
         seen_restart_anchor,
         pre_resnapshot,
-        allow_compacted_restart_jump,
+        restart_jump_mode,
     )?;
     op.entry_count = op.entry_count.saturating_add(1);
     op.last = EntryRef {
@@ -203,7 +232,7 @@ fn apply(
     begun: &mut EffectStart,
     seen_restart_anchor: &mut bool,
     pre_resnapshot: Option<(crate::cursor::Seq, RestartCount)>,
-    allow_compacted_restart_jump: bool,
+    restart_jump_mode: RestartJumpMode,
 ) -> Result<(), Unreadable> {
     if entry.operation != op.id {
         return Err(order(entry, "an entry of another Operation"));
@@ -266,12 +295,17 @@ fn apply(
             // checked strictly against the preceding restart count.
             let is_first_pre_snap = !*seen_restart_anchor
                 && pre_resnapshot.is_some_and(|(snap_seq, _)| entry.seq < snap_seq);
+            let allows_jump = op.retention == crate::state::Retention::LatestOnly
+                && match restart_jump_mode {
+                    RestartJumpMode::Strict => false,
+                    RestartJumpMode::PostResnapshotOnly => {
+                        pre_resnapshot.is_none_or(|(snap_seq, _)| entry.seq > snap_seq)
+                    }
+                    RestartJumpMode::AnyLatestOnly => true,
+                };
             let expected = if is_first_pre_snap && let Some((_, snap_restarts)) = pre_resnapshot {
                 0..=snap_restarts.get()
-            } else if allow_compacted_restart_jump
-                && op.retention == crate::state::Retention::LatestOnly
-                && pre_resnapshot.is_none_or(|(snap_seq, _)| entry.seq > snap_seq)
-            {
+            } else if allows_jump {
                 op.restarts.get()..=u32::MAX
             } else if *begun == EffectStart::Begun {
                 op.restarts.get()..=op.restarts.get() + 1
@@ -400,263 +434,6 @@ pub(crate) fn same_read(a: &ResultRecorded, b: &ResultRecorded) -> bool {
     a.state == b.state && a.summary == b.summary && a.output == b.output && a.error == b.error
 }
 
-/// Folds an admitted entry.
-fn admit(
-    op: &mut Operation,
-    entry: &Entry,
-    admitted: &Admitted,
-    seen_restart_anchor: &mut bool,
-) -> Result<(), Unreadable> {
-    match admitted {
-        Admitted::Wait {
-            subjects,
-            policy,
-            until,
-            ask,
-            interaction,
-            deadline,
-            purpose,
-        } => {
-            if let Some(WaitSubject::LeaseReleased(lease)) = subjects.first() {
-                op.acquisition = Acquisition::Waiting(*lease);
-            } else if purpose.as_deref() == Some(crate::pipeline::BORROWER_WAIT_PURPOSE)
-                && let Some(WaitSubject::OperationSettled(sib)) = subjects.first()
-            {
-                op.acquisition = Acquisition::WaitingBorrower(*sib);
-            }
-            let attempt = subjects.iter().find_map(|s| {
-                if let WaitSubject::Attempt(_, n) = s {
-                    Some(*n)
-                } else {
-                    None
-                }
-            });
-            if let Some(n) = attempt {
-                op.attempts = op.attempts.max(n.get());
-            }
-            match (interaction, attempt, deadline) {
-                (Some(raised), Some(attempt), Some(deadline)) => {
-                    InteractionState::apply(
-                        &mut op.interaction,
-                        InteractionEvent::Raise {
-                            raised,
-                            attempt,
-                            at: entry.at,
-                            deadline: *deadline,
-                        },
-                    );
-                    // The run waits on a person: its effect is not open while it waits.
-                    op.effect_open = false;
-                }
-                (Some(_), _, _) => {
-                    return Err(order(
-                        entry,
-                        "an interaction's wait names its attempt and deadline",
-                    ));
-                }
-                (None, _, _) => {
-                    InteractionState::apply(&mut op.interaction, InteractionEvent::Close);
-                    // A wait the running handler asked for closes its run; the wake runs
-                    // the effect again.
-                    if op.effect_open {
-                        op.awaiting = true;
-                        op.effect_open = false;
-                    }
-                }
-            }
-            op.waiting = Some(Waiting {
-                subjects: subjects
-                    .iter()
-                    .map(|s| SubjectState {
-                        subject: s.clone(),
-                        satisfied: false,
-                        failed: false,
-                    })
-                    .collect(),
-                policy: *policy,
-                until: *until,
-                purpose: purpose.clone(),
-                ask: ask.clone(),
-                interaction: interaction.clone(),
-                deadline: *deadline,
-                since: entry.at,
-            });
-            op.state = OperationState::Live(Live::Waiting);
-        }
-        Admitted::Event { subject, failed } => {
-            if let (Acquisition::Waiting(on), WaitSubject::LeaseReleased(released)) =
-                (op.acquisition, subject)
-                && on == *released
-            {
-                op.acquisition = Acquisition::Released(on);
-            }
-            if let (Acquisition::WaitingBorrower(on), WaitSubject::OperationSettled(settled)) =
-                (op.acquisition, subject)
-                && on == *settled
-            {
-                op.acquisition = Acquisition::BorrowerSettled(on);
-            }
-            if let WaitSubject::Time(at) = subject
-                && op
-                    .waiting
-                    .as_ref()
-                    .is_some_and(|w| w.subjects.iter().any(|s| &s.subject == subject))
-            {
-                InteractionState::apply(&mut op.interaction, InteractionEvent::Wake(*at));
-            }
-            wake(op, subject, *failed);
-        }
-        Admitted::Answer {
-            subject,
-            pinned,
-            leases,
-            borrowed_leases,
-            owner,
-            ..
-        } => {
-            if let Some(pinned) = pinned {
-                op.pinned = (**pinned).clone();
-            }
-            op.leases.extend(leases.iter().copied());
-            op.borrowed_leases.extend(borrowed_leases.iter().copied());
-            if owner.is_some() {
-                op.owner = *owner;
-            }
-            if let WaitSubject::Attempt(_, n) = subject {
-                InteractionState::apply(&mut op.interaction, InteractionEvent::Answer(*n));
-            }
-            wake(op, subject, false);
-        }
-        Admitted::Cancel { .. } => op.cancel_requested = true,
-        Admitted::Steer {
-            key,
-            arguments,
-            applied,
-        }
-        | Admitted::Queue {
-            key,
-            arguments,
-            applied,
-        } => {
-            let queue = matches!(admitted, Admitted::Queue { .. });
-            match applied {
-                None => op.pending.push(Pending {
-                    key: key.clone(),
-                    queue,
-                    arguments: arguments.clone(),
-                }),
-                Some(_) => {
-                    let before = op.pending.len();
-                    op.pending.retain(|p| &p.key != key);
-                    if op.pending.len() == before {
-                        return Err(order(entry, "a steer applied that was never admitted"));
-                    }
-                    op.arguments = arguments.clone();
-                }
-            }
-        }
-        Admitted::Undo { compensation, .. } => {
-            if compensation.is_some() {
-                op.compensation = *compensation;
-            }
-        }
-        Admitted::Abandon { .. } | Admitted::GiveWay { .. } => {}
-        Admitted::Progress {
-            stage,
-            completed,
-            total,
-        } => {
-            op.progress = Some(Progress {
-                stage: stage.clone(),
-                completed: *completed,
-                total: *total,
-            });
-        }
-        Admitted::Child { child } => match op.children.iter_mut().find(|c| c.key == child.key) {
-            Some(known) => *known = child.clone(),
-            None => op.children.push(child.clone()),
-        },
-        Admitted::Acquire {
-            leases,
-            borrowed_leases,
-            owner,
-        } => {
-            op.leases.extend(leases.iter().copied());
-            op.borrowed_leases.extend(borrowed_leases.iter().copied());
-            op.acquisition = Acquisition::Taken;
-            if owner.is_some() {
-                op.owner = *owner;
-            }
-        }
-        // A resolution is evidence on the owner; the event entry beside it wakes it, or the
-        // reopen entry beside it reopens the Operation it names.
-        Admitted::Resolve { .. } => {}
-        // An establishment is evidence on the transfer; the event entry beside it wakes it.
-        Admitted::Establish { .. } => {}
-        // Folded before settlement is checked, in `apply`.
-        Admitted::Reopen { .. } => {}
-        Admitted::Repin { pinned, .. } => op.pinned = (**pinned).clone(),
-        Admitted::Resume { restart } => {
-            if *restart > op.restarts {
-                op.run_restarts = RestartCount::new(op.run_restarts.get() + 1);
-            }
-            op.restarts = op.restarts.max(*restart);
-            *seen_restart_anchor = true;
-        }
-        Admitted::NextRead {
-            at,
-            cause,
-            delayed_seconds,
-        } => {
-            if !crate::schedule::fold_next_read(op, entry.at, *at, *cause, *delayed_seconds) {
-                return Err(order(entry, "a next read of an Operation with no schedule"));
-            }
-        }
-        Admitted::Trigger { subject, .. } => {
-            // A trigger while a read is in flight marks it: the next read is due once it
-            // concludes (crate::schedule::ReadAt::ReadingTriggered).
-            if op.effect_open
-                && let Some(schedule) = &mut op.schedule
-            {
-                schedule.cycle = crate::schedule::ReadCycle::TriggeredDuringRead;
-            }
-            wake(op, subject, false);
-        }
-        // A grant's record of what its run read and registered changes nothing the record
-        // shows: the grant's own fold reads them (crate::delegation).
-        Admitted::Read { .. } | Admitted::Register { .. } => {}
-        // What a proxy record ran changes nothing its record shows (crate::proxy).
-        Admitted::Proxied { .. } => {}
-        // A step moves its workspace's Generation, which the kernel's workspace fold
-        // reads (crate::workspace); the record shows it in the result.
-        Admitted::Step { .. } => {}
-    }
-    Ok(())
-}
-
-/// Marks `subject` satisfied; a wait whose policy is then satisfied ends.
-fn wake(op: &mut Operation, subject: &WaitSubject, failed: bool) {
-    let Some(waiting) = &mut op.waiting else {
-        return;
-    };
-    for state in waiting
-        .subjects
-        .iter_mut()
-        .filter(|s| &s.subject == subject)
-    {
-        state.satisfied = true;
-        state.failed |= failed;
-    }
-    if waiting.woken() && !op.state.is_settled() {
-        // A wait on a person woken continues the run that raised it.
-        if waiting.interaction.is_some() {
-            op.effect_open = true;
-        }
-        op.waiting = None;
-        op.state = OperationState::Live(Live::Running);
-    }
-}
-
 /// The terminal state a result names.
 fn terminal(result: &ResultRecorded) -> Terminal {
     let reason = || {
@@ -675,77 +452,4 @@ fn terminal(result: &ResultRecorded) -> Terminal {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::attempt::RestartLimit;
-    use crate::cursor::Seq;
-    use crate::state::EffectClass;
-
-    const JOURNAL: &str = include_str!(
-        "../../../docs/proposals/forge/core-platform/fixtures/journal-start-machine.jsonl"
-    );
-
-    fn journal() -> Vec<Entry> {
-        JOURNAL
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn the_fixture_journal_folds_into_a_succeeded_start() {
-        let op = fold(&journal()).unwrap();
-        assert_eq!(op.capability.as_str(), "machine.start.v1");
-        assert_eq!(op.state, OperationState::Settled(Terminal::Succeeded));
-        assert_eq!(op.effect, EffectClass::ReconcilableWrite);
-        assert_eq!(op.pinned.resource, Some(14));
-        assert_eq!(op.restarts, RestartCount::ZERO);
-        assert_eq!(op.restart_limit, RestartLimit::default());
-        assert!(op.leases.is_empty(), "settled releases every Lease");
-        assert_eq!(op.cursor, Seq::new(4183));
-        assert_eq!(op.published, ["machines", "operation"]);
-        assert_eq!(op.result.as_ref().unwrap().summary, "int-9313 is running.");
-        assert_eq!(op.receipts.len(), 1);
-        assert_eq!(op.last.kind, EntryKind::Settled);
-    }
-
-    #[test]
-    fn every_prefix_of_the_journal_folds_to_its_live_state() {
-        let entries = journal();
-        let states: Vec<&str> = (2..=entries.len())
-            .map(|n| fold(&entries[..n]).unwrap().state.as_str())
-            .collect();
-        assert_eq!(
-            states,
-            [
-                "accepted",
-                "running",
-                "running",
-                "completing",
-                "completing",
-                "succeeded"
-            ]
-        );
-    }
-
-    #[test]
-    fn entries_out_of_order_are_unreadable() {
-        let entries = journal();
-        let mut swapped = entries.clone();
-        swapped.swap(0, 1);
-        assert!(fold(&swapped).is_err());
-        let skip_begun: Vec<Entry> = entries
-            .iter()
-            .filter(|e| e.kind() != EntryKind::EffectBegun)
-            .cloned()
-            .collect();
-        let error = fold(&skip_begun).unwrap_err();
-        assert_eq!(error.reason, reason::SW_JOURNAL_ORDER);
-        let mut twice = entries.clone();
-        let mut again = entries[6].clone();
-        again.seq = Seq::new(5000);
-        twice.push(again);
-        assert!(fold(&twice).is_err(), "settled twice");
-        assert!(fold(&entries[..1]).is_err());
-    }
-}
+mod tests;

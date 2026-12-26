@@ -1,0 +1,48 @@
+# Calling `journal.retain(...)` after compaction or tombstone pruning without shrinking the
+# backing `Vec<Entry>` leaves peak capacity allocated indefinitely in memory.
+id: no-unshrunk-journal-retain
+language: rust
+severity: error
+message: journal.retain(...) must be accompanied by shrink_journal(journal) or journal.shrink_to(...) on the same binding in the same block
+note: Call `shrink_journal(journal)` (in `sw-kernel`) or `journal.shrink_to(journal.len().max(16))` when `journal.capacity() > journal.len().saturating_mul(4).max(32)` after `journal.retain(...)` so compacted journals release excess backing capacity.
+files:
+  - "core/kernel/src/compact.rs"
+  - "core/kernel/src/kernel/idle.rs"
+  - "core/kernel/src/replica.rs"
+  - "daemon/federation/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+rule:
+  pattern: $JOURNAL.retain($$$ARGS)
+  not:
+    any:
+      - inside:
+          stopBy:
+            kind: block
+          kind: expression_statement
+          precedes:
+            stopBy: end
+            any:
+              - pattern: shrink_journal($JOURNAL)
+              - pattern: crate::compact::shrink_journal($JOURNAL)
+              - pattern: $JOURNAL.shrink_to($$$)
+              - has:
+                  stopBy: end
+                  any:
+                    - pattern: shrink_journal($JOURNAL)
+                    - pattern: crate::compact::shrink_journal($JOURNAL)
+                    - pattern: $JOURNAL.shrink_to($$$)
+      - inside:
+          stopBy: end
+          follows:
+            kind: attribute_item
+            regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+constraints:
+  JOURNAL:
+    regex: '(^|\.)[a-z_]*journal$'

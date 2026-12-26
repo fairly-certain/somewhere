@@ -92,6 +92,23 @@ var wiringRows = []string{"--features", "harness", "--test", "harness"}
 // them. About 1 s once built. A change to sw-conform runs the matrix with its own tests.
 var bundleMatrixCrates = []string{"sw-bundle", "sw-extensions", "swd", "sw-conformance"}
 
+// surfaceAPICrates are the crates whose change runs `sw-boundary --test api` in smoke so
+// public API listing drift in testing/boundary/api/*.txt is caught on every edit (union of
+// boundary.toml [api_listing] and core/policy surface crates).
+var surfaceAPICrates = []string{
+	"sw-kernel-types",
+	"sw-kernel",
+	"sw-sdk",
+	"sw-claims",
+	"sw-conditions",
+	"sw-policy",
+	"sw-core",
+	"sw-contract",
+	"sw-boundary",
+	"sw-client-core",
+	"sw-verb",
+}
+
 // bundleMatrixRun is the matrix's run: its flags after cargo test --locked.
 var bundleMatrixRun = []string{"-p", "sw-conform", "--test", "bundle_conformance_matrix"}
 

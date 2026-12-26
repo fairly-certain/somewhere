@@ -1,0 +1,67 @@
+id: no-unshrunk-journal-retain
+valid:
+  - |
+    fn prune(journal: &mut Vec<Entry>, prune: &BTreeSet<Seq>) {
+        journal.retain(|e| !prune.contains(&e.seq));
+        shrink_journal(journal);
+    }
+  - |
+    fn prune_tail(journal: &mut Vec<Entry>, gone: &BTreeSet<Seq>) {
+        { journal.retain(|e| !gone.contains(&e.seq)); shrink_journal(journal) }
+    }
+  - |
+    fn tombstone(journals: &mut BTreeMap<OperationId, Vec<Entry>>, op: OperationId, deleted: impl Fn(Seq) -> bool) {
+        if let Some(journal) = journals.get_mut(&op) {
+            journal.retain(|e| !deleted(e.seq));
+            if journal.is_empty() {
+                journals.remove(&op);
+            } else {
+                crate::compact::shrink_journal(journal);
+            }
+        }
+    }
+  - |
+    fn tombstone_fed(journals: &mut BTreeMap<OperationId, Vec<Entry>>, op: OperationId, deleted: impl Fn(Seq) -> bool) {
+        if let Some(journal) = journals.get_mut(&op) {
+            journal.retain(|e| !deleted(e.seq));
+            if journal.is_empty() {
+                journals.remove(&op);
+            } else if journal.capacity() > journal.len().saturating_mul(4).max(32) {
+                journal.shrink_to(journal.len().max(16));
+            }
+        }
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper(journal: &mut Vec<Entry>) {
+            journal.retain(|e| e.seq.get() > 0);
+        }
+    }
+invalid:
+  - |
+    fn prune_bad(journal: &mut Vec<Entry>, prune: &BTreeSet<Seq>) {
+        journal.retain(|e| !prune.contains(&e.seq));
+    }
+  - |
+    fn prune_wrong_binding(journal: &mut Vec<Entry>, other: &mut Vec<Entry>, gone: &BTreeSet<Seq>) {
+        journal.retain(|e| !gone.contains(&e.seq));
+        shrink_journal(other);
+    }
+  - |
+    fn tombstone_bad(journals: &mut BTreeMap<OperationId, Vec<Entry>>, op: OperationId, deleted: impl Fn(Seq) -> bool) {
+        if let Some(journal) = journals.get_mut(&op) {
+            journal.retain(|e| !deleted(e.seq));
+            if journal.is_empty() {
+                journals.remove(&op);
+            }
+        }
+    }
+  - |
+    fn sibling_branch_does_not_cover_unshrunk(journal: &mut Vec<Entry>, cond: bool) {
+        if cond {
+            journal.retain(|e| e.seq.get() > 0);
+        } else {
+            shrink_journal(journal);
+        }
+    }

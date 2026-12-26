@@ -35,7 +35,7 @@ disallowed-methods = [
     { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite through sw_store" },
     # process
     { path = "std::process::Command::new", reason = "use the Runner, which kills the process group" },
-    { path = "tokio::process::Command::new", reason = "use the Runner, which kills the process group" },
+    { path = "tokio::process::Command::new", allow-invalid = true, reason = "use the Runner, which kills the process group" },
     # spawn: a named thread is as unowned as an unnamed one
     { path = "tokio::spawn", reason = "name the owner that joins or aborts this task" },
     { path = "tokio::task::spawn_blocking", reason = "name the owner that joins or aborts this task" },

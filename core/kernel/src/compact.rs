@@ -164,6 +164,13 @@ fn delete_candidates(
         })
         .map(|e| e.seq)
         .next_back();
+    // Keep only the latest `Admitted::Progress` entry so long-lived recurring operations
+    // do not accumulate superseded progress updates while `op.progress` refolds the same.
+    let latest_progress = entries
+        .iter()
+        .filter(|e| matches!(e.body, Body::Admitted(Admitted::Progress { .. })))
+        .map(|e| e.seq)
+        .next_back();
     // Preserve up to `FAILING_SCHEDULE_THRESHOLD - 1` trailing failed Results before
     // `run_start` when the newest Result is itself a failure, so compaction never drops
     // `consecutive_failures` below `FAILING_SCHEDULE_THRESHOLD` while staying O(1) bounded.
@@ -194,15 +201,60 @@ fn delete_candidates(
             }
         }
     }
-    let has_interaction = entries.iter().any(|e| {
-        matches!(
-            e.body,
+    // Use `operation::fold_each` (the real Operation fold, never a duplicate state machine) to
+    // record the exact `Wait`/`Event` entries that actually close or expire an `Open` interaction
+    // while `op.waiting` still holds its deadline. Stale deadline events that arrived after
+    // another wake already cleared `op.waiting` are NOT recorded here and are compacted away,
+    // so replay can never turn `Open` or `Closed` into `Expired`.
+    let mut interaction_transitions: std::collections::BTreeSet<Seq> =
+        std::collections::BTreeSet::new();
+    let collect_ix = |out: &mut std::collections::BTreeSet<Seq>, before: &Operation, e: &Entry| {
+        let Some(ix) = before.interaction.as_ref() else {
+            return;
+        };
+        if ix.status() != crate::interaction::InteractionStatus::Open {
+            return;
+        }
+        match &e.body {
             Body::Admitted(Admitted::Wait {
-                interaction: Some(_),
+                interaction: None, ..
+            }) => {
+                out.insert(e.seq);
+            }
+            Body::Admitted(Admitted::Event {
+                subject: crate::state::WaitSubject::Time(at),
                 ..
-            })
-        )
-    });
+            }) if *at == ix.deadline
+                && before.waiting.as_ref().is_some_and(|w| {
+                    w.subjects
+                        .iter()
+                        .any(|s| s.subject == crate::state::WaitSubject::Time(*at))
+                }) =>
+            {
+                out.insert(e.seq);
+            }
+            Body::Accepted(_)
+            | Body::Intent(_)
+            | Body::Admitted(_)
+            | Body::EffectBegun(_)
+            | Body::Receipt(_)
+            | Body::Result(_)
+            | Body::Published(_)
+            | Body::Settled(_)
+            | Body::Note(_)
+            | Body::Resnapshot(_) => {}
+        }
+    };
+    if crate::operation::fold_each(entries, |before, e| {
+        collect_ix(&mut interaction_transitions, before, e);
+    })
+    .is_err()
+    {
+        interaction_transitions.clear();
+        let _ = crate::operation::fold_each_for_replica(entries, |before, e| {
+            collect_ix(&mut interaction_transitions, before, e);
+        });
+    }
     // For recurring scheduled operations whose unchanged polls append
     // `(Event, EffectBegun, NextRead)` without a new `Result`, keep the active tail starting
     // at the newest `Admitted::NextRead` and compact earlier superseded cycles.
@@ -247,29 +299,70 @@ fn delete_candidates(
             {
                 return true;
             }
+            if matches!(e.body, Body::Admitted(Admitted::Progress { .. }))
+                && Some(e.seq) != latest_progress
+            {
+                return true;
+            }
             if e.seq < run_start {
                 if Some(e.seq) == previous || kept_trailing_failures.contains(&e.seq) {
                     return false;
                 }
-                // A note is never compacted, a trigger a client sent keeps its key so the
-                // same key delivered again is still the same trigger, an approval answer
-                // keeps the pinned generations, leases, borrowed leases, and owner recorded
-                // when the Operation resumed, acquire/cancel keep lease ownership and
-                // cancellation state, and steer/queue keep both steered arguments and
-                // IntentKey idempotency.
-                return !matches!(
-                    e.body,
-                    Body::Note(_)
-                        | Body::Admitted(
-                            Admitted::Trigger { key: Some(_), .. }
-                                | Admitted::Repin { .. }
-                                | Admitted::Answer { .. }
-                                | Admitted::Acquire { .. }
-                                | Admitted::Cancel { .. }
-                                | Admitted::Steer { .. }
-                                | Admitted::Queue { .. }
-                        )
-                );
+                // Exhaustive match over `Body` and `Admitted` (no wildcards): `clippy::wildcard_enum_match_arm`
+                // forces every future variant to declare explicitly whether compaction preserves or deletes it.
+                // A note is never compacted, a trigger a client sent keeps its key so the same key delivered
+                // again is still the same trigger, an approval answer keeps the pinned generations, leases,
+                // borrowed leases, and owner recorded when the Operation resumed, acquire/cancel keep lease
+                // ownership and cancellation state, steer/queue keep both steered arguments and IntentKey
+                // idempotency, child records keep `op.children`, attempt/interaction waits keep `op.attempts`
+                // and `op.interaction`, and the latest repin/progress keep the current pinned tuple and progress.
+                return match &e.body {
+                    Body::Note(_) => false,
+                    Body::Accepted(_)
+                    | Body::Intent(_)
+                    | Body::EffectBegun(_)
+                    | Body::Receipt(_)
+                    | Body::Result(_)
+                    | Body::Published(_)
+                    | Body::Settled(_)
+                    | Body::Resnapshot(_) => true,
+                    Body::Admitted(admitted) => match admitted {
+                        Admitted::Trigger { key: Some(_), .. }
+                        | Admitted::Answer { .. }
+                        | Admitted::Acquire { .. }
+                        | Admitted::Cancel { .. }
+                        | Admitted::Steer { .. }
+                        | Admitted::Queue { .. }
+                        | Admitted::Child { .. } => false,
+                        Admitted::Repin { .. } => Some(e.seq) != latest_pin,
+                        Admitted::Progress { .. } => Some(e.seq) != latest_progress,
+                        Admitted::Wait {
+                            subjects,
+                            interaction,
+                            ..
+                        } => {
+                            !interaction_transitions.contains(&e.seq)
+                                && interaction.is_none()
+                                && !subjects
+                                    .iter()
+                                    .any(|s| matches!(s, crate::state::WaitSubject::Attempt(_, _)))
+                        }
+                        Admitted::Event { .. } => !interaction_transitions.contains(&e.seq),
+                        Admitted::Trigger { key: None, .. }
+                        | Admitted::Undo { .. }
+                        | Admitted::Abandon { .. }
+                        | Admitted::GiveWay { .. }
+                        | Admitted::Resolve { .. }
+                        | Admitted::Reopen { .. }
+                        | Admitted::Establish { .. }
+                        | Admitted::Resume { .. }
+                        | Admitted::NextRead { .. }
+                        | Admitted::Read { .. }
+                        | Admitted::Register { .. }
+                        | Admitted::Step { .. }
+                        | Admitted::Proxied { .. } => true,
+                    },
+                };
             }
             if let Some(tail_seq) = tail_start
                 && e.seq > newest
@@ -277,42 +370,62 @@ fn delete_candidates(
             {
                 return match &e.body {
                     Body::EffectBegun(_) => true,
-                    Body::Admitted(Admitted::NextRead { .. }) => {
-                        Some(e.seq) != kept_non_budget_next_read
-                    }
-                    Body::Admitted(Admitted::Wait {
-                        subjects,
-                        ask: None,
-                        interaction: None,
-                        purpose,
-                        ..
-                    }) if !has_interaction => {
-                        purpose.as_deref() != Some(crate::pipeline::BORROWER_WAIT_PURPOSE)
-                            && !subjects.iter().any(|s| {
-                                matches!(
-                                    s,
-                                    crate::state::WaitSubject::LeaseReleased(_)
-                                        | crate::state::WaitSubject::Attempt(_, _)
-                                )
-                            })
-                    }
-                    Body::Admitted(Admitted::Event { subject, .. }) => {
-                        matches!(
-                            subject,
-                            crate::state::WaitSubject::Time(_)
-                                | crate::state::WaitSubject::OperationTrigger(_)
-                        ) || (!has_interaction
-                            && acquisition_taken
-                            && !matches!(
-                                subject,
-                                crate::state::WaitSubject::LeaseReleased(_)
-                                    | crate::state::WaitSubject::Attempt(_, _)
-                            ))
-                    }
-                    Body::Admitted(Admitted::Trigger { key: None, .. }) => true,
+                    Body::Admitted(admitted) => match admitted {
+                        Admitted::NextRead { .. } => Some(e.seq) != kept_non_budget_next_read,
+                        Admitted::Wait {
+                            subjects,
+                            ask: None,
+                            interaction: None,
+                            purpose,
+                            ..
+                        } if !interaction_transitions.contains(&e.seq) => {
+                            purpose.as_deref() != Some(crate::pipeline::BORROWER_WAIT_PURPOSE)
+                                && !subjects.iter().any(|s| {
+                                    matches!(
+                                        s,
+                                        crate::state::WaitSubject::LeaseReleased(_)
+                                            | crate::state::WaitSubject::Attempt(_, _)
+                                    )
+                                })
+                        }
+                        Admitted::Wait { .. } => false,
+                        Admitted::Event { subject, .. } => {
+                            !interaction_transitions.contains(&e.seq)
+                                && (matches!(
+                                    subject,
+                                    crate::state::WaitSubject::Time(_)
+                                        | crate::state::WaitSubject::OperationTrigger(_)
+                                ) || (acquisition_taken
+                                    && !matches!(
+                                        subject,
+                                        crate::state::WaitSubject::LeaseReleased(_)
+                                            | crate::state::WaitSubject::Attempt(_, _)
+                                    )))
+                        }
+                        Admitted::Trigger { key: None, .. } => true,
+                        Admitted::Trigger { key: Some(_), .. }
+                        | Admitted::Cancel { .. }
+                        | Admitted::Steer { .. }
+                        | Admitted::Queue { .. }
+                        | Admitted::Answer { .. }
+                        | Admitted::Undo { .. }
+                        | Admitted::Abandon { .. }
+                        | Admitted::GiveWay { .. }
+                        | Admitted::Progress { .. }
+                        | Admitted::Child { .. }
+                        | Admitted::Acquire { .. }
+                        | Admitted::Resolve { .. }
+                        | Admitted::Reopen { .. }
+                        | Admitted::Establish { .. }
+                        | Admitted::Repin { .. }
+                        | Admitted::Resume { .. }
+                        | Admitted::Read { .. }
+                        | Admitted::Register { .. }
+                        | Admitted::Step { .. }
+                        | Admitted::Proxied { .. } => false,
+                    },
                     Body::Accepted(_)
                     | Body::Intent(_)
-                    | Body::Admitted(_)
                     | Body::Receipt(_)
                     | Body::Result(_)
                     | Body::Published(_)
@@ -484,5 +597,9 @@ pub(crate) fn prune_outbox(tx: &Txn<'_, Full>, retain: usize) -> Result<usize, S
     .map_err(StoreError::from)
 }
 
+#[cfg(test)]
+mod admitted_oracle_tests;
+#[cfg(test)]
+mod interaction_oracle_tests;
 #[cfg(test)]
 mod tests;

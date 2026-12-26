@@ -712,6 +712,13 @@ func Choose(tier Tier, in Inputs) Plan {
 			Args:  []string{"cargo", "test", "--locked", "-p", "sw-boundary", "--test", "boundary", "every_file_keeps_its_size_limit"},
 		})
 	}
+	if tier == Smoke && slices.ContainsFunc(changed, func(n string) bool { return slices.Contains(surfaceAPICrates, n) }) {
+		b.add(Step{
+			Group: Rust,
+			Why:   "sw-boundary public API listing check for changed surface crates",
+			Args:  []string{"cargo", "test", "--locked", "-p", "sw-boundary", "--test", "api"},
+		})
+	}
 	var withLib, withoutLib []string
 	for _, d := range dependants {
 		if byName[d].Lib {
