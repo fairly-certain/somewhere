@@ -5084,6 +5084,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-provider-hostdir"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "regress",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-compute",
+ "sw-kernel-types",
+ "sw-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "sw-scenario"
 version = "0.2.0"
 dependencies = [
@@ -5240,6 +5258,7 @@ dependencies = [
  "sw-provider-apple",
  "sw-provider-fake",
  "sw-provider-firecracker",
+ "sw-provider-hostdir",
  "sw-store",
  "sw-transport",
  "sw-verb",

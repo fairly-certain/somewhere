@@ -75,6 +75,7 @@ sw-names = { path = "../../core/names" }
 sw-provider-fake = { path = "../../testing/provider-fake", optional = true }
 sw-provider-apple = { path = "../../providers/compute/apple" }
 sw-provider-firecracker = { path = "../../providers/compute/firecracker" }
+sw-provider-hostdir = { path = "../../providers/compute/hostdir" }
 sw-store = { path = "../../core/store" }
 sw-verb = { path = "../../core/verb" }
 sw-transport = { path = "../../daemon/transport" }

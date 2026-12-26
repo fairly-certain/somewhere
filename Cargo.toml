@@ -54,6 +54,7 @@ members = [
     "providers/compute/docker",
     "testing/provider-fake",
     "providers/compute/firecracker",
+    "providers/compute/hostdir",
     "testing/scenario",
     "sdk/rust",
     "daemon/transport",

@@ -200,11 +200,12 @@ pub struct ProjectRequires {
 }
 
 /// Returns `true` when `provider` is one of the exact lowercase local-free provider kinds exempt
-/// from the `[requires]` trust gate (`local`, `local_free`, `docker`, `apple`, `firecracker`).
+/// from the `[requires]` trust gate (`local`, `local_free`, `docker`, `apple`, `firecracker`,
+/// `hostdir`).
 pub fn is_local_free_provider(provider: &str) -> bool {
     matches!(
         provider,
-        "local" | "local_free" | "docker" | "apple" | "firecracker"
+        "local" | "local_free" | "docker" | "apple" | "firecracker" | "hostdir"
     )
 }
 
@@ -221,7 +222,7 @@ impl ProjectRequires {
 
     /// Returns `true` when `[requires]` or a `.env.ts` blueprint requires a digest-keyed
     /// `Decision`. Exact lowercase local-free providers (`local`, `local_free`, `docker`, `apple`,
-    /// `firecracker`) are exempt.
+    /// `firecracker`, `hostdir`) are exempt.
     pub fn requires_trust_approval(&self, blueprint_digest: Option<&str>) -> bool {
         if blueprint_digest.is_some_and(|d| !d.trim().is_empty()) {
             return true;

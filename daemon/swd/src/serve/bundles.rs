@@ -126,11 +126,14 @@ pub(super) fn validate_and_bind_provider_contexts(
     config: &Config,
     added: &[sw_compute::Factory],
 ) -> Result<(), SwdError> {
-    let compiled_kinds: std::collections::BTreeSet<&str> =
-        [sw_provider_firecracker::KIND, sw_provider_apple::KIND]
-            .into_iter()
-            .chain(added.iter().map(|a| a.kind.as_str()))
-            .collect();
+    let compiled_kinds: std::collections::BTreeSet<&str> = [
+        sw_provider_firecracker::KIND,
+        sw_provider_apple::KIND,
+        sw_provider_hostdir::KIND,
+    ]
+    .into_iter()
+    .chain(added.iter().map(|a| a.kind.as_str()))
+    .collect();
     let bundle_kinds: std::collections::BTreeSet<&str> = setup
         .providers
         .sessions()

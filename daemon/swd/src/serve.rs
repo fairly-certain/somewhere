@@ -278,18 +278,17 @@ fn compose(
     let added = extras.kinds()?;
     bundles::validate_and_bind_provider_contexts(&bundle_setup, config, &added)?;
     let replaced = |kind: &str| added.iter().any(|a| a.kind.as_str() == kind);
-    // Two kinds are compiled in. Every other kind is an installed provider bundle's, which
+    // Three kinds are compiled in. Every other kind is an installed provider bundle's, which
     // runs as a process (K2).
     let shipped = [
         crate::machine_host::firecracker_factory().map_err(composition_error)?,
         sw_provider_apple::factory().map_err(composition_error)?,
+        sw_provider_hostdir::factory().map_err(composition_error)?,
     ];
-    for factory in shipped {
-        if !replaced(factory.kind.as_str()) {
-            registry
-                .register(extras.factory(factory, None))
-                .map_err(composition_error)?;
-        }
+    for f in shipped.into_iter().filter(|f| !replaced(f.kind.as_str())) {
+        registry
+            .register(extras.factory(f, None))
+            .map_err(composition_error)?;
     }
     let firecracker = !replaced(sw_provider_firecracker::KIND);
     let apple = !replaced(sw_provider_apple::KIND);

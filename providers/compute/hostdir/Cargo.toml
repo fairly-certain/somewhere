@@ -1,0 +1,28 @@
+[package]
+name = "sw-provider-hostdir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The hostdir provider kind: enroll-only local host directories with process isolation, bounded WorkspaceFs confinement, and tracked process-group execution."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sw-compute = { path = "../../../core/compute" }
+sw-kernel-types = { path = "../../../core/kernel-types" }
+sw-store = { path = "../../../core/store" }
+jiff.workspace = true
+regress.workspace = true
+rustix = { workspace = true, features = ["process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

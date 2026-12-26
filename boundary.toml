@@ -121,6 +121,7 @@ sw-provider-apple = ["sw-compute", "sw-conformance", "sw-kernel-types", "sw-stor
 sw-provider-docker = ["sw-bundle", "sw-compute", "sw-conformance", "sw-kernel-types", "sw-sdk"]
 sw-provider-fake = ["sw-compute", "sw-conformance", "sw-kernel-types"]
 sw-provider-firecracker = ["sw-compute", "sw-conformance", "sw-guest-protocol", "sw-kernel-types"]
+sw-provider-hostdir = ["sw-compute", "sw-kernel-types", "sw-store"]
 # sw-power-loss and sw-store: the power-loss sweep, behind the faults feature only;
 # sw-store's faults feature plants the missing sync that sweep must catch.
 # sw-family-machines: the world's checkpoint export and import run the family's own code for
@@ -149,7 +150,7 @@ sw-emu-bridge = []
 # Test only: the daemon-wiring harness, a development edge of forged alone (phase 7, item G).
 # It drives the daemon through the client core, as decision 5 asks.
 sw-harness = ["sw-client-core"]
-swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-store", "sw-transport", "sw-verb"]
+swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-harness", "sw-kernel", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-provider-hostdir", "sw-store", "sw-transport", "sw-verb"]
 
 # Rule 6: only composition roots register. A provider or family crate is a normal
 # dependency of a root only; any crate may take one as a development dependency. An
