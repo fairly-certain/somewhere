@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
 func init() {
@@ -144,4 +148,176 @@ func TestMobileSessionCommands(t *testing.T) {
 	revokeCleanupOK = false
 	f.rejected(t, "guest revoke timed out", "session", "revoke", "mob-sess-1")
 	f.rejected(t, "invalid session ID", "session", "revoke", "../bad")
+}
+
+type localADBFakeRunner struct {
+	state       string
+	stateExit   int
+	stateStderr string
+	stateErr    error
+	bootID      string
+	bootExit    int
+	procBootID  string
+	procExit    int
+	calls       []runner.Command
+}
+
+func (l *localADBFakeRunner) Run(_ context.Context, cmd runner.Command) (runner.Result, error) {
+	l.calls = append(l.calls, cmd)
+	if len(cmd.Args) >= 3 && cmd.Args[2] == "get-state" {
+		return runner.Result{
+			Stdout:   []byte(l.state + "\n"),
+			Stderr:   []byte(l.stateStderr),
+			ExitCode: l.stateExit,
+		}, l.stateErr
+	}
+	if len(cmd.Args) >= 5 && cmd.Args[4] == "sys.boot_id" {
+		return runner.Result{
+			Stdout:   []byte(l.bootID + "\n"),
+			ExitCode: l.bootExit,
+		}, nil
+	}
+	if len(cmd.Args) >= 5 && cmd.Args[4] == "/proc/sys/kernel/random/boot_id" {
+		return runner.Result{
+			Stdout:   []byte(l.procBootID + "\n"),
+			ExitCode: l.procExit,
+		}, nil
+	}
+	return runner.Result{ExitCode: 1, Stderr: []byte("unexpected command")}, nil
+}
+
+func (l *localADBFakeRunner) Replace(runner.Command) error { return nil }
+
+func TestMobileSessionOpenLocal(t *testing.T) {
+	// Run completely outside a Git repo to prove --local needs no repo or Boat binding.
+	t.Chdir(t.TempDir())
+	f := setupDevExecFakeForged(t)
+
+	var openReq map[string]any
+	denyIsolation := false
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == mobileSessionsPath && r.Method == http.MethodPost {
+			if err := json.NewDecoder(r.Body).Decode(&openReq); err != nil {
+				t.Fatalf("decode open request: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if denyIsolation {
+				msg := "local physical device 'ZY22GN7GPB' denies mutating capabilities without allow_physical=true"
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":      false,
+					"reason":  "SW_MOBILE_ISOLATION_DENIED",
+					"message": msg,
+					"error": map[string]any{
+						"code":    "decision-denied",
+						"reason":  "SW_MOBILE_ISOLATION_DENIED",
+						"message": msg,
+					},
+				})
+				return true
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id":  "mob-local-1",
+				"socket_path": "/tmp/sw-mob-1000/m-local-1.sock",
+				"lease_id":    "lease-local-1",
+				"fence":       1,
+				"boot_id":     openReq["boot_id"],
+				"expires_at":  "2026-12-27T14:15:00Z",
+			})
+			return true
+		}
+		return false
+	}
+
+	adb := &localADBFakeRunner{state: "device", bootID: "boot-local-42"}
+	run := func(args ...string) (string, string, error) {
+		return runCLIWithFake(t, f, adb, append([]string{"mobile", "--non-interactive", "-o", "json", "session", "open"}, args...)...)
+	}
+
+	// Conflicting and empty --local flags rejected with SW_USAGE before guest selection or probing adb/daemon.
+	if _, _, err := run("--local="); err == nil || cliErrorCode(err) != "SW_USAGE" {
+		t.Fatalf("expected SW_USAGE for empty --local, got %v", err)
+	}
+	if _, _, err := run("--local=", "--target", "boat/emu-1"); err == nil || cliErrorCode(err) != "SW_USAGE" || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected SW_USAGE --local/--target conflict for empty --local, got %v", err)
+	}
+	if _, _, err := run("--local", "emulator-5554", "--target", "boat/emu-1"); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected --local/--target conflict, got %v", err)
+	}
+	if _, _, err := run("--allow-physical"); err == nil || !strings.Contains(err.Error(), "--allow-physical requires --local") {
+		t.Fatalf("expected --allow-physical without --local error, got %v", err)
+	}
+	if _, _, err := run("--local", "emulator-5554", "--device-id", "custom-alias"); err == nil || !strings.Contains(err.Error(), "local:emulator-5554") {
+		t.Fatalf("expected non-canonical --device-id error, got %v", err)
+	}
+
+	// Local emulator open works outside a Git repo with default device_id/target/name and omits "guest".
+	out, stderr, err := run("--local", "emulator-5554")
+	if err != nil {
+		t.Fatalf("local emulator open failed: %v out=%s stderr=%s", err, out, stderr)
+	}
+	var opened mobileManagedOpenResult
+	if err := json.Unmarshal([]byte(out), &opened); err != nil {
+		t.Fatalf("unmarshal local open output: %v (%s)", err, out)
+	}
+	if opened.DeviceID != "local:emulator-5554" || opened.Target != "local/emulator-5554" || opened.TargetKind != "local" || opened.BootID != "boot-local-42" {
+		t.Fatalf("unexpected local open result: %+v", opened)
+	}
+	if _, hasGuest := openReq["guest"]; hasGuest {
+		t.Fatalf("expected local open request to omit guest, got %+v", openReq)
+	}
+	if openReq["target_kind"] != "local" || openReq["allow_physical"] != false || openReq["serial"] != "emulator-5554" {
+		t.Fatalf("unexpected local open request body: %+v", openReq)
+	}
+	if !strings.Contains(opened.CradleCommand, "cradle mcp --sw-session-socket") || strings.Contains(opened.CradleCommand, "--allow-control") {
+		t.Fatalf("expected observe-only cradle command, got %q", opened.CradleCommand)
+	}
+
+	// Physical device denial surfaces typed SW_MOBILE_ISOLATION_DENIED via ErrorResponse.
+	denyIsolation = true
+	if _, _, err := run("--local", "ZY22GN7GPB", "--caps", "observe,control"); err == nil || cliErrorCode(err) != "SW_MOBILE_ISOLATION_DENIED" {
+		t.Fatalf("expected typed SW_MOBILE_ISOLATION_DENIED error, got code=%q err=%v", cliErrorCode(err), err)
+	}
+	if openReq["allow_physical"] != false {
+		t.Fatalf("expected allow_physical=false, got %+v", openReq)
+	}
+
+	// Passing --allow-physical forwards allow_physical=true.
+	denyIsolation = false
+	out, stderr, err = run("--local", "ZY22GN7GPB", "--caps", "observe,control", "--allow-physical")
+	if err != nil {
+		t.Fatalf("physical open with --allow-physical failed: %v out=%s stderr=%s", err, out, stderr)
+	}
+	if openReq["allow_physical"] != true || openReq["device_id"] != "local:ZY22GN7GPB" {
+		t.Fatalf("unexpected physical open request body: %+v", openReq)
+	}
+
+	// Fallback to /proc/sys/kernel/random/boot_id when sys.boot_id is empty.
+	adb.bootID = ""
+	adb.procBootID = "proc-boot-77"
+	out, stderr, err = run("--local", "emulator-5554")
+	if err != nil {
+		t.Fatalf("local open with proc boot_id fallback failed: %v out=%s stderr=%s", err, out, stderr)
+	}
+	if openReq["boot_id"] != "proc-boot-77" {
+		t.Fatalf("expected fallback boot_id=proc-boot-77, got %+v", openReq)
+	}
+
+	// Offline/invalid/stderr adb probe failures fail closed with typed SW_MOBILE_NOT_READY.
+	adb.state = "offline"
+	if _, _, err := run("--local", "emulator-5554"); err == nil || cliErrorCode(err) != "SW_MOBILE_NOT_READY" {
+		t.Fatalf("expected SW_MOBILE_NOT_READY for offline device, got %v", err)
+	}
+	adb.state = "device"
+	adb.procBootID = "bad boot!"
+	if _, _, err := run("--local", "emulator-5554"); err == nil || cliErrorCode(err) != "SW_MOBILE_NOT_READY" {
+		t.Fatalf("expected SW_MOBILE_NOT_READY for invalid boot_id, got %v", err)
+	}
+	adb.stateExit = 1
+	adb.stateStderr = "error: device unauthorized"
+	adb.stateErr = errors.New("exit status 1")
+	if _, _, err := run("--local", "emulator-5554"); err == nil || cliErrorCode(err) != "SW_MOBILE_NOT_READY" || !strings.Contains(err.Error(), "device unauthorized") {
+		t.Fatalf("expected SW_MOBILE_NOT_READY preserving stderr, got code=%q err=%v", cliErrorCode(err), err)
+	}
 }

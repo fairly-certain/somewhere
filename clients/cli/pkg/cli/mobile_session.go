@@ -1,16 +1,20 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/spf13/cobra"
 )
 
@@ -18,6 +22,8 @@ const (
 	mobileSessionsPath      = "/v1/mobile/sessions"
 	mobileSessionDefaultTTL = 15 * time.Minute
 	mobileSessionMaxTTL     = 24 * time.Hour
+	mobileLocalProbeTimeout = 10 * time.Second
+	maxLocalSerialLen       = 128
 )
 
 var mobileSessionAllowedCaps = []string{"observe", "control", "app_lifecycle", "open_action"}
@@ -32,6 +38,7 @@ type mobileManagedOpenResult struct {
 	DeviceID      string   `json:"device_id" yaml:"device_id"`
 	Serial        string   `json:"serial" yaml:"serial"`
 	Target        string   `json:"target" yaml:"target"`
+	TargetKind    string   `json:"target_kind,omitempty" yaml:"target_kind,omitempty"`
 	Capabilities  []string `json:"capabilities" yaml:"capabilities"`
 	CradleCommand string   `json:"cradle_command" yaml:"cradle_command"`
 }
@@ -41,6 +48,7 @@ type mobileManagedSessionSummary struct {
 	DeviceID         string  `json:"device_id" yaml:"device_id"`
 	Serial           string  `json:"serial" yaml:"serial"`
 	BootID           string  `json:"boot_id" yaml:"boot_id"`
+	TargetKind       string  `json:"target_kind,omitempty" yaml:"target_kind,omitempty"`
 	LeaseID          string  `json:"lease_id" yaml:"lease_id"`
 	Fence            uint64  `json:"fence" yaml:"fence"`
 	Phase            string  `json:"phase" yaml:"phase"`
@@ -82,7 +90,8 @@ func (m mobileCLI) addSessionCommands(parent *cobra.Command) {
 }
 
 func (m mobileCLI) sessionOpenCommand() *cobra.Command {
-	var target, deviceID, name, capsRaw string
+	var target, localSerial, deviceID, name, capsRaw string
+	var allowPhysical bool
 	var ttl time.Duration
 	var allowedPackages, allowedOpenPrefixes []string
 
@@ -92,6 +101,14 @@ func (m mobileCLI) sessionOpenCommand() *cobra.Command {
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			localMode := cmd.Flags().Changed("local")
+			targetMode := cmd.Flags().Changed("target")
+			if localMode && targetMode {
+				return clierror.New("SW_USAGE", "--local and --target are mutually exclusive")
+			}
+			if allowPhysical && !localMode {
+				return clierror.New("SW_USAGE", "--allow-physical requires --local")
+			}
 			caps, err := parseMobileSessionCaps(capsRaw)
 			if err != nil {
 				return err
@@ -99,38 +116,72 @@ func (m mobileCLI) sessionOpenCommand() *cobra.Command {
 			if ttl < time.Second || ttl > mobileSessionMaxTTL {
 				return clierror.New("SW_USAGE", "--ttl must be between 1s and 24h")
 			}
-			selected, err := m.selectBoundAndroidSession(cmd, target)
-			if err != nil {
-				return err
-			}
-			report, err := m.androidReport(cmd, selected, "liveness", nil)
-			if err != nil {
-				return err
-			}
-			if report.TransportOK == nil || !*report.TransportOK || report.BootOK == nil || !*report.BootOK {
-				return clierror.New("SW_MOBILE_NOT_READY", "Android emulator liveness is not ready (transport_ok/boot_ok false)")
-			}
-			if report.Serial == "" || report.BootID == "" {
-				return clierror.New("SW_MOBILE_NOT_READY", "Android emulator liveness omitted serial or boot_id")
-			}
-			if deviceID == "" {
-				deviceID = defaultMobileDeviceID(selected.Target, report.Serial)
-			}
-			if name == "" {
-				name = fmt.Sprintf("Managed Android (%s)", report.Serial)
+
+			var serial, bootID, targetLabel, guest, targetKind string
+			if localMode {
+				if err := validateLocalSerial(localSerial); err != nil {
+					return err
+				}
+				canonical := fmt.Sprintf("local:%s", localSerial)
+				if deviceID != "" && deviceID != canonical {
+					return clierror.New("SW_USAGE", fmt.Sprintf("local session --device-id must equal %q", canonical))
+				}
+				bootID, err = m.probeLocalAndroidDevice(cmd.Context(), localSerial)
+				if err != nil {
+					return err
+				}
+				serial = localSerial
+				targetKind = "local"
+				targetLabel = fmt.Sprintf("local/%s", serial)
+				deviceID = canonical
+				if name == "" {
+					name = fmt.Sprintf("Managed Local Android (%s)", serial)
+				}
+			} else {
+				selected, err := m.selectBoundAndroidSession(cmd, target)
+				if err != nil {
+					return err
+				}
+				report, err := m.androidReport(cmd, selected, "liveness", nil)
+				if err != nil {
+					return err
+				}
+				if report.TransportOK == nil || !*report.TransportOK || report.BootOK == nil || !*report.BootOK {
+					return clierror.New("SW_MOBILE_NOT_READY", "Android emulator liveness is not ready (transport_ok/boot_ok false)")
+				}
+				if report.Serial == "" || report.BootID == "" {
+					return clierror.New("SW_MOBILE_NOT_READY", "Android emulator liveness omitted serial or boot_id")
+				}
+				serial = report.Serial
+				bootID = report.BootID
+				guest = selected.Target
+				targetLabel = selected.Target
+				if deviceID == "" {
+					deviceID = defaultMobileDeviceID(selected.Target, serial)
+				}
+				if name == "" {
+					name = fmt.Sprintf("Managed Android (%s)", serial)
+				}
 			}
 
 			reqBody := map[string]any{
 				"device_id":             deviceID,
-				"serial":                report.Serial,
+				"serial":                serial,
 				"name":                  name,
 				"platform":              "android",
-				"boot_id":               report.BootID,
-				"guest":                 selected.Target,
+				"boot_id":               bootID,
 				"capabilities":          caps,
 				"allowed_packages":      nonNilStrings(allowedPackages),
 				"allowed_open_prefixes": nonNilStrings(allowedOpenPrefixes),
 				"ttl_seconds":           int64(ttl / time.Second),
+			}
+			if targetKind != "" {
+				// Omit "guest" for local sessions so an older swd without target_kind rejects it
+				// instead of treating "local" as a Guest machine name.
+				reqBody["target_kind"] = targetKind
+				reqBody["allow_physical"] = allowPhysical
+			} else {
+				reqBody["guest"] = guest
 			}
 			var opened struct {
 				SessionID  string `json:"session_id"`
@@ -153,8 +204,9 @@ func (m mobileCLI) sessionOpenCommand() *cobra.Command {
 				BootID:        opened.BootID,
 				ExpiresAt:     opened.ExpiresAt,
 				DeviceID:      deviceID,
-				Serial:        report.Serial,
-				Target:        selected.Target,
+				Serial:        serial,
+				Target:        targetLabel,
+				TargetKind:    targetKind,
 				Capabilities:  caps,
 				CradleCommand: cradleCmd,
 			}
@@ -174,6 +226,8 @@ func (m mobileCLI) sessionOpenCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&target, "target", "", "Select a bound <instance>/<machine>")
+	cmd.Flags().StringVar(&localSerial, "local", "", "Open a managed session directly against a local adb serial (skips Boat binding)")
+	cmd.Flags().BoolVar(&allowPhysical, "allow-physical", false, "Allow mutating capabilities on a local physical Android handset (requires --local)")
 	cmd.Flags().StringVar(&deviceID, "device-id", "", "Explicit device ID for the exclusive Device lease")
 	cmd.Flags().StringVar(&name, "name", "", "Display name advertised over session_info")
 	cmd.Flags().DurationVar(&ttl, "ttl", mobileSessionDefaultTTL, "Exclusive lease TTL (1s..24h)")
@@ -371,4 +425,105 @@ func formatCradleManagedCommand(socketPath string, caps []string) string {
 		return fmt.Sprintf("cradle mcp --allow-control --sw-session-socket %q", socketPath)
 	}
 	return fmt.Sprintf("cradle mcp --sw-session-socket %q", socketPath)
+}
+
+func validateLocalSerial(serial string) error {
+	if serial == "" {
+		return clierror.New("SW_USAGE", "local serial must be non-empty")
+	}
+	if len(serial) > maxLocalSerialLen {
+		return clierror.New("SW_USAGE", fmt.Sprintf("local serial must be at most %d bytes", maxLocalSerialLen))
+	}
+	if strings.HasPrefix(serial, "-") {
+		return clierror.New("SW_USAGE", "local serial must not start with '-'")
+	}
+	for i := 0; i < len(serial); i++ {
+		if serial[i] < 0x21 || serial[i] > 0x7e {
+			return clierror.New("SW_USAGE", "local serial must contain only printable non-whitespace ASCII characters")
+		}
+	}
+	return nil
+}
+
+func resolveLocalADB() string {
+	for _, envVar := range []string{"ANDROID_HOME", "ANDROID_SDK_ROOT"} {
+		if root := strings.TrimSpace(os.Getenv(envVar)); root != "" && filepath.IsAbs(root) {
+			candidate := filepath.Join(filepath.Clean(root), "platform-tools", "adb")
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() { // #nosec G703 -- operator-configured absolute Android SDK path
+				return candidate
+			}
+		}
+	}
+	return "adb"
+}
+
+func isValidBootID(bootID string) bool {
+	if bootID == "" {
+		return false
+	}
+	for i := 0; i < len(bootID); i++ {
+		c := bootID[i]
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if isLower || isUpper || isDigit || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func adbCommandDetail(res runner.Result, err error) string {
+	if stderr := strings.TrimSpace(string(res.Stderr)); stderr != "" {
+		return stderr
+	}
+	if stdout := strings.TrimSpace(string(res.Stdout)); stdout != "" {
+		return stdout
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return fmt.Sprintf("exit %d", res.ExitCode)
+}
+
+func (m mobileCLI) probeLocalAndroidDevice(ctx context.Context, serial string) (string, error) {
+	adb := resolveLocalADB()
+	probeCtx, cancel := context.WithTimeout(ctx, mobileLocalProbeTimeout)
+	defer cancel()
+
+	stateRes, err := m.runner.Run(probeCtx, runner.Command{
+		Name: adb,
+		Args: []string{"-s", serial, "get-state"},
+	})
+	if err != nil || stateRes.ExitCode != 0 {
+		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s is not ready: %s", serial, adbCommandDetail(stateRes, err)))
+	}
+	state := strings.TrimSpace(string(stateRes.Stdout))
+	if state != "device" {
+		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s state is %q (expected \"device\")", serial, state))
+	}
+
+	var bootID string
+	propRes, propErr := m.runner.Run(probeCtx, runner.Command{
+		Name: adb,
+		Args: []string{"-s", serial, "shell", "getprop", "sys.boot_id"},
+	})
+	if propErr == nil && propRes.ExitCode == 0 {
+		bootID = strings.TrimSpace(string(propRes.Stdout))
+	}
+	if bootID == "" {
+		procRes, procErr := m.runner.Run(probeCtx, runner.Command{
+			Name: adb,
+			Args: []string{"-s", serial, "shell", "cat", "/proc/sys/kernel/random/boot_id"},
+		})
+		if procErr != nil || procRes.ExitCode != 0 {
+			return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("failed reading boot_id for %s: %s", serial, adbCommandDetail(procRes, procErr)))
+		}
+		bootID = strings.TrimSpace(string(procRes.Stdout))
+	}
+	if !isValidBootID(bootID) {
+		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s returned invalid or empty boot_id: %q", serial, bootID))
+	}
+	return bootID, nil
 }

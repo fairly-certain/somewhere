@@ -36,6 +36,7 @@ pub(super) fn base_grant() -> MobileSessionGrant {
         platform: "android".into(),
         boot_id: "boot-1".into(),
         guest: "mob-vm-1".into(),
+        target_kind: super::MobileTargetKind::Guest,
         capabilities: vec![
             "observe".into(),
             "control".into(),

@@ -11,6 +11,7 @@ pub mod backend;
 mod backend_plan;
 pub mod http;
 mod lease_store;
+pub mod local_backend;
 mod manager_api;
 pub mod policy;
 mod policy_steps;
@@ -24,12 +25,15 @@ mod tests;
 mod tests_http;
 #[cfg(test)]
 mod tests_lifecycle;
+#[cfg(test)]
+mod tests_local;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::SignedDuration;
+use serde::{Deserialize, Serialize};
 use sw_compute::Clock;
 use sw_family_network::ConfiguredNetwork;
 use sw_kernel_types::{
@@ -42,6 +46,10 @@ pub use backend::{DispatchTracker, GuestMobileBackend, MobileToolBackend, ToolBa
 pub use lease_store::MemoryLeaseStore;
 pub(crate) use lease_store::SessionRuntime;
 use lease_store::{ManagerState, SessionEntry, SessionPhase, validate_token};
+pub use local_backend::{
+    LocalAdbBackend, LocalAdbRunner, ProcessAdbRunner, canonical_local_device_id,
+    is_local_emulator_serial, is_valid_boot_id,
+};
 pub use manager_api::{ManagedSessionInfo, SessionRevokeOutcome, SessionSummary, SessionsSnapshot};
 pub use policy::{
     MANAGED_SESSION_MAX_REPLY_BYTES, MANAGED_SESSION_SOCKET_MAX_BYTES, MAX_REQUEST_LINE_BYTES,
@@ -49,6 +57,15 @@ pub use policy::{
 };
 use revoke::{drain_listener, revoke_session_inner};
 use socket::{SocketIdentity, bind_session_socket, ensure_private_dir, remove_owned_socket};
+
+/// Whether a managed mobile session targets a guest-VM emulator or a local `adb` device.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileTargetKind {
+    #[default]
+    Guest,
+    Local,
+}
 
 /// Grant describing the single leased mobile device and its policy allowlists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +76,7 @@ pub struct MobileSessionGrant {
     pub platform: String,
     pub boot_id: String,
     pub guest: String,
+    pub target_kind: MobileTargetKind,
     pub capabilities: Vec<String>,
     pub allowed_packages: Vec<String>,
     pub allowed_open_prefixes: Vec<String>,
@@ -69,6 +87,13 @@ impl MobileSessionGrant {
     fn validate(&self) -> Result<(), String> {
         validate_token("device_id", &self.device_id, true)?;
         validate_token("serial", &self.serial, true)?;
+        if self.target_kind == MobileTargetKind::Local {
+            local_backend::validate_local_serial(&self.serial)?;
+            let canonical = local_backend::canonical_local_device_id(&self.serial);
+            if self.device_id != canonical {
+                return Err(format!("local session device_id must equal '{canonical}'"));
+            }
+        }
         validate_token("boot_id", &self.boot_id, true)?;
         validate_token("name", &self.name, false)?;
         validate_token("platform", &self.platform, false)?;

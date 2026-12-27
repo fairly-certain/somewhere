@@ -18,8 +18,11 @@ use serde_json::json;
 use sw_bundle::network_role::GuestRunner;
 
 use super::backend::{GuestMobileBackend, MobileToolBackend};
+use super::local_backend::{
+    LocalAdbBackend, canonical_local_device_id, check_local_isolation, validate_local_serial,
+};
 use super::manager_api::{SessionRevokeOutcome, SessionsSnapshot, outcome_from_summary};
-use super::{MobileSessionGrant, MobileSessionManager};
+use super::{MobileSessionGrant, MobileSessionManager, MobileTargetKind};
 
 const DEFAULT_TTL_SECONDS: i64 = 300;
 const MAX_TTL_SECONDS: i64 = 86_400;
@@ -27,6 +30,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct OpenSessionBody {
+    #[serde(default)]
     device_id: String,
     serial: String,
     #[serde(default)]
@@ -34,7 +38,12 @@ struct OpenSessionBody {
     #[serde(default)]
     platform: Option<String>,
     boot_id: String,
+    #[serde(default)]
     guest: String,
+    #[serde(default)]
+    target_kind: MobileTargetKind,
+    #[serde(default)]
+    allow_physical: bool,
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
@@ -96,15 +105,29 @@ pub fn router(
         ))
 }
 
+fn error_code_for_status(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::FORBIDDEN => "decision-denied",
+        StatusCode::CONFLICT => "lease-held",
+        StatusCode::SERVICE_UNAVAILABLE => "authority-unavailable",
+        _ => "failed",
+    }
+}
+
 fn mobile_http_error(status: StatusCode, reason: &str, err: impl Into<String>) -> Response {
     let message = err.into();
+    let code = error_code_for_status(status);
     (
         status,
         Json(json!({
             "ok": false,
             "reason": reason,
             "message": message,
-            "error": message,
+            "error": {
+                "code": code,
+                "reason": reason,
+                "message": message,
+            },
         })),
     )
         .into_response()
@@ -114,13 +137,6 @@ async fn open_session_handler(
     State(state): State<HttpState>,
     Json(body): Json<OpenSessionBody>,
 ) -> Response {
-    let Some(runner) = state.guest_runner else {
-        return mobile_http_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SW_MOBILE_NO_RUNNER",
-            "no guest runner configured",
-        );
-    };
     let ttl_seconds = body.ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
     if ttl_seconds <= 0 || ttl_seconds > MAX_TTL_SECONDS {
         return mobile_http_error(
@@ -129,19 +145,85 @@ async fn open_session_handler(
             "ttl_seconds must be in 1..=86400",
         );
     }
+    let (device_id, guest, backend): (String, String, Arc<dyn MobileToolBackend>) = match body
+        .target_kind
+    {
+        MobileTargetKind::Guest => {
+            let Some(runner) = state.guest_runner else {
+                return mobile_http_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "SW_MOBILE_NO_RUNNER",
+                    "no guest runner configured",
+                );
+            };
+            if body.device_id.is_empty() {
+                return mobile_http_error(
+                    StatusCode::BAD_REQUEST,
+                    "SW_MOBILE_SESSION_INVALID",
+                    "device_id must be non-empty",
+                );
+            }
+            if body.guest.is_empty() {
+                return mobile_http_error(
+                    StatusCode::BAD_REQUEST,
+                    "SW_MOBILE_SESSION_INVALID",
+                    "guest must be non-empty for guest mobile sessions",
+                );
+            }
+            (
+                body.device_id,
+                body.guest,
+                Arc::new(GuestMobileBackend::new(runner)),
+            )
+        }
+        MobileTargetKind::Local => {
+            if let Err(err) = validate_local_serial(&body.serial) {
+                return mobile_http_error(
+                    StatusCode::BAD_REQUEST,
+                    "SW_MOBILE_SESSION_INVALID",
+                    err,
+                );
+            }
+            let canonical = canonical_local_device_id(&body.serial);
+            if !body.device_id.is_empty() && body.device_id != canonical {
+                return mobile_http_error(
+                    StatusCode::BAD_REQUEST,
+                    "SW_MOBILE_SESSION_INVALID",
+                    format!("local session device_id must equal '{canonical}'"),
+                );
+            }
+            if !body.guest.is_empty() && body.guest != "local" {
+                return mobile_http_error(
+                    StatusCode::BAD_REQUEST,
+                    "SW_MOBILE_SESSION_INVALID",
+                    "local session guest must be omitted or 'local'",
+                );
+            }
+            if let Err(err) =
+                check_local_isolation(&body.serial, &body.capabilities, body.allow_physical)
+            {
+                return mobile_http_error(StatusCode::FORBIDDEN, "SW_MOBILE_ISOLATION_DENIED", err);
+            }
+            (
+                canonical,
+                "local".to_owned(),
+                Arc::new(LocalAdbBackend::new()),
+            )
+        }
+    };
     let grant = MobileSessionGrant {
-        name: body.name.unwrap_or_else(|| body.device_id.clone()),
+        name: body.name.unwrap_or_else(|| device_id.clone()),
         platform: body.platform.unwrap_or_else(|| "android".into()),
-        device_id: body.device_id,
+        device_id,
         serial: body.serial,
         boot_id: body.boot_id,
-        guest: body.guest,
+        guest,
+        target_kind: body.target_kind,
         capabilities: body.capabilities,
         allowed_packages: body.allowed_packages,
         allowed_open_prefixes: body.allowed_open_prefixes,
         ttl: SignedDuration::from_secs(ttl_seconds),
     };
-    let backend: Arc<dyn MobileToolBackend> = Arc::new(GuestMobileBackend::new(runner));
     match state
         .manager
         .open_managed_session(&state.socket_dir, grant, backend)

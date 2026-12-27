@@ -10,16 +10,14 @@ use sw_kernel_types::EffectFuture;
 
 use super::MobileSessionGrant;
 use super::backend_plan::{
-    LIVENESS_TIMEOUT, adb_argv, check_agent_controller, filter_notifications_for_package,
-    is_dry_run, is_valid_log_tag, opt_str, plan_mutation, request_timeout, truncate_utf8,
+    DEFAULT_LOG_MAX_BYTES, LIVENESS_TIMEOUT, app_state_steps, check_agent_controller,
+    filter_notifications_for_package, is_dry_run, plan_app_state, plan_get_logs, plan_mutation,
+    request_timeout, truncate_utf8,
 };
-use super::policy::{is_valid_android_package, sanitize_wire_message};
+use super::policy::sanitize_wire_message;
 
 const DEFAULT_HELPER: &str = "/usr/local/bin/sw-android-emu.sh";
-const DEFAULT_LOG_LINES: u64 = 200;
-const MAX_LOG_LINES: u64 = 2_000;
-const DEFAULT_LOG_MAX_BYTES: usize = 65_536;
-const MAX_LOG_BYTES: usize = 1_048_576;
+const BACKEND_LABEL: &str = "guest mobile backend";
 
 type LiveCheckFn = dyn Fn() -> Result<(), String> + Send + Sync;
 
@@ -358,85 +356,9 @@ impl GuestMobileBackend {
         grant: &MobileSessionGrant,
         request: &Value,
     ) -> Result<Value, ToolBackendError> {
-        if request
-            .get("package")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        {
-            return Err(ToolBackendError::ToolUnsupported(
-                "get_logs option 'package' is not supported by guest mobile backend".into(),
-            ));
-        }
-        if request.get("since_ms").is_some_and(|v| !v.is_null()) {
-            return Err(ToolBackendError::ToolUnsupported(
-                "get_logs option 'since_ms' is not supported by guest mobile backend".into(),
-            ));
-        }
-        let buffer = request
-            .get("buffer")
-            .and_then(Value::as_str)
-            .unwrap_or("main");
-        if !matches!(buffer, "main" | "system" | "crash" | "events" | "all") {
-            return Err(ToolBackendError::PolicyBlocked(format!(
-                "unsupported logcat buffer '{buffer}'"
-            )));
-        }
-        let lines = request
-            .get("lines")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_LOG_LINES)
-            .clamp(1, MAX_LOG_LINES);
-        let max_bytes = request
-            .get("max_bytes")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(DEFAULT_LOG_MAX_BYTES)
-            .clamp(1, MAX_LOG_BYTES);
-
-        let mut args = vec![
-            "logcat".into(),
-            "-b".into(),
-            buffer.into(),
-            "-d".into(),
-            "-t".into(),
-            lines.to_string(),
-        ];
-        if let Some(pid_val) = request.get("pid").filter(|v| !v.is_null()) {
-            let pid = pid_val.as_u64().filter(|&p| p > 0).ok_or_else(|| {
-                ToolBackendError::PolicyBlocked("invalid 'pid': expected positive integer".into())
-            })?;
-            args.push(format!("--pid={pid}"));
-        }
-        let tag = opt_str(request, "tag")?;
-        let level = opt_str(request, "level")?.map(|l| l.to_ascii_uppercase());
-        if let Some(ref l) = level
-            && !matches!(l.as_str(), "V" | "D" | "I" | "W" | "E" | "F" | "S")
-        {
-            return Err(ToolBackendError::PolicyBlocked(format!(
-                "unsupported logcat level '{l}'"
-            )));
-        }
-        if let Some(ref t) = tag
-            && !is_valid_log_tag(t)
-        {
-            return Err(ToolBackendError::PolicyBlocked(format!(
-                "invalid logcat tag '{t}'"
-            )));
-        }
-        match (tag.as_deref(), level.as_deref()) {
-            (Some(t), Some(l)) => {
-                args.push(format!("{t}:{l}"));
-                args.push("*:S".into());
-            }
-            (Some(t), None) => {
-                args.push(format!("{t}:V"));
-                args.push("*:S".into());
-            }
-            (None, Some(l)) => args.push(format!("*:{l}")),
-            (None, None) => {}
-        }
+        let plan = plan_get_logs(&grant.serial, request, BACKEND_LABEL)?;
         let timeout = request_timeout(request);
-        let argv = adb_argv(&grant.serial, &args);
-        let text = tokio::time::timeout(timeout, self.adb_checked(grant, "get_logs", &argv))
+        let text = tokio::time::timeout(timeout, self.adb_checked(grant, "get_logs", &plan.argv))
             .await
             .map_err(|_| {
                 ToolBackendError::ExecutionFailed(format!(
@@ -444,11 +366,11 @@ impl GuestMobileBackend {
                     timeout.as_millis()
                 ))
             })??;
-        let bounded = truncate_utf8(&text, max_bytes);
+        let bounded = truncate_utf8(&text, plan.max_bytes);
         Ok(json!({
             "ok": true,
-            "buffer": buffer,
-            "lines": lines,
+            "buffer": plan.buffer,
+            "lines": plan.lines,
             "truncated": bounded.len() < text.len(),
             "logs": bounded,
         }))
@@ -459,27 +381,16 @@ impl GuestMobileBackend {
         grant: &MobileSessionGrant,
         request: &Value,
     ) -> Result<Value, ToolBackendError> {
-        let package = opt_str(request, "package")?;
-        if let Some(ref pkg) = package
-            && !is_valid_android_package(pkg)
-        {
-            return Err(ToolBackendError::PolicyBlocked(
-                "invalid 'package' in app_state".into(),
-            ));
-        }
-        let include_gfxinfo = request
-            .get("include_gfxinfo")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let include_notifications = request
-            .get("include_notifications")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-
+        let plan = plan_app_state(request)?;
         let timeout = request_timeout(request);
         tokio::time::timeout(
             timeout,
-            self.collect_app_state(grant, package, include_gfxinfo, include_notifications),
+            self.collect_app_state(
+                grant,
+                plan.package,
+                plan.include_gfxinfo,
+                plan.include_notifications,
+            ),
         )
         .await
         .map_err(|_| {
@@ -497,88 +408,26 @@ impl GuestMobileBackend {
         include_gfxinfo: bool,
         include_notifications: bool,
     ) -> Result<Value, ToolBackendError> {
-        let activity = self
-            .adb_checked(
-                grant,
-                "app_state activity",
-                &adb_argv(
-                    &grant.serial,
-                    &[
-                        "shell".into(),
-                        "dumpsys".into(),
-                        "activity".into(),
-                        "activities".into(),
-                    ],
-                ),
-            )
-            .await?;
-        let window = self
-            .adb_checked(
-                grant,
-                "app_state window",
-                &adb_argv(
-                    &grant.serial,
-                    &[
-                        "shell".into(),
-                        "dumpsys".into(),
-                        "window".into(),
-                        "windows".into(),
-                    ],
-                ),
-            )
-            .await?;
-        let mut reply = json!({
-            "ok": true,
-            "activity": truncate_utf8(&activity, DEFAULT_LOG_MAX_BYTES),
-            "window": truncate_utf8(&window, DEFAULT_LOG_MAX_BYTES),
-        });
-        if let Some(pkg) = package.as_deref() {
-            let pkg_out = self
-                .adb_checked(
-                    grant,
-                    "app_state package",
-                    &adb_argv(
-                        &grant.serial,
-                        &[
-                            "shell".into(),
-                            "dumpsys".into(),
-                            "package".into(),
-                            pkg.into(),
-                        ],
-                    ),
-                )
-                .await?;
-            reply["package"] = Value::String(pkg.to_owned());
-            reply["package_info"] =
-                Value::String(truncate_utf8(&pkg_out, DEFAULT_LOG_MAX_BYTES).to_owned());
+        let mut reply = json!({ "ok": true });
+        if let Some(ref pkg) = package {
+            reply["package"] = Value::String(pkg.clone());
         }
-        if include_gfxinfo {
-            let mut args = vec!["shell".into(), "dumpsys".into(), "gfxinfo".into()];
-            if let Some(pkg) = package.as_deref() {
-                args.push(pkg.into());
-            }
-            let gfx = self
-                .adb_checked(grant, "app_state gfxinfo", &adb_argv(&grant.serial, &args))
-                .await?;
-            reply["gfxinfo"] = Value::String(truncate_utf8(&gfx, DEFAULT_LOG_MAX_BYTES).to_owned());
-        }
-        if include_notifications {
-            let notif = self
-                .adb_checked(
-                    grant,
-                    "app_state notifications",
-                    &adb_argv(
-                        &grant.serial,
-                        &["shell".into(), "dumpsys".into(), "notification".into()],
-                    ),
-                )
-                .await?;
-            let filtered = match package.as_deref() {
-                Some(pkg) => filter_notifications_for_package(&notif, pkg),
-                None => notif,
+        for (action, key, argv) in app_state_steps(
+            &grant.serial,
+            package.as_deref(),
+            include_gfxinfo,
+            include_notifications,
+        ) {
+            let raw = self.adb_checked(grant, action, &argv).await?;
+            let content = if key == "notifications" {
+                match package.as_deref() {
+                    Some(pkg) => filter_notifications_for_package(&raw, pkg),
+                    None => raw,
+                }
+            } else {
+                raw
             };
-            reply["notifications"] =
-                Value::String(truncate_utf8(&filtered, DEFAULT_LOG_MAX_BYTES).to_owned());
+            reply[key] = Value::String(truncate_utf8(&content, DEFAULT_LOG_MAX_BYTES).to_owned());
         }
         Ok(reply)
     }

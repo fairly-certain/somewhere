@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::backend::MobileToolBackend;
 use super::lease_store::{ManagerState, SessionPhase};
 use super::revoke::revoke_session_inner;
-use super::{MobileSessionGrant, MobileSessionManager, RevokeSummary};
+use super::{MobileSessionGrant, MobileSessionManager, MobileTargetKind, RevokeSummary};
 
 /// Metadata returned when a daemon-managed mobile session opens.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct SessionSummary {
     pub device_id: String,
     pub serial: String,
     pub boot_id: String,
+    #[serde(default)]
+    pub target_kind: MobileTargetKind,
     pub lease_id: String,
     pub fence: u64,
     pub phase: String,
@@ -114,6 +116,7 @@ impl MobileSessionManager {
                     device_id: entry.grant.device_id.clone(),
                     serial: entry.grant.serial.clone(),
                     boot_id: entry.grant.boot_id.clone(),
+                    target_kind: entry.grant.target_kind,
                     lease_id: entry.lease_id.to_string(),
                     fence: entry.fence,
                     phase,
@@ -208,18 +211,26 @@ impl MobileSessionManager {
         let Some(record) = pending_record else {
             return Ok(false);
         };
-        if record.guest.is_empty() || record.boot_id.is_empty() {
+        if record.boot_id.is_empty()
+            || (record.target_kind == MobileTargetKind::Guest && record.guest.is_empty())
+        {
             return Err(format!(
                 "pending cleanup record for '{device_id}' is missing original guest or boot_id"
             ));
         }
+        let guest = if record.guest.is_empty() {
+            "local".to_owned()
+        } else {
+            record.guest
+        };
         let synth = MobileSessionGrant {
             device_id: device_id.to_owned(),
             serial: record.serial,
             name: String::new(),
             platform: String::new(),
             boot_id: record.boot_id,
-            guest: record.guest,
+            guest,
+            target_kind: record.target_kind,
             capabilities: Vec::new(),
             allowed_packages: Vec::new(),
             allowed_open_prefixes: Vec::new(),

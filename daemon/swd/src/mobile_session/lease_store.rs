@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use super::backend::MobileToolBackend;
 use super::revoke::REVOKE_BACKEND_TIMEOUT;
 use super::socket::ensure_private_dir;
-use super::{ManagedSessionHandle, MobileSessionGrant, policy};
+use super::{ManagedSessionHandle, MobileSessionGrant, MobileTargetKind, policy};
 
 const FENCES_FILE_NAME: &str = "mobile-fences.json";
 const FENCES_LOCK_NAME: &str = "mobile-fences.lock";
@@ -36,6 +36,8 @@ pub(super) struct DeviceRecord {
     #[serde(default)]
     pub(super) serial: String,
     #[serde(default)]
+    pub(super) target_kind: MobileTargetKind,
+    #[serde(default)]
     pub(super) fence: u64,
 }
 
@@ -46,6 +48,7 @@ impl DeviceRecord {
             guest: grant.guest.clone(),
             boot_id: grant.boot_id.clone(),
             serial: grant.serial.clone(),
+            target_kind: grant.target_kind,
             fence,
         }
     }

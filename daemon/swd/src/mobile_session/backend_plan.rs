@@ -14,12 +14,38 @@ const MAX_SWIPE_DURATION_MS: i64 = 10_000;
 const MIN_READ_TIMEOUT_MS: u64 = 500;
 const DEFAULT_READ_TIMEOUT_MS: u64 = 5_000;
 const MAX_READ_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_LOG_LINES: u64 = 200;
+const MAX_LOG_LINES: u64 = 2_000;
+pub(super) const DEFAULT_LOG_MAX_BYTES: usize = 65_536;
+const MAX_LOG_BYTES: usize = 1_048_576;
 pub(super) const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) struct LogcatPlan {
+    pub(super) buffer: String,
+    pub(super) lines: u64,
+    pub(super) max_bytes: usize,
+    pub(super) argv: Vec<String>,
+}
+
+pub(super) struct AppStatePlan {
+    pub(super) package: Option<String>,
+    pub(super) include_gfxinfo: bool,
+    pub(super) include_notifications: bool,
+}
 
 pub(super) fn plan_mutation(
     grant: &MobileSessionGrant,
     tool: &str,
     request: &Value,
+) -> Result<(Vec<Vec<String>>, Value), ToolBackendError> {
+    plan_mutation_for(grant, tool, request, "guest mobile backend")
+}
+
+pub(super) fn plan_mutation_for(
+    grant: &MobileSessionGrant,
+    tool: &str,
+    request: &Value,
+    backend_label: &str,
 ) -> Result<(Vec<Vec<String>>, Value), ToolBackendError> {
     let serial = &grant.serial;
     match tool {
@@ -155,9 +181,189 @@ pub(super) fn plan_mutation(
             Ok((vec![cmd], json!({ "ok": true, "length": text.len() })))
         }
         other => Err(ToolBackendError::ToolUnsupported(format!(
-            "tool '{other}' is not implemented by guest mobile backend"
+            "tool '{other}' is not implemented by {backend_label}"
         ))),
     }
+}
+
+pub(super) fn plan_get_logs(
+    serial: &str,
+    request: &Value,
+    backend_label: &str,
+) -> Result<LogcatPlan, ToolBackendError> {
+    if request
+        .get("package")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        return Err(ToolBackendError::ToolUnsupported(format!(
+            "get_logs option 'package' is not supported by {backend_label}"
+        )));
+    }
+    if request.get("since_ms").is_some_and(|v| !v.is_null()) {
+        return Err(ToolBackendError::ToolUnsupported(format!(
+            "get_logs option 'since_ms' is not supported by {backend_label}"
+        )));
+    }
+    let buffer = request
+        .get("buffer")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
+    if !matches!(buffer, "main" | "system" | "crash" | "events" | "all") {
+        return Err(ToolBackendError::PolicyBlocked(format!(
+            "unsupported logcat buffer '{buffer}'"
+        )));
+    }
+    let lines = request
+        .get("lines")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_LOG_LINES)
+        .clamp(1, MAX_LOG_LINES);
+    let max_bytes = request
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(DEFAULT_LOG_MAX_BYTES)
+        .clamp(1, MAX_LOG_BYTES);
+
+    let mut args = vec![
+        "logcat".into(),
+        "-b".into(),
+        buffer.into(),
+        "-d".into(),
+        "-t".into(),
+        lines.to_string(),
+    ];
+    if let Some(pid_val) = request.get("pid").filter(|v| !v.is_null()) {
+        let pid = pid_val.as_u64().filter(|&p| p > 0).ok_or_else(|| {
+            ToolBackendError::PolicyBlocked("invalid 'pid': expected positive integer".into())
+        })?;
+        args.push(format!("--pid={pid}"));
+    }
+    let tag = opt_str(request, "tag")?;
+    let level = opt_str(request, "level")?.map(|l| l.to_ascii_uppercase());
+    if let Some(ref l) = level
+        && !matches!(l.as_str(), "V" | "D" | "I" | "W" | "E" | "F" | "S")
+    {
+        return Err(ToolBackendError::PolicyBlocked(format!(
+            "unsupported logcat level '{l}'"
+        )));
+    }
+    if let Some(ref t) = tag
+        && !is_valid_log_tag(t)
+    {
+        return Err(ToolBackendError::PolicyBlocked(format!(
+            "invalid logcat tag '{t}'"
+        )));
+    }
+    match (tag.as_deref(), level.as_deref()) {
+        (Some(t), Some(l)) => {
+            args.push(format!("{t}:{l}"));
+            args.push("*:S".into());
+        }
+        (Some(t), None) => {
+            args.push(format!("{t}:V"));
+            args.push("*:S".into());
+        }
+        (None, Some(l)) => args.push(format!("*:{l}")),
+        (None, None) => {}
+    }
+    Ok(LogcatPlan {
+        buffer: buffer.to_owned(),
+        lines,
+        max_bytes,
+        argv: adb_argv(serial, &args),
+    })
+}
+
+pub(super) fn plan_app_state(request: &Value) -> Result<AppStatePlan, ToolBackendError> {
+    let package = opt_str(request, "package")?;
+    if let Some(ref pkg) = package
+        && !is_valid_android_package(pkg)
+    {
+        return Err(ToolBackendError::PolicyBlocked(
+            "invalid 'package' in app_state".into(),
+        ));
+    }
+    Ok(AppStatePlan {
+        package,
+        include_gfxinfo: request
+            .get("include_gfxinfo")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        include_notifications: request
+            .get("include_notifications")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+pub(super) fn app_state_steps(
+    serial: &str,
+    package: Option<&str>,
+    include_gfxinfo: bool,
+    include_notifications: bool,
+) -> Vec<(&'static str, &'static str, Vec<String>)> {
+    let mut steps = vec![
+        (
+            "app_state activity",
+            "activity",
+            adb_argv(
+                serial,
+                &[
+                    "shell".into(),
+                    "dumpsys".into(),
+                    "activity".into(),
+                    "activities".into(),
+                ],
+            ),
+        ),
+        (
+            "app_state window",
+            "window",
+            adb_argv(
+                serial,
+                &[
+                    "shell".into(),
+                    "dumpsys".into(),
+                    "window".into(),
+                    "windows".into(),
+                ],
+            ),
+        ),
+    ];
+    if let Some(pkg) = package {
+        steps.push((
+            "app_state package",
+            "package_info",
+            adb_argv(
+                serial,
+                &[
+                    "shell".into(),
+                    "dumpsys".into(),
+                    "package".into(),
+                    pkg.into(),
+                ],
+            ),
+        ));
+    }
+    if include_gfxinfo {
+        let mut args = vec!["shell".into(), "dumpsys".into(), "gfxinfo".into()];
+        if let Some(pkg) = package {
+            args.push(pkg.into());
+        }
+        steps.push(("app_state gfxinfo", "gfxinfo", adb_argv(serial, &args)));
+    }
+    if include_notifications {
+        steps.push((
+            "app_state notifications",
+            "notifications",
+            adb_argv(
+                serial,
+                &["shell".into(), "dumpsys".into(), "notification".into()],
+            ),
+        ));
+    }
+    steps
 }
 
 pub(super) fn adb_argv(serial: &str, args: &[String]) -> Vec<String> {
