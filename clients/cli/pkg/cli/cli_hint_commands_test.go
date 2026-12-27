@@ -184,6 +184,9 @@ func TestHintCommandValidatorRejectsPhantomCommands(t *testing.T) {
 		"sw doctor bogus",
 		"sw daemon install bogus",
 		"sw provider add docker bogus",
+		"sw dev reset [--bogus-flag]",
+		"sw dev reset [--channel]",
+		"sw dev reset [--channel] [--bogus-flag]",
 	} {
 		if err := verifyHintCommandResolves(root, bogus); err == nil {
 			t.Errorf("verifyHintCommandResolves(%q) succeeded, want error", bogus)
@@ -259,82 +262,145 @@ func isLiteralWord(tok string) bool {
 	return true
 }
 
-func normalizeHintTokens(cmdLine string) []string {
+func normalizeSingleHintToken(tok string) string {
+	if formatVerbToken.MatchString(tok) || tok == "..." {
+		return "<arg>"
+	}
+	if strings.Contains(tok, "=") {
+		k, v, _ := strings.Cut(tok, "=")
+		if formatVerbToken.MatchString(v) || strings.Contains(v, "<") || v == "..." {
+			return k + "=<arg>"
+		}
+	}
+	return tok
+}
+
+func parseHintTokens(cmdLine string) ([]string, [][]string, error) {
 	fields := strings.Fields(cmdLine)
 	if len(fields) < 2 || fields[0] != "sw" {
-		return nil
+		return nil, nil, nil
 	}
-	var tokens []string
-	for _, tok := range fields[1:] {
-		tok = strings.TrimRight(tok, ".,;:)")
+	var base []string
+	var optGroups [][]string
+	var curGroup []string
+	inOptFlag := false
+	for _, raw := range fields[1:] {
+		tok := strings.TrimRight(raw, ".,;:)")
 		if tok == "" {
 			continue
 		}
-		if formatVerbToken.MatchString(tok) || tok == "..." {
-			tokens = append(tokens, "<arg>")
+		if !inOptFlag && strings.HasPrefix(tok, "[-") {
+			inner := strings.TrimPrefix(tok, "[")
+			if strings.HasSuffix(inner, "]") {
+				inner = strings.TrimSuffix(inner, "]")
+				if inner == "" {
+					return nil, nil, &hintResolveError{cmdLine: cmdLine, reason: "empty optional flag group"}
+				}
+				optGroups = append(optGroups, []string{normalizeSingleHintToken(inner)})
+			} else {
+				inOptFlag = true
+				curGroup = []string{normalizeSingleHintToken(inner)}
+			}
 			continue
 		}
-		if strings.Contains(tok, "=") {
-			k, v, _ := strings.Cut(tok, "=")
-			if formatVerbToken.MatchString(v) || strings.Contains(v, "<") || v == "..." {
-				tokens = append(tokens, k+"=<arg>")
-				continue
+		if inOptFlag {
+			if strings.HasSuffix(tok, "]") {
+				inner := strings.TrimSuffix(tok, "]")
+				if inner != "" {
+					curGroup = append(curGroup, normalizeSingleHintToken(inner))
+				}
+				optGroups = append(optGroups, curGroup)
+				curGroup = nil
+				inOptFlag = false
+			} else {
+				curGroup = append(curGroup, normalizeSingleHintToken(tok))
 			}
+			continue
 		}
-		tokens = append(tokens, tok)
+		base = append(base, normalizeSingleHintToken(tok))
 	}
-	return tokens
+	if inOptFlag {
+		return nil, nil, &hintResolveError{cmdLine: cmdLine, reason: "unclosed optional flag group"}
+	}
+	return base, optGroups, nil
 }
 
 // verifyHintCommandResolves verifies that a `sw ...` hint command resolves through both
 // cobra.Command.Find (to a non-root runnable command) and CobraResolver (validating every
-// subcommand token and flag).
+// subcommand token, flag, and optional `[--flag ...]` group boundary).
 func verifyHintCommandResolves(root *cobra.Command, cmdLine string) error {
-	tokens := normalizeHintTokens(cmdLine)
-	if len(tokens) == 0 {
+	base, optGroups, parseErr := parseHintTokens(cmdLine)
+	if parseErr != nil {
+		return parseErr
+	}
+	if len(base) == 0 {
 		return nil
 	}
 	// Skip purely dynamic templates like `sw %s`.
-	if !isLiteralWord(tokens[0]) && !strings.HasPrefix(tokens[0], "-") {
+	if !isLiteralWord(base[0]) && !strings.HasPrefix(base[0], "-") {
 		return nil
 	}
-	// Strip flags when probing cobra.Command.Find so positional/flag combos still test
-	// that the resolved command is a concrete runnable command (not root or a group).
-	var nonFlag []string
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok == "--" {
-			break
-		}
-		if strings.HasPrefix(tok, "-") {
-			if !strings.Contains(tok, "=") && i+1 < len(tokens) && !strings.HasPrefix(tokens[i+1], "-") {
-				// Leave flag values out of subcommand path lookup; CobraResolver validates flags below.
-				if lookupFlagOnTree(root, nonFlag, tok) {
-					i++
-				}
+	validateSet := func(tokens []string, requireOptValAt int) error {
+		// Strip flags when probing cobra.Command.Find so positional/flag combos still test
+		// that the resolved command is a concrete runnable command (not root or a group).
+		var nonFlag []string
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if tok == "--" {
+				break
 			}
-			continue
+			if strings.HasPrefix(tok, "-") {
+				if !strings.Contains(tok, "=") && lookupFlagOnTree(root, nonFlag, tok) {
+					if requireOptValAt >= 0 && i >= requireOptValAt && i+1 >= len(tokens) {
+						return &hintResolveError{cmdLine: cmdLine, reason: "optional flag " + tok + " requires a value"}
+					}
+					if i+1 < len(tokens) && !strings.HasPrefix(tokens[i+1], "-") {
+						// Leave flag values out of subcommand path lookup; CobraResolver validates flags below.
+						i++
+					}
+				}
+				continue
+			}
+			nonFlag = append(nonFlag, tok)
 		}
-		nonFlag = append(nonFlag, tok)
+		found, remaining, err := root.Find(nonFlag)
+		if err != nil {
+			return err
+		}
+		if found == nil || found == root {
+			return &hintResolveError{cmdLine: cmdLine, reason: "fell back to root command (unknown subcommand)"}
+		}
+		if !found.Runnable() || found.Annotations[helpGroupAnnotation] == "true" {
+			return &hintResolveError{cmdLine: cmdLine, reason: "resolved to non-runnable group command " + strconv.Quote(found.CommandPath())}
+		}
+		if len(remaining) > 0 && found.Args != nil {
+			if argsErr := found.Args(found, remaining); argsErr != nil {
+				return &hintResolveError{cmdLine: cmdLine, reason: argsErr.Error()}
+			}
+		}
+		resolve := CobraResolver(root)
+		if err := resolve(tokens); err != nil {
+			return &hintResolveError{cmdLine: cmdLine, reason: err.Error()}
+		}
+		return nil
 	}
-	found, remaining, err := root.Find(nonFlag)
-	if err != nil {
+	if err := validateSet(base, -1); err != nil {
 		return err
 	}
-	if found == nil || found == root {
-		return &hintResolveError{cmdLine: cmdLine, reason: "fell back to root command (unknown subcommand)"}
-	}
-	if !found.Runnable() || found.Annotations[helpGroupAnnotation] == "true" {
-		return &hintResolveError{cmdLine: cmdLine, reason: "resolved to non-runnable group command " + strconv.Quote(found.CommandPath())}
-	}
-	if len(remaining) > 0 && found.Args != nil {
-		if argsErr := found.Args(found, remaining); argsErr != nil {
-			return &hintResolveError{cmdLine: cmdLine, reason: argsErr.Error()}
+	for _, group := range optGroups {
+		trial := append(append([]string(nil), base...), group...)
+		if err := validateSet(trial, len(base)); err != nil {
+			return err
 		}
 	}
-	resolve := CobraResolver(root)
-	if err := resolve(tokens); err != nil {
-		return &hintResolveError{cmdLine: cmdLine, reason: err.Error()}
+	if len(optGroups) > 1 {
+		combined := append([]string(nil), base...)
+		for _, group := range optGroups {
+			combined = append(combined, group...)
+		}
+		if err := validateSet(combined, len(base)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

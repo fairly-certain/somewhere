@@ -166,13 +166,20 @@ func TestGuestPortAnswersForAnyServiceAndNotForAShutPort(t *testing.T) {
 	shutPort := urlPort(t, shut.URL)
 	shut.Close()
 
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not on this host")
+	}
 	for _, tools := range [][]string{{"curl"}, {"bash"}, {"python3"}} {
 		t.Run(tools[0], func(t *testing.T) {
 			bin := t.TempDir()
-			for _, tool := range append([]string{"sh"}, tools...) {
-				path, err := exec.LookPath(tool)
-				if err != nil {
-					t.Skip(tool + " is not on this host")
+			if err := os.Symlink(shPath, filepath.Join(bin, "sh")); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range tools {
+				path := findStandaloneTool(t, shPath, tool)
+				if path == "" {
+					t.Skip(tool + " is not available standalone on this host")
 				}
 				if err := os.Symlink(path, filepath.Join(bin, tool)); err != nil {
 					t.Fatal(err)
@@ -190,6 +197,44 @@ func TestGuestPortAnswersForAnyServiceAndNotForAShutPort(t *testing.T) {
 			}
 		})
 	}
+}
+
+// findStandaloneTool locates an executable on PATH that can run with PATH
+// restricted to only sh and itself, skipping wrapper shims (such as pyenv
+// shims that invoke `#!/usr/bin/env bash` or another shim manager).
+func findStandaloneTool(t *testing.T, shPath, tool string) string {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, tool)
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		info, err := os.Stat(cand)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		if tool != "python3" {
+			return cand
+		}
+		probeDir := t.TempDir()
+		if err := os.Symlink(shPath, filepath.Join(probeDir, "sh")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(cand, filepath.Join(probeDir, tool)); err != nil {
+			t.Fatal(err)
+		}
+		check := exec.Command(filepath.Join(probeDir, tool), "-c", "import socket") // #nosec G204 -- probing PATH candidates in test.
+		check.Env = []string{"PATH=" + probeDir}
+		if check.Run() == nil {
+			return cand
+		}
+	}
+	return ""
 }
 
 func urlPort(t *testing.T, address string) string {

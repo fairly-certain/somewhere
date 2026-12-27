@@ -128,7 +128,7 @@ func TestStatusVersionsMergesPeerAndClientRowsFromUpdatesView(t *testing.T) {
 		{"current": map[string]any{
 			"daemon":       "dmn_peer",
 			"node":         "node-peer",
-			"display_name": "actuallymaybe-linux",
+			"display_name": "peer-linux.example",
 			"epoch":        1,
 			"enrolled_at":  "2026-12-27T12:00:00Z",
 		}},
@@ -225,13 +225,13 @@ func TestStatusVersionsMergesPeerAndClientRowsFromUpdatesView(t *testing.T) {
 	foundLocalSwd := false
 	for _, c := range report.Components {
 		switch {
-		case c.Host == "actuallymaybe-linux" && c.Component == "somewhere" && c.State == updater.VersionStateDevOverride && c.DevOverride && c.ReturnChannel == "canary" && c.Commit == "bbbbbbb":
+		case c.Host == "peer-linux.example" && c.Component == "somewhere" && c.State == updater.VersionStateDevOverride && c.DevOverride && c.ReturnChannel == "canary" && c.Commit == "bbbbbbb":
 			foundPeer = true
-		case c.Host == "actuallymaybe-linux" && c.Component == "swd" && c.Version == "v0.9.1" && c.State == updater.VersionStateOK:
+		case c.Host == "peer-linux.example" && c.Component == "swd" && c.Version == "v0.9.1" && c.State == updater.VersionStateOK:
 			foundPeerSwd = true
 		case c.Host == "macbook.tail.ts.net" && c.Component == "somewhere-desktop" && c.State == updater.VersionStateRestartPending:
 			foundClient = true
-		case c.Component == "swd" && c.Version == "v0.9.0" && c.Host != "actuallymaybe-linux":
+		case c.Component == "swd" && c.Version == "v0.9.0" && c.Host != "peer-linux.example":
 			foundLocalSwd = true
 		}
 	}

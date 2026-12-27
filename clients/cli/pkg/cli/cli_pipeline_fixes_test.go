@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -298,15 +299,50 @@ func TestCollectStatusReportDoesNotPaginateUnboundedClaims(t *testing.T) {
 	gotQueries := append([]string(nil), claimQueries...)
 	claimQueries = nil
 	mu.Unlock()
-	if len(gotQueries) != 2 {
-		t.Fatalf("expected exactly 2 subject-scoped claims reads (1 per machine), got %d: %v", len(gotQueries), gotQueries)
+	if len(gotQueries) != 4 {
+		t.Fatalf("expected exactly 4 filtered claims reads (subject + resource/serves per machine), got %d: %v", len(gotQueries), gotQueries)
+	}
+	wantFilters := map[string]int{
+		"subject=docker/app-a":              0,
+		"subject=docker/app-b":              0,
+		"resource=docker/app-a&type=serves": 0,
+		"resource=docker/app-b&type=serves": 0,
 	}
 	for _, q := range gotQueries {
-		if !strings.Contains(q, "subject=") {
-			t.Fatalf("claims query missing subject filter: %q", q)
+		vals, parseErr := url.ParseQuery(q)
+		if parseErr != nil {
+			t.Fatalf("parse claims query %q: %v", q, parseErr)
 		}
-		if strings.Contains(q, "cursor=") {
+		if vals.Has("cursor") {
 			t.Fatalf("claims query paginated with cursor: %q", q)
+		}
+		for k, vs := range vals {
+			switch k {
+			case "bytes", "rows", "subject", "resource", "type":
+			default:
+				t.Fatalf("claims query had unexpected parameter %q: %q", k, q)
+			}
+			if len(vs) != 1 || vs[0] == "" {
+				t.Fatalf("claims query had duplicate or empty parameter %q=%v: %q", k, vs, q)
+			}
+		}
+		var filterKey string
+		switch {
+		case vals.Has("subject") && !vals.Has("resource") && !vals.Has("type"):
+			filterKey = "subject=" + vals.Get("subject")
+		case vals.Has("resource") && vals.Has("type") && !vals.Has("subject"):
+			filterKey = "resource=" + vals.Get("resource") + "&type=" + vals.Get("type")
+		default:
+			t.Fatalf("claims query had unexpected filter parameters: %q", q)
+		}
+		if _, ok := wantFilters[filterKey]; !ok {
+			t.Fatalf("unexpected claims filter %q in query %q", filterKey, q)
+		}
+		wantFilters[filterKey]++
+	}
+	for k, count := range wantFilters {
+		if count != 1 {
+			t.Fatalf("expected filter %q exactly once, got %d (queries=%v)", k, count, gotQueries)
 		}
 	}
 	if len(report.Services) != 1 || report.Services[0].Service != "api" || report.Services[0].Machine != "docker/app-a" {
