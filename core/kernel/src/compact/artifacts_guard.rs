@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use sw_store::{Full, StoreError, Txn};
 
-use crate::entry::{Admitted, Body, Entry, ResultRecorded};
+use super::pointers::result_protects_artifacts;
+use crate::entry::{Admitted, Body, Entry};
 use crate::id::{EvidenceId, LeaseId, OperationId};
 use crate::kernel::Core;
 use crate::lease::LeaseTable;
@@ -25,6 +26,7 @@ pub(super) struct ViewProtections<'a> {
 
 pub(super) fn view_protections<'a>(
     views: impl IntoIterator<Item = &'a crate::ViewDecl>,
+    notifications: impl IntoIterator<Item = &'a crate::NotificationRule>,
 ) -> ViewProtections<'a> {
     let mut caps: BTreeSet<&'a str> = BTreeSet::new();
     let mut dynamic_pointers: Vec<String> = Vec::new();
@@ -39,15 +41,22 @@ pub(super) fn view_protections<'a>(
             for cap in &dynamic.principal_capabilities {
                 caps.insert(cap.as_str());
             }
-            if !dynamic.rows.is_empty() && !dynamic_pointers.contains(&dynamic.rows) {
+            if !dynamic_pointers.contains(&dynamic.rows) {
                 dynamic_pointers.push(dynamic.rows.clone());
             }
             if let Some(subjects) = &dynamic.subjects
-                && !subjects.is_empty()
                 && !dynamic_pointers.contains(subjects)
             {
                 dynamic_pointers.push(subjects.clone());
             }
+        }
+    }
+    for rule in notifications {
+        match &rule.source {
+            crate::RuleSource::Capability(cap) => {
+                caps.insert(cap.as_str());
+            }
+            crate::RuleSource::Operations => {}
         }
     }
     ViewProtections {
@@ -294,6 +303,28 @@ fn journal_results_allow_prune(
     true
 }
 
+fn is_proxied(rec: &Operation) -> bool {
+    rec.delegation
+        .as_ref()
+        .and_then(|d| d.proxy.as_ref())
+        .is_some()
+}
+
+fn record_is_base_prunable(
+    op_id: OperationId,
+    rec: &Operation,
+    protections: &ViewProtections<'_>,
+    leases: &ActiveLeases,
+) -> bool {
+    rec.retention == Retention::Full
+        && !rec.effect_open
+        && !rec.awaiting
+        && rec.state.is_settled()
+        && !is_proxied(rec)
+        && !leases.touches_record(op_id, rec)
+        && !protections.caps.contains(rec.capability.as_str())
+}
+
 pub(super) fn online_operation_is_prunable(
     core: &Core,
     tx: &Txn<'_, Full>,
@@ -307,13 +338,7 @@ pub(super) fn online_operation_is_prunable(
     }
 
     if let Some(rec) = core.records.get(&op_id) {
-        if core.is_pinned_settled(rec)
-            || rec.retention != Retention::Full
-            || rec.effect_open
-            || rec.awaiting
-            || !rec.state.is_settled()
-            || leases.touches_record(op_id, rec)
-            || protections.caps.contains(rec.capability.as_str())
+        if core.is_pinned_settled(rec) || !record_is_base_prunable(op_id, rec, protections, leases)
         {
             return Ok(false);
         }
@@ -348,13 +373,7 @@ pub(super) fn online_operation_is_prunable(
     let Some((rec, entries)) = load_and_fold_entries(tx, op_id) else {
         return Ok(false);
     };
-    if rec.retention != Retention::Full
-        || rec.effect_open
-        || rec.awaiting
-        || !rec.state.is_settled()
-        || leases.touches_record(op_id, &rec)
-        || protections.caps.contains(rec.capability.as_str())
-    {
+    if !record_is_base_prunable(op_id, &rec, protections, leases) {
         return Ok(false);
     }
     let decl = core.decl_for(&rec);
@@ -387,13 +406,7 @@ pub(super) fn offline_operation_is_prunable(
     let Some((rec, entries)) = load_and_fold_entries(tx, op_id) else {
         return Ok(false);
     };
-    if rec.retention != Retention::Full
-        || rec.effect_open
-        || rec.awaiting
-        || !rec.state.is_settled()
-        || leases.touches_record(op_id, &rec)
-        || protections.caps.contains(rec.capability.as_str())
-    {
+    if !record_is_base_prunable(op_id, &rec, protections, leases) {
         return Ok(false);
     }
     let decl = registry.get(&rec.capability).map(std::sync::Arc::as_ref);
@@ -471,147 +484,4 @@ pub(super) fn workspace_snapshot_refs_from_store(
         }
     }
     Ok(Ok(refs))
-}
-
-fn result_protects_artifacts(
-    tx: &Txn<'_, Full>,
-    res: &ResultRecorded,
-    protections: &ViewProtections<'_>,
-    keeps_evidence: bool,
-) -> bool {
-    if res.output_artifact.is_some()
-        || res
-            .output
-            .get("output_artifact")
-            .is_some_and(|v| !v.is_null())
-        || res
-            .output
-            .get("_output_artifact")
-            .is_some_and(|v| !v.is_null())
-    {
-        return true;
-    }
-    let Some(dynamic_pointers) = protections.dynamic.as_deref() else {
-        return false;
-    };
-    if keeps_evidence || (res.output.is_empty() && !res.artifacts.is_empty()) {
-        return true;
-    }
-    if dynamic_pointers
-        .iter()
-        .any(|ptr| pointer_present_in_map(&res.output, ptr))
-    {
-        return true;
-    }
-    if !res.artifacts.is_empty() {
-        return retained_artifacts_hold_dynamic_pointer(tx, res, dynamic_pointers);
-    }
-    false
-}
-
-/// Checks SQLite-side whether any retained artifact referenced by `res.artifacts` carries a
-/// non-null value at any pointer in `dynamic_pointers`, without loading `artifacts.body` into
-/// Rust memory. Fails closed (returns `true`) on root/unconvertible pointers or SQL errors.
-fn retained_artifacts_hold_dynamic_pointer(
-    tx: &Txn<'_, Full>,
-    res: &ResultRecorded,
-    dynamic_pointers: &[String],
-) -> bool {
-    let Some(json_paths) = dynamic_pointers
-        .iter()
-        .map(|ptr| rfc6901_to_sqlite_path(ptr))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return true;
-    };
-    let Ok(mut stmt) = tx.prepare_cached(
-        "SELECT CASE
-           WHEN json_valid(CAST(body AS TEXT))
-            AND json_type(CAST(body AS TEXT), ?2) IS NOT NULL
-            AND json_type(CAST(body AS TEXT), ?2) != 'null'
-           THEN 1 ELSE 0
-         END
-         FROM artifacts WHERE ref = ?1",
-    ) else {
-        return true;
-    };
-    for art in &res.artifacts {
-        let art_ref = art.reference.to_string();
-        for json_path in &json_paths {
-            match stmt.query_row(rusqlite::params![&art_ref, json_path], |row| {
-                row.get::<_, i64>(0)
-            }) {
-                Ok(0) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
-                Ok(_) | Err(_) => return true,
-            }
-        }
-    }
-    false
-}
-
-fn unescape_rfc6901_token(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '~' {
-            match chars.next() {
-                Some('0') => out.push('~'),
-                Some('1') => out.push('/'),
-                _ => return None,
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out)
-}
-
-pub(in crate::compact) fn rfc6901_to_sqlite_path(pointer: &str) -> Option<String> {
-    let rest = pointer.strip_prefix('/')?;
-    let mut path = String::from("$");
-    for raw in rest.split('/') {
-        let token = unescape_rfc6901_token(raw)?;
-        if token.bytes().any(|b| b < 0x20) {
-            return None;
-        }
-        // Fail closed on array-index tokens since SQLite `$."0"` only matches object keys.
-        if token == "0"
-            || (!token.is_empty()
-                && token.bytes().all(|b| b.is_ascii_digit())
-                && !token.starts_with('0'))
-        {
-            return None;
-        }
-        path.push_str(".\"");
-        for ch in token.chars() {
-            match ch {
-                '\\' => path.push_str("\\\\"),
-                '"' => path.push_str("\\\""),
-                _ => path.push(ch),
-            }
-        }
-        path.push('"');
-    }
-    Some(path)
-}
-
-fn pointer_present_in_map(map: &serde_json::Map<String, Value>, pointer: &str) -> bool {
-    let Some(rest) = pointer.strip_prefix('/') else {
-        return false;
-    };
-    let (head, tail) = match rest.split_once('/') {
-        Some((h, t)) => (h, Some(t)),
-        None => (rest, None),
-    };
-    let key = head.replace("~1", "/").replace("~0", "~");
-    let Some(val) = map.get(&key) else {
-        return false;
-    };
-    match tail {
-        None => !val.is_null(),
-        Some(t) => {
-            let sub = format!("/{t}");
-            val.pointer(&sub).is_some_and(|v| !v.is_null())
-        }
-    }
 }

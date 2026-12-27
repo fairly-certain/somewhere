@@ -52,9 +52,15 @@ fn protects_dynamic_evidence_and_subjects_in_retained_artifacts_online_and_offli
         );
         insert_artifact(&mut kernel, ev_obs, op_obs, base_time(), 2048, None);
 
-        // 2. Non-evidence op whose Result has empty output AND non-empty artifacts list.
+        // 2a. Non-evidence op whose Result has empty output AND JSON artifact holding /claims -> protected.
         ev_fallback = EvidenceId::from_parts(base_time(), 702);
-        let op_fb = append_op(
+        let fb_art = insert_json_artifact(
+            &mut kernel,
+            ev_fallback,
+            crate::id::OperationId::from_parts(base_time(), 8302),
+            r#"{"claims":[]}"#,
+        );
+        let _op_fb = append_op(
             &mut kernel,
             8302,
             "fallback-art",
@@ -63,8 +69,30 @@ fn protects_dynamic_evidence_and_subjects_in_retained_artifacts_online_and_offli
             vec![Body::Result(ResultRecorded {
                 state: TerminalKind::Succeeded,
                 summary: "ok".into(),
+                artifacts: vec![fb_art],
+                error: None,
+                last_entry: None,
+                sealed: None,
+                output_artifact: None,
+                diagnostic_artifact: None,
+                output: Map::new(),
+            })],
+            true,
+        );
+
+        // 2b. Non-evidence op whose Result has empty output AND non-JSON artifact -> pruned.
+        let ev_fallback_plain = EvidenceId::from_parts(base_time(), 705);
+        let op_fb_plain = append_op(
+            &mut kernel,
+            8305,
+            "fallback-art-plain",
+            "work.task.run.v1",
+            None,
+            vec![Body::Result(ResultRecorded {
+                state: TerminalKind::Succeeded,
+                summary: "ok".into(),
                 artifacts: vec![ArtifactRef {
-                    reference: ev_fallback,
+                    reference: ev_fallback_plain,
                     content: obs_digest,
                     bytes: 2048,
                 }],
@@ -77,7 +105,14 @@ fn protects_dynamic_evidence_and_subjects_in_retained_artifacts_online_and_offli
             })],
             true,
         );
-        insert_artifact(&mut kernel, ev_fallback, op_fb, base_time(), 2048, None);
+        insert_artifact(
+            &mut kernel,
+            ev_fallback_plain,
+            op_fb_plain,
+            base_time(),
+            2048,
+            None,
+        );
 
         // 3. Non-evidence op emitting dynamic.subjects (/claim_subjects) pointer.
         let op_subj = run_with_parent(
@@ -109,7 +144,7 @@ fn protects_dynamic_evidence_and_subjects_in_retained_artifacts_online_and_offli
                 prune_settled_artifacts(&kernel.core, tx, at_hours(500), aggressive_policy())
             })
             .unwrap();
-        assert_eq!(pruned.count, 1);
+        assert_eq!(pruned.count, 2);
 
         let mut expected = vec![
             ev_obs.to_string(),
@@ -124,6 +159,7 @@ fn protects_dynamic_evidence_and_subjects_in_retained_artifacts_online_and_offli
         &path,
         &regression_registry(),
         &dynamic_views_with_subjects(),
+        &[],
         at_hours(500),
         aggressive_policy(),
     )
@@ -262,12 +298,7 @@ fn protects_non_evidence_retained_artifacts_holding_dynamic_claims_or_subjects()
                 )
                 .unwrap(),
             ];
-            let appended = k
-                .store
-                .full(|tx| k.core.writer.append(tx, &entries))
-                .unwrap();
-            entries.clear();
-            k.core.taken(appended);
+            k.append_for_test(std::mem::take(&mut entries)).unwrap();
         };
 
         mk_non_evidence(
@@ -317,6 +348,7 @@ fn protects_non_evidence_retained_artifacts_holding_dynamic_claims_or_subjects()
         &path,
         &regression_registry(),
         &dynamic_views_with_subjects(),
+        &[],
         at_hours(500),
         aggressive_policy(),
     )

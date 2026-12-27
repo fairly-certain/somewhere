@@ -149,6 +149,7 @@ fn offline_reclaim_protects_corrupt_settled_and_malformed_intent_or_missing_resu
         &path,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(24 * 10),
         ArtifactRetention {
             max_age: Some(SignedDuration::ZERO),

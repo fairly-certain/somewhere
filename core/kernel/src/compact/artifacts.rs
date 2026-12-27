@@ -7,18 +7,24 @@
 //! - Never delete artifacts belonging to open, unsettled, unreadable, interrupted,
 //!   unanswered, pending-conclusion, lease-holding/borrowing, or `Retention::LatestOnly`
 //!   operations, nor settled children/owned operations of live/unreadable ancestors.
-//! - Never delete artifacts of undoable (reversible, not yet compensated) or unknown-capability
-//!   operations.
+//! - Never delete artifacts of proxied/carried operations (`delegation.proxy.is_some()`),
+//!   undoable (reversible, not yet compensated) or unknown-capability operations, or
+//!   explicit evidence-bearing operations (`decl.evidence == true`).
 //! - Never delete artifacts referenced by `core.workspaces` committed steps.
 //! - Never delete artifacts produced by operations feeding any registered `ViewDecl`
-//!   (primary capability, `updates`, `dynamic.principal_capabilities`) or carrying
-//!   `output_artifact` / `_output_artifact` / `dynamic.rows` / `dynamic.subjects` /
-//!   evidence retention for dynamic Views.
+//!   (primary capability, `updates`, `dynamic.principal_capabilities`) or any
+//!   `NotificationRule` capability source (`RuleSource::Capability`), nor artifacts of
+//!   results whose inline output or referenced artifacts (`res.artifacts`,
+//!   `output_artifact`, `_output_artifact`) carry any dynamic View pointer
+//!   (`dynamic.rows`, `dynamic.subjects`), failing closed on malformed spill markers,
+//!   unconvertible pointers, or SQL errors.
 
 #[path = "artifacts_guard.rs"]
 mod guard;
+#[path = "artifacts_pointers.rs"]
+mod pointers;
 #[cfg(test)]
-pub(super) use guard::rfc6901_to_sqlite_path;
+pub(super) use pointers::rfc6901_to_sqlite_path;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -124,7 +130,10 @@ pub(crate) fn prune_settled_artifacts(
     }
 
     let protected_workspace_refs: BTreeSet<EvidenceId> = core.workspaces.snapshot_refs();
-    let protections = view_protections(core.views.values().map(|folded| &folded.decl));
+    let protections = view_protections(
+        core.views.values().map(|folded| &folded.decl),
+        core.router.as_ref().into_iter().flat_map(|r| r.rules()),
+    );
     let leases = ActiveLeases::from_core(core);
     let mut ancestor_cache: BTreeMap<OperationId, Option<AncestorInfo>> = BTreeMap::new();
 
@@ -270,12 +279,13 @@ pub fn reclaim_store_offline(
     path: &std::path::Path,
     registry: &crate::Registry,
     views: &[crate::ViewDecl],
+    notifications: &[crate::NotificationRule],
     now: Timestamp,
     policy: ArtifactRetention,
 ) -> Result<StoreReclaim, KernelError> {
     let mut store = sw_store::Store::open_existing(path, &crate::CATALOGUE)?;
     let bytes_before = store.disk_bytes();
-    let protections = view_protections(views);
+    let protections = view_protections(views, notifications);
     let unlimited = policy.unlimited_batch();
     let outcome = store.full(|tx| {
         let pruned = if unlimited.max_age.is_none() && unlimited.max_bytes.is_none() {

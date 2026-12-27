@@ -60,6 +60,7 @@ fn protects_children_of_uncompensated_reversible_parent_online_and_offline() {
         &path,
         &regression_registry(),
         &dynamic_views_with_subjects(),
+        &[],
         at_hours(500),
         aggressive_policy(),
     )
@@ -79,11 +80,7 @@ fn protects_children_of_uncompensated_reversible_parent_online_and_offline() {
             }),
         )
         .unwrap();
-        let appended = kernel
-            .store
-            .full(|tx| kernel.core.writer.append(tx, &[undo_entry]))
-            .unwrap();
-        kernel.core.taken(appended);
+        kernel.append_for_test(vec![undo_entry]).unwrap();
         drop(kernel);
 
         // Reopen with a fresh RNG seed so the kernel folds Undo into core.records cleanly.
@@ -133,6 +130,7 @@ fn protects_children_of_uncompensated_reversible_parent_online_and_offline() {
         &path,
         &regression_registry(),
         &dynamic_views_with_subjects(),
+        &[],
         at_hours(500),
         aggressive_policy(),
     )

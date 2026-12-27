@@ -606,6 +606,8 @@ mod admitted_oracle_tests;
 #[cfg(test)]
 mod artifacts_dynamic_tests;
 #[cfg(test)]
+mod artifacts_guard_tests;
+#[cfg(test)]
 mod artifacts_offline_fold_tests;
 #[cfg(test)]
 mod artifacts_offline_tests;
@@ -615,6 +617,8 @@ mod artifacts_protect_tests;
 mod artifacts_regression_tests;
 #[cfg(test)]
 mod artifacts_tests;
+#[cfg(test)]
+mod artifacts_tighten_tests;
 #[cfg(test)]
 mod artifacts_undo_child_tests;
 #[cfg(test)]

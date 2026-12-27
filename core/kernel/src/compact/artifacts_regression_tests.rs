@@ -286,11 +286,7 @@ pub(super) fn append_op(
             .unwrap(),
         );
     }
-    let appended = kernel
-        .store
-        .full(|tx| kernel.core.writer.append(tx, &entries))
-        .unwrap();
-    kernel.core.taken(appended);
+    kernel.append_for_test(entries).unwrap();
     op
 }
 
@@ -466,6 +462,7 @@ fn protects_settled_children_of_live_composite_and_lease_holders_online_and_offl
         &path,
         &regression_registry(),
         &dynamic_views_with_subjects(),
+        &[],
         at_hours(500),
         aggressive_policy(),
     )
@@ -586,6 +583,7 @@ fn protects_reversible_and_unknown_capability_ops_online_and_offline() {
         &path,
         &regression_registry(),
         &dynamic_views_with_subjects(),
+        &[],
         at_hours(500),
         aggressive_policy(),
     )

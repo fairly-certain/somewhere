@@ -1252,7 +1252,7 @@ sw_kernel::proxy::carried: fn carried(principal: &Principal, run: Option<&Run>) 
 sw_kernel::proxy::intent_scope: fn intent_scope(intent: &Intent) -> Result<ProxyScope, Refusal>
 sw_kernel::ready_subject: fn ready_subject(capability: &CapabilityName) -> Result<WaitSubject, crate::state::ParseSubjectError>
 sw_kernel::reason: pub use sw_kernel_types::reason
-sw_kernel::reclaim_store_offline: fn reclaim_store_offline(path: &std::path::Path, registry: &crate::Registry, views: &[crate::ViewDecl], now: Timestamp, policy: ArtifactRetention) -> Result<StoreReclaim, KernelError>
+sw_kernel::reclaim_store_offline: fn reclaim_store_offline(path: &std::path::Path, registry: &crate::Registry, views: &[crate::ViewDecl], notifications: &[crate::NotificationRule], now: Timestamp, policy: ArtifactRetention) -> Result<StoreReclaim, KernelError>
 sw_kernel::redact_sensitive: pub use sw_kernel_types::redact_sensitive
 sw_kernel::remote_decision_row: fn remote_row(record: &Operation, registry: &crate::registry::Registry, authority: &str) -> Option<Value>
 sw_kernel::replica: mod

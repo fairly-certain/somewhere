@@ -4,7 +4,7 @@ use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sw_kernel::{ArtifactRetention, Registry, ViewDecl};
+use sw_kernel::{ArtifactRetention, NotificationRule, Registry, ViewDecl};
 
 use crate::SwdError;
 use crate::flags::Flags;
@@ -118,6 +118,7 @@ pub(super) fn try_run_offline_mode(
             &paths.store,
             &composition.registry,
             &composition.views,
+            &composition.notifications,
             clock.now(),
             flags,
         )?)?;
@@ -164,6 +165,7 @@ pub(super) fn run_offline(
     store: &Path,
     registry: &Registry,
     views: &[ViewDecl],
+    notifications: &[NotificationRule],
     now: Timestamp,
     flags: &Flags,
 ) -> Result<Value, SwdError> {
@@ -175,7 +177,8 @@ pub(super) fn run_offline(
         age_env.as_deref(),
         mb_env.as_deref(),
     )?;
-    let report = sw_kernel::reclaim_store_offline(store, registry, views, now, policy)?;
+    let report =
+        sw_kernel::reclaim_store_offline(store, registry, views, notifications, now, policy)?;
     Ok(json!({
         "store": store,
         "artifacts_deleted": report.artifacts_deleted,
@@ -281,7 +284,7 @@ mod tests {
             reclaim_store: true,
             ..Flags::default()
         };
-        assert!(run_offline(&missing, &empty_registry, &[], base_time(), &flags).is_err());
+        assert!(run_offline(&missing, &empty_registry, &[], &[], base_time(), &flags).is_err());
 
         // Create a real store via Kernel::open (no epoch added by run_offline).
         let db = dir.path().join("swd.db");
@@ -307,7 +310,7 @@ mod tests {
             artifact_max_mb: Some(0),
             ..Flags::default()
         };
-        let row = run_offline(&db, &empty_registry, &[], base_time(), &disabled).unwrap();
+        let row = run_offline(&db, &empty_registry, &[], &[], base_time(), &disabled).unwrap();
         assert_eq!(row["store"], json!(db));
         assert_eq!(row["artifacts_deleted"], json!(0));
         assert_eq!(row["artifact_bytes_deleted"], json!(0));

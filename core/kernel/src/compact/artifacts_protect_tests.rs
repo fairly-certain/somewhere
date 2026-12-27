@@ -87,12 +87,13 @@ fn append_synthetic_op(
         )
         .unwrap(),
     );
-    let appended = kernel
-        .store
-        .full(|tx| kernel.core.writer.append(tx, &entries))
-        .unwrap();
     if load_into_core {
-        kernel.core.taken(appended);
+        kernel.append_for_test(entries).unwrap();
+    } else {
+        kernel
+            .store
+            .full(|tx| kernel.core.writer.append(tx, &entries))
+            .unwrap();
     }
     op
 }
@@ -254,12 +255,35 @@ fn protects_unsettled_latest_only_lineage_workspace_and_view_artifacts() {
     );
     protected.push(ev_dyn_rows);
 
-    // 8. Result carrying canonical `output_artifact` and legacy `_output_artifact`.
-    let ev_spill = EvidenceId::from_parts(base_time(), 17);
-    let op_spill = append_synthetic_op(
+    // 8. Canonical `output_artifact` / legacy `_output_artifact`: plain spills are pruned,
+    //    while spills whose JSON body carries a dynamic View pointer stay protected.
+    let insert_json = |k: &mut Kernel, art_ref: EvidenceId, op: OperationId, body: &str| {
+        let owner = k.daemon().0.to_string();
+        let digest = sw_digest::digest::<sw_digest::Payload>(body).unwrap();
+        k.store
+            .full(|tx| {
+                tx.execute(
+                    "INSERT INTO artifacts (ref, operation, content, format, bytes, body, retained_at, owner, derived_from)
+                     VALUES (?1, ?2, ?3, 'application/json', ?4, ?5, ?6, ?7, NULL)",
+                    rusqlite::params![
+                        art_ref.to_string(),
+                        op.to_string(),
+                        digest.to_string(),
+                        i64::try_from(body.len()).unwrap(),
+                        body.as_bytes(),
+                        base_time().to_string(),
+                        owner,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let ev_spill_dyn = EvidenceId::from_parts(base_time(), 17);
+    let op_spill_dyn = append_synthetic_op(
         &mut kernel,
         9002,
-        "spill",
+        "spill-dyn",
         "work.spilled.run.v1",
         EffectClass::IdempotentWrite,
         Retention::Full,
@@ -270,32 +294,78 @@ fn protects_unsettled_latest_only_lineage_workspace_and_view_artifacts() {
             error: None,
             last_entry: None,
             sealed: None,
-            output_artifact: Some(ev_spill),
+            output_artifact: Some(ev_spill_dyn),
             diagnostic_artifact: None,
             output: Map::new(),
         })],
         true,
     );
-    insert_artifact(&mut kernel, ev_spill, op_spill, base_time(), 500, None);
-    protected.push(ev_spill);
+    insert_json(&mut kernel, ev_spill_dyn, op_spill_dyn, r#"{"claims":[]}"#);
+    protected.push(ev_spill_dyn);
 
-    let op_legacy_spill = run_and_settle(
+    let ev_legacy_spill_dyn = EvidenceId::from_parts(base_time(), 18);
+    let op_legacy_spill_dyn = run_and_settle(
         &mut kernel,
         "work.legacy_spill.run.v1",
-        "legacy-spill",
+        "legacy-spill-dyn",
+        Map::from_iter([(
+            "_output_artifact".into(),
+            json!(ev_legacy_spill_dyn.to_string()),
+        )]),
+        base_time(),
+    );
+    insert_json(
+        &mut kernel,
+        ev_legacy_spill_dyn,
+        op_legacy_spill_dyn,
+        r#"{"claims":[{"id":"c2"}]}"#,
+    );
+    protected.push(ev_legacy_spill_dyn);
+
+    let ev_spill_plain = EvidenceId::from_parts(base_time(), 22);
+    let op_spill_plain = append_synthetic_op(
+        &mut kernel,
+        9004,
+        "spill-plain",
+        "work.spilled.run.v1",
+        EffectClass::IdempotentWrite,
+        Retention::Full,
+        vec![Body::Result(ResultRecorded {
+            state: TerminalKind::Succeeded,
+            summary: "spilled-plain".into(),
+            artifacts: vec![],
+            error: None,
+            last_entry: None,
+            sealed: None,
+            output_artifact: Some(ev_spill_plain),
+            diagnostic_artifact: None,
+            output: Map::new(),
+        })],
+        true,
+    );
+    insert_json(
+        &mut kernel,
+        ev_spill_plain,
+        op_spill_plain,
+        r#"{"ok":true,"steps":["a"]}"#,
+    );
+
+    let op_legacy_spill_plain = run_and_settle(
+        &mut kernel,
+        "work.legacy_spill.run.v1",
+        "legacy-spill-plain",
         Map::from_iter([("_output_artifact".into(), json!("ev_placeholder"))]),
         base_time(),
     );
-    let ev_legacy_spill = EvidenceId::from_parts(base_time(), 18);
+    let ev_legacy_spill_plain = EvidenceId::from_parts(base_time(), 23);
     insert_artifact(
         &mut kernel,
-        ev_legacy_spill,
-        op_legacy_spill,
+        ev_legacy_spill_plain,
+        op_legacy_spill_plain,
         base_time(),
         500,
         None,
     );
-    protected.push(ev_legacy_spill);
 
     // 9. Workspace committed step snapshot.
     let ev_ws = EvidenceId::from_parts(base_time(), 19);
@@ -365,8 +435,14 @@ fn protects_unsettled_latest_only_lineage_workspace_and_view_artifacts() {
         .store
         .full(|tx| prune_settled_artifacts(&kernel.core, tx, at_hours(500), aggressive))
         .unwrap();
-    assert_eq!(pruned.count, 1, "only ev_prunable may be deleted");
-    assert_eq!(pruned.bytes, 500);
+    assert_eq!(
+        pruned.count, 3,
+        "only ev_prunable, ev_spill_plain, and ev_legacy_spill_plain may be deleted"
+    );
+    assert_eq!(
+        pruned.bytes,
+        500 + 500 + u64::try_from(r#"{"ok":true,"steps":["a"]}"#.len()).unwrap()
+    );
 
     let mut expected: Vec<String> = protected.into_iter().map(|e| e.to_string()).collect();
     expected.sort();

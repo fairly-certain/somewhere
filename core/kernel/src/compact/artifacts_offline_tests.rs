@@ -135,6 +135,7 @@ fn offline_reclaim_fails_on_missing_empty_unreadable_or_locked_store() {
         &missing,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(100),
         ArtifactRetention::default(),
     )
@@ -149,6 +150,7 @@ fn offline_reclaim_fails_on_missing_empty_unreadable_or_locked_store() {
         &empty,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(100),
         ArtifactRetention::default(),
     )
@@ -163,6 +165,7 @@ fn offline_reclaim_fails_on_missing_empty_unreadable_or_locked_store() {
         &corrupt,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(100),
         ArtifactRetention::default(),
     )
@@ -177,6 +180,7 @@ fn offline_reclaim_fails_on_missing_empty_unreadable_or_locked_store() {
         &locked,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(100),
         ArtifactRetention::default(),
     )
@@ -387,6 +391,7 @@ fn offline_reclaim_protects_live_and_lineage_prunes_and_migrates_without_new_epo
         &path,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(24 * 10),
         ArtifactRetention {
             max_age: Some(SignedDuration::from_hours(24 * 7)),
@@ -517,6 +522,7 @@ fn offline_reclaim_protects_corrupt_entries_and_rejects_corrupt_step() {
         &path,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(24 * 10),
         ArtifactRetention {
             max_age: Some(SignedDuration::ZERO),
@@ -548,6 +554,7 @@ fn offline_reclaim_protects_corrupt_entries_and_rejects_corrupt_step() {
         &path,
         &test_registry(),
         &test_views(),
+        &[],
         at_hours(24 * 10),
         ArtifactRetention {
             max_age: Some(SignedDuration::ZERO),
