@@ -696,10 +696,14 @@ func bunTarget(dir string) (string, string, error) {
 // buildKind builds the kind (Rust Cargo package or TypeScript Bun package) and writes its
 // manifest: the executable and the bundle's directory.
 func buildKind(ctx context.Context, errOut io.Writer, dir string) (string, string, error) {
+	return buildKindWithContext(ctx, errOut, nil, daemonPaths{}, dir)
+}
+
+func buildKindWithContext(ctx context.Context, errOut io.Writer, options *globalOptions, daemon daemonPaths, dir string) (string, string, error) {
 	hasCargo := fileExists(filepath.Join(dir, "Cargo.toml"))
 	hasPkg := fileExists(filepath.Join(dir, "package.json"))
 	if hasPkg && !hasCargo {
-		return buildTypeScriptKind(ctx, errOut, dir)
+		return buildTypeScriptKind(ctx, errOut, options, daemon, dir)
 	}
 	r := runner.ExecRunner{}
 	if _, err := r.Run(ctx, runner.Command{
@@ -728,7 +732,97 @@ func buildKind(ctx context.Context, errOut io.Writer, dir string) (string, strin
 	return executable, bundle, nil
 }
 
-func buildTypeScriptKind(ctx context.Context, errOut io.Writer, dir string) (string, string, error) {
+const defaultPlaceholderModalBridgeBase = "https://forge-modal-bridge.modal.run"
+
+func readEnvKeyFromFile(path, key string) string {
+	data, err := os.ReadFile(path) // #nosec G304 -- user's configured secrets.env beside config.toml.
+	if err != nil {
+		return ""
+	}
+	prefix := key + "="
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = strings.TrimSpace(val[1 : len(val)-1])
+		}
+		return strings.TrimRight(val, "/")
+	}
+	return ""
+}
+
+func readInstalledModalBridgeBase(bundlesRoot string) string {
+	if bundlesRoot == "" {
+		return ""
+	}
+	bundleDir := filepath.Join(bundlesRoot, "sw-kind-modal")
+	candidates := make([]string, 0, 2)
+	if curBytes, err := os.ReadFile(filepath.Join(bundleDir, ".current")); err == nil { // #nosec G304 -- canonical bundle pointer.
+		cur := strings.TrimSpace(string(curBytes))
+		if cur != "" && !strings.Contains(cur, "/") && !strings.Contains(cur, "\\") && cur != "." && cur != ".." {
+			candidates = append(candidates, filepath.Join(bundleDir, cur, "manifest.json"))
+		}
+	}
+	candidates = append(candidates, filepath.Join(bundleDir, "manifest.json"))
+	for _, manifestPath := range candidates {
+		data, err := os.ReadFile(manifestPath) // #nosec G304 -- canonical bundle manifest.
+		if err != nil {
+			continue
+		}
+		var parsed struct {
+			Destinations []struct {
+				Name string `json:"name"`
+				Base string `json:"base"`
+			} `json:"destinations"`
+		}
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			continue
+		}
+		for _, dest := range parsed.Destinations {
+			if dest.Name != "modal" {
+				continue
+			}
+			base := strings.TrimRight(strings.TrimSpace(dest.Base), "/")
+			if base != "" && base != defaultPlaceholderModalBridgeBase {
+				return base
+			}
+		}
+	}
+	return ""
+}
+
+func resolveModalBridgeBaseForBuild(name, configPath, bundlesRoot string) string {
+	if name != "sw-kind-modal" {
+		return ""
+	}
+	if envBase := strings.TrimRight(strings.TrimSpace(os.Getenv("MODAL_BRIDGE_BASE")), "/"); envBase != "" {
+		return envBase
+	}
+	if configPath != "" {
+		if fileBase := readEnvKeyFromFile(filepath.Join(filepath.Dir(configPath), "secrets.env"), "MODAL_BRIDGE_BASE"); fileBase != "" {
+			return fileBase
+		}
+	}
+	return readInstalledModalBridgeBase(bundlesRoot)
+}
+
+func typeScriptBuildArgsAndEnv(name, configPath, bundlesRoot string) ([]string, map[string]string) {
+	base := resolveModalBridgeBaseForBuild(name, configPath, bundlesRoot)
+	if base == "" {
+		return nil, nil
+	}
+	return []string{"--env=MODAL_BRIDGE_BASE*"}, map[string]string{"MODAL_BRIDGE_BASE": base}
+}
+
+func buildTypeScriptKind(ctx context.Context, errOut io.Writer, options *globalOptions, daemon daemonPaths, dir string) (string, string, error) {
 	bunBin, err := findBun()
 	if err != nil {
 		return "", "", err
@@ -746,12 +840,19 @@ func buildTypeScriptKind(ctx context.Context, errOut io.Writer, dir string) (str
 	if err := os.MkdirAll(releaseDir, 0o750); err != nil {
 		return "", "", err
 	}
+	cfgPath, _ := resolveProviderConfigPath(options)
+	bundlesRoot, _ := canonicalBundlesRoot(options, daemon)
+	extraArgs, extraEnv := typeScriptBuildArgsAndEnv(name, cfgPath, bundlesRoot)
 	executable := filepath.Join(releaseDir, name)
+	buildArgs := []string{"build", "--compile"}
+	buildArgs = append(buildArgs, extraArgs...)
+	buildArgs = append(buildArgs, "--outfile", executable, entry)
 	r := runner.ExecRunner{}
 	if _, err := r.Run(ctx, runner.Command{
 		Name:   bunBin,
-		Args:   []string{"build", "--compile", "--outfile", executable, entry},
+		Args:   buildArgs,
 		Dir:    absDir,
+		Env:    extraEnv,
 		Stdout: errOut,
 		Stderr: errOut,
 	}); err != nil {
@@ -761,6 +862,7 @@ func buildTypeScriptKind(ctx context.Context, errOut io.Writer, dir string) (str
 	if _, err := r.Run(ctx, runner.Command{
 		Name:   executable,
 		Args:   []string{"manifest", bundle},
+		Env:    extraEnv,
 		Stdout: errOut,
 		Stderr: errOut,
 	}); err != nil {
@@ -906,7 +1008,7 @@ func resolveProviderConfigPath(options *globalOptions) (string, error) {
 }
 
 func providerInstallWithDaemon(ctx context.Context, out, errOut io.Writer, options *globalOptions, daemon daemonPaths, dir, instance string, allowDestinations bool) error {
-	executable, bundle, err := buildKind(ctx, errOut, dir)
+	executable, bundle, err := buildKindWithContext(ctx, errOut, options, daemon, dir)
 	if err != nil {
 		return err
 	}
