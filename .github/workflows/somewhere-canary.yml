@@ -1,7 +1,14 @@
 name: Somewhere Canary
 
 on:
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      suite_components_override:
+        description: Optional JSON object overriding companion entries in suite-channel-canary.json
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -17,7 +24,66 @@ env:
   GOPRIVATE: github.com/fairly-certain/*
 
 jobs:
+  check-changes:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check whether main advanced since the last canary release
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            printf 'should_run=true\n' >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          last_canary_tag="$(gh release list \
+            --repo "${REPO}" \
+            --exclude-drafts \
+            --limit 50 \
+            --json tagName,isPrerelease \
+            --jq '[.[] | select(.isPrerelease == true and (.tagName | test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)-canary\\.(0|[1-9][0-9]*)\\.[0-9a-f]{7,40}$")))] | .[0].tagName // empty')"
+          if [ -z "${last_canary_tag}" ]; then
+            printf 'should_run=true\n' >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          ref_json="$(gh api "repos/${REPO}/git/ref/tags/${last_canary_tag}")"
+          obj_type="$(jq -r '.object.type // empty' <<<"${ref_json}")"
+          obj_sha="$(jq -r '.object.sha // empty' <<<"${ref_json}")"
+          hops=0
+          while [ "${obj_type}" = "tag" ]; do
+            hops=$((hops + 1))
+            if [ "${hops}" -gt 5 ]; then
+              echo "::error::tag ${last_canary_tag} exceeded annotated tag dereference limit"
+              exit 1
+            fi
+            tag_json="$(gh api "repos/${REPO}/git/tags/${obj_sha}")"
+            obj_type="$(jq -r '.object.type // empty' <<<"${tag_json}")"
+            obj_sha="$(jq -r '.object.sha // empty' <<<"${tag_json}")"
+          done
+          if [ "${obj_type}" != "commit" ] || ! [[ "${obj_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not resolve tag ${last_canary_tag} to a full 40-hex commit SHA (type=${obj_type}, sha=${obj_sha})"
+            exit 1
+          fi
+          if ! [[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::COMMIT is not a full 40-hex commit SHA: ${COMMIT}"
+            exit 1
+          fi
+          if [ "${obj_sha}" = "${COMMIT}" ]; then
+            echo "main (${COMMIT}) matches latest canary release ${last_canary_tag}; skipping scheduled run."
+            printf 'should_run=false\n' >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          printf 'should_run=true\n' >>"${GITHUB_OUTPUT}"
+
   verify:
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -88,7 +154,8 @@ jobs:
   # artifacts: Actions artifact storage is out of quota, release assets are not.
   # Only the jobs that write to the release hold contents: write.
   draft:
-    needs: verify
+    needs: [check-changes, verify]
+    if: needs.check-changes.outputs.should_run == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -115,7 +182,8 @@ jobs:
           fi
 
   build:
-    needs: [verify, draft]
+    needs: [check-changes, verify, draft]
+    if: needs.check-changes.outputs.should_run == 'true'
     permissions:
       contents: write
     env:
@@ -210,6 +278,31 @@ jobs:
           cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
           install -m 0755 target/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
           install -m 0755 "target/$guest_target/dist/sw-guestd" "${out}"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+          no-cache: true
+      - name: Build first-party provider bundles
+        env:
+          MATRIX_GOOS: ${{ matrix.goos }}
+          MATRIX_GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          for kind in boat daytona modal; do
+            bundle="sw-kind-${kind}"
+            bundle_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/bundles/${bundle}"
+            mkdir -p "${bundle_dir}"
+            bun build --compile \
+              --outfile "${bundle_dir}/${bundle}" \
+              "providers/compute/${kind}/src/index.ts"
+            chmod 0755 "${bundle_dir}/${bundle}"
+            "${bundle_dir}/${bundle}" manifest "${bundle_dir}"
+            test -f "${bundle_dir}/manifest.json" && test -s "${bundle_dir}/manifest.json"
+            test -f "${bundle_dir}/schemas.json" && test -s "${bundle_dir}/schemas.json"
+            jq -e --arg id "${bundle}" '.bundle == $id and (.version | type == "string" and length > 0)' \
+              "${bundle_dir}/manifest.json" >/dev/null
+          done
       - name: Import macOS signing identity
         if: runner.os == 'macOS'
         env:
@@ -345,6 +438,17 @@ jobs:
               shasum -a 256 "${archive}" >"${archive}.sha256"
             fi
           done
+          for kind in boat daytona modal; do
+            bundle="sw-kind-${kind}"
+            archive="${bundle}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
+            tar -C "dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/bundles/${bundle}" -czf "${archive}" \
+              "manifest.json" "schemas.json" "${bundle}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" >"${archive}.sha256"
+            else
+              shasum -a 256 "${archive}" >"${archive}.sha256"
+            fi
+          done
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -355,6 +459,7 @@ jobs:
           if [ "${MATRIX_GOOS}" = linux ]; then
             members+=(sw-guestd sw-kind-docker)
           fi
+          members+=(sw-kind-boat sw-kind-daytona sw-kind-modal)
           assets=()
           for member in "${members[@]}"; do
             archive="${member}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
@@ -366,7 +471,8 @@ jobs:
             --clobber
 
   publish:
-    needs: [verify, build]
+    needs: [check-changes, verify, build]
+    if: needs.check-changes.outputs.should_run == 'true'
     permissions:
       contents: write
     env:
@@ -391,7 +497,7 @@ jobs:
         run: |
           rm -rf release-assets
           patterns=()
-          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
+          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker sw-kind-boat sw-kind-daytona sw-kind-modal; do
             patterns+=(--pattern "${member}_*.tar.gz" --pattern "${member}_*.tar.gz.sha256")
           done
           gh release download "${TAG}" \
@@ -430,6 +536,15 @@ jobs:
             sw-kind-docker_linux_amd64.tar.gz
             sw-guestd_linux_arm64.tar.gz
             sw-kind-docker_linux_arm64.tar.gz
+            sw-kind-boat_darwin_arm64.tar.gz
+            sw-kind-boat_linux_amd64.tar.gz
+            sw-kind-boat_linux_arm64.tar.gz
+            sw-kind-daytona_darwin_arm64.tar.gz
+            sw-kind-daytona_linux_amd64.tar.gz
+            sw-kind-daytona_linux_arm64.tar.gz
+            sw-kind-modal_darwin_arm64.tar.gz
+            sw-kind-modal_linux_amd64.tar.gz
+            sw-kind-modal_linux_arm64.tar.gz
           )
           expected_with_sums=()
           for archive in "${expected_list[@]}"; do
@@ -463,19 +578,59 @@ jobs:
         run: |
           verify_dir="$(mktemp -d)"
           trap 'rm -rf "${verify_dir}"' EXIT
+          bundle_names=" sw-kind-boat sw-kind-daytona sw-kind-modal "
           for archive in release-assets/*.tar.gz; do
             base="$(basename "${archive}")"
             member="${base%%_*}"
-            test "$(tar -tzf "${archive}")" = "${member}"
-            member_details="$(LC_ALL=C tar -tvzf "${archive}")"
-            test "${member_details:0:1}" = "-"
-            target="${verify_dir}/$(basename "${archive}" .tar.gz)"
-            mkdir -p "${target}"
-            tar -xzf "${archive}" -C "${target}"
-            test -f "${target}/${member}"
-            test ! -L "${target}/${member}"
-            test -s "${target}/${member}"
-            test -x "${target}/${member}"
+            if [[ "${bundle_names}" == *" ${member} "* ]]; then
+              listing="$(LC_ALL=C tar -tvzf "${archive}")"
+              test -n "${listing}"
+              while IFS= read -r line; do
+                [ -n "${line}" ] || continue
+                ftype="${line:0:1}"
+                if [ "${ftype}" != "-" ] && [ "${ftype}" != "d" ]; then
+                  echo "::error::refusing non-regular entry in bundle archive ${base}: ${line}"
+                  exit 1
+                fi
+              done <<<"${listing}"
+              entries="$(tar -tzf "${archive}")"
+              while IFS= read -r entry; do
+                [ -n "${entry}" ] || continue
+                case "${entry}" in
+                  /*|*\\*|..|../*|*/../*|*/..)
+                    echo "::error::unsafe path in bundle archive ${base}: ${entry}"
+                    exit 1
+                    ;;
+                esac
+              done <<<"${entries}"
+              target="${verify_dir}/$(basename "${archive}" .tar.gz)"
+              mkdir -p "${target}"
+              tar -xzf "${archive}" -C "${target}"
+              test -z "$(find "${target}" -type l)"
+              test -f "${target}/manifest.json"
+              test ! -L "${target}/manifest.json"
+              test -s "${target}/manifest.json"
+              test -f "${target}/schemas.json"
+              test ! -L "${target}/schemas.json"
+              test -s "${target}/schemas.json"
+              test -f "${target}/${member}"
+              test ! -L "${target}/${member}"
+              test -s "${target}/${member}"
+              test -x "${target}/${member}"
+              jq -e --arg id "${member}" '.bundle == $id and (.version | type == "string" and length > 0)' \
+                "${target}/manifest.json" >/dev/null
+            else
+              test "$(tar -tzf "${archive}")" = "${member}"
+              member_details="$(LC_ALL=C tar -tvzf "${archive}")"
+              test "${member_details:0:1}" = "-"
+              target="${verify_dir}/$(basename "${archive}" .tar.gz)"
+              mkdir -p "${target}"
+              tar -xzf "${archive}" -C "${target}"
+              test -f "${target}/${member}"
+              test ! -L "${target}/${member}"
+              test -s "${target}/${member}"
+              test -x "${target}/${member}"
+            fi
           done
           verifier="${verify_dir}/somewhere_linux_amd64/somewhere"
           for arch in amd64 arm64; do
@@ -499,13 +654,19 @@ jobs:
       - name: Generate and sign release manifest
         env:
           SOMEWHERE_RELEASE_SIGNING_KEY: ${{ secrets.SOMEWHERE_RELEASE_SIGNING_KEY }}
+          DEFAULT_GH_TOKEN: ${{ github.token }}
+          SUITE_READ_TOKEN: ${{ secrets.SUITE_READ_TOKEN }}
+          SUITE_COMPANION_REPOS: ${{ vars.SUITE_COMPANION_REPOS }}
+          SUITE_COMPONENTS_OVERRIDE: ${{ inputs.suite_components_override }}
         run: |
+          set -euo pipefail
           test -n "${SOMEWHERE_RELEASE_SIGNING_KEY}" || { echo "::error::set the SOMEWHERE_RELEASE_SIGNING_KEY repository secret"; exit 1; }
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "${tmp_dir}"' EXIT
           tar -xzf release-assets/somewhere_linux_amd64.tar.gz -C "${tmp_dir}"
           verifier="${tmp_dir}/somewhere"
           BUILD_DATE="$(git show -s --format=%cI "${COMMIT}")"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           "${verifier}" internal write-release-manifest \
             --dir release-assets \
             --layout release-assets \
@@ -514,6 +675,23 @@ jobs:
             --commit "${COMMIT}" \
             --build-date "${BUILD_DATE}" \
             --out release-assets/release-manifest.json
+          for plat in darwin-arm64 linux-amd64 linux-arm64; do
+            for bundle in sw-kind-boat sw-kind-daytona sw-kind-modal; do
+              jq -e \
+                --arg plat "${plat}" \
+                --arg bundle "${bundle}" \
+                '.platforms[$plat].bundles[$bundle] as $b
+                | ($b != null)
+                and ($b.bundle == $bundle)
+                and ($b.archive == ($bundle + "_" + ($plat | gsub("-"; "_")) + ".tar.gz"))
+                and ($b.archive_sha256 | test("^sha256:[0-9a-f]{64}$"))
+                and ($b.digest | test("^sha256:[0-9a-f]{64}$"))
+                and ($b.executable_name == $bundle)
+                and ($b.executable_sha256 | test("^sha256:[0-9a-f]{64}$"))
+                and ($b.size > 0)' \
+                release-assets/release-manifest.json >/dev/null
+            done
+          done
           key_file="${tmp_dir}/release-signing-key"
           umask 077
           printf '%s\n' "${SOMEWHERE_RELEASE_SIGNING_KEY}" >"${key_file}"
@@ -523,6 +701,164 @@ jobs:
           "${verifier}" internal verify-release-manifest \
             --manifest release-assets/release-manifest.json \
             --sig release-assets/release-manifest.sig \
+            --signers /dev/null
+
+          suite_components="${tmp_dir}/suite-components.json"
+          printf '{}\n' >"${suite_components}"
+          comp_token="${DEFAULT_GH_TOKEN}"
+          if [ -n "${SUITE_READ_TOKEN}" ]; then
+            comp_token="${SUITE_READ_TOKEN}"
+          fi
+          companion_specs="${SUITE_COMPANION_REPOS:-}"
+          if [ -z "${companion_specs}" ]; then
+            companion_specs=$'somewhere-desktop=fairly-certain/somewhere-desktop\nplugged-in-desktop=fairly-certain/plugged-in-desktop\nplugged-in-agent=fairly-certain/plugged-in\nio-fabric=fairly-certain/io-fabric'
+          fi
+          extract_http_body() {
+            tr -d '\r' <"$1" | awk '
+              BEGIN { in_body=0; have_body=0 }
+              !have_body && /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/ { in_body=0; next }
+              !in_body && /^$/ { in_body=1; next }
+              in_body { have_body=1; print }
+            '
+          }
+          is_private_repo_access_denial() {
+            local raw_file="$1"
+            local http_code rate_rem body_text body_msg
+            http_code="$(tr -d '\r' <"${raw_file}" | awk '
+              BEGIN { in_body=0; have_body=0; code="" }
+              !have_body && /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/ { in_body=0; code=$2; next }
+              !in_body && /^$/ { in_body=1; next }
+              in_body { have_body=1 }
+              END { print code }
+            ')"
+            rate_rem="$(tr -d '\r' <"${raw_file}" | awk '
+              BEGIN { in_body=0; have_body=0; rem="" }
+              !have_body && /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/ { in_body=0; rem=""; next }
+              !in_body && /^$/ { in_body=1; next }
+              !in_body && tolower($0) ~ /^x-ratelimit-remaining:/ {
+                val=$0
+                sub(/^[^:]*:[[:space:]]*/, "", val)
+                sub(/[[:space:]]*$/, "", val)
+                rem=val
+                next
+              }
+              in_body { have_body=1 }
+              END { print rem }
+            ')"
+            body_text="$(extract_http_body "${raw_file}")"
+            if ! body_msg="$(jq -s -r -e 'if (length == 1 and (.[0] | type == "object") and (.[0].message | type == "string")) then .[0].message else error("invalid") end' <<<"${body_text}" 2>/dev/null)"; then
+              return 1
+            fi
+            if [ "${http_code}" = "404" ] && [ "${body_msg}" = "Not Found" ]; then
+              return 0
+            fi
+            if [ "${http_code}" = "403" ] && [[ "${rate_rem}" =~ ^[1-9][0-9]*$ ]] && [ "${body_msg}" = "Resource not accessible by integration" ]; then
+              return 0
+            fi
+            return 1
+          }
+          while IFS='=' read -r comp_id comp_repo; do
+            [ -n "${comp_id}" ] || continue
+            if ! [[ "${comp_id}" =~ ^[a-z][a-z0-9-]*$ ]] || ! [[ "${comp_repo}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+              echo "::error::invalid companion entry: ${comp_id}=${comp_repo}"
+              exit 1
+            fi
+            api_raw_file="${tmp_dir}/companion-${comp_id}.raw"
+            api_err_file="${tmp_dir}/companion-${comp_id}.err"
+            if ! GH_TOKEN="${comp_token}" gh api --include "repos/${comp_repo}/releases?per_page=50" >"${api_raw_file}" 2>"${api_err_file}"; then
+              api_err="$(cat "${api_err_file}")"
+              repo_probe_file="${tmp_dir}/companion-${comp_id}-repo.raw"
+              if [ -z "${SUITE_READ_TOKEN}" ] \
+                && is_private_repo_access_denial "${api_raw_file}" \
+                && ! GH_TOKEN="${comp_token}" gh api --include "repos/${comp_repo}" >"${repo_probe_file}" 2>/dev/null \
+                && is_private_repo_access_denial "${repo_probe_file}"; then
+                echo "::warning::Cannot access private companion ${comp_id} (${comp_repo}) without SUITE_READ_TOKEN (${api_err}); skipping."
+                continue
+              fi
+              echo "::error::Failed to list releases for companion ${comp_id} (${comp_repo}): ${api_err}"
+              exit 1
+            fi
+            releases_json="$(extract_http_body "${api_raw_file}")"
+            comp_tag="$(jq -r '
+              [.[] | select(.draft == false)]
+              | (([.[] | select(.tag_name | test("-canary\\."))] | .[0].tag_name) // (.[0].tag_name // empty))
+            ' <<<"${releases_json}")"
+            if [ -z "${comp_tag}" ]; then
+              echo "::notice::No published release found yet for companion ${comp_id} (${comp_repo}); skipping."
+              continue
+            fi
+            comp_assets="$(GH_TOKEN="${comp_token}" gh release view "${comp_tag}" --repo "${comp_repo}" --json assets --jq '.assets[].name')"
+            entry_asset="suite-entry-${comp_id}.json"
+            manifest_asset="clients-${comp_id}.json"
+            if ! printf '%s\n' "${comp_assets}" | grep -Fxq "${entry_asset}"; then
+              echo "::notice::Release ${comp_tag} of ${comp_repo} has no ${entry_asset}; skipping."
+              continue
+            fi
+            if ! printf '%s\n' "${comp_assets}" | grep -Fxq "${manifest_asset}"; then
+              echo "::error::Release ${comp_tag} of ${comp_repo} has ${entry_asset} but is missing ${manifest_asset}"
+              exit 1
+            fi
+            comp_dir="${tmp_dir}/companion-${comp_id}"
+            mkdir -p "${comp_dir}"
+            GH_TOKEN="${comp_token}" gh release download "${comp_tag}" \
+              --repo "${comp_repo}" \
+              --pattern "${entry_asset}" \
+              --pattern "${manifest_asset}" \
+              --dir "${comp_dir}"
+            expected_manifest_sha="$(jq -er '.manifest_sha256' "${comp_dir}/${entry_asset}")"
+            if ! [[ "${expected_manifest_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid manifest_sha256 in ${comp_repo}@${comp_tag}/${entry_asset}"
+              exit 1
+            fi
+            actual_manifest_sha="$(sha256sum "${comp_dir}/${manifest_asset}" | awk '{print $1}')"
+            if [ "${actual_manifest_sha}" != "${expected_manifest_sha}" ]; then
+              echo "::error::SHA-256 mismatch for ${comp_repo}@${comp_tag}/${manifest_asset}: got ${actual_manifest_sha}, want ${expected_manifest_sha}"
+              exit 1
+            fi
+            expected_manifest_url="https://github.com/${comp_repo}/releases/download/${comp_tag}/${manifest_asset}"
+            jq -e \
+              --arg repo "${comp_repo}" \
+              --arg tag "${comp_tag}" \
+              --arg manifest_url "${expected_manifest_url}" \
+              '.repo == $repo
+              and .tag == $tag
+              and (.version | type == "string" and length > 0)
+              and .manifest_url == $manifest_url' \
+              "${comp_dir}/${entry_asset}" >/dev/null
+            normalized="$(jq -c '{
+              version,
+              repo,
+              tag,
+              manifest_url,
+              manifest_sha256
+            }
+            + (if (.signature_url // "") != "" then {signature_url} else {} end)
+            + (if (.min_daemon_api // 0) > 0 then {min_daemon_api} else {} end)
+            + (if (.required // false) == true then {required: true} else {} end)' "${comp_dir}/${entry_asset}")"
+            jq --arg id "${comp_id}" --argjson entry "${normalized}" '.[$id] = $entry' \
+              "${suite_components}" >"${suite_components}.next"
+            mv "${suite_components}.next" "${suite_components}"
+          done <<<"${companion_specs}"
+          if [ -n "${SUITE_COMPONENTS_OVERRIDE:-}" ]; then
+            override_file="${tmp_dir}/suite-components-override.json"
+            printf '%s' "${SUITE_COMPONENTS_OVERRIDE}" >"${override_file}"
+            jq -e 'type == "object"' "${override_file}" >/dev/null
+            jq -s '.[0] * .[1]' "${suite_components}" "${override_file}" >"${suite_components}.next"
+            mv "${suite_components}.next" "${suite_components}"
+          fi
+
+          "${verifier}" internal write-suite-catalog \
+            --channel canary \
+            --version "${TAG}" \
+            --published-at "${PUBLISHED_AT}" \
+            --manifest release-assets/release-manifest.json \
+            --components-json "${suite_components}" \
+            --repo "${REPO}" \
+            --out release-assets/suite-channel-canary.json
+          ssh-keygen -q -Y sign -f "${key_file}" -n sw-suite-catalog release-assets/suite-channel-canary.json
+          "${verifier}" internal verify-suite-catalog \
+            --catalog release-assets/suite-channel-canary.json \
+            --sig release-assets/suite-channel-canary.json.sig \
             --signers /dev/null
           base_url="https://github.com/${REPO}/releases/download/${TAG}"
           jq -n \
@@ -544,6 +880,8 @@ jobs:
             release-assets/daemon-checksums.txt \
             release-assets/release-manifest.json \
             release-assets/release-manifest.sig \
+            release-assets/suite-channel-canary.json \
+            release-assets/suite-channel-canary.json.sig \
             release-assets/channel-canary.json \
             --repo "${REPO}" \
             --clobber
@@ -558,7 +896,10 @@ jobs:
             sw-broker_darwin_arm64 sw-broker_linux_amd64 sw-broker_linux_arm64 \
             sw-conform_darwin_arm64 sw-conform_linux_amd64 sw-conform_linux_arm64 \
             sw-guestd_linux_amd64 sw-guestd_linux_arm64 \
-            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64; do
+            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64 \
+            sw-kind-boat_darwin_arm64 sw-kind-boat_linux_amd64 sw-kind-boat_linux_arm64 \
+            sw-kind-daytona_darwin_arm64 sw-kind-daytona_linux_amd64 sw-kind-daytona_linux_arm64 \
+            sw-kind-modal_darwin_arm64 sw-kind-modal_linux_amd64 sw-kind-modal_linux_arm64; do
             gh release delete-asset "${TAG}" "${sum}.tar.gz.sha256" \
               --repo "${REPO}" --yes
           done
@@ -569,6 +910,8 @@ jobs:
             daemon-checksums.txt \
             release-manifest.json \
             release-manifest.sig \
+            suite-channel-canary.json \
+            suite-channel-canary.json.sig \
             channel-canary.json \
             somewhere_darwin_arm64.tar.gz \
             somewhere_linux_amd64.tar.gz \
@@ -597,7 +940,16 @@ jobs:
             sw-guestd_linux_amd64.tar.gz \
             sw-kind-docker_linux_amd64.tar.gz \
             sw-guestd_linux_arm64.tar.gz \
-            sw-kind-docker_linux_arm64.tar.gz | LC_ALL=C sort)"
+            sw-kind-docker_linux_arm64.tar.gz \
+            sw-kind-boat_darwin_arm64.tar.gz \
+            sw-kind-boat_linux_amd64.tar.gz \
+            sw-kind-boat_linux_arm64.tar.gz \
+            sw-kind-daytona_darwin_arm64.tar.gz \
+            sw-kind-daytona_linux_amd64.tar.gz \
+            sw-kind-daytona_linux_arm64.tar.gz \
+            sw-kind-modal_darwin_arm64.tar.gz \
+            sw-kind-modal_linux_amd64.tar.gz \
+            sw-kind-modal_linux_arm64.tar.gz | LC_ALL=C sort)"
           actual_assets="$(gh release view "${TAG}" \
             --repo "${REPO}" \
             --json assets,isDraft \

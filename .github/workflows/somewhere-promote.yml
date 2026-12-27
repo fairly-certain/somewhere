@@ -38,7 +38,7 @@ jobs:
       TARGET_CHANNEL: ${{ inputs.target_channel }}
       TARGET_VERSION: ${{ inputs.target_version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -133,6 +133,51 @@ jobs:
             test -f "source-assets/${archive}"
             cp "source-assets/${archive}" "promote-assets/${archive}"
           done
+          while IFS= read -r bundle_archive; do
+            [ -n "${bundle_archive}" ] || continue
+            case "${bundle_archive}" in
+              */*|*\\*|..|.|.*)
+                echo "::error::unsafe bundle archive name ${bundle_archive}"
+                exit 1
+                ;;
+            esac
+            gh release download "${SOURCE_TAG}" \
+              --repo "${REPO}" \
+              --pattern "${bundle_archive}" \
+              --dir source-assets
+            test -f "source-assets/${bundle_archive}"
+            cp "source-assets/${bundle_archive}" "promote-assets/${bundle_archive}"
+          done < <(
+            jq -r '.platforms // {} | .[] | .bundles // {} | .[] | .archive // empty' source-assets/release-manifest.json | LC_ALL=C sort -u
+          )
+          source_channel="$(jq -r '.channel // empty' source-assets/release-manifest.json)"
+          if [ -z "${source_channel}" ]; then
+            echo "::error::source release manifest is missing channel"
+            exit 1
+          fi
+          asset_list="$(gh release view "${SOURCE_TAG}" --repo "${REPO}" --json assets --jq '.assets[].name')"
+          has_suite_catalog=false
+          has_suite_sig=false
+          if printf '%s\n' "${asset_list}" | grep -Fxq "suite-channel-${source_channel}.json"; then
+            has_suite_catalog=true
+          fi
+          if printf '%s\n' "${asset_list}" | grep -Fxq "suite-channel-${source_channel}.json.sig"; then
+            has_suite_sig=true
+          fi
+          if [ "${has_suite_catalog}" = "true" ] && [ "${has_suite_sig}" = "true" ]; then
+            gh release download "${SOURCE_TAG}" \
+              --repo "${REPO}" \
+              --pattern "suite-channel-${source_channel}.json" \
+              --pattern "suite-channel-${source_channel}.json.sig" \
+              --dir source-assets
+            test -f "source-assets/suite-channel-${source_channel}.json"
+            test -f "source-assets/suite-channel-${source_channel}.json.sig"
+          elif [ "${has_suite_catalog}" = "false" ] && [ "${has_suite_sig}" = "false" ]; then
+            echo "::notice::Source release ${SOURCE_TAG} is a legacy release without suite-channel-${source_channel}.json or its signature."
+          else
+            echo "::error::Incomplete suite catalog on source release ${SOURCE_TAG}: catalog=${has_suite_catalog}, sig=${has_suite_sig}"
+            exit 1
+          fi
           test -f source-assets/release-manifest.json
           test -f source-assets/release-manifest.sig
 
@@ -176,13 +221,16 @@ jobs:
             --sig source-assets/release-manifest.sig \
             --signers /dev/null
 
-          for archive in promote-assets/*.tar.gz; do
+          while IFS= read -r archive; do
+            [ -n "${archive}" ] || continue
             base="$(basename "${archive}")"
             member="${base%%_*}"
-            test "$(tar -tzf "${archive}")" = "${member}"
-            member_details="$(LC_ALL=C tar -tvzf "${archive}")"
+            test "$(tar -tzf "promote-assets/${archive}")" = "${member}"
+            member_details="$(LC_ALL=C tar -tvzf "promote-assets/${archive}")"
             test "${member_details:0:1}" = "-"
-          done
+          done < <(
+            jq -r '.platforms // {} | .[] | .components // {} | .[] | .archive // empty' source-assets/release-manifest.json | LC_ALL=C sort -u
+          )
 
           "${verifier}" internal promote-release-manifest \
             --in source-assets/release-manifest.json \
@@ -206,6 +254,73 @@ jobs:
             --manifest promote-assets/release-manifest.json \
             --sig promote-assets/release-manifest.sig \
             --signers /dev/null
+
+          source_channel="$(jq -r '.channel // empty' source-assets/release-manifest.json)"
+          source_catalog="source-assets/suite-channel-${source_channel}.json"
+          source_catalog_sig="${source_catalog}.sig"
+          if [ -f "${source_catalog}" ] || [ -f "${source_catalog_sig}" ]; then
+            if [ ! -f "${source_catalog}" ] || [ ! -f "${source_catalog_sig}" ]; then
+              echo "::error::Incomplete suite catalog downloaded for ${SOURCE_TAG}."
+              exit 1
+            fi
+            suite_signers_file="${tmp_dir}/suite_allowed_signers"
+            sed 's/namespaces="sw-release"/namespaces="sw-suite-catalog"/g' "${signers_file}" >"${suite_signers_file}"
+            ssh-keygen -Y verify -f "${suite_signers_file}" -I release@fairlycertain.dev -n sw-suite-catalog \
+              -s "${source_catalog_sig}" <"${source_catalog}"
+            "${verifier}" internal verify-suite-catalog \
+              --catalog "${source_catalog}" \
+              --sig "${source_catalog_sig}" \
+              --signers /dev/null
+            source_manifest_sha="$(sha256sum source-assets/release-manifest.json | awk '{print $1}')"
+            jq -e \
+              --slurpfile src source-assets/release-manifest.json \
+              --arg src_sha "${source_manifest_sha}" \
+              '.channel == $src[0].channel
+              and .version == $src[0].version
+              and .components["somewhere"].tag == $src[0].version
+              and .components["somewhere"].manifest_sha256 == $src_sha' \
+              "${source_catalog}" >/dev/null
+            published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            target_catalog="promote-assets/suite-channel-${TARGET_CHANNEL}.json"
+            base_url="https://github.com/${REPO}/releases/download/${TARGET_VERSION}"
+            promoted_manifest_url="${base_url}/release-manifest.json"
+            promoted_sig_url="${base_url}/release-manifest.sig"
+            promoted_manifest_sha="$(sha256sum promote-assets/release-manifest.json | awk '{print $1}')"
+            "${verifier}" internal promote-suite-catalog \
+              --in "${source_catalog}" \
+              --channel "${TARGET_CHANNEL}" \
+              --version "${TARGET_VERSION}" \
+              --published-at "${published_at}" \
+              --source-manifest source-assets/release-manifest.json \
+              --somewhere-manifest promote-assets/release-manifest.json \
+              --repo "${REPO}" \
+              --somewhere-manifest-url "${promoted_manifest_url}" \
+              --somewhere-sig-url "${promoted_sig_url}" \
+              --out "${target_catalog}"
+            jq -e \
+              --slurpfile src "${source_catalog}" \
+              --arg target_ver "${TARGET_VERSION}" \
+              --arg manifest_url "${promoted_manifest_url}" \
+              --arg sig_url "${promoted_sig_url}" \
+              --arg promoted_sha "${promoted_manifest_sha}" \
+              '.compatibility == $src[0].compatibility
+              and (.components | del(.somewhere)) == ($src[0].components | del(.somewhere))
+              and .components["somewhere"].version == ($target_ver | ltrimstr("v"))
+              and .components["somewhere"].tag == $target_ver
+              and .components["somewhere"].manifest_url == $manifest_url
+              and .components["somewhere"].signature_url == $sig_url
+              and .components["somewhere"].manifest_sha256 == $promoted_sha
+              and .components["somewhere"].min_daemon_api == $src[0].components["somewhere"].min_daemon_api
+              and .components["somewhere"].required == $src[0].components["somewhere"].required' \
+              "${target_catalog}" >/dev/null
+            ssh-keygen -q -Y sign -f "${key_file}" -n sw-suite-catalog "${target_catalog}"
+            "${verifier}" internal verify-suite-catalog \
+              --catalog "${target_catalog}" \
+              --sig "${target_catalog}.sig" \
+              --signers /dev/null
+          else
+            echo "::notice::Source release ${SOURCE_TAG} has no suite-channel-${source_channel}.json; skipping suite catalog promotion."
+          fi
 
       - name: Generate legacy checksums and channel metadata
         working-directory: promote-assets
@@ -266,6 +381,13 @@ jobs:
             promote-assets/release-manifest.sig
             "promote-assets/channel-${TARGET_CHANNEL}.json"
           )
+          if [ -f "promote-assets/suite-channel-${TARGET_CHANNEL}.json" ]; then
+            test -f "promote-assets/suite-channel-${TARGET_CHANNEL}.json.sig"
+            upload_assets+=(
+              "promote-assets/suite-channel-${TARGET_CHANNEL}.json"
+              "promote-assets/suite-channel-${TARGET_CHANNEL}.json.sig"
+            )
+          fi
           while IFS= read -r extra; do
             [ -n "${extra}" ] || continue
             test -f "promote-assets/${extra}"
@@ -300,4 +422,108 @@ jobs:
               --repo "${REPO}" \
               --draft=false \
               --latest
+          fi
+
+  update-homebrew-tap:
+    needs: promote
+    if: inputs.target_channel == 'stable'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    env:
+      REPO: ${{ github.repository }}
+      TARGET_VERSION: ${{ inputs.target_version }}
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN availability
+        id: token-check
+        env:
+          HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_TAP_TOKEN}" != "true" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping homebrew-tap update PR."
+            printf 'enabled=false\n' >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          printf 'enabled=true\n' >>"${GITHUB_OUTPUT}"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.token-check.outputs.enabled == 'true'
+        with:
+          path: somewhere
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.token-check.outputs.enabled == 'true'
+        with:
+          repository: fairly-certain/homebrew-tap
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
+      - name: Render and verify Homebrew formula
+        id: render
+        if: steps.token-check.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset_dir="$(mktemp -d)"
+          trap 'rm -rf "${asset_dir}"' EXIT
+          gh release download "${TARGET_VERSION}" \
+            --repo "${REPO}" \
+            --pattern release-manifest.json \
+            --pattern release-manifest.sig \
+            --pattern '*_darwin_arm64.tar.gz' \
+            --pattern '*_linux_arm64.tar.gz' \
+            --pattern '*_linux_amd64.tar.gz' \
+            --dir "${asset_dir}"
+          signers_file="${asset_dir}/allowed_signers"
+          jq -er '
+            .rotation_policy.revoked_key_ids as $revoked
+            | .signers[]
+            | select(.status == "active" and .principal == "release@fairlycertain.dev")
+            | select(.key_id as $id | $revoked | index($id) == null)
+            | select((.valid_from | fromdateiso8601) <= now and now <= (.valid_until | fromdateiso8601))
+            | .allowed_signer
+          ' somewhere/clients/cli/pkg/updater/official_trust_roots.json >"${signers_file}"
+          python3 -B homebrew-tap/scripts/test-render-formula.py
+          python3 -B homebrew-tap/scripts/render-formula.py \
+            --version "${TARGET_VERSION}" \
+            --manifest "${asset_dir}/release-manifest.json" \
+            --manifest-sig "${asset_dir}/release-manifest.sig" \
+            --allowed-signers "${signers_file}" \
+            --output homebrew-tap/Formula/somewhere.rb
+          if git -C homebrew-tap diff --quiet -- Formula/somewhere.rb && [ -n "$(git -C homebrew-tap ls-files -- Formula/somewhere.rb)" ]; then
+            echo "::notice::homebrew-tap Formula/somewhere.rb already matches ${TARGET_VERSION}."
+            printf 'changed=false\n' >>"${GITHUB_OUTPUT}"
+          else
+            printf 'changed=true\n' >>"${GITHUB_OUTPUT}"
+          fi
+      - name: Open Homebrew tap PR
+        if: steps.token-check.outputs.enabled == 'true' && steps.render.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          branch="bump-${TARGET_VERSION}"
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap checkout -B "${branch}"
+          git -C homebrew-tap add Formula/somewhere.rb
+          git -C homebrew-tap commit -m "somewhere ${TARGET_VERSION}"
+          gh auth setup-git
+          ls_rc=0
+          git -C homebrew-tap ls-remote --exit-code --heads origin "${branch}" >/dev/null || ls_rc=$?
+          if [ "${ls_rc}" -eq 0 ]; then
+            git -C homebrew-tap fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+          elif [ "${ls_rc}" -ne 2 ]; then
+            echo "::error::failed to query remote branch ${branch} (exit ${ls_rc})"
+            exit "${ls_rc}"
+          fi
+          git -C homebrew-tap push --force-with-lease origin "${branch}"
+          if ! gh pr list --repo fairly-certain/homebrew-tap --head "${branch}" --state open --json number --jq '.[0].number // empty' | grep -q .; then
+            gh pr create \
+              --repo fairly-certain/homebrew-tap \
+              --head "${branch}" \
+              --title "somewhere ${TARGET_VERSION}" \
+              --body "Automated formula update for promoted stable release ${TARGET_VERSION} from ${REPO}."
           fi
