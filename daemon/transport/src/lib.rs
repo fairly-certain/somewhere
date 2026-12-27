@@ -51,6 +51,7 @@ pub mod peer_routes;
 mod preview;
 pub mod remote_client;
 pub mod routes;
+pub mod schedule_readiness;
 pub mod seat_crypto;
 pub mod seat_wire;
 mod server;

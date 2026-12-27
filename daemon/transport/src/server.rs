@@ -10,9 +10,7 @@ use serde_json::{Map, Value, json};
 use sw_contract as wire;
 use sw_core::{Answered, Daemon, OperationRead};
 use sw_kernel::delegation::Acting;
-use sw_kernel::{
-    Budget, Code, OperationId, Principal, Refusal, Scope, Submitted, reason as kernel_reason,
-};
+use sw_kernel::{Budget, Code, OperationId, Refusal, Scope, Submitted, reason as kernel_reason};
 use tokio::net::UnixListener;
 
 use crate::errors::{
@@ -222,12 +220,7 @@ impl Transport {
         hydrate_max_bytes: Option<usize>,
     ) -> Result<wire::Operation, Result<Refusal, Box<Response>>> {
         let mut read = match self.daemon.operation(id).await {
-            Ok(Some(read))
-                if matches!(read.record.principal, Principal::Daemon(_))
-                    || &read.record.context == context =>
-            {
-                read
-            }
+            Ok(Some(read)) if crate::context::operation_visible(&read.record, context) => read,
             Ok(_) => {
                 return Err(Ok(Refusal::new(
                     Code::Failed,
@@ -534,9 +527,7 @@ impl Api for Transport {
         // An Operation another daemon owns that this one carried there: the Operation Intent
         // is carried to it the same way, with the Operation as its parent.
         if let Ok(Some(existing)) = self.daemon.operation(id).await {
-            if !matches!(existing.record.principal, Principal::Daemon(_))
-                && existing.record.context != caller.context
-            {
+            if !crate::context::operation_visible(&existing.record, &caller.context) {
                 return refuse!(
                     SubmitOperationIntentResponse,
                     Refusal::new(

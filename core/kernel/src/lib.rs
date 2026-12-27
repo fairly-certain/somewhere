@@ -154,7 +154,9 @@ pub use own::{HEARTBEAT, HEARTBEAT_INPUT, Health, OwnSchedules};
 pub use owner::{OWN, OWN_INPUT, RESOLVE, Resolution};
 pub use pipeline::hydrate::{HydratedOutput, MAX_HYDRATE_BYTES};
 pub use registry::{COMPOSED, Registry, RegistryBuilder};
-pub use schedule::{FAILING_SCHEDULE_THRESHOLD, FailingSchedule, ScheduleState};
+pub use schedule::{
+    FAILING_SCHEDULE_THRESHOLD, FailingSchedule, MAX_FAILING_BACKOFF_SECS, ScheduleState,
+};
 pub use sw_kernel_types::{
     AbsenceBasis, Action, AdaptiveDelay, ArgumentsCheck, ArgumentsFacts, ArgumentsRedact,
     AsWritten, Attempt, AttemptBudget, AttemptNo, Await, Binding, Bucket, BucketKey, Budget,

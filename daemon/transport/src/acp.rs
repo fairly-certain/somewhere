@@ -545,8 +545,7 @@ async fn handle_session_cancel(
         }
     };
     if let Ok(Some(existing)) = acp.daemon.operation(op_id).await
-        && !matches!(existing.record.principal, Principal::Daemon(_))
-        && existing.record.context != context
+        && !crate::context::operation_visible(&existing.record, &context)
     {
         return rpc_err(
             id,

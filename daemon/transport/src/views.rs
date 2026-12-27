@@ -362,11 +362,25 @@ pub(crate) async fn read_wire(
         } else {
             Vec::new()
         };
+        let extra_context_schedules = if query.name == "readiness" {
+            crate::schedule_readiness::non_default_context_schedule_rows(
+                daemon,
+                &query.context,
+                all_contexts,
+                daemon.now(),
+            )
+            .await
+        } else {
+            Vec::new()
+        };
         let requested_offset = request.offset;
         let requested_rows = request.budget.rows;
         let requested_bytes = request.budget.bytes;
         let merging_conditions = query.name == "conditions" && !extra_module_conditions.is_empty();
-        let merging_readiness = query.name == "readiness" && !extra_module_conditions.is_empty();
+        let merging_readiness = query.name == "readiness"
+            && (!extra_module_conditions.is_empty()
+                || !extra_context_schedules.is_empty()
+                || !all_contexts);
         if merging_conditions || merging_readiness {
             request.offset = 0;
             request.budget.rows = None;
@@ -413,12 +427,20 @@ pub(crate) async fn read_wire(
                     page.rows.push(synth);
                 }
             }
+            let matching_schedules: Vec<Value> = extra_context_schedules
+                .into_iter()
+                .filter(|row| readiness_row_matches_args(&row["current"], &query.arguments))
+                .collect();
+            crate::schedule_readiness::merge_unique_rows(&mut page.rows, matching_schedules);
             crate::mapping::readiness(
                 &mut page,
                 query.arguments.get("subject").map(String::as_str),
                 live,
                 daemon.now(),
             );
+            if !all_contexts {
+                filter_rows_for_context(&mut page.rows, &query.context);
+            }
             if merging_readiness {
                 paginate_merged_page(&mut page, requested_offset, requested_rows, requested_bytes);
             }

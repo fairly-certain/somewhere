@@ -578,7 +578,7 @@ impl Check {
         let failing = if self.running.schedules
             && let Some(daemon) = self.daemon.get()
         {
-            daemon.failing_schedules().await.unwrap_or_default()
+            health::default_context_only(daemon.failing_schedules().await.unwrap_or_default())
         } else {
             Vec::new()
         };

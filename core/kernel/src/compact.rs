@@ -171,18 +171,31 @@ fn delete_candidates(
         .filter(|e| matches!(e.body, Body::Admitted(Admitted::Progress { .. })))
         .map(|e| e.seq)
         .next_back();
-    // Preserve up to `FAILING_SCHEDULE_THRESHOLD - 1` trailing failed Results before
-    // `run_start` when the newest Result is itself a failure, so compaction never drops
-    // `consecutive_failures` below `FAILING_SCHEDULE_THRESHOLD` while staying O(1) bounded.
+    // Preserve enough trailing failed Results before `run_start` when the newest Result is
+    // itself a failure so compaction preserves exponential backoff level (and stays above
+    // `FAILING_SCHEDULE_THRESHOLD`) while remaining O(1) bounded.
     let mut kept_trailing_failures = std::collections::BTreeSet::new();
     let newest_is_failure = entries
         .iter()
         .find(|e| e.seq == newest)
         .is_some_and(|e| matches!(&e.body, Body::Result(r) if is_failure_terminal(r.state)));
     if newest_is_failure {
-        let keep_prior =
-            usize::try_from(crate::schedule::FAILING_SCHEDULE_THRESHOLD.saturating_sub(1))
-                .unwrap_or(0);
+        let intent_schedule = entries.iter().find_map(|e| match &e.body {
+            Body::Intent(intent) => intent.schedule.as_ref(),
+            Body::Accepted(_)
+            | Body::Admitted(_)
+            | Body::EffectBegun(_)
+            | Body::Receipt(_)
+            | Body::Result(_)
+            | Body::Published(_)
+            | Body::Settled(_)
+            | Body::Note(_)
+            | Body::Resnapshot(_) => None,
+        });
+        let retain_total = intent_schedule
+            .map(crate::schedule::backoff_retain_results)
+            .unwrap_or(crate::schedule::FAILING_SCHEDULE_THRESHOLD as usize);
+        let keep_prior = retain_total.saturating_sub(1);
         if keep_prior > 0 {
             for e in entries.iter().rev() {
                 if e.seq >= run_start {

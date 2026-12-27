@@ -263,7 +263,10 @@ sw_kernel::FactSource: trait FactSource: Send
 sw_kernel::FactSource: trait item fn facts(&self, question: &Question) -> Option<ModuleFacts>
 sw_kernel::FailingSchedule.capability: CapabilityName
 sw_kernel::FailingSchedule.consecutive_failures: u32
+sw_kernel::FailingSchedule.context: crate::ContextId
+sw_kernel::FailingSchedule.instance: Option<String>
 sw_kernel::FailingSchedule.last_failure_at: Option<Timestamp>
+sw_kernel::FailingSchedule.last_message: Option<String>
 sw_kernel::FailingSchedule.last_reason: Option<crate::Reason>
 sw_kernel::FailingSchedule.next_at: Option<Timestamp>
 sw_kernel::FailingSchedule.operation: OperationId
@@ -512,6 +515,7 @@ sw_kernel::Logged.cursor: Cursor
 sw_kernel::Logged.entry: Result<Entry, Unreadable>
 sw_kernel::Logged: struct Logged {}  #[derive(Clone, Debug, PartialEq)]
 sw_kernel::MAX_CAUSAL_HOPS: pub use sw_kernel_types::MAX_CAUSAL_HOPS
+sw_kernel::MAX_FAILING_BACKOFF_SECS: const MAX_FAILING_BACKOFF_SECS: u32 = 900
 sw_kernel::MAX_FLIGHT_EVIDENCE_BYTES: pub use sw_kernel_types::MAX_FLIGHT_EVIDENCE_BYTES
 sw_kernel::MAX_HYDRATE_BYTES: const MAX_HYDRATE_BYTES: usize = 16 * 1024 * 1024
 sw_kernel::MAX_NOTIFICATION_ROWS: const MAX_NOTIFICATION_ROWS: usize = 1_024
@@ -1337,6 +1341,7 @@ sw_kernel::schedule::FAILING_SCHEDULE_THRESHOLD: pub use sw_kernel::FAILING_SCHE
 sw_kernel::schedule::FailingSchedule: pub use sw_kernel::FailingSchedule
 sw_kernel::schedule::Holds: pub use sw_kernel_types::schedule::Holds
 sw_kernel::schedule::MAX_ADAPTIVE_INTERVAL_SECS: pub use sw_kernel_types::schedule::MAX_ADAPTIVE_INTERVAL_SECS
+sw_kernel::schedule::MAX_FAILING_BACKOFF_SECS: pub use sw_kernel::MAX_FAILING_BACKOFF_SECS
 sw_kernel::schedule::MIN_ADAPTIVE_INTERVAL_SECS: pub use sw_kernel_types::schedule::MIN_ADAPTIVE_INTERVAL_SECS
 sw_kernel::schedule::NEXT_INTERVAL_SECS_KEY: pub use sw_kernel_types::schedule::NEXT_INTERVAL_SECS_KEY
 sw_kernel::schedule::NEXT_JITTER_SECS_KEY: pub use sw_kernel_types::schedule::NEXT_JITTER_SECS_KEY
