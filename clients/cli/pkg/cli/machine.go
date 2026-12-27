@@ -42,6 +42,7 @@ func newMachineCommand(options *globalOptions, service MachineService, picker Re
 	command.AddCommand(newMachineURL(options, daemon), newMachineWait(options, daemon), newMachineCP(options, daemon))
 	command.AddCommand(newMachineSSHConfig(options, service))
 	command.AddCommand(newMachineWake(options, daemon), newMachineStop(options, daemon), newMachineForward(options, daemon), newMachineResize(options, daemon))
+	command.AddCommand(newMachineEnroll(options, daemon), newMachineDetach(options, daemon))
 	command.AddCommand(newMachineTop(options, daemon), newMachineKill(options, daemon))
 	command.AddCommand(newMachineServiceControl(options, daemon))
 	command.AddCommand(newAppleProxyCommand(options, daemon), newAppleSSHProxyCommand(daemon))

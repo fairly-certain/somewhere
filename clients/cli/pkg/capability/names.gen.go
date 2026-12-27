@@ -79,6 +79,10 @@ const (
 	HostSetupCheckV1 = "host.setup.check.v1"
 	// HostUpgradeV1 is host.upgrade.v1: Stage, verify, and apply a host release upgrade onto the target host.
 	HostUpgradeV1 = "host.upgrade.v1"
+	// IngressAttachV1 is ingress.attach.v1: Attach an already-running loopback host listener to the local ingress mux proxy as an observed endpoint with zero kill authority.
+	IngressAttachV1 = "ingress.attach.v1"
+	// IngressDetachV1 is ingress.detach.v1: Detach an observed host listener route without killing or signaling its process.
+	IngressDetachV1 = "ingress.detach.v1"
 	// IngressForkShareUndoV1 is ingress.fork-share.undo.v1: Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.
 	IngressForkShareUndoV1 = "ingress.fork-share.undo.v1"
 	// IngressForkShareV1 is ingress.fork-share.v1: Fork a running machine into an isolated copy, revoke listed internal access grants on the copy, and share the copy over a time-bounded HTTPS ingress share.
@@ -171,6 +175,10 @@ const (
 	MachineCreateV1 = "machine.create.v1"
 	// MachineDeleteV1 is machine.delete.v1: Delete a machine once nothing on it would be lost, or despite that with force.
 	MachineDeleteV1 = "machine.delete.v1"
+	// MachineDetachV1 is machine.detach.v1: Detach an enrolled host directory and stop its tracked processes without deleting files.
+	MachineDetachV1 = "machine.detach.v1"
+	// MachineEnrollV1 is machine.enroll.v1: Enroll an existing local host directory as a hostdir machine without copying or isolating files.
+	MachineEnrollV1 = "machine.enroll.v1"
 	// MachineExecV1 is machine.exec.v1: Run a command vector inside a running machine, optionally attached to a PTY.
 	MachineExecV1 = "machine.exec.v1"
 	// MachineForkUndoV1 is machine.fork.undo.v1: Delete the copies a fork made: the fork's undo.
@@ -433,6 +441,8 @@ var All = []string{
 	HostSetupApplyV1,
 	HostSetupCheckV1,
 	HostUpgradeV1,
+	IngressAttachV1,
+	IngressDetachV1,
 	IngressForkShareUndoV1,
 	IngressForkShareV1,
 	IngressGrantRevokeV1,
@@ -479,6 +489,8 @@ var All = []string{
 	MachineCheckpointV1,
 	MachineCreateV1,
 	MachineDeleteV1,
+	MachineDetachV1,
+	MachineEnrollV1,
 	MachineExecV1,
 	MachineForkUndoV1,
 	MachineForkV1,

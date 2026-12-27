@@ -53,9 +53,10 @@ type ingressForkShareResult struct {
 }
 
 type ingressRevokeResult struct {
-	ShareID string               `json:"share_id" yaml:"share_id"`
-	Revoked bool                 `json:"revoked" yaml:"revoked"`
-	Rows    []ingressActiveShare `json:"rows" yaml:"rows"`
+	ShareID             string               `json:"share_id" yaml:"share_id"`
+	Revoked             bool                 `json:"revoked" yaml:"revoked"`
+	Rows                []ingressActiveShare `json:"rows" yaml:"rows"`
+	ExternalRevokeError string               `json:"external_revoke_error,omitempty" yaml:"external_revoke_error,omitempty"`
 }
 
 func newIngressShareCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
@@ -258,8 +259,14 @@ func newIngressRevokeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.Revoked {
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "revoked ingress share %s\n", res.ShareID)
-				return err
+				if _, err = fmt.Fprintf(cmd.OutOrStdout(), "revoked ingress share %s\n", res.ShareID); err != nil {
+					return err
+				}
+				if res.ExternalRevokeError != "" {
+					_, err = fmt.Fprintf(cmd.ErrOrStderr(), "warning: external provider revoke failed (local listener shut down): %s\n", res.ExternalRevokeError)
+					return err
+				}
+				return nil
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "ingress share %s was already inactive\n", res.ShareID)
 			return err

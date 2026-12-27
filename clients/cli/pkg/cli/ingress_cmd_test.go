@@ -63,6 +63,8 @@ func registerIngressCapabilities(t *testing.T, f *twelveVerbFakeDaemon) {
 		capability.IngressObserveV1,
 		capability.IngressPinV1,
 		capability.IngressUnpinV1,
+		capability.IngressAttachV1,
+		capability.IngressDetachV1,
 	} {
 		if _, ok := f.loadedSchemasByCap[capName]; !ok {
 			t.Fatalf("expected %s in checked-in families/ingress/tests/schemas.json", capName)
@@ -391,5 +393,174 @@ func TestIngressProjectsEnrolledPeerEndpointsInListAndURL(t *testing.T) {
 	}
 	if strings.TrimSpace(peerMuxURL) != "http://30000--int-peer.linux-ws.sw.localhost:7480/" {
 		t.Fatalf("unexpected peer mux URL: %q", peerMuxURL)
+	}
+}
+
+func TestIngressAttachDetachAndObservedStatus(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	registerIngressCapabilities(t, f)
+
+	attachedEP := map[string]any{
+		"key":               "workstation/_observed/tmux-app/web",
+		"authority":         "workstation",
+		"provider_instance": "_observed",
+		"machine":           "tmux-app",
+		"realm":             "team",
+		"service":           "web",
+		"port":              3000,
+		"protocol":          "http",
+		"host_rewrite":      "localhost",
+		"state":             "observed",
+		"incarnation":       "inc-1",
+		"exposure":          "local-only",
+		"observed":          true,
+	}
+	f.opResult = map[string]any{
+		"endpoint":  attachedEP,
+		"endpoints": []map[string]any{attachedEP},
+		"mux_port":  7481,
+	}
+
+	stdout, _, err := f.run(
+		nil,
+		"ingress", "attach", "tmux-app", "web", "3000",
+		"--host-rewrite", "localhost",
+		"--incarnation", "inc-1",
+		"--realm", "team",
+	)
+	if err != nil {
+		t.Fatalf("ingress attach failed: %v", err)
+	}
+	if len(f.submitted) != 1 || f.submitted[0].Capability != capability.IngressAttachV1 {
+		t.Fatalf("expected ingress.attach.v1, got %+v", f.submitted)
+	}
+	args := f.submitted[0].Arguments
+	if args["machine"] != "tmux-app" || args["service"] != "web" || args["port"] != float64(3000) ||
+		args["host_rewrite"] != "localhost" || args["incarnation"] != "inc-1" || args["realm"] != "team" {
+		t.Fatalf("unexpected attach args: %+v", args)
+	}
+	for _, want := range []string{
+		"http://web--tmux-app.team.sw.localhost:7481/",
+		"127.0.0.1:3000",
+		"[observed]",
+		"(incarnation inc-1)",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("ingress attach output missing %q:\n%s", want, stdout)
+		}
+	}
+
+	jsonOut, _, err := f.run(nil, "ingress", "attach", "tmux-app", "web", "3000", "-o", "json")
+	if err != nil {
+		t.Fatalf("ingress attach -o json failed: %v", err)
+	}
+	var attachRes ingressAttachResult
+	if err := json.Unmarshal([]byte(jsonOut), &attachRes); err != nil {
+		t.Fatalf("invalid attach JSON: %v\n%s", err, jsonOut)
+	}
+	if !attachRes.Endpoint.Observed || attachRes.Endpoint.Incarnation != "inc-1" || attachRes.Endpoint.Port != 3000 {
+		t.Fatalf("unexpected attach JSON payload: %+v", attachRes)
+	}
+	if attachRes.MuxPort == nil || *attachRes.MuxPort != 7481 {
+		t.Fatalf("expected mux_port=7481, got %+v", attachRes.MuxPort)
+	}
+
+	// Absent mux_port warns explicitly rather than fabricating :7480.
+	f.opResult = map[string]any{
+		"endpoint":  attachedEP,
+		"endpoints": []map[string]any{attachedEP},
+	}
+	noMuxOut, _, err := f.run(nil, "ingress", "attach", "tmux-app", "web", "3000")
+	if err != nil {
+		t.Fatalf("ingress attach without mux_port failed: %v", err)
+	}
+	if strings.Contains(noMuxOut, ":7480") || !strings.Contains(noMuxOut, "mux listener is unavailable") {
+		t.Fatalf("expected warning without fake :7480, got: %q", noMuxOut)
+	}
+
+	// Client-side validation rejects invalid port, host-rewrite, machine, service (incl. "--"), realm, and empty incarnation.
+	for _, badArgs := range [][]string{
+		{"ingress", "attach", "tmux-app", "web", "80"},
+		{"ingress", "attach", "tmux-app", "web", "3000", "--host-rewrite", "bogus"},
+		{"ingress", "attach", "BAD_NAME", "web", "3000"},
+		{"ingress", "attach", "tmux-app", "BadService", "3000"},
+		{"ingress", "attach", "tmux-app", "web--api", "3000"},
+		{"ingress", "attach", "tmux-app", "web", "3000", "--realm", "BAD_REALM"},
+		{"ingress", "attach", "tmux-app", "web", "3000", "--incarnation", "   "},
+	} {
+		if _, _, err := f.run(nil, badArgs...); err == nil {
+			t.Fatalf("expected validation error for %v", badArgs)
+		}
+	}
+
+	// Detach when attached and when absent.
+	f.opResult = map[string]any{
+		"machine":   "tmux-app",
+		"service":   "web",
+		"detached":  true,
+		"endpoints": []map[string]any{},
+	}
+	detachOut, _, err := f.run(nil, "ingress", "detach", "tmux-app", "web")
+	if err != nil {
+		t.Fatalf("ingress detach failed: %v", err)
+	}
+	if len(f.submitted) != 4 || f.submitted[3].Capability != capability.IngressDetachV1 {
+		t.Fatalf("expected ingress.detach.v1, got %+v", f.submitted)
+	}
+	if f.submitted[3].Arguments["machine"] != "tmux-app" || f.submitted[3].Arguments["service"] != "web" {
+		t.Fatalf("unexpected detach args: %+v", f.submitted[3].Arguments)
+	}
+	if !strings.Contains(detachOut, "detached web--tmux-app (process untouched)") {
+		t.Fatalf("unexpected detach output: %q", detachOut)
+	}
+
+	f.opResult = map[string]any{
+		"machine":   "tmux-app",
+		"service":   "web",
+		"detached":  false,
+		"endpoints": []map[string]any{},
+	}
+	absentOut, _, err := f.run(nil, "ingress", "detach", "tmux-app", "web")
+	if err != nil {
+		t.Fatalf("ingress detach (absent) failed: %v", err)
+	}
+	if !strings.Contains(absentOut, "web--tmux-app was not attached") {
+		t.Fatalf("unexpected absent detach output: %q", absentOut)
+	}
+
+	// Status table prefers mux URL for observed and hostdir endpoints and prints observed/incarnation.
+	hostdirEP := map[string]any{
+		"key":               "workstation/hostdir/fe-a@res-1:1/web",
+		"authority":         "workstation",
+		"provider_instance": "hostdir",
+		"machine":           "fe-a",
+		"service":           "web",
+		"port":              4000,
+		"protocol":          "http",
+		"host_rewrite":      "localhost",
+		"state":             "running",
+		"exposure":          "local-only",
+	}
+	f.opResult = map[string]any{
+		"source":   "ingress",
+		"serving":  true,
+		"mux_port": 7480,
+		"ports":    []int{3000},
+		"pins":     []map[string]any{},
+		"rows":     []map[string]any{attachedEP, hostdirEP},
+	}
+	statusOut, _, err := f.run(nil, "ingress", "status")
+	if err != nil {
+		t.Fatalf("ingress status failed: %v", err)
+	}
+	for _, want := range []string{
+		"observed",
+		"incarnation=inc-1",
+		"http://web--tmux-app.team.sw.localhost:7480/ (host=localhost)",
+		"http://web--fe-a.sw.localhost:7480/ (host=localhost)",
+	} {
+		if !strings.Contains(statusOut, want) {
+			t.Fatalf("ingress status output missing %q:\n%s", want, statusOut)
+		}
 	}
 }

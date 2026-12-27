@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
@@ -32,7 +33,9 @@ type ingressServiceEndpoint struct {
 	HostRewrite       string `json:"host_rewrite,omitempty" yaml:"host_rewrite,omitempty"`
 	State             string `json:"state" yaml:"state"`
 	PinnedLocalhost   bool   `json:"pinned_localhost,omitempty" yaml:"pinned_localhost,omitempty"`
+	Incarnation       string `json:"incarnation,omitempty" yaml:"incarnation,omitempty"`
 	Exposure          string `json:"exposure,omitempty" yaml:"exposure,omitempty"`
+	Observed          bool   `json:"observed,omitempty" yaml:"observed,omitempty"`
 }
 
 type ingressPortPin struct {
@@ -69,6 +72,19 @@ type ingressUnpinResult struct {
 	Port            int    `json:"port" yaml:"port"`
 	Removed         bool   `json:"removed" yaml:"removed"`
 	PreviousMachine string `json:"previous_machine,omitempty" yaml:"previous_machine,omitempty"`
+}
+
+type ingressAttachResult struct {
+	Endpoint  ingressServiceEndpoint   `json:"endpoint" yaml:"endpoint"`
+	Endpoints []ingressServiceEndpoint `json:"endpoints" yaml:"endpoints"`
+	MuxPort   *int                     `json:"mux_port,omitempty" yaml:"mux_port,omitempty"`
+}
+
+type ingressDetachResult struct {
+	Machine   string                   `json:"machine" yaml:"machine"`
+	Service   string                   `json:"service" yaml:"service"`
+	Detached  bool                     `json:"detached" yaml:"detached"`
+	Endpoints []ingressServiceEndpoint `json:"endpoints" yaml:"endpoints"`
 }
 
 // projectEndpointURL computes the canonical browser URL for an abstract ServiceEndpoint
@@ -265,6 +281,8 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newIngressURLCommand(options, daemon),
 		newIngressPinCommand(options, daemon),
 		newIngressUnpinCommand(options, daemon),
+		newIngressAttachCommand(options, daemon),
+		newIngressDetachCommand(options, daemon),
 		newIngressShareCommand(options, daemon),
 		newIngressSharesCommand(options, daemon),
 		newIngressRevokeCommand(options, daemon),
@@ -584,6 +602,128 @@ func newIngressUnpinCommand(options *globalOptions, daemon daemonPaths) *cobra.C
 	return cmd
 }
 
+func newIngressAttachCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		hostRewrite string
+		incarnation string
+		realm       string
+		key         string
+		noWait      bool
+	)
+	cmd := &cobra.Command{
+		Use:   "attach <machine> <service> <port>",
+		Short: "Attach an already-running loopback host listener to the local ingress mux proxy",
+		Long: "Submits ingress.attach.v1 to swd to expose an already-running loopback listener as an\n" +
+			"observed endpoint at http://<service>--<machine>[.<realm>].sw.localhost:<mux_port>/ with zero kill authority.",
+		Args: cobra.ExactArgs(3),
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			machine := strings.TrimSpace(args[0])
+			if err := validateMachineName(machine); err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			service := strings.TrimSpace(args[1])
+			if err := validateServiceLabel(service); err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			port, err := strconv.Atoi(strings.TrimSpace(args[2]))
+			if err != nil || port < 1024 || port > 65535 {
+				return printRefusal(cmd, options.format, clierror.New("SW_INGRESS_PORT_INVALID", fmt.Sprintf("port %q must be an integer between 1024 and 65535", args[2])))
+			}
+			rewrite := strings.ToLower(strings.TrimSpace(hostRewrite))
+			if rewrite != "preserve" && rewrite != "localhost" {
+				return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", fmt.Sprintf("invalid --host-rewrite %q: must be \"preserve\" or \"localhost\"", hostRewrite)))
+			}
+			arguments := map[string]any{
+				"machine":      machine,
+				"service":      service,
+				"port":         port,
+				"host_rewrite": rewrite,
+			}
+			if cmd.Flags().Changed("incarnation") {
+				inc := strings.TrimSpace(incarnation)
+				if inc == "" {
+					return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", "--incarnation must not be empty"))
+				}
+				arguments["incarnation"] = inc
+			}
+			if trimmedRealm := strings.TrimSpace(realm); trimmedRealm != "" {
+				if err := validateMachineName(trimmedRealm); err != nil {
+					return printRefusal(cmd, options.format, clierror.New("SW_INTENT_ARGUMENTS", fmt.Sprintf("realm %q must match [a-z0-9][a-z0-9-]{0,62}", trimmedRealm)))
+				}
+				arguments["realm"] = trimmedRealm
+			}
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capability.IngressAttachV1, key, noWait, arguments)
+			if err != nil || done {
+				return err
+			}
+			var res ingressAttachResult
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderIngressAttach(cmd.OutOrStdout(), res)
+		},
+	}
+	cmd.Flags().StringVar(&hostRewrite, "host-rewrite", "preserve", "Upstream Host header mode: preserve or localhost")
+	cmd.Flags().StringVar(&incarnation, "incarnation", "", "Optional listener incarnation identity")
+	cmd.Flags().StringVar(&realm, "realm", "", "Optional realm label for <service>--<machine>.<realm>.sw.localhost")
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
+func newIngressDetachCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		key    string
+		noWait bool
+	)
+	cmd := &cobra.Command{
+		Use:   "detach <machine> <service>",
+		Short: "Detach an observed host listener route without killing or signaling its process",
+		Args:  cobra.ExactArgs(2),
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			machine := strings.TrimSpace(args[0])
+			if err := validateMachineName(machine); err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			service := strings.TrimSpace(args[1])
+			if err := validateServiceLabel(service); err != nil {
+				return printRefusal(cmd, options.format, err)
+			}
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capability.IngressDetachV1, key, noWait, map[string]any{
+				"machine": machine,
+				"service": service,
+			})
+			if err != nil || done {
+				return err
+			}
+			var res ingressDetachResult
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
+				return err
+			}
+			if structured(options.format) {
+				return encodeOutput(cmd.OutOrStdout(), options.format, res)
+			}
+			return renderIngressDetach(cmd.OutOrStdout(), res)
+		},
+	}
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
 func runIngressStatus(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, reread bool, key string, noWait bool) error {
 	settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capabilityIngressObserve, key, noWait, map[string]any{
 		"reread": reread,
@@ -809,7 +949,11 @@ func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, mux
 				projected = "-"
 			}
 		} else if local {
-			if muxURL := projectMuxEndpointURL(ep, muxPort, local); muxURL != "" && ep.HostRewrite == "localhost" {
+			muxURL := projectMuxEndpointURL(ep, muxPort, local)
+			if muxURL != "" && prefersMuxURL(ep) {
+				projected = muxURL
+			}
+			if ep.HostRewrite == "localhost" {
 				projected += " (host=localhost)"
 			}
 		}
@@ -817,7 +961,18 @@ func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, mux
 		if pinned := projectPinnedURL(ep, local); pinned != "" {
 			pinCol = pinned
 		}
-		if _, err := fmt.Fprintf(table, "%s\t%s\t%d\t%s\t%s\t%s\n", ep.Machine, ep.Service, ep.Port, ep.State, projected, pinCol); err != nil {
+		stateCol := ep.State
+		if ep.Observed {
+			if stateCol == "" {
+				stateCol = "observed"
+			} else if !strings.EqualFold(stateCol, "observed") {
+				stateCol += " (observed)"
+			}
+		}
+		if ep.Incarnation != "" {
+			stateCol += fmt.Sprintf(" (incarnation=%s)", ep.Incarnation)
+		}
+		if _, err := fmt.Fprintf(table, "%s\t%s\t%d\t%s\t%s\t%s\n", ep.Machine, ep.Service, ep.Port, stateCol, projected, pinCol); err != nil {
 			return err
 		}
 	}
@@ -846,5 +1001,39 @@ func renderIngressUnpin(w io.Writer, res ingressUnpinResult) error {
 		return err
 	}
 	_, err := fmt.Fprintf(w, "unpinned http://localhost:%d/\n", res.Port)
+	return err
+}
+
+func prefersMuxURL(ep ingressServiceEndpoint) bool {
+	if ep.Observed || ep.ProviderInstance == "_observed" {
+		return true
+	}
+	return ep.ProviderInstance == "hostdir" || strings.HasPrefix(ep.ProviderInstance, "hostdir-")
+}
+
+func renderIngressAttach(w io.Writer, res ingressAttachResult) error {
+	var line string
+	if res.MuxPort != nil && *res.MuxPort > 0 {
+		muxURL := projectMuxEndpointURL(res.Endpoint, *res.MuxPort, true)
+		line = fmt.Sprintf("%s -> 127.0.0.1:%d", muxURL, res.Endpoint.Port)
+	} else {
+		line = fmt.Sprintf("127.0.0.1:%d (warning: mux listener is unavailable; check sw ingress status)", res.Endpoint.Port)
+	}
+	if res.Endpoint.Observed {
+		line += " [observed]"
+	}
+	if res.Endpoint.Incarnation != "" {
+		line += fmt.Sprintf(" (incarnation %s)", res.Endpoint.Incarnation)
+	}
+	_, err := fmt.Fprintln(w, line)
+	return err
+}
+
+func renderIngressDetach(w io.Writer, res ingressDetachResult) error {
+	if !res.Detached {
+		_, err := fmt.Fprintf(w, "%s--%s was not attached\n", res.Service, res.Machine)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "detached %s--%s (process untouched)\n", res.Service, res.Machine)
 	return err
 }
