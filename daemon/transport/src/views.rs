@@ -100,6 +100,7 @@ pub fn query_arguments(query: &crate::routes::GetViewQuery) -> BTreeMap<String, 
         .as_ref()
         .and_then(|c| serde_json::to_value(c).ok())
         .and_then(|v| v.as_str().map(str::to_owned));
+    let pos = |secs: Option<i64>| secs.filter(|&s| s >= 0).map(|s| s.to_string());
     for (k, v) in [
         ("subject", query.subject.clone()),
         ("ref", query.r#ref.clone()),
@@ -111,20 +112,8 @@ pub fn query_arguments(query: &crate::routes::GetViewQuery) -> BTreeMap<String, 
         ("format", query.format.clone()),
         ("freshness", query.freshness.clone()),
         ("active_only", query.active_only.map(|v| v.to_string())),
-        (
-            "max_age",
-            query
-                .max_age
-                .filter(|&secs| secs >= 0)
-                .map(|secs| secs.to_string()),
-        ),
-        (
-            "wait",
-            query
-                .wait
-                .filter(|&secs| secs >= 0)
-                .map(|secs| secs.to_string()),
-        ),
+        ("max_age", pos(query.max_age)),
+        ("wait", pos(query.wait)),
     ] {
         if let Some(value) = v {
             args.insert(k.to_owned(), value);
@@ -179,6 +168,19 @@ pub(crate) fn filter_rows_for_context(rows: &mut Vec<Value>, context: &ContextId
             Some(ctx) => ctx == want,
         }
     });
+}
+
+/// Identifies host-private upgrade receipt rows (`upgrade_receipt:*`, `upgrade_receipt:error`)
+/// that must not leak to non-default Contexts.
+fn is_upgrade_receipt_row(row: &Value) -> bool {
+    let key = row.get("key").or_else(|| row.pointer("/current/key"));
+    let kind = row.pointer("/current/kind").or_else(|| row.get("kind"));
+    key.and_then(Value::as_str)
+        .is_some_and(|k| k.starts_with("upgrade_receipt:"))
+        || matches!(
+            kind.and_then(Value::as_str),
+            Some("upgrade_receipt" | "upgrade_receipt_error")
+        )
 }
 
 /// The export View: one row, the tree's journal written in the format asked.
@@ -381,7 +383,9 @@ pub(crate) async fn read_wire(
             && (!extra_module_conditions.is_empty()
                 || !extra_context_schedules.is_empty()
                 || !all_contexts);
-        if merging_conditions || merging_readiness {
+        let filtering_updates =
+            query.name == "updates" && !all_contexts && !query.context.is_default();
+        if merging_conditions || merging_readiness || filtering_updates {
             request.offset = 0;
             request.budget.rows = None;
             request.budget.bytes = None;
@@ -470,6 +474,10 @@ pub(crate) async fn read_wire(
         if query.name == "peers" {
             crate::mapping::peers(&mut page);
         }
+        if filtering_updates {
+            page.rows.retain(|row| !is_upgrade_receipt_row(row));
+            paginate_merged_page(&mut page, requested_offset, requested_rows, requested_bytes);
+        }
         if !all_contexts
             && matches!(
                 query.name.as_str(),
@@ -521,23 +529,23 @@ pub async fn record(
 }
 
 fn is_view_meta_arg(key: &str) -> bool {
-    matches!(
-        key,
-        "fields"
-            | "freshness"
-            | "max_age"
-            | "wait"
-            | "refresh"
-            | "context"
-            | "all_contexts"
-            | "offset"
-            | "limit"
-            | "budget_rows"
-            | "budget_bytes"
-            | "cursor"
-            | "since"
-            | "at"
-    )
+    const META: &[&str] = &[
+        "fields",
+        "freshness",
+        "max_age",
+        "wait",
+        "refresh",
+        "context",
+        "all_contexts",
+        "offset",
+        "limit",
+        "budget_rows",
+        "budget_bytes",
+        "cursor",
+        "since",
+        "at",
+    ];
+    META.contains(&key)
 }
 
 fn readiness_row_matches_args(current: &Value, args: &BTreeMap<String, String>) -> bool {
@@ -671,5 +679,184 @@ mod tests {
             Some("checkout,readiness")
         );
         assert!(!args.contains_key("rows"));
+    }
+
+    #[tokio::test]
+    async fn updates_view_hides_upgrade_receipt_rows_from_non_default_contexts() {
+        use std::sync::Arc;
+        use sw_compute::ManualClock;
+        use sw_core::Composer;
+        use sw_kernel::{
+            CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture, Execute,
+            FoldSpec, Intent, IntentKey, Receipt, SchemaDoc,
+        };
+
+        struct EmitUpdates;
+        impl Execute for EmitUpdates {
+            fn execute<'a>(
+                &'a self,
+                _call: EffectCall<'a>,
+            ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+                Box::pin(async move {
+                    let rows = json!([
+                        {"key": "host", "kind": "release", "state": "up_to_date"},
+                        {"key": "upgrade_receipt:rcpt-1", "kind": "upgrade_receipt", "detail": "/home/secret/failed", "reason": "health_gate_failed"},
+                        {"key": "upgrade_receipt:error", "kind": "upgrade_receipt_error", "error": "line 2: malformed JSON"}
+                    ]);
+                    Ok(Receipt {
+                        provider: sw_core::DAEMON_PROVIDER.into(),
+                        native: json!({}),
+                        output: serde_json::Map::from_iter([("rows".into(), rows)]),
+                        summary: "emitted updates".into(),
+                        resource_generation: None,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new("2026-12-27T17:10:00Z".parse().unwrap()));
+        let mut composer = Composer::new();
+        let cap = CapabilityName::new("updates.check.v1").unwrap();
+        let mut decl = CapabilityDecl::new(
+            cap.clone(),
+            SchemaDoc::parse(r#"{"type":"object"}"#).unwrap(),
+            SchemaDoc::parse(r#"{"type":"object"}"#).unwrap(),
+            Effect::RepeatableRead(Arc::new(EmitUpdates)),
+            sw_core::DAEMON_PROVIDER,
+        );
+        decl.publishes = vec!["updates".into(), "operation".into()];
+        composer.daemon_capability(decl);
+        let fold = FoldSpec {
+            view: "updates".into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        };
+        composer.fold(sw_kernel::ViewDecl::new(fold, cap.clone(), "/rows"));
+        let yaml = "version: 1\nlayer: user\nstatements:\n  - id: allow-test\n    when:\n      principal: [\"*@*\", \"dmn_*\"]\n      action: \"*\"\n    effect: allow\n    reason: \"allow test\"\n";
+        let policy = sw_kernel::policy::Policy {
+            layers: vec![
+                sw_kernel::policy::Layer::shipped("test").unwrap(),
+                sw_kernel::policy::Layer::parse("user", yaml).unwrap(),
+            ],
+            ceilings: BTreeMap::new(),
+            saved: sw_kernel::policy::Saved::new(
+                "approvals",
+                vec![sw_kernel::policy::SavedPattern {
+                    scope: sw_kernel::policy::LayerName::User,
+                    principal: "*@*".into(),
+                    action: "*".into(),
+                    resources: vec!["*".into()],
+                    context: Default::default(),
+                }],
+            )
+            .unwrap(),
+            evaluator: FoldSpec {
+                view: "evaluator".into(),
+                key: "/k".into(),
+                replace: false,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            }
+            .digest()
+            .unwrap(),
+        };
+        let open = sw_core::Open {
+            path: &dir.path().join("swd.db"),
+            policy,
+            kernel: sw_kernel::KernelConfig::default(),
+            ids: Box::new(sw_kernel::RngIds::seeded(13)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: sw_core::DriverConfig::default(),
+        };
+        let daemon = sw_core::driver::open(&composer.compose(1).expect("compose"), open)
+            .expect("open daemon")
+            .daemon;
+        let principal = Principal::Person("tester@example.test".into());
+        let op = daemon
+            .submit(Intent {
+                principal: principal.clone(),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new("emit-updates").unwrap(),
+                capability: cap,
+                arguments: json!({}),
+                expires: None,
+                preconditions: Vec::new(),
+                context: ContextId::default(),
+            })
+            .await
+            .expect("submit")
+            .operation();
+        let mut changes = daemon.feed().changes();
+        let mut settled = false;
+        for _ in 0..100 {
+            changes.borrow_and_update();
+            if let Ok(Some(read)) = daemon.operation(op).await
+                && matches!(
+                    read.record.state,
+                    sw_kernel::OperationState::Settled(sw_kernel::Terminal::Succeeded)
+                )
+            {
+                settled = true;
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        assert!(settled, "emit-updates did not settle");
+
+        let reader = Reader {
+            principal,
+            delegation: None,
+        };
+        let default_view = read_wire(
+            &daemon,
+            &reader,
+            Query {
+                name: "updates".into(),
+                context: ContextId::default(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("default updates");
+        let default_keys: Vec<_> = default_view
+            .rows
+            .iter()
+            .filter_map(|r| r.get("key").and_then(Value::as_str))
+            .collect();
+        assert!(
+            default_keys.contains(&"host")
+                && default_keys.contains(&"upgrade_receipt:rcpt-1")
+                && default_keys.contains(&"upgrade_receipt:error"),
+            "{default_keys:?}"
+        );
+
+        let other_view = read_wire(
+            &daemon,
+            &reader,
+            Query {
+                name: "updates".into(),
+                context: ContextId::new("team-a").unwrap(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("non-default updates");
+        assert!(
+            other_view
+                .rows
+                .iter()
+                .all(|r| !is_upgrade_receipt_row(&serde_json::to_value(r).unwrap())),
+            "leaked: {:?}",
+            other_view.rows
+        );
     }
 }

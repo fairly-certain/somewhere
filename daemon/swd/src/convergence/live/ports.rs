@@ -28,6 +28,13 @@ impl Route {
     }
 }
 
+/// Live release digest and daemon epoch reported by a peer health probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerHealth {
+    pub digest: Option<String>,
+    pub epoch: Option<i64>,
+}
+
 /// How a dispatched capability settled.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dispatched {
@@ -102,6 +109,16 @@ pub trait FleetDispatch: Send + Sync + fmt::Debug {
     ) -> EffectFuture<'a, Option<Option<String>>> {
         let _ = daemon;
         Box::pin(async { None })
+    }
+
+    /// Queries `daemon`'s live health (`digest` and daemon `epoch`) for canary soak checks.
+    /// Returns `Some(health)` when the peer answered, or `None` when unreachable / failed.
+    /// Default reads the `peers` View row so test fakes work without live federation.
+    fn live_peer_health<'a>(&'a self, daemon: &'a str) -> EffectFuture<'a, Option<PeerHealth>> {
+        Box::pin(async move {
+            let rows = self.view_rows("peers", &ContextId::default()).await.ok()?;
+            super::wire::peer_health(&rows, daemon)
+        })
     }
 }
 

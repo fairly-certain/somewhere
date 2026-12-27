@@ -15,6 +15,7 @@ use sw_kernel::{EffectCall, EffectError, EffectFuture, Execute, Receipt};
 
 use super::components::{self, ComponentRow, DevOverride};
 use super::presence::ClientPresenceStore;
+use super::quarantine::QuarantineStore;
 use super::reason;
 use super::version::{self, Channel};
 
@@ -43,6 +44,8 @@ pub struct Observed {
     /// Component rows scanned from `~/.local/state/somewhere/components/*.json`,
     /// enriched with `PATH` shadow and stale running binary checks.
     pub components: Vec<ComponentRow>,
+    /// Local upgrade receipt rows read from `~/.local/state/somewhere/upgrade-receipts.jsonl`.
+    pub upgrade_receipts: Vec<Value>,
     /// Count of sleeping VMs whose persisted guest version lags the host's target release.
     pub sleeping_guests_pending: u64,
 }
@@ -236,9 +239,12 @@ impl UpdateSource for LocalSource {
             let home = self.home.clone();
             let dev_override_for_scan = dev_override.clone();
             let mut scan_tasks = tokio::task::JoinSet::new();
-            scan_tasks
-                .spawn_blocking(move || components::scan_components(&home, &dev_override_for_scan));
-            let scanned = scan_tasks
+            scan_tasks.spawn_blocking(move || {
+                let components = components::scan_components(&home, &dev_override_for_scan);
+                let receipts = super::receipts::read_upgrade_receipts(&home);
+                (components, receipts)
+            });
+            let (scanned, upgrade_receipts) = scan_tasks
                 .join_next()
                 .await
                 .and_then(Result::ok)
@@ -249,6 +255,7 @@ impl UpdateSource for LocalSource {
                 state: Self::file(&self.dir.join("update-state.json")),
                 dev_override,
                 components: scanned,
+                upgrade_receipts,
                 sleeping_guests_pending: 0,
             }
         })
@@ -565,6 +572,7 @@ pub(super) fn host_row(
 pub(super) struct Check {
     pub(super) source: Arc<dyn UpdateSource>,
     pub(super) store: Arc<ClientPresenceStore>,
+    pub(super) quarantines: Arc<QuarantineStore>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) channel: Channel,
     pub(super) current_version: String,
@@ -589,6 +597,7 @@ impl Check {
                 count_sleeping_pending_from_view(self.daemon.as_ref()).await;
         }
         let components = std::mem::take(&mut observed.components);
+        let upgrade_receipts = std::mem::take(&mut observed.upgrade_receipts);
         let now = self.clock.now();
         let (host, catalog) = host_row(channel, &self.current_version, observed, now);
         self.store.set_catalog(catalog);
@@ -616,6 +625,15 @@ impl Check {
                 .into_iter()
                 .map(|row| Value::Object(row.into_view_row(now))),
         );
+        rows.extend(upgrade_receipts);
+        if let Err(err) = self.quarantines.reload() {
+            rows.push(json!({
+                "key": "quarantine:error",
+                "kind": "quarantine_error",
+                "error": err,
+            }));
+        }
+        rows.extend(self.quarantines.list().into_iter().map(|e| e.view_row()));
         let mut output = Map::new();
         output.insert("rows".into(), Value::Array(rows));
         Ok(Receipt {
@@ -674,6 +692,7 @@ mod tests {
             state: Ok(None),
             dev_override: Ok(None),
             components: Vec::new(),
+            upgrade_receipts: Vec::new(),
             sleeping_guests_pending: 0,
         }
     }
@@ -815,6 +834,7 @@ mod tests {
         let check = Check {
             source: Arc::new(Fixed(observed(Some(MANIFEST)))),
             store: store.clone(),
+            quarantines: Arc::new(QuarantineStore::new()),
             clock,
             channel: Channel::Stable,
             current_version: "v0.42.0".into(),
@@ -1035,6 +1055,7 @@ mod tests {
         let check = Check {
             source: Arc::new(Fixed(obs)),
             store,
+            quarantines: Arc::new(QuarantineStore::new()),
             clock,
             channel: Channel::Stable,
             current_version: "v0.42.0".into(),
@@ -1219,6 +1240,7 @@ mod tests {
         let check = Check {
             source: Arc::new(LocalSource::under(home.path(), None, Arc::new(NoNetwork))),
             store: Arc::new(ClientPresenceStore::new(8)),
+            quarantines: Arc::new(QuarantineStore::new()),
             clock: Arc::new(ManualClock::new(now())),
             channel: Channel::Stable,
             current_version: "v0.42.0".into(),
@@ -1276,6 +1298,7 @@ mod tests {
         let check = Check {
             source: Arc::new(Fixed(obs)),
             store: Arc::new(ClientPresenceStore::new(8)),
+            quarantines: Arc::new(QuarantineStore::new()),
             clock: Arc::new(ManualClock::new(now())),
             channel: Channel::Stable,
             current_version: "v0.43.0".into(),
@@ -1312,5 +1335,198 @@ mod tests {
             ..Default::default()
         });
         assert!(issues.is_empty(), "expected 0 issues, got {issues:?}");
+    }
+
+    #[tokio::test]
+    async fn updates_check_preserves_quarantine_rows_across_replacing_fold() {
+        use sw_core::Composer;
+        use sw_kernel::{
+            Budget, CapabilityName, ContextId, Intent, IntentKey, Principal, ViewRequest,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join(".local/share/somewhere");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::write(
+            share.join("release-manifest.json"),
+            r#"{"schema_version":2,"version":"v0.47.0","channel":"beta"}"#,
+        )
+        .unwrap();
+        let digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let clock = Arc::new(ManualClock::new(now()));
+        let q_path = dir.path().join("quarantine.json");
+        let quarantines = Arc::new(QuarantineStore::durable(q_path).unwrap());
+
+        let mut composer = Composer::new();
+        crate::updates::register_with_convergence(
+            &mut composer,
+            crate::updates::Settings {
+                channel: Channel::Beta,
+                current_version: "v0.46.0".into(),
+                daemon_api: sw_contract::CONTRACT_VERSION,
+                interval: None,
+                follow: false,
+            },
+            Arc::new(LocalSource::under(dir.path(), None, Arc::new(NoNetwork))),
+            dir.path(),
+            clock.clone(),
+            quarantines,
+            Arc::new(crate::convergence::DefaultConvergenceExecutor::default()),
+            Arc::new(crate::convergence::ConvergenceState::new()),
+        )
+        .expect("register");
+        let composition = composer.compose(1).expect("compose");
+        let yaml = "version: 1\nlayer: user\nstatements:\n  - id: allow-test\n    when:\n      principal: [\"*@*\", \"dmn_*\"]\n      action: \"*\"\n    effect: allow\n    reason: \"allow test\"\n";
+        let policy = sw_kernel::policy::Policy {
+            layers: vec![
+                sw_kernel::policy::Layer::shipped("test").unwrap(),
+                sw_kernel::policy::Layer::parse("user", yaml).unwrap(),
+            ],
+            ceilings: std::collections::BTreeMap::new(),
+            saved: sw_kernel::policy::Saved::new(
+                "approvals",
+                vec![sw_kernel::policy::SavedPattern {
+                    scope: sw_kernel::policy::LayerName::User,
+                    principal: "*@*".into(),
+                    action: "*".into(),
+                    resources: vec!["*".into()],
+                    context: Default::default(),
+                }],
+            )
+            .unwrap(),
+            evaluator: sw_kernel::FoldSpec {
+                view: "evaluator".into(),
+                key: "/k".into(),
+                replace: false,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            }
+            .digest()
+            .unwrap(),
+        };
+        let started = sw_core::driver::open(
+            &composition,
+            sw_core::Open {
+                path: &dir.path().join("swd.db"),
+                policy,
+                kernel: sw_kernel::KernelConfig::default(),
+                ids: Box::new(sw_kernel::RngIds::seeded(17)),
+                clock,
+                runtime: tokio::runtime::Handle::current(),
+                driver: sw_core::DriverConfig::default(),
+            },
+        )
+        .expect("open daemon");
+        let daemon = started.daemon.clone();
+        let principal = Principal::Person("tester@example.test".into());
+
+        // Step 1: quarantine v0.47.0 with manifest_digest.
+        let q_op = daemon
+            .submit(Intent {
+                principal: principal.clone(),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new("q-preserve").unwrap(),
+                capability: CapabilityName::new(sw_names::RELEASE_QUARANTINE_V1).unwrap(),
+                arguments: json!({
+                    "version": "v0.47.0",
+                    "manifest_digest": digest,
+                    "reason": "canary soak failed",
+                }),
+                expires: None,
+                preconditions: Vec::new(),
+                context: ContextId::default(),
+            })
+            .await
+            .expect("quarantine submit")
+            .operation();
+        let mut changes = daemon.feed().changes();
+        let mut q_term = None;
+        for _ in 0..100 {
+            changes.borrow_and_update();
+            if let Ok(Some(read)) = daemon.operation(q_op).await
+                && let sw_kernel::OperationState::Settled(term) = read.record.state
+            {
+                q_term = Some((term, read.journal));
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        let (q_term, q_journal) = q_term.expect("release.quarantine.v1 did not settle");
+        assert_eq!(
+            q_term,
+            sw_kernel::Terminal::Succeeded,
+            "q_journal={q_journal:?}"
+        );
+
+        // Step 2: run updates.check.v1 (a recurring capability with a replacing fold).
+        // Because it is recurring, it moves to Live(Waiting) after emitting its Result.
+        let check_op = daemon
+            .submit(Intent {
+                principal: principal.clone(),
+                delegation: None,
+                parent: None,
+                key: IntentKey::new("check-after-q").unwrap(),
+                capability: CapabilityName::new(crate::updates::CHECK).unwrap(),
+                arguments: json!({}),
+                expires: None,
+                preconditions: Vec::new(),
+                context: ContextId::default(),
+            })
+            .await
+            .expect("check submit")
+            .operation();
+        let mut check_ran = false;
+        for _ in 0..100 {
+            changes.borrow_and_update();
+            if let Ok(Some(read)) = daemon.operation(check_op).await
+                && read
+                    .journal
+                    .iter()
+                    .any(|e| matches!(e.body, sw_kernel::Body::Result(_)))
+            {
+                check_ran = true;
+                break;
+            }
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+        assert!(check_ran, "updates.check.v1 did not emit a Result");
+
+        // Step 3: verify BOTH host and quarantine:v0.47.0 (with manifest_digest) remain in updates View.
+        let page = daemon
+            .view(ViewRequest {
+                view: crate::updates::VIEW.into(),
+                operation: None,
+                budget: Budget {
+                    rows: None,
+                    bytes: None,
+                },
+                offset: 0,
+                principal: Some(principal),
+                delegation: None,
+                arguments: Default::default(),
+                context: ContextId::default(),
+            })
+            .await
+            .expect("updates view");
+        assert!(
+            page.rows
+                .iter()
+                .any(|r| r.get("key").and_then(Value::as_str) == Some("host")),
+            "host row missing"
+        );
+        let q_row = page
+            .rows
+            .iter()
+            .find(|r| r.get("key").and_then(Value::as_str) == Some("quarantine:v0.47.0"))
+            .expect("quarantine:v0.47.0 must survive replacing updates.check.v1 fold");
+        assert_eq!(q_row["current"]["kind"], "quarantine");
+        assert_eq!(q_row["current"]["quarantined"], true);
+        assert_eq!(q_row["current"]["manifest_digest"], digest);
+        assert_eq!(q_row["current"]["reason"], "canary soak failed");
     }
 }

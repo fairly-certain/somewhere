@@ -248,6 +248,19 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         target_version: &'a str,
     ) -> EffectFuture<'a, Result<(), String>>;
 
+    /// Like [`Self::rollback_target`], carrying the candidate `manifest_digest` for quarantine.
+    fn rollback_target_with_digest<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        wave: &'a str,
+        target: &'a str,
+        target_version: &'a str,
+        manifest_digest: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<(), String>> {
+        let _ = manifest_digest;
+        self.rollback_target(ctx, wave, target, target_version)
+    }
+
     /// Runs once the run's steps all succeeded, before its Operation returns: the live
     /// executor schedules the detached activation of a local host it staged here, so `swd`
     /// never restarts itself inside the Operation. Answers what it scheduled.
@@ -256,15 +269,13 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         Box::pin(async { Value::Null })
     }
 
-    /// The quarantine the `updates` View holds for `version`, when it holds one: a replay
-    /// reads it beside the durable store, so a release quarantined elsewhere (a peer's fold,
-    /// a person's `release.quarantine.v1`) is never replayed. Answers its reason, or an error
-    /// when the View cannot be read, on which a replay fails closed.
+    /// Reads the `updates` View for a quarantine matching `version` or `manifest_digest`.
     fn quarantined_in_view<'a>(
         &'a self,
         version: &'a str,
+        manifest_digest: Option<&'a str>,
     ) -> EffectFuture<'a, Result<Option<String>, String>> {
-        let _ = version;
+        let _ = (version, manifest_digest);
         Box::pin(async { Ok(None) })
     }
 
@@ -287,10 +298,11 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         Box::pin(async { false })
     }
 
-    /// Verifies that canary `host`, whose step succeeded with `detail`, runs the release
-    /// before later waves depend on it: the live executor accepts a receipt that says the
-    /// release is active, else waits a bounded time for the peer to advertise it, and fails
-    /// otherwise. A simulated executor has nothing more to check.
+    /// Default Wave 0 canary soak window when `fleet.converge.v1` omits `canary_soak_secs`.
+    fn default_canary_soak(&self) -> SignedDuration {
+        SignedDuration::ZERO
+    }
+
     fn verify_canary<'a>(
         &'a self,
         host: &'a str,
@@ -298,6 +310,17 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
     ) -> EffectFuture<'a, TargetOutcome> {
         let _ = host;
         Box::pin(async move { TargetOutcome::Succeeded { detail } })
+    }
+
+    /// Verifies canary `host` is running the release and stays healthy for `soak`.
+    fn verify_canary_with_soak<'a>(
+        &'a self,
+        host: &'a str,
+        detail: Value,
+        soak: SignedDuration,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = soak;
+        self.verify_canary(host, detail)
     }
 
     /// Why the channel `ctx` follows cannot be converged (`local`, or a name `sw update`

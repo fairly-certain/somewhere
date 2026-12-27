@@ -21,13 +21,18 @@ impl LiveConvergenceExecutor {
         wave: &str,
         target: &str,
         version: &str,
+        manifest_digest: Option<&str>,
     ) -> Result<Value, String> {
         let why =
             format!("fleet.converge halted at wave {wave} on {target}; quarantined by rollback");
+        let digest = manifest_digest
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned);
         self.quarantines
             .try_set(QuarantineEntry {
                 version: version.to_owned(),
-                manifest_digest: None,
+                manifest_digest: digest.clone(),
                 reason: why.clone(),
                 quarantined: true,
                 updated_at: self.clock.now(),
@@ -43,15 +48,13 @@ impl LiveConvergenceExecutor {
             return Ok(json!({"recorded": true, "folded": false}));
         }
         let key = ctx.key("quarantine", target, version);
+        let mut args = json!({"version": version, "reason": why});
+        if let Some(d) = &digest {
+            args["manifest_digest"] = json!(d);
+        }
         match self
             .dispatch
-            .dispatch(
-                ctx,
-                &Route::Local,
-                fold,
-                json!({"version": version, "reason": why}),
-                key,
-            )
+            .dispatch(ctx, &Route::Local, fold, args, key)
             .await
         {
             Dispatched::Succeeded { .. } => Ok(json!({"recorded": true, "folded": true})),
@@ -192,9 +195,13 @@ impl LiveConvergenceExecutor {
         wave: &str,
         target: &str,
         version: &str,
+        manifest_digest: Option<&str>,
     ) -> Result<(), String> {
         let mut problems = Vec::new();
-        match self.quarantine(ctx, wave, target, version).await {
+        match self
+            .quarantine(ctx, wave, target, version, manifest_digest)
+            .await
+        {
             Ok(q) => {
                 tracing::warn!(wave, target, version, %q, "fleet.converge: release quarantined by rollback");
             }

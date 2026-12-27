@@ -20,6 +20,7 @@ mod components_tests;
 mod gc;
 mod presence;
 pub mod quarantine;
+mod receipts;
 pub mod repair;
 mod snooze;
 pub mod version;
@@ -417,6 +418,7 @@ pub fn register_with_convergence(
         Effect::RepeatableRead(Arc::new(check::Check {
             source,
             store: store.clone(),
+            quarantines: quarantines.clone(),
             clock: clock.clone(),
             channel: settings.channel,
             current_version: settings.current_version.clone(),

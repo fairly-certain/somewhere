@@ -33,6 +33,21 @@ pub struct QuarantineEntry {
     pub updated_at: Timestamp,
 }
 
+impl QuarantineEntry {
+    /// Serializes this entry as its `quarantine:<version>` row in the `updates` View.
+    pub(crate) fn view_row(&self) -> Value {
+        json!({
+            "key": format!("quarantine:{}", self.version),
+            "kind": "quarantine",
+            "version": self.version,
+            "manifest_digest": self.manifest_digest,
+            "quarantined": self.quarantined,
+            "reason": self.reason,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
 /// Shared quarantine registry read by `host.upgrade.v1` and `fleet.converge.v1`, kept in a
 /// file when [`QuarantineStore::durable`] made it, so a quarantine outlives a restart.
 #[derive(Debug, Default)]
@@ -128,9 +143,40 @@ impl QuarantineStore {
             .cloned()
     }
 
+    /// Returns an active quarantine matching either `version` or (when non-empty) `manifest_digest`,
+    /// so a toxic release digest cannot slip past quarantine under a different version alias.
+    pub fn active_for(
+        &self,
+        version: &str,
+        manifest_digest: Option<&str>,
+    ) -> Option<QuarantineEntry> {
+        let entries = self.lock();
+        if let Some(entry) = entries.get(version).filter(|entry| entry.quarantined) {
+            return Some(entry.clone());
+        }
+        let target_digest = manifest_digest.map(str::trim).filter(|d| !d.is_empty())?;
+        entries
+            .values()
+            .find(|entry| {
+                entry.quarantined
+                    && entry
+                        .manifest_digest
+                        .as_deref()
+                        .is_some_and(|d| digests_match(d, target_digest))
+            })
+            .cloned()
+    }
+
     pub fn list(&self) -> Vec<QuarantineEntry> {
         self.lock().values().cloned().collect()
     }
+}
+
+/// Case-insensitive trimmed comparison for release manifest digests (`sha256:...`).
+pub(crate) fn digests_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,7 +240,7 @@ impl ReleaseQuarantine {
         };
         // The Operation succeeds only once the quarantine is on disk: a success the next
         // start would forget is no quarantine at all.
-        self.store.try_set(entry).map_err(|e| {
+        self.store.try_set(entry.clone()).map_err(|e| {
             EffectError::new(
                 Code::Failed,
                 crate::convergence::reason::SW_CONVERGE_STATE_UNWRITTEN,
@@ -205,15 +251,7 @@ impl ReleaseQuarantine {
         })?;
 
         let key = format!("quarantine:{version}");
-        let row = json!({
-            "key": key,
-            "kind": "quarantine",
-            "version": version,
-            "manifest_digest": input.manifest_digest,
-            "quarantined": quarantined,
-            "reason": reason_text,
-            "updated_at": now,
-        });
+        let row = entry.view_row();
         let output_val = ReleaseQuarantineOutput {
             key,
             version: version.clone(),
@@ -396,5 +434,42 @@ mod tests {
         held.reload().unwrap();
         assert!(held.active("v0.47.0").is_some());
         assert!(held.active("v0.46.0").is_none(), "the newer clear wins");
+    }
+
+    #[test]
+    fn active_for_matches_quarantined_manifest_digest_across_version_aliases() {
+        let store = QuarantineStore::new();
+        let digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        store
+            .try_set(QuarantineEntry {
+                version: "v0.47.0".into(),
+                manifest_digest: Some(digest.into()),
+                reason: "canary soak failed".into(),
+                quarantined: true,
+                updated_at: at("2026-12-27T17:00:00Z"),
+            })
+            .unwrap();
+        assert!(store.active("v0.47.0-alias").is_none());
+        let hit = store
+            .active_for("v0.47.0-alias", Some(&digest.to_ascii_uppercase()))
+            .expect("digest alias must be blocked");
+        assert_eq!(hit.version, "v0.47.0");
+        assert!(store.active_for("v0.47.0-alias", Some("")).is_none());
+        assert!(
+            store
+                .active_for("v0.47.0-alias", Some("sha256:0000"))
+                .is_none()
+        );
+        // Clearing the quarantine releases the digest block too.
+        store
+            .try_set(QuarantineEntry {
+                version: "v0.47.0".into(),
+                manifest_digest: Some(digest.into()),
+                reason: "resolved".into(),
+                quarantined: false,
+                updated_at: at("2026-12-27T17:10:00Z"),
+            })
+            .unwrap();
+        assert!(store.active_for("v0.47.0-alias", Some(digest)).is_none());
     }
 }

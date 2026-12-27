@@ -327,10 +327,11 @@ async fn rollback_discards_only_this_runs_staged_release_and_reports_failures() 
         "the quarantine fold runs as the caller"
     );
 
-    // Run A staged: its rollback discards the pending activation; run B's never touched it.
+    // Run A stages a clean non-quarantined release: its rollback discards the pending activation;
+    // run B's rollback of quarantined v0.47.0 never touched it.
     let out = w
         .executor
-        .upgrade_host(&run_a, "local", "v0.47.0", None, false)
+        .upgrade_host(&run_a, "local", "v0.48.0", None, false)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }));
     w.executor
@@ -345,7 +346,7 @@ async fn rollback_discards_only_this_runs_staged_release_and_reports_failures() 
         STAGED
     );
     w.executor
-        .rollback_target(&run_a, "canary", "local", "v0.47.0")
+        .rollback_target(&run_a, "canary", "local", "v0.48.0")
         .await
         .unwrap();
     assert_eq!(

@@ -6,18 +6,12 @@ use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
 use sw_kernel::Reason;
 
-use super::activation::{ACTIVATED, PendingActivation, STAGED};
+use super::activation::{PendingActivation, STAGED};
 use super::journal::{Applied, Change};
 use super::releases::{manifest_digest, manifest_identity, same_version};
 use super::updater::is_updater_channel;
-use super::wire::peer_release_digest;
 use super::{HostUpdateOutcome, HostUpdateRequest, LiveConvergenceExecutor, Route};
-use crate::convergence::{StepContext, TargetOutcome, reason};
-
-/// How long a peer canary may take to advertise its activated release before the later
-/// waves are refused: inside the run's bound, leaving room for the waves after it.
-pub(super) const CANARY_SETTLE: SignedDuration = SignedDuration::from_mins(3);
-const CANARY_POLL: SignedDuration = SignedDuration::from_secs(5);
+use crate::convergence::{ConvergenceExecutor as _, StepContext, TargetOutcome, reason};
 
 /// What the step verified about the release it staged.
 struct Staged {
@@ -168,6 +162,14 @@ impl LiveConvergenceExecutor {
             Ok(s) => s,
             Err(refused) => return refused,
         };
+        if pinned.is_none()
+            && !ctx.allow_quarantined
+            && let Err(refused) = self
+                .ensure_unpinned_not_quarantined(version, &staged.digest, "staged manifest")
+                .await
+        {
+            return refused;
+        }
         let mut detail = Map::new();
         detail.insert("host".into(), json!(target));
         detail.insert("target_version".into(), json!(version));
@@ -242,9 +244,58 @@ impl LiveConvergenceExecutor {
         }
     }
 
+    /// Re-checks quarantine for an unpinned run once the actual manifest digest is known,
+    /// failing closed if either the durable quarantine store or the `updates` View cannot
+    /// be read.
+    async fn ensure_unpinned_not_quarantined(
+        &self,
+        version: &str,
+        digest: &str,
+        source: &str,
+    ) -> Result<(), TargetOutcome> {
+        if let Err(err) = self.quarantines.reload() {
+            return Err(fail(
+                reason::SW_RELEASE_QUARANTINED,
+                format!(
+                    "cannot verify {version} ({source} digest {digest}) is not quarantined: durable quarantine store could not be read ({err}); nothing was activated"
+                ),
+            ));
+        }
+        if let Some(entry) = self.quarantines.active_for(version, Some(digest)) {
+            return Err(fail(
+                reason::SW_RELEASE_QUARANTINED,
+                format!(
+                    "release {version} ({source} digest {digest} matches quarantined release {}) is quarantined ({}); nothing was activated",
+                    entry.version, entry.reason
+                ),
+            ));
+        }
+        match self.quarantined_in_view(version, Some(digest)).await {
+            Ok(None) => Ok(()),
+            Ok(Some(why)) => Err(fail(
+                reason::SW_RELEASE_QUARANTINED,
+                format!(
+                    "release {version} ({source} digest {digest}) is quarantined in the updates View ({why}); nothing was activated"
+                ),
+            )),
+            Err(err) => Err(fail(
+                reason::SW_RELEASE_QUARANTINED,
+                format!(
+                    "cannot verify {version} ({source} digest {digest}) is not quarantined: updates View could not be read ({err}); nothing was activated"
+                ),
+            )),
+        }
+    }
+
     /// Sends `host.upgrade.v1` to the peer `route` names, as the caller. The peer upgrades
     /// itself, so no `host` is sent and the proxy never chains the Intent onward. Its answer
     /// must carry live evidence ([`live_evidence`]).
+    ///
+    /// When the request is live, unpinned, and does not override quarantine, the coordinator
+    /// first sends a `dry_run: true` probe to resolve the peer's canonical `manifest_digest`
+    /// and verifies it against the coordinator's quarantine store and `updates` View BEFORE
+    /// dispatching the pinned live upgrade. A coordinator-only quarantine therefore blocks
+    /// activation before the peer ever schedules it.
     pub(super) async fn upgrade_peer_host(
         &self,
         ctx: &StepContext,
@@ -254,9 +305,49 @@ impl LiveConvergenceExecutor {
         pinned: Option<&str>,
         dry_run: bool,
     ) -> TargetOutcome {
+        let mut resolved_pin: Option<String> = pinned.map(str::to_owned);
+        if resolved_pin.is_none() && !dry_run && !ctx.allow_quarantined {
+            let mut probe_args = Map::new();
+            probe_args.insert("target_version".into(), json!(version));
+            if let Some(c) = &ctx.channel {
+                probe_args.insert("channel".into(), json!(c));
+            }
+            probe_args.insert("dry_run".into(), json!(true));
+            let probe_ctx = ctx.step(&format!("{}-probe", ctx.wave), ctx.attempt);
+            let probe_outcome = self
+                .carry(
+                    &probe_ctx,
+                    route,
+                    sw_names::HOST_UPGRADE_V1,
+                    Value::Object(probe_args),
+                    target,
+                    version,
+                )
+                .await;
+            let detail = match live_evidence(probe_outcome, target, None) {
+                TargetOutcome::Succeeded { detail } => detail,
+                other => return other,
+            };
+            let Some(peer_digest) = super::canary_soak::detail_manifest_digest(&detail) else {
+                return fail(
+                    reason::SW_CONVERGE_PEER_NOT_LIVE,
+                    format!(
+                        "peer {target} answered dry-run probe without the manifest digest it staged; nothing was activated"
+                    ),
+                );
+            };
+            if let Err(refused) = self
+                .ensure_unpinned_not_quarantined(version, peer_digest, &format!("peer {target}"))
+                .await
+            {
+                return refused;
+            }
+            resolved_pin = Some(peer_digest.to_owned());
+        }
+
         let mut args = Map::new();
         args.insert("target_version".into(), json!(version));
-        if let Some(d) = pinned {
+        if let Some(d) = resolved_pin.as_deref() {
             args.insert("manifest_digest".into(), json!(d));
         }
         if let Some(c) = &ctx.channel {
@@ -264,6 +355,9 @@ impl LiveConvergenceExecutor {
         }
         if dry_run {
             args.insert("dry_run".into(), json!(true));
+        }
+        if ctx.allow_quarantined {
+            args.insert("allow_quarantined".into(), json!(true));
         }
         let outcome = self
             .carry(
@@ -275,7 +369,19 @@ impl LiveConvergenceExecutor {
                 version,
             )
             .await;
-        live_evidence(outcome, target, pinned)
+        let verified = live_evidence(outcome, target, resolved_pin.as_deref());
+        if dry_run
+            && resolved_pin.is_none()
+            && !ctx.allow_quarantined
+            && let TargetOutcome::Succeeded { ref detail } = verified
+            && let Some(peer_digest) = super::canary_soak::detail_manifest_digest(detail)
+            && let Err(refused) = self
+                .ensure_unpinned_not_quarantined(version, peer_digest, &format!("peer {target}"))
+                .await
+        {
+            return refused;
+        }
+        verified
     }
 
     /// A canary counts before the later waves only once its release is verified active: its
@@ -284,74 +390,8 @@ impl LiveConvergenceExecutor {
     /// manifest digest as its running release within [`CANARY_SETTLE`]. Anything else fails
     /// closed, so no later wave runs past a release nothing has run.
     pub(super) async fn verify_canary_step(&self, host: &str, detail: Value) -> TargetOutcome {
-        let output = detail.get("output").unwrap_or(&detail);
-        if output.get("upgraded").and_then(Value::as_bool) == Some(true)
-            || output.get("activation").and_then(Value::as_str) == Some(ACTIVATED)
-        {
-            return TargetOutcome::Succeeded { detail };
-        }
-        let activation = output
-            .get("activation")
-            .and_then(Value::as_str)
-            .unwrap_or("none")
-            .to_owned();
-        let Some(digest) = output
-            .get("manifest_digest")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        else {
-            return fail(
-                reason::SW_CONVERGE_CANARY_UNVERIFIED,
-                format!(
-                    "canary {host} answered activation {activation} without the manifest digest it staged, so its release cannot be verified active; the later waves were not run"
-                ),
-            );
-        };
-        let Some(Route::Peer { daemon }) = self.route(host).await else {
-            return fail(
-                reason::SW_CONVERGE_CANARY_UNVERIFIED,
-                format!(
-                    "canary {host} answered activation {activation} and is not an enrolled peer whose running release can be read; the later waves were not run"
-                ),
-            );
-        };
-        let start = self.clock.now();
-        let deadline = start.checked_add(CANARY_SETTLE).unwrap_or(start);
-        loop {
-            // Prefer the peer's live `/v1/peers/hello` release claim over the `peers` View's
-            // enrolment snapshot; fall back to `peers` rows only when running without a live
-            // federation (unit tests).
-            let running = match self.dispatch.live_peer_release_digest(&daemon).await {
-                Some(live_digest) => live_digest,
-                None => {
-                    let rows = self
-                        .dispatch
-                        .view_rows("peers", &sw_kernel::ContextId::default())
-                        .await
-                        .unwrap_or_default();
-                    peer_release_digest(&rows, &daemon)
-                }
-            };
-            if running
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(&digest))
-            {
-                let mut detail = detail;
-                if let Some(map) = detail.as_object_mut() {
-                    map.insert("canary_verified".into(), json!("peer_release_current"));
-                }
-                return TargetOutcome::Succeeded { detail };
-            }
-            if self.clock.now() >= deadline {
-                return fail(
-                    reason::SW_CONVERGE_CANARY_UNVERIFIED,
-                    format!(
-                        "canary {host} answered activation {activation}, and within {CANARY_SETTLE:#} its peer row did not advertise release {digest} as running (it advertises {running:?}); the later waves were not run"
-                    ),
-                );
-            }
-            self.clock.sleep(CANARY_POLL).await;
-        }
+        self.verify_canary_with_soak_step(host, detail, SignedDuration::ZERO)
+            .await
     }
 }
 
@@ -377,7 +417,11 @@ pub(super) fn live_evidence(
             ),
         );
     }
-    let digest = output.get("manifest_digest").and_then(Value::as_str);
+    let digest = output
+        .get("manifest_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
     match (digest, pinned) {
         (None, _) => fail(
             reason::SW_CONVERGE_PEER_NOT_LIVE,

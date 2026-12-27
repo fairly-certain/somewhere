@@ -38,6 +38,25 @@ const FLEET_BOUND: SignedDuration = SignedDuration::from_secs(870);
 /// Fresh bounded cleanup window for reconciling wake obligations after timeout/cancel drop.
 const CLEANUP_BOUND: SignedDuration = SignedDuration::from_secs(60);
 
+#[cfg(test)]
+pub(super) const FLEET_CONVERGE_INPUT_FOR_TEST: &str = FLEET_CONVERGE_INPUT;
+
+pub(super) fn validate_canary_soak_secs(secs: Option<u64>) -> Result<(), EffectError> {
+    if let Some(secs) = secs
+        && secs > schema::MAX_CANARY_SOAK_SECS
+    {
+        return Err(failed_err(
+            reason::SW_CONVERGE_ARGUMENTS,
+            format!(
+                "canary_soak_secs {secs} exceeds maximum {} (fleet deadline is {}s)",
+                schema::MAX_CANARY_SOAK_SECS,
+                FLEET_BOUND.as_secs()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) struct HostUpgrade {
     daemon: DaemonSlot,
     quarantines: Arc<QuarantineStore>,
@@ -67,7 +86,9 @@ impl Execute for HostUpgrade {
             ensure_not_quarantined(
                 &self.quarantines,
                 &self.daemon,
+                self.executor.as_ref(),
                 &args.target_version,
+                args.manifest_digest.as_deref(),
                 args.allow_quarantined.unwrap_or(false),
             )
             .await?;
@@ -76,6 +97,7 @@ impl Execute for HostUpgrade {
             let ctx = StepContext::of_call(&self.daemon, &call)
                 .await
                 .with_channel(args.channel.clone())
+                .with_allow_quarantined(args.allow_quarantined.unwrap_or(false))
                 .step(Self::NAME, 0);
             let guard = HaltOnDrop::new(self.executor.clone(), ctx.clone(), self.state.clone());
             let answer = within(self.clock.as_ref(), HOST_BOUND, async {
@@ -358,17 +380,24 @@ impl Execute for FleetConverge {
             ensure_not_quarantined(
                 &self.quarantines,
                 &self.daemon,
+                self.executor.as_ref(),
                 &args.target_version,
+                args.manifest_digest.as_deref(),
                 args.allow_quarantined.unwrap_or(false),
             )
             .await?;
 
             let max_concurrent =
                 super::sleeping_sweep::validate_max_concurrent(args.max_concurrent)?;
+            validate_canary_soak_secs(args.canary_soak_secs)?;
+            let canary_soak = args
+                .canary_soak_secs
+                .map(|s| SignedDuration::from_secs(i64::try_from(s).unwrap_or(i64::MAX)));
             let plan = WavePlan {
                 target_version: args.target_version.clone(),
                 manifest_digest: args.manifest_digest.clone(),
                 canary_host: args.canary_host.clone(),
+                canary_soak,
                 gateways: args.gateways.clone(),
                 hosts: args.hosts.clone(),
                 bundles: args.bundles.clone(),
@@ -382,7 +411,8 @@ impl Execute for FleetConverge {
             };
             let ctx = StepContext::of_call(&self.daemon, &call)
                 .await
-                .with_channel(args.channel.clone());
+                .with_channel(args.channel.clone())
+                .with_allow_quarantined(args.allow_quarantined.unwrap_or(false));
             // Checked before any wave: a sandbox-only run would otherwise never check it.
             if let Some(why) = self.executor.refuse_channel(&ctx) {
                 return Err(failed_err(reason::SW_CONVERGE_TARGET_UNSUPPORTED, why));

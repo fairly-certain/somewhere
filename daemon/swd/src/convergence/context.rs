@@ -37,6 +37,8 @@ pub struct StepContext {
     pub wave: String,
     /// The attempt within the step, counted from 0 by the wave engine's backoff.
     pub attempt: u32,
+    /// Explicit caller override (`allow_quarantined: true`) permitting a quarantined release.
+    pub allow_quarantined: bool,
 }
 
 impl StepContext {
@@ -51,6 +53,7 @@ impl StepContext {
             channel: None,
             wave: String::new(),
             attempt: 0,
+            allow_quarantined: false,
         }
     }
 
@@ -82,6 +85,13 @@ impl StepContext {
     #[must_use]
     pub fn with_channel(mut self, channel: Option<String>) -> Self {
         self.channel = channel.filter(|c| !c.trim().is_empty());
+        self
+    }
+
+    /// The context with explicit `allow_quarantined` override.
+    #[must_use]
+    pub fn with_allow_quarantined(mut self, allow: bool) -> Self {
+        self.allow_quarantined = allow;
         self
     }
 
@@ -177,6 +187,7 @@ impl StepContext {
             channel: text("channel").map(str::to_owned),
             wave: wave.to_owned(),
             attempt: 0,
+            allow_quarantined: false,
         })
     }
 }
@@ -192,6 +203,7 @@ pub(crate) fn test_context() -> StepContext {
         channel: None,
         wave: "canary".into(),
         attempt: 0,
+        allow_quarantined: false,
     }
 }
 

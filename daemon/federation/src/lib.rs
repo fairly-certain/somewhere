@@ -102,6 +102,7 @@ pub use peers::{Peer, PeerIdentity, Role, Standing};
 pub use presleep::{
     PEER_LIFECYCLE_SCOPE, PEER_SLEEP_KIND, PeerDrainMark, PresleepReport, WakeReport,
 };
+pub use proxy_keyed::LivePeerHealth;
 pub use reaper::{
     CrossDaemonReaper, FailedReap, LiveResourceObservation, ReapAuditRecord, ReapConfig,
     ReapExecutor, ReapFuture, ReapKind, ReapPlan, ReapSkipReason, ReapSweepReport, ReapTarget,

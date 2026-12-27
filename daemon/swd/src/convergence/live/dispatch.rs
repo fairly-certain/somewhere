@@ -122,6 +122,10 @@ impl DaemonDispatch {
         &self.daemon
     }
 
+    pub(super) fn federation_ref(&self) -> Option<&sw_federation::Federation> {
+        self.federation.get().map(Arc::as_ref)
+    }
+
     /// Records `child` of `ctx`'s run durably before anything waits on it. When it cannot be
     /// recorded, it is cancelled at once and the step fails: a crash would orphan it.
     async fn track(&self, daemon: &Daemon, ctx: &StepContext, child: &Live) -> Option<Dispatched> {
@@ -305,7 +309,7 @@ impl DaemonDispatch {
         })
     }
 
-    async fn rows(&self, view: &str, context: &ContextId) -> Result<Vec<Value>, String> {
+    pub(super) async fn rows(&self, view: &str, context: &ContextId) -> Result<Vec<Value>, String> {
         let Some(daemon) = self.daemon.get() else {
             return Err(format!(
                 "the {view} View cannot be read: the daemon is not running"
@@ -682,16 +686,14 @@ impl FleetDispatch for DaemonDispatch {
         &'a self,
         peer_daemon: &'a str,
     ) -> sw_kernel::EffectFuture<'a, Option<Option<String>>> {
-        Box::pin(async move {
-            let federation = self.federation.get()?;
-            let daemon = self.daemon.get()?;
-            let release = federation
-                .live_peer_release(daemon, peer_daemon)
-                .await
-                .ok()
-                .flatten();
-            Some(release.and_then(|r| r.manifest_digest))
-        })
+        Box::pin(self.probe_peer_digest(peer_daemon))
+    }
+
+    fn live_peer_health<'a>(
+        &'a self,
+        peer_daemon: &'a str,
+    ) -> sw_kernel::EffectFuture<'a, Option<super::ports::PeerHealth>> {
+        Box::pin(self.probe_peer_health(peer_daemon))
     }
 }
 

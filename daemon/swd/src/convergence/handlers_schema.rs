@@ -8,7 +8,11 @@ pub(super) const HOST_UPGRADE_OUTPUT: &str = r#"{"type":"object","properties":{"
 pub(super) const BUNDLE_SYNC_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["bundle"],"properties":{"bundle":{"type":"string","minLength":1,"maxLength":128},"version":{"type":"string","maxLength":128},"digest":{"type":"string","maxLength":128},"target_host":{"type":"string","maxLength":128},"trust":{"type":"string","enum":["trusted","untrusted"]},"dry_run":{"type":"boolean"}}}"#;
 pub(super) const BUNDLE_SYNC_OUTPUT: &str = r#"{"type":"object","properties":{"bundle":{"type":"string"},"synced":{"type":"boolean"},"dry_run":{"type":"boolean"},"trust":{"type":"string","enum":["trusted","untrusted"]},"rows":{"type":"array"}}}"#;
 
-pub(super) const FLEET_CONVERGE_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["target_version"],"properties":{"target_version":{"type":"string","minLength":1,"maxLength":128},"channel":{"type":"string","enum":["stable","beta","canary","local"]},"manifest_digest":{"type":"string","maxLength":128},"canary_host":{"type":"string","maxLength":128},"gateways":{"type":"array","items":{"type":"string"}},"hosts":{"type":"array","items":{"type":"string"}},"bundles":{"type":"array","items":{"type":"string"}},"sandboxes":{"type":"array","items":{"type":"string"}},"batch_size":{"type":"integer","minimum":1,"maximum":100},"include_sleeping":{"type":"boolean"},"max_concurrent":{"type":"integer","minimum":1},"security_mandatory":{"type":"boolean"},"defer_offline":{"type":"boolean"},"allow_quarantined":{"type":"boolean"},"max_retries":{"type":"integer","minimum":0,"maximum":10}}}"#;
+/// Maximum `canary_soak_secs` admitted by `fleet.converge.v1`, leaving room inside the 870s
+/// fleet deadline for canary settle, waves, and halt cleanup.
+pub(super) const MAX_CANARY_SOAK_SECS: u64 = 600;
+
+pub(super) const FLEET_CONVERGE_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["target_version"],"properties":{"target_version":{"type":"string","minLength":1,"maxLength":128},"channel":{"type":"string","enum":["stable","beta","canary","local"]},"manifest_digest":{"type":"string","maxLength":128},"canary_host":{"type":"string","maxLength":128},"canary_soak_secs":{"type":"integer","minimum":0,"maximum":600},"gateways":{"type":"array","items":{"type":"string"}},"hosts":{"type":"array","items":{"type":"string"}},"bundles":{"type":"array","items":{"type":"string"}},"sandboxes":{"type":"array","items":{"type":"string"}},"batch_size":{"type":"integer","minimum":1,"maximum":100},"include_sleeping":{"type":"boolean"},"max_concurrent":{"type":"integer","minimum":1},"security_mandatory":{"type":"boolean"},"defer_offline":{"type":"boolean"},"allow_quarantined":{"type":"boolean"},"max_retries":{"type":"integer","minimum":0,"maximum":10}}}"#;
 pub(super) const FLEET_CONVERGE_OUTPUT: &str = r#"{"type":"object","properties":{"target_version":{"type":"string"},"waves_completed":{"type":"array"},"converged_targets":{"type":"array"},"deferred_targets":{"type":"array"},"clients_reloaded":{"type":"integer"},"retries_performed":{"type":"integer"},"skipped_sleeping":{"type":"integer"},"deferred_due_to_pressure":{"type":"boolean"},"deferred_sandboxes":{"type":"array"},"pressure_reading":{"type":"object"},"sleeping_sweep":{"type":"object"},"activation":{"type":"object"},"rows":{"type":"array"}}}"#;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +57,8 @@ pub(super) struct FleetConvergeArgs {
     pub(super) manifest_digest: Option<String>,
     #[serde(default)]
     pub(super) canary_host: Option<String>,
+    #[serde(default)]
+    pub(super) canary_soak_secs: Option<u64>,
     #[serde(default)]
     pub(super) gateways: Vec<String>,
     #[serde(default)]

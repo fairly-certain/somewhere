@@ -26,6 +26,7 @@
 //! `pending_privileged` detail naming the command a person runs.
 
 pub mod activation;
+mod canary_soak;
 mod children;
 pub mod dispatch;
 mod host;
@@ -52,12 +53,13 @@ use sw_kernel::EffectFuture;
 
 use self::activation::Activations;
 pub use self::activation::{PendingActivation, ProcessActivationLauncher};
+pub use self::canary_soak::DEFAULT_CANARY_SOAK;
 pub use self::dispatch::DaemonDispatch;
 use self::journal::RollbackJournal;
 use self::ports::outcome_of;
 pub use self::ports::{
     ActivationLauncher, Dispatched, FleetDispatch, HostUpdateOutcome, HostUpdateRequest,
-    HostUpdater, ReleaseLocator, Route,
+    HostUpdater, PeerHealth, ReleaseLocator, Route,
 };
 pub use self::releases::StagedReleaseLocator;
 pub use self::updater::{ProcessHostUpdater, ReleaseArtifacts};
@@ -504,26 +506,48 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         target: &'a str,
         target_version: &'a str,
     ) -> EffectFuture<'a, Result<(), String>> {
-        Box::pin(self.rollback(ctx, wave, target, target_version))
+        Box::pin(self.rollback(ctx, wave, target, target_version, None))
+    }
+
+    fn rollback_target_with_digest<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        wave: &'a str,
+        target: &'a str,
+        target_version: &'a str,
+        manifest_digest: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<(), String>> {
+        Box::pin(self.rollback(ctx, wave, target, target_version, manifest_digest))
     }
 
     fn quarantined_in_view<'a>(
         &'a self,
         version: &'a str,
+        manifest_digest: Option<&'a str>,
     ) -> EffectFuture<'a, Result<Option<String>, String>> {
         Box::pin(async move {
+            let want_digest = manifest_digest.map(str::trim).filter(|d| !d.is_empty());
             Ok(self
                 .dispatch
                 .view_rows(crate::updates::VIEW, &sw_kernel::ContextId::default())
                 .await?
                 .iter()
                 .find(|row| {
-                    row.get("kind").and_then(Value::as_str) == Some("quarantine")
-                        && row
-                            .get("version")
+                    if row.get("kind").and_then(Value::as_str) != Some("quarantine")
+                        || row.get("quarantined").and_then(Value::as_bool) != Some(true)
+                    {
+                        return false;
+                    }
+                    let ver_hit = row
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| releases::same_version(v, version));
+                    let dig_hit = want_digest.is_some_and(|want| {
+                        row.get("manifest_digest")
                             .and_then(Value::as_str)
-                            .is_some_and(|v| releases::same_version(v, version))
-                        && row.get("quarantined").and_then(Value::as_bool) == Some(true)
+                            .is_some_and(|got| crate::updates::quarantine::digests_match(got, want))
+                    });
+                    ver_hit || dig_hit
                 })
                 .map(|row| {
                     row.get("reason")
@@ -550,12 +574,25 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         Box::pin(async move { matches!(self.route(host).await, Some(Route::Local)) })
     }
 
+    fn default_canary_soak(&self) -> jiff::SignedDuration {
+        DEFAULT_CANARY_SOAK
+    }
+
     fn verify_canary<'a>(
         &'a self,
         host: &'a str,
         detail: Value,
     ) -> EffectFuture<'a, TargetOutcome> {
         Box::pin(self.verify_canary_step(host, detail))
+    }
+
+    fn verify_canary_with_soak<'a>(
+        &'a self,
+        host: &'a str,
+        detail: Value,
+        soak: jiff::SignedDuration,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(self.verify_canary_with_soak_step(host, detail, soak))
     }
 
     fn refuse_channel(&self, ctx: &StepContext) -> Option<String> {
@@ -605,6 +642,9 @@ mod tests;
 
 #[cfg(test)]
 mod tests_activation;
+
+#[cfg(test)]
+mod tests_canary_soak;
 
 #[cfg(test)]
 mod tests_lifecycle;

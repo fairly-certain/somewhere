@@ -48,6 +48,7 @@ pub(crate) struct WavePlan {
     pub target_version: String,
     pub manifest_digest: Option<String>,
     pub canary_host: Option<String>,
+    pub canary_soak: Option<SignedDuration>,
     pub gateways: Vec<String>,
     pub hosts: Vec<String>,
     pub bundles: Vec<String>,
@@ -237,29 +238,76 @@ pub(super) async fn run_step(
         .map(|()| None)
 }
 
-/// Releases the later waves only past a canary whose release is verified active
-/// ([`ConvergenceExecutor::verify_canary`]); a canary deferred offline, or one that only
-/// scheduled its activation and never showed it running, halts the run at Wave 0.
+/// Releases the later waves only past a canary whose release is verified active and passes
+/// the configured soak window; a canary deferred offline, unverified, or failing soak halts
+/// the run at Wave 0 and durably quarantines the candidate version and manifest digest.
 async fn verify_canary(
     run: &Run<'_>,
-    progress: &Progress,
+    progress: &mut Progress,
     canary: &str,
     detail: Option<serde_json::Value>,
+    soak: SignedDuration,
 ) -> Result<(), EffectError> {
-    let why = match detail {
-        None => format!(
-            "canary {canary} is offline and its step was deferred, so it cannot prove the release healthy before the later waves"
+    let candidate_digest = run.plan.manifest_digest.clone().or_else(|| {
+        detail
+            .as_ref()
+            .and_then(|d| {
+                d.get("manifest_digest")
+                    .or_else(|| d.pointer("/output/manifest_digest"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+    });
+    let (halt_reason, why) = match detail {
+        None => (
+            reason::SW_CONVERGE_HALTED,
+            format!(
+                "canary {canary} is offline and its step was deferred, so it cannot prove the release healthy before the later waves"
+            ),
         ),
-        Some(detail) => match run.executor.verify_canary(canary, detail).await {
-            TargetOutcome::Succeeded { .. } => return Ok(()),
-            TargetOutcome::DeferredOffline { reason: why } => {
-                format!("canary {canary} could not be verified: {why}")
+        Some(detail) => match run
+            .executor
+            .verify_canary_with_soak(canary, detail, soak)
+            .await
+        {
+            TargetOutcome::Succeeded { detail } => {
+                if let Some(last) = progress
+                    .converged
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.wave == WAVES[0] && t.target == canary)
+                {
+                    last.detail = Some(detail.to_string());
+                }
+                return Ok(());
+            }
+            TargetOutcome::DeferredOffline { reason: why } => (
+                reason::SW_CONVERGE_HALTED,
+                format!("canary {canary} could not be verified: {why}"),
+            ),
+            TargetOutcome::Failed { reason: r, message }
+                if r == reason::SW_CONVERGE_CANARY_SOAK_FAILED =>
+            {
+                (reason::SW_CONVERGE_CANARY_SOAK_FAILED, message)
             }
             TargetOutcome::Failed { message, .. }
-            | TargetOutcome::RetryableError { message, .. } => message,
+            | TargetOutcome::RetryableError { message, .. } => {
+                (reason::SW_CONVERGE_HALTED, message)
+            }
         },
     };
-    trip_circuit_breaker(run, progress, 0, canary, &why).await
+    trip_circuit_breaker_with_digest(
+        run,
+        progress,
+        0,
+        canary,
+        halt_reason,
+        &why,
+        candidate_digest.as_deref(),
+    )
+    .await
 }
 
 /// Whether any wave after the canary's would act: they must not advance past a canary whose
@@ -304,13 +352,33 @@ pub(super) async fn trip_circuit_breaker_with_reason(
     err_reason: sw_kernel::Reason,
     error_message: &str,
 ) -> Result<(), EffectError> {
+    trip_circuit_breaker_with_digest(
+        run,
+        progress,
+        wave_idx,
+        target,
+        err_reason,
+        error_message,
+        run.plan.manifest_digest.as_deref(),
+    )
+    .await
+}
+
+async fn trip_circuit_breaker_with_digest(
+    run: &Run<'_>,
+    progress: &Progress,
+    wave_idx: usize,
+    target: &str,
+    err_reason: sw_kernel::Reason,
+    error_message: &str,
+    manifest_digest: Option<&str>,
+) -> Result<(), EffectError> {
     let wave = WAVES[wave_idx];
     let target_version = run.plan.target_version.as_str();
-    let manifest_digest = run.plan.manifest_digest.as_deref();
     let step_ctx = run.ctx.step(wave, 0);
     let rollback = run
         .executor
-        .rollback_target(&step_ctx, wave, target, target_version)
+        .rollback_target_with_digest(&step_ctx, wave, target, target_version, manifest_digest)
         .await;
     // Children still running (a step past its bound, an ask) are withdrawn, an activation
     // staged for the run is discarded, and the run's held deferrals are dropped.
@@ -403,25 +471,35 @@ pub(crate) async fn execute_waves(
         })?
     };
 
-    // A canary that is only staged here gives no health signal before the later waves run:
-    // they would advance past a release nothing has run yet.
+    let canary_soak = plan.canary_host.as_deref().and_then(|canary| {
+        let has_later = later_waves(plan, canary, clients, &effective_sandboxes);
+        match plan.canary_soak {
+            Some(soak) if has_later || soak > SignedDuration::ZERO => Some(soak),
+            Some(_) => None,
+            None if has_later => Some(executor.default_canary_soak()),
+            None => None,
+        }
+    });
+
+    // A canary that is only staged here gives no health signal before later waves or an
+    // explicitly requested soak window: nothing has run the release yet.
     if let Some(canary) = &plan.canary_host
-        && later_waves(plan, canary, clients, &effective_sandboxes)
+        && canary_soak.is_some()
         && executor.activates_after_run(canary).await
     {
         return Err(failed_err(
             reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED,
             format!(
-                "canary {canary} is this host, whose release activates only after the run returns, so it cannot prove the release healthy before the later waves; name an enrolled peer as canary_host, or converge this host alone first"
+                "canary {canary} is this host, whose release activates only after the run returns, so it cannot complete canary verification or soak before later waves; name an enrolled peer as canary_host, or converge this host alone without a positive canary_soak_secs"
             ),
         ));
     }
 
-    // Wave 0: Canary host, verified active before any later wave runs.
+    // Wave 0: Canary host, verified active before later waves or when soak was requested.
     if let Some(canary) = &plan.canary_host {
         let detail = run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
-        if later_waves(plan, canary, clients, &effective_sandboxes) {
-            verify_canary(&run, &p, canary, detail).await?;
+        if let Some(soak) = canary_soak {
+            verify_canary(&run, &mut p, canary, detail, soak).await?;
         }
     }
     p.waves_completed.push(WAVES[0].to_owned());

@@ -1650,6 +1650,7 @@ async fn s7_7_default_composition_fails_closed_until_experimental_convergence_en
         channel: None,
         wave: String::new(),
         attempt: 0,
+        allow_quarantined: false,
     };
     for outcome in [
         disabled_exec

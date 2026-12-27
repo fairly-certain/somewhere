@@ -53,20 +53,30 @@ pub(crate) fn resolve_in(rows: &[Value], target: &str) -> Option<Route> {
     None
 }
 
-/// The manifest digest of the release the `peers` row of `daemon` advertises as running,
-/// when it advertises one.
-pub(crate) fn peer_release_digest(rows: &[Value], daemon: &str) -> Option<String> {
-    rows.iter()
+/// The release digest and daemon epoch the `peers` row of `daemon` advertises.
+pub(crate) fn peer_health(rows: &[Value], daemon: &str) -> Option<super::ports::PeerHealth> {
+    let peer = rows
+        .iter()
         .map(|row| {
             row.pointer("/current/peer")
                 .or_else(|| row.get("peer"))
                 .or_else(|| row.get("current"))
                 .unwrap_or(row)
         })
-        .find(|peer| peer.get("daemon").and_then(Value::as_str) == Some(daemon))
-        .and_then(|peer| peer.pointer("/release/manifest_digest"))
+        .find(|peer| peer.get("daemon").and_then(Value::as_str) == Some(daemon))?;
+    let digest = peer
+        .pointer("/release/manifest_digest")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(str::to_owned);
+    let epoch = peer.get("epoch").and_then(Value::as_i64);
+    Some(super::ports::PeerHealth { digest, epoch })
+}
+
+/// The manifest digest of the release the `peers` row of `daemon` advertises as running,
+/// when it advertises one.
+#[cfg(test)]
+pub(crate) fn peer_release_digest(rows: &[Value], daemon: &str) -> Option<String> {
+    peer_health(rows, daemon).and_then(|h| h.digest)
 }
 
 pub(crate) fn settled(read: &OperationRead) -> Option<Dispatched> {

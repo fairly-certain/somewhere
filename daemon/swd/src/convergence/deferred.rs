@@ -357,11 +357,16 @@ impl ConvergenceState {
                 ));
                 continue;
             }
-            if let Some(entry) = quarantines.active(&item.target_version) {
+            if let Some(entry) =
+                quarantines.active_for(&item.target_version, item.manifest_digest.as_deref())
+            {
                 results.push((item.key, Woke::Quarantined(entry.reason)));
                 continue;
             }
-            match executor.quarantined_in_view(&item.target_version).await {
+            match executor
+                .quarantined_in_view(&item.target_version, item.manifest_digest.as_deref())
+                .await
+            {
                 Ok(None) => {}
                 Ok(Some(why)) => {
                     results.push((item.key, Woke::Quarantined(why)));
@@ -814,6 +819,7 @@ mod tests {
         assert_eq!(woke[0].1, Woke::Converged);
         let calls = w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1);
         assert_eq!(calls[0].ctx.delegation, ctx.delegation);
+        let calls_before = calls.len();
 
         // Once it ended, the replay is refused rather than run as the agent alone.
         state.defer(item).unwrap();
@@ -825,7 +831,10 @@ mod tests {
             matches!(&woke[0].1, Woke::StillDeferred(why) if why.contains("expired")),
             "{woke:?}"
         );
-        assert_eq!(w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1).len(), 1);
+        assert_eq!(
+            w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1).len(),
+            calls_before
+        );
         assert_eq!(state.deferred_list().len(), 1);
     }
 

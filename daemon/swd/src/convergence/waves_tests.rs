@@ -164,17 +164,21 @@ async fn a_peer_canary_only_scheduled_never_releases_the_later_waves() {
     let evidence = state.halted_evidence();
     assert_eq!(evidence[0]["wave"], "canary");
     assert_eq!(evidence[0]["failed_target"], "host-2");
-    let upgraded: Vec<_> = w
-        .dispatch
-        .calls_to(sw_names::HOST_UPGRADE_V1)
-        .into_iter()
-        .map(|c| c.route)
-        .collect();
+    let host_calls = w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1);
     assert_eq!(
-        upgraded,
-        vec![Route::Peer {
-            daemon: "dmn_peer2".into()
-        }],
+        host_calls.len(),
+        2,
+        "unpinned peer probes dry-run then pins"
+    );
+    assert_eq!(host_calls[0].arguments["dry_run"], serde_json::json!(true));
+    assert!(host_calls[1].arguments.get("dry_run").is_none());
+    assert!(
+        host_calls.iter().all(|c| {
+            c.route
+                == Route::Peer {
+                    daemon: "dmn_peer2".into(),
+                }
+        }),
         "host-3 in Wave 2 never ran"
     );
 }
@@ -315,6 +319,7 @@ fn base_plan(hosts: Vec<String>, sandboxes: Vec<String>) -> WavePlan {
         target_version: "v0.47.0".into(),
         manifest_digest: None,
         canary_host: None,
+        canary_soak: Some(SignedDuration::ZERO),
         gateways: Vec::new(),
         hosts,
         bundles: Vec::new(),

@@ -444,7 +444,11 @@ async fn gateways_use_a_pack_gateway_upgrade_or_converge_through_their_host() {
         .upgrade_gateway(&ctx(), "gw-1", "v0.47.0", None)
         .await;
     assert!(matches!(out, TargetOutcome::Succeeded { .. }), "{out:?}");
-    assert_eq!(w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1).len(), 1);
+    let gw_calls = w.dispatch.calls_to(sw_names::HOST_UPGRADE_V1);
+    assert_eq!(gw_calls.len(), 2, "unpinned peer probes dry-run then pins");
+    assert_eq!(gw_calls[0].arguments["dry_run"], json!(true));
+    assert_eq!(gw_calls[1].arguments["manifest_digest"], DIGEST);
+    assert!(gw_calls[1].arguments.get("dry_run").is_none());
     let out = w
         .executor
         .upgrade_gateway(&ctx(), "ws-1", "v0.47.0", None)
