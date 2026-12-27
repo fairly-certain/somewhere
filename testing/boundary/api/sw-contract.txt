@@ -237,7 +237,9 @@ sw_contract::BundleCapabilityWhenBusy::Queue: Queue
 sw_contract::BundleCapabilityWhenBusy::Reject: Reject
 sw_contract::BundleCapabilityWhenBusy::Steer: Steer
 sw_contract::BundleDestination.account: BundleDestinationAccount
+sw_contract::BundleDestination.allowed_hosts: ::std::vec::Vec<::std::string::String>
 sw_contract::BundleDestination.base: BundleDestinationBase
+sw_contract::BundleDestination.configurable_base: ::std::option::Option<bool>
 sw_contract::BundleDestination.credential: ::serde_json::Value
 sw_contract::BundleDestination.methods: ::std::vec::Vec<::std::string::String>
 sw_contract::BundleDestination.name: BundleDestinationName
