@@ -1,0 +1,159 @@
+/* The room: one column of ruled lists. Elanor's tokens only, so it follows the page's theme. */
+.scroller {
+	block-size: 100%;
+	overflow: auto;
+	container-type: inline-size;
+}
+
+.loading {
+	padding: var(--semantic-dimension-space-padding-xx-large);
+}
+
+.room {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-padding-xx-large);
+	max-inline-size: 60rem;
+	margin-inline: auto;
+	padding: var(--semantic-dimension-space-padding-xx-large);
+}
+
+.summary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: var(--semantic-dimension-space-gap-medium);
+	color: var(--semantic-color-text-secondary);
+}
+
+.figure {
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-heading-app-4);
+}
+
+.end {
+	margin-inline-start: auto;
+	font: var(--semantic-typography-ui-secondary);
+}
+
+.heading {
+	margin: 0 0 var(--semantic-dimension-space-gap-small);
+	font: var(--semantic-typography-heading-app-6);
+}
+
+.list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	border-block-start: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+}
+
+.row,
+.failure {
+	min-block-size: var(--semantic-dimension-size-x-large);
+	padding-block: var(--semantic-dimension-space-padding-small);
+	border-block-end: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.row {
+	display: flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-medium);
+}
+
+.dot {
+	flex: none;
+	inline-size: 0.5rem;
+	block-size: 0.5rem;
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-text-secondary);
+	border-radius: var(--semantic-dimension-radius-full);
+}
+
+.dot[data-on] {
+	border-color: transparent;
+	background: var(--semantic-color-text-positive);
+}
+
+.name {
+	flex: none;
+	max-inline-size: 60%;
+	overflow-wrap: anywhere;
+}
+
+.detail {
+	flex: 1;
+	min-inline-size: 0;
+	overflow: hidden;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.price {
+	flex: none;
+	min-inline-size: 5rem;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	font-variant-numeric: tabular-nums;
+	text-align: end;
+}
+
+.act {
+	flex: none;
+	min-inline-size: 5rem;
+	text-align: end;
+}
+
+.meter {
+	flex: none;
+	inline-size: 12rem;
+}
+
+.failure {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+}
+
+.count {
+	color: var(--semantic-color-text-secondary);
+}
+
+.message {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	overflow-wrap: anywhere;
+}
+
+/* A phone: name, price and button on the first line, the rest below them. */
+@container (inline-size < 40rem) {
+	.room {
+		padding: var(--semantic-dimension-space-padding-large);
+	}
+
+	.row {
+		flex-wrap: wrap;
+		row-gap: var(--semantic-dimension-space-gap-xx-small);
+	}
+
+	.name {
+		flex: 1;
+		min-inline-size: 0;
+		max-inline-size: none;
+	}
+
+	.price,
+	.act {
+		min-inline-size: 0;
+	}
+
+	.detail,
+	.meter {
+		order: 1;
+		flex-basis: 100%;
+		white-space: normal;
+	}
+}

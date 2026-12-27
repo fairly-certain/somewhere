@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "fairly-certain.somewhere",
+	"version": "0.1.0",
+	"title": "Somewhere",
+	"description": "Somewhere (sw) in Pi: its machines as places to work, and the Compute Room, a live view of what runs, what it costs and what needs you."
+}

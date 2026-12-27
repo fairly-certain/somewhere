@@ -1,0 +1,45 @@
+// The plugin's texts people read.
+import { somewherePlugin } from "./plugin.ts";
+
+export const messages = somewherePlugin.messages({
+	en: {
+		kindTitle: "Somewhere machine",
+		choose: "Machine",
+		loading: "Asking Somewhere for its machines…",
+		none: "Somewhere has no Linux machine running. Start one with sw machine create, or wake one in Compute Room.",
+		pickOne: "Choose a machine.",
+		ownerOnly: "Only an owner of this Pi can add a Somewhere machine.",
+		notAgent: "This session's agents may not work on this machine here.",
+		runsOn: "Runs on",
+		lastProblem: "Last problem",
+
+		// The Compute Room
+		roomTitle: "Compute Room",
+		view: "Room",
+		tickRead: "Read",
+		tickControl: "Wake and sleep",
+		refresh: "Refresh",
+		wake: "Wake",
+		sleep: "Sleep",
+		confirm: "Confirm",
+		cannot: "That machine can't do this now.",
+		reading: "Reading swd…",
+		readAt: (time: string) => `Read at ${time}`,
+		running: (count: number) => `${count} running`,
+		burn: (usd: string) => `${usd} an hour`,
+		perHour: (usd: string) => `${usd}/h`,
+		free: "Free",
+		providers: "Providers",
+		machines: "Machines",
+		noMachines: "No machines. Start one with sw machine create.",
+		decisions: "Needs you",
+		active: "Active work",
+		failed: "Recent failures",
+		times: (count: number) => `×${count}`,
+		left: (left: string, total: string) => `${left} of ${total} left`,
+		included: "Included",
+		payg: "Pay as you go",
+		local: "Your own machines",
+		down: "Unavailable",
+	},
+});

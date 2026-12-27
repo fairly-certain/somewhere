@@ -93,7 +93,7 @@ See the [contribution terms](CONTRIBUTING.md), [security policy](SECURITY.md), a
 
 ## Repository development
 
-The root Rust workspace holds the daemon (`daemon/swd`), kernel (`core/`), compute and network providers (`providers/`), domain families (`families/`), client core (`clients/core`), and static musl guest daemon (`guest/sw-guestd`). Go modules live in `clients/cli`, `runtime`, and `tools`.
+The root Rust workspace holds the daemon (`daemon/swd`), kernel (`core/`), compute and network providers (`providers/`), domain families (`families/`), client core (`clients/core`), and static musl guest daemon (`guest/sw-guestd`). Go modules live in `clients/cli`, `runtime`, and `tools`. The [Pi Roam plugin](clients/pi-roam/README.md) lives in `clients/pi-roam`.
 
 ```sh
 make hooks
