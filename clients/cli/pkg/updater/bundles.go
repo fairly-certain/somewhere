@@ -154,12 +154,15 @@ func confinedHelloCommandFor(
 			cmd.Name = bwrapPath
 			args := []string{
 				"--ro-bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
 				"--tmpfs", "/tmp",
 			}
 			if stagedDir != "" && stagedDir != "/" {
 				args = append(args, "--ro-bind", stagedDir, stagedDir)
 			}
 			args = append(args,
+				"--unshare-pid",
 				"--unshare-net",
 				"--die-with-parent",
 				"--new-session",

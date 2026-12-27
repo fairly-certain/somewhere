@@ -135,7 +135,7 @@ func TestConfinedHelloCommandBuilders(t *testing.T) {
 		t.Fatalf("linux cmd.Name = %q, want /usr/bin/bwrap", linuxCmd.Name)
 	}
 	joined := strings.Join(linuxCmd.Args, " ")
-	for _, want := range []string{"--ro-bind / /", "--tmpfs /tmp", "--unshare-net", "--die-with-parent", "--new-session", "-- /tmp/stage/bin"} {
+	for _, want := range []string{"--ro-bind / /", "--dev /dev", "--proc /proc", "--tmpfs /tmp", "--unshare-pid", "--unshare-net", "--die-with-parent", "--new-session", "-- /tmp/stage/bin"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("linux bwrap args missing %q: %s", want, joined)
 		}
