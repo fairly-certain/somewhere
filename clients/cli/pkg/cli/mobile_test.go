@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/assets"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
@@ -302,6 +303,36 @@ func TestMobileSnapshotWithBridge(t *testing.T) {
 	out := f.run(t, "snapshot", "--bridge", bridge)
 	if !strings.Contains(out, "sw-emu-bridge") || len(f.sent) != 9 {
 		t.Fatalf("expected one additional bridge upload: %s (%d operations)", out, len(f.sent))
+	}
+}
+
+func TestMobileSnapshotWaitsThroughArchiving(t *testing.T) {
+	prevPoll := mobileWaitObservedPoll
+	mobileWaitObservedPoll = time.Millisecond
+	t.Cleanup(func() { mobileWaitObservedPoll = prevPoll })
+
+	f := mobileDaemon(t)
+	baseHandler := f.extraHandler
+	postStopPolls := 0
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/views/machines" && f.state == "stopped" {
+			postStopPolls++
+			if postStopPolls <= 8 {
+				f.state = "archiving"
+				handled := baseHandler(w, r)
+				f.state = "stopped"
+				return handled
+			}
+		}
+		return baseHandler(w, r)
+	}
+	out := f.run(t, "snapshot", "--instance", "boat-android", "--base-instance", "boat")
+	var res mobileSnapshot
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.NewSnapshot != "android-snap" || !res.TempDestroyed {
+		t.Fatalf("snapshot after archiving %s %v", out, err)
+	}
+	if postStopPolls < 9 {
+		t.Fatalf("expected at least 9 post-stop machine polls (8 archiving + 1 stopped), got %d", postStopPolls)
 	}
 }
 

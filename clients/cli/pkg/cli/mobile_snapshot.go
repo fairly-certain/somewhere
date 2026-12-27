@@ -129,7 +129,7 @@ rmdir "$1"`, "--", dir); err != nil {
 		return err
 	}
 	if row.Resource.ID != s.ResourceID || row.ExternalID != s.ExternalID || row.Observed != "stopped" {
-		return clierror.New("SW_MOBILE_BINDING", "could not confirm the stopped image builder")
+		return clierror.New("SW_MOBILE_BINDING", fmt.Sprintf("could not confirm the stopped image builder (observed %q)", row.Observed))
 	}
 	s.Generation = row.Resource.Generation
 	args["resource_generation"] = s.Generation

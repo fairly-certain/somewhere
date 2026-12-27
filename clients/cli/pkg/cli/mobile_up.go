@@ -382,15 +382,27 @@ func (m mobileCLI) create(cmd *cobra.Command, s *mobileSession, record func() er
 	return nil
 }
 
+var (
+	mobileWaitMachinePoll  = 2 * time.Second
+	mobileWaitObservedPoll = 3 * time.Second
+)
+
 func (m mobileCLI) waitMachine(cmd *cobra.Command, target, wantObserved string) (viewMachine, error) {
+	attempts := 6
+	poll := mobileWaitMachinePoll
+	if wantObserved != "" {
+		// Boat transitions stopped KVM builders through "archiving" for up to ~60-90s.
+		attempts = 30
+		poll = mobileWaitObservedPoll
+	}
 	var row viewMachine
 	var err error
-	for attempt := range 6 {
+	for attempt := range attempts {
 		row, err = m.machine(cmd, target, false)
 		if err == nil && (wantObserved == "" || row.Observed == wantObserved) {
 			return row, nil
 		}
-		if attempt == 5 {
+		if attempt == attempts-1 {
 			break
 		}
 		var typed *clierror.Error
@@ -400,7 +412,7 @@ func (m mobileCLI) waitMachine(cmd *cobra.Command, target, wantObserved string) 
 		select {
 		case <-cmd.Context().Done():
 			return row, cmd.Context().Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(poll):
 		}
 	}
 	return row, err
