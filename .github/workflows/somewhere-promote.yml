@@ -29,7 +29,7 @@ concurrency:
 # Zero-rebuild promotion: downloads, verifies, re-signs, and republishes verified digests.
 jobs:
   promote:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     environment: ${{ inputs.target_channel == 'stable' && 'release-stable' || '' }}
     permissions:
       contents: write
@@ -428,7 +428,7 @@ jobs:
   update-homebrew-tap:
     needs: promote
     if: inputs.target_channel == 'stable'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: read
     env:

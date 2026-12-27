@@ -25,7 +25,7 @@ env:
 
 jobs:
   check-changes:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: read
     outputs:
@@ -84,7 +84,7 @@ jobs:
   verify:
     needs: check-changes
     if: needs.check-changes.outputs.should_run == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-8-vcpu
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
@@ -156,7 +156,7 @@ jobs:
   draft:
     needs: [check-changes, verify]
     if: needs.check-changes.outputs.should_run == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: write
     env:
@@ -191,13 +191,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - runner: blacksmith-6vcpu-macos-15
+          - runner: avrea-macos-26-8-vcpu
             goos: darwin
             goarch: arm64
-          - runner: blacksmith-8vcpu-ubuntu-2404-arm
+          - runner: avrea-ubuntu-24.04-arm-8-vcpu-16gb
             goos: linux
             goarch: arm64
-          - runner: blacksmith-8vcpu-ubuntu-2404
+          - runner: avrea-ubuntu-24.04-8-vcpu
             goos: linux
             goarch: amd64
     runs-on: ${{ matrix.runner }}
@@ -477,7 +477,7 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.verify.outputs.tag }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     steps:
       - uses: actions/checkout@v6
         with:

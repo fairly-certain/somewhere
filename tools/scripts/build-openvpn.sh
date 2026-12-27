@@ -38,7 +38,7 @@ trap 'rm -rf "$work"' EXIT
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/somewhere/openvpn-sources"
 prefix="$work/prefix"
 jobs="$(sysctl -n hw.ncpu)"
-export MACOSX_DEPLOYMENT_TARGET=14.0
+export MACOSX_DEPLOYMENT_TARGET=26.0
 
 # fetch downloads a source once and refuses it unless it matches its pin.
 fetch() {

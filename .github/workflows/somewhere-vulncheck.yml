@@ -15,7 +15,7 @@ env:
 
 jobs:
   govulncheck:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: coreload-fast-2core-4thread-8gb
     steps:
       - uses: actions/checkout@v6
         with:

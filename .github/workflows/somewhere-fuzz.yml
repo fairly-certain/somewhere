@@ -28,7 +28,7 @@ env:
 jobs:
   go-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: coreload-fast-2core-4thread-8gb
     steps:
       - uses: actions/checkout@v6
         with:
@@ -62,7 +62,7 @@ jobs:
   # mr-boxington (mbx) caching is intentionally skipped here.
   rust-fuzz:
     if: github.event_name == 'schedule' || !inputs.mutants
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 60
     steps:
       - name: Install Linux build tools
@@ -88,7 +88,7 @@ jobs:
 
   mutants:
     if: github.event_name == 'workflow_dispatch' && inputs.mutants
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 720
     steps:
       - name: Install Linux build tools

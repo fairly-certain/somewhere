@@ -16,7 +16,7 @@ env:
 
 jobs:
   full:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 120
     steps:
       - name: Install Linux build tools
@@ -68,7 +68,7 @@ jobs:
   # which the hook reads). Without them the job is skipped, never passed.
   eval-model:
     if: vars.SOMEWHERE_EVAL_HOOK != ''
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 120
     steps:
       - name: Install Linux build tools

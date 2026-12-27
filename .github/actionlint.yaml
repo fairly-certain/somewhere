@@ -1,8 +1,30 @@
 self-hosted-runner:
   labels:
-    - blacksmith-2vcpu-ubuntu-2404
-    - blacksmith-4vcpu-ubuntu-2404
-    - blacksmith-8vcpu-ubuntu-2404
-    - blacksmith-16vcpu-ubuntu-2404
-    - blacksmith-8vcpu-ubuntu-2404-arm
-    - blacksmith-6vcpu-macos-15
+    # Everyday CI: Coreload (Linux x64, public + private admitted labels)
+    - coreload-lite-4vcpu-8gb
+    - coreload-lite-8vcpu-16gb
+    - coreload-lite-16vcpu-32gb
+    - coreload-fast-2core-4thread-8gb
+    - coreload-fast-4core-4thread-16gb
+    # Everyday CI: Groundbox (macOS 26 Apple Silicon, plus fallback Linux/Windows)
+    - groundbox-macos-6vcpu
+    - groundbox-macos
+    - groundbox-2vcpu
+    - groundbox-4vcpu
+    - groundbox-8vcpu
+    - groundbox-4vcpu-arm
+    - groundbox-windows-4vcpu
+    # Trusted Release & Signing Plane: Avrea (SOC 2 Type II + ISO 27001)
+    - avrea-ubuntu-24.04-2-vcpu
+    - avrea-ubuntu-24.04-4-vcpu
+    - avrea-ubuntu-24.04-4-vcpu-8gb
+    - avrea-ubuntu-24.04-8-vcpu
+    - avrea-ubuntu-24.04-8-vcpu-16gb
+    - avrea-ubuntu-24.04-arm-4-vcpu-8gb
+    - avrea-ubuntu-24.04-arm-4-vcpu
+    - avrea-ubuntu-24.04-arm-8-vcpu-16gb
+    - avrea-macos-26-8-vcpu
+    - avrea-macos-26-16-vcpu
+    - avrea-macos-27-8-vcpu
+    - avrea-windows-2025-4-vcpu
+    - avrea-windows-2025-8-vcpu

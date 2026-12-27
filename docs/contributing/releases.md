@@ -4,7 +4,7 @@ Somewhere builds, signs, and publishes releases through three GitHub Actions wor
 
 ## Prerequisites
 
-- The [Blacksmith runners](github-actions-runner.md) must be enabled for the repository.
+- The [Coreload, Groundbox, and Avrea runners](github-actions-runner.md) must be enabled for the repository.
 - **Release manifest signing secret:** `SOMEWHERE_RELEASE_SIGNING_KEY` must be configured in repository secrets so `release-manifest.json` can be signed with `ssh-keygen -Y sign` in the `sw-release` namespace.
 - Set `APPLE_DEVELOPER_ID_CERT` (base64 PKCS#12 including the private key) and `APPLE_DEVELOPER_ID_CERT_PASSWORD` as repository secrets. Set the repository variable `SOMEWHERE_CODESIGN_IDENTITY` to the matching certificate name or fingerprint. The hosted Mac uses a temporary keychain.
 Build and sign desktop releases in [Somewhere Desktop](https://github.com/fairly-certain/somewhere-desktop).

@@ -21,7 +21,7 @@ env:
 
 jobs:
   verify:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-8-vcpu
     steps:
       - name: Install Linux build tools
         run: |
@@ -74,7 +74,7 @@ jobs:
   # Only the jobs that write to the release hold contents: write.
   draft:
     needs: verify
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: write
     steps:
@@ -102,13 +102,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - runner: blacksmith-6vcpu-macos-15
+          - runner: avrea-macos-26-8-vcpu
             goos: darwin
             goarch: arm64
-          - runner: blacksmith-8vcpu-ubuntu-2404-arm
+          - runner: avrea-ubuntu-24.04-arm-8-vcpu-16gb
             goos: linux
             goarch: arm64
-          - runner: blacksmith-8vcpu-ubuntu-2404
+          - runner: avrea-ubuntu-24.04-8-vcpu
             goos: linux
             goarch: amd64
     runs-on: ${{ matrix.runner }}
@@ -321,7 +321,7 @@ jobs:
     needs: build
     permissions:
       contents: write
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     steps:
       - uses: actions/checkout@v6
         with:
