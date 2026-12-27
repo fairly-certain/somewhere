@@ -336,6 +336,32 @@ func TestMobileSnapshotWaitsThroughArchiving(t *testing.T) {
 	}
 }
 
+func TestAndroidProvisionScriptIdempotentWrapper(t *testing.T) {
+	src, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-provision.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	for _, want := range []string{
+		"if [[ -x /opt/sw-android/bin/agent-device-real ]]; then",
+		"if [[ ! -x /opt/sw-android/bin/agent-device-real ]] || ! grep -q 'sw-android-emu.sh agent-device' /opt/sw-android/bin/agent-device 2>/dev/null; then",
+		"if ((sdk_ready == 0)); then",
+		"if [[ ! -f $config ]]; then",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("sw-android-provision.sh missing idempotency guard %q", want)
+		}
+	}
+	// Run syntax check on the embedded script directly.
+	scriptPath := filepath.Join(t.TempDir(), "sw-android-provision.sh")
+	if err := os.WriteFile(scriptPath, src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("bash", "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n sw-android-provision.sh: %v\n%s", err, out)
+	}
+}
+
 func TestMobileEmulatorContract(t *testing.T) {
 	var rows []mobileEmulator
 	if err := json.Unmarshal([]byte(mobileFixture), &rows); err != nil {
