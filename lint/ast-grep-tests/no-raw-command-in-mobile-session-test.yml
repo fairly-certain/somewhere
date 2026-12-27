@@ -1,0 +1,47 @@
+id: no-raw-command-in-mobile-session
+valid:
+  - |
+    async fn run_adb(req: ProcessRequest) {
+        let _ = crate::process::Runner.run(req).await;
+    }
+  - |
+    #[test]
+    fn test_helper() {
+        let _ = std::process::Command::new("adb");
+    }
+  - |
+    fn custom_command() {
+        let _ = Command::new("not-process");
+    }
+  - |
+    fn other_helper() {
+        use std::process::Command;
+        let _ = std::mem::size_of::<Command>();
+    }
+    fn sibling_custom_command() {
+        let _ = Command::new("custom");
+    }
+invalid:
+  - |
+    fn run_adb() {
+        let _ = tokio::process::Command::new("adb");
+    }
+  - |
+    fn run_adb() {
+        let _ = std::process::Command::new("adb");
+    }
+  - |
+    use tokio::process::Command;
+    fn run_adb() {
+        let _ = Command::new("adb");
+    }
+  - |
+    use std::process::Command;
+    fn run_adb() {
+        let _ = Command::new("adb");
+    }
+  - |
+    fn run_adb() {
+        use tokio::process::{Command, Stdio};
+        let _ = Command::new("adb");
+    }

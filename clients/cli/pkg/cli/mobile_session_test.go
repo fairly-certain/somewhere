@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
@@ -212,6 +213,7 @@ func TestMobileSessionOpenLocal(t *testing.T) {
 						"code":    "decision-denied",
 						"reason":  "SW_MOBILE_ISOLATION_DENIED",
 						"message": msg,
+						"hint":    "Keep observe-only (--caps observe) on personal phones, or pass --allow-physical for a dedicated managed test handset.",
 					},
 				})
 				return true
@@ -274,10 +276,15 @@ func TestMobileSessionOpenLocal(t *testing.T) {
 		t.Fatalf("expected observe-only cradle command, got %q", opened.CradleCommand)
 	}
 
-	// Physical device denial surfaces typed SW_MOBILE_ISOLATION_DENIED via ErrorResponse.
+	// Physical device denial surfaces typed SW_MOBILE_ISOLATION_DENIED and actionable hint via ErrorResponse.
 	denyIsolation = true
 	if _, _, err := run("--local", "ZY22GN7GPB", "--caps", "observe,control"); err == nil || cliErrorCode(err) != "SW_MOBILE_ISOLATION_DENIED" {
 		t.Fatalf("expected typed SW_MOBILE_ISOLATION_DENIED error, got code=%q err=%v", cliErrorCode(err), err)
+	} else {
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || !strings.Contains(typed.Hint, "--allow-physical") {
+			t.Fatalf("expected actionable --allow-physical hint on SW_MOBILE_ISOLATION_DENIED, got %+v", err)
+		}
 	}
 	if openReq["allow_physical"] != false {
 		t.Fatalf("expected allow_physical=false, got %+v", openReq)
@@ -304,10 +311,15 @@ func TestMobileSessionOpenLocal(t *testing.T) {
 		t.Fatalf("expected fallback boot_id=proc-boot-77, got %+v", openReq)
 	}
 
-	// Offline/invalid/stderr adb probe failures fail closed with typed SW_MOBILE_NOT_READY.
+	// Offline/invalid/stderr adb probe failures fail closed with typed SW_MOBILE_NOT_READY and adb devices hint.
 	adb.state = "offline"
 	if _, _, err := run("--local", "emulator-5554"); err == nil || cliErrorCode(err) != "SW_MOBILE_NOT_READY" {
 		t.Fatalf("expected SW_MOBILE_NOT_READY for offline device, got %v", err)
+	} else {
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || !strings.Contains(typed.Hint, "adb devices") {
+			t.Fatalf("expected 'adb devices' hint on SW_MOBILE_NOT_READY, got %+v", err)
+		}
 	}
 	adb.state = "device"
 	adb.procBootID = "bad boot!"
@@ -319,5 +331,76 @@ func TestMobileSessionOpenLocal(t *testing.T) {
 	adb.stateErr = errors.New("exit status 1")
 	if _, _, err := run("--local", "emulator-5554"); err == nil || cliErrorCode(err) != "SW_MOBILE_NOT_READY" || !strings.Contains(err.Error(), "device unauthorized") {
 		t.Fatalf("expected SW_MOBILE_NOT_READY preserving stderr, got code=%q err=%v", cliErrorCode(err), err)
+	}
+}
+
+func TestMobileSessionQuietOutputReturnsBareIdentifiers(t *testing.T) {
+	t.Chdir(t.TempDir())
+	f := setupDevExecFakeForged(t)
+	const wantSocket = "/tmp/sw-mob-1000/m-quiet-1.sock"
+	const wantSession = "mob-quiet-1"
+	const wantSession2 = "mob-quiet-2"
+	f.extraHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == mobileSessionsPath && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id":  wantSession,
+				"socket_path": wantSocket,
+				"lease_id":    "lease-q1",
+				"fence":       1,
+				"boot_id":     "boot-q1",
+				"expires_at":  "2026-12-27T14:15:00Z",
+			})
+			return true
+		case r.URL.Path == mobileSessionsPath && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sessions": []map[string]any{
+					{"session_id": wantSession, "device_id": "local:emulator-5554", "serial": "emulator-5554", "boot_id": "boot-q1", "lease_id": "lease-q1", "fence": 1, "phase": "active", "socket_path": wantSocket, "expires_at": "2026-12-27T14:15:00Z"},
+					{"session_id": wantSession2, "device_id": "local:emulator-5556", "serial": "emulator-5556", "boot_id": "boot-q2", "lease_id": "lease-q2", "fence": 2, "phase": "active", "socket_path": "/tmp/sw-mob-1000/m-quiet-2.sock", "expires_at": "2026-12-27T14:15:00Z"},
+				},
+				"pending_cleanups": map[string]string{},
+				"fence_counts":     map[string]int{"device": 2},
+				"total_fences":     2,
+			})
+			return true
+		case strings.HasPrefix(r.URL.Path, mobileSessionsPath+"/") && strings.HasSuffix(r.URL.Path, "/revoke") && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id":        wantSession,
+				"revoked":           true,
+				"cleanup_ok":        true,
+				"lease_released":    true,
+				"aborted_in_flight": 0,
+			})
+			return true
+		default:
+			return false
+		}
+	}
+
+	adb := &localADBFakeRunner{state: "device", bootID: "boot-q1"}
+	openOut, stderr, err := runCLIWithFake(t, f, adb, "mobile", "--non-interactive", "-o", "quiet", "session", "open", "--local", "emulator-5554")
+	if err != nil {
+		t.Fatalf("open -o quiet failed: %v stderr=%s", err, stderr)
+	}
+	if openOut != wantSocket+"\n" {
+		t.Fatalf("open -o quiet = %q, want %q", openOut, wantSocket+"\n")
+	}
+
+	listOut, stderr, err := runCLIWithFake(t, f, adb, "mobile", "--non-interactive", "-o", "quiet", "session", "list")
+	if err != nil {
+		t.Fatalf("list -o quiet failed: %v stderr=%s", err, stderr)
+	}
+	wantList := wantSession + "\n" + wantSession2 + "\n"
+	if listOut != wantList {
+		t.Fatalf("list -o quiet = %q, want %q", listOut, wantList)
+	}
+
+	revokeOut, stderr, err := runCLIWithFake(t, f, adb, "mobile", "--non-interactive", "-o", "quiet", "session", "revoke", wantSession)
+	if err != nil {
+		t.Fatalf("revoke -o quiet failed: %v stderr=%s", err, stderr)
+	}
+	if revokeOut != "" {
+		t.Fatalf("revoke -o quiet = %q, want empty output", revokeOut)
 	}
 }

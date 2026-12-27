@@ -1,0 +1,41 @@
+# Local mobile session revoke must never run `adb reverse --remove-all`, which destroys
+# pre-existing developer Metro forwards on local Android emulators and handsets.
+id: no-mobile-local-reverse-remove-all
+language: rust
+severity: error
+message: forbidden adb reverse "--remove-all" inside mobile_session
+note: Local mobile session revoke must never invoke `adb reverse --remove-all`, as it destroys developer Metro forwards.
+files:
+  - "daemon/swd/src/mobile_session/**/*.rs"
+ignores:
+  - "daemon/swd/src/mobile_session/tests*.rs"
+rule:
+  any:
+    - kind: string_literal
+      regex: '^"--remove-all"$'
+    - kind: raw_string_literal
+      regex: '^r#*"--remove-all"#*$'
+  inside:
+    any:
+      - kind: array_expression
+      - kind: token_tree
+      - kind: arguments
+    stopBy: end
+    has:
+      any:
+        - kind: string_literal
+          regex: '^"reverse"$'
+        - kind: raw_string_literal
+          regex: '^r#*"reverse"#*$'
+      stopBy: end
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

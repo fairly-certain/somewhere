@@ -1,0 +1,28 @@
+id: no-mobile-local-reverse-remove-all
+valid:
+  - |
+    fn revoke_local() {
+        let _args = ["-s", "emulator-5554", "get-state"];
+    }
+  - |
+    fn unrelated_flag() {
+        let _args = ["unrelated", "--remove-all"];
+    }
+  - |
+    #[test]
+    fn asserts_absent() {
+        let _args = ["reverse", "--remove-all"];
+    }
+invalid:
+  - |
+    fn revoke_local() {
+        let _args = ["reverse", "--remove-all"];
+    }
+  - |
+    fn revoke_local_raw() {
+        let _args = ["reverse", r"--remove-all"];
+    }
+  - |
+    fn revoke_local_vec() {
+        let _args: Vec<String> = vec!["reverse".into(), r#"--remove-all"#.into()];
+    }

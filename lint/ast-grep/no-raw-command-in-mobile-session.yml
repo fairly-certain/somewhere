@@ -1,0 +1,37 @@
+# Managed mobile sessions must run host subprocesses through `crate::process::Runner`
+# so bounded timeouts, output caps, and process-group kill-on-drop apply consistently.
+id: no-raw-command-in-mobile-session
+language: rust
+severity: error
+message: spawning a raw process Command directly in mobile_session
+note: Use `crate::process::Runner` instead of `tokio::process::Command::new` or `std::process::Command::new` (qualified or imported) inside `daemon/swd/src/mobile_session/`.
+files:
+  - "daemon/swd/src/mobile_session/**/*.rs"
+ignores:
+  - "daemon/swd/src/mobile_session/tests*.rs"
+rule:
+  any:
+    - pattern: tokio::process::Command::new($$$ARGS)
+    - pattern: std::process::Command::new($$$ARGS)
+    - all:
+        - pattern: Command::new($$$ARGS)
+        - inside:
+            any:
+              - kind: source_file
+              - kind: declaration_list
+              - kind: block
+            stopBy: end
+            has:
+              kind: use_declaration
+              regex: 'use\s+(::)?(tokio|std)::process::(\{[^}]*\bCommand\b[^}]*\}|Command)\s*;'
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

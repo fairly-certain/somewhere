@@ -96,8 +96,22 @@ func (m mobileCLI) sessionOpenCommand() *cobra.Command {
 	var allowedPackages, allowedOpenPrefixes []string
 
 	cmd := &cobra.Command{
-		Use:         "open",
-		Short:       "Open an exclusive swd-managed mobile session socket for cradle mcp",
+		Use:   "open",
+		Short: "Open an exclusive swd-managed mobile session socket for cradle mcp",
+		Example: `  # Boat / VM sandbox (omit --target when a single sandbox is bound)
+  sw mobile session open --target <instance>/<machine>
+
+  # Local Android emulator (observe-only default; skips Boat)
+  sw mobile session open --local emulator-5554
+
+  # Scoped control with package and URL allowlists
+  sw mobile session open --local emulator-5554 \
+    --caps observe,control,app_lifecycle,open_action \
+    --allow-package com.example.app \
+    --allow-open-prefix https://app.example.test/
+
+  # Scripting: print only the managed socket path
+  sw mobile session open --local emulator-5554 -o quiet`,
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -210,7 +224,7 @@ func (m mobileCLI) sessionOpenCommand() *cobra.Command {
 				Capabilities:  caps,
 				CradleCommand: cradleCmd,
 			}
-			if structured(m.options.format) {
+			if encodedData(m.options.format) {
 				return encodeOutput(cmd.OutOrStdout(), m.options.format, res)
 			}
 			if m.options.format == output.Quiet {
@@ -251,7 +265,7 @@ func (m mobileCLI) sessionListCommand() *cobra.Command {
 			if snap.Sessions == nil {
 				snap.Sessions = []mobileManagedSessionSummary{}
 			}
-			if structured(m.options.format) {
+			if encodedData(m.options.format) {
 				return encodeOutput(cmd.OutOrStdout(), m.options.format, snap)
 			}
 			if m.options.format == output.Quiet {
@@ -308,7 +322,7 @@ func (m mobileCLI) sessionRevokeCommand() *cobra.Command {
 			if err := m.mobileDaemonJSON(cmd, http.MethodPost, path, map[string]any{"reason": reason}, &outcome); err != nil {
 				return err
 			}
-			if structured(m.options.format) {
+			if encodedData(m.options.format) {
 				if err := encodeOutput(cmd.OutOrStdout(), m.options.format, outcome); err != nil {
 					return err
 				}
@@ -497,11 +511,13 @@ func (m mobileCLI) probeLocalAndroidDevice(ctx context.Context, serial string) (
 		Args: []string{"-s", serial, "get-state"},
 	})
 	if err != nil || stateRes.ExitCode != 0 {
-		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s is not ready: %s", serial, adbCommandDetail(stateRes, err)))
+		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s is not ready: %s", serial, adbCommandDetail(stateRes, err))).
+			WithHint("Check 'adb devices' to confirm the emulator or handset is online.")
 	}
 	state := strings.TrimSpace(string(stateRes.Stdout))
 	if state != "device" {
-		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s state is %q (expected \"device\")", serial, state))
+		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s state is %q (expected \"device\")", serial, state)).
+			WithHint("Check 'adb devices' to confirm the emulator or handset is online.")
 	}
 
 	var bootID string
@@ -518,12 +534,14 @@ func (m mobileCLI) probeLocalAndroidDevice(ctx context.Context, serial string) (
 			Args: []string{"-s", serial, "shell", "cat", "/proc/sys/kernel/random/boot_id"},
 		})
 		if procErr != nil || procRes.ExitCode != 0 {
-			return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("failed reading boot_id for %s: %s", serial, adbCommandDetail(procRes, procErr)))
+			return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("failed reading boot_id for %s: %s", serial, adbCommandDetail(procRes, procErr))).
+				WithHint("Check 'adb devices' to confirm the emulator or handset is online.")
 		}
 		bootID = strings.TrimSpace(string(procRes.Stdout))
 	}
 	if !isValidBootID(bootID) {
-		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s returned invalid or empty boot_id: %q", serial, bootID))
+		return "", clierror.New("SW_MOBILE_NOT_READY", fmt.Sprintf("local Android device %s returned invalid or empty boot_id: %q", serial, bootID)).
+			WithHint("Check 'adb devices' to confirm the emulator or handset is online.")
 	}
 	return bootID, nil
 }

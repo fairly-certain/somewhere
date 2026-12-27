@@ -941,3 +941,42 @@ func TestDaemonSkillCarriesReadOnlyDeviceDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestMobileSkillIsGeneratedWithTwoLaneRuleAndSafeExamples(t *testing.T) {
+	files := generated(t, registry())
+	raw, ok := files["sw-mobile/SKILL.md"]
+	if !ok {
+		t.Fatal("missing sw-mobile/SKILL.md from generated skills")
+	}
+	content := string(raw)
+	for _, want := range []string{
+		"name: sw-mobile",
+		"sw mobile up",
+		"sw mobile session open --local emulator-5554",
+		"--caps observe,control,app_lifecycle,open_action",
+		"--allow-package com.example.app",
+		"--allow-open-prefix https://app.example.test/",
+		"--allow-physical",
+		"personal phone",
+		"sw mobile session list",
+		"sw mobile session revoke <session-id>",
+		"cradle mcp --sw-session-socket <path>",
+		"`target`",
+		"`dry_run: true`",
+		"single leased device",
+		"-o quiet",
+		"-o json",
+		"`-q`",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("sw-mobile/SKILL.md missing %q", want)
+		}
+	}
+	set, err := generate.Load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range skills.Validate(set) {
+		t.Error(p)
+	}
+}

@@ -114,9 +114,48 @@ fn error_code_for_status(status: StatusCode) -> &'static str {
     }
 }
 
-fn mobile_http_error(status: StatusCode, reason: &str, err: impl Into<String>) -> Response {
+#[cfg(test)]
+pub(super) const MOBILE_HTTP_ERROR_REASONS: &[&str] = &[
+    "SW_MOBILE_LEASE_BUSY",
+    "SW_MOBILE_ISOLATION_DENIED",
+    "SW_MOBILE_NO_RUNNER",
+    "SW_MOBILE_SESSION_NOT_FOUND",
+    "SW_MOBILE_SESSION_INVALID",
+    "SW_MOBILE_REVOKE_FAILED",
+];
+
+pub(super) fn mobile_error_hint(reason: &str) -> &'static str {
+    match reason {
+        "SW_MOBILE_LEASE_BUSY" => {
+            "Inspect active leases with 'sw mobile session list' or release the holder with 'sw mobile session revoke <session-id>'."
+        }
+        "SW_MOBILE_ISOLATION_DENIED" => {
+            "Keep observe-only (--caps observe) on personal phones, or pass --allow-physical for a dedicated managed test handset."
+        }
+        "SW_MOBILE_NO_RUNNER" => {
+            "Configure a guest runner for Boat/VM sandboxes, or pass --local <serial> for a host-local Android emulator."
+        }
+        "SW_MOBILE_SESSION_NOT_FOUND" => {
+            "Run 'sw mobile session list' to inspect active session IDs."
+        }
+        "SW_MOBILE_SESSION_INVALID" => {
+            "Run 'sw mobile session open --help' for valid --local, --target, --caps, and --ttl options."
+        }
+        "SW_MOBILE_REVOKE_FAILED" => {
+            "Inspect pending cleanups with 'sw mobile session list' before retrying revoke."
+        }
+        _ => "Run 'sw mobile session list' to inspect current session state.",
+    }
+}
+
+pub(super) fn mobile_http_error(
+    status: StatusCode,
+    reason: &str,
+    err: impl Into<String>,
+) -> Response {
     let message = err.into();
     let code = error_code_for_status(status);
+    let hint = mobile_error_hint(reason);
     (
         status,
         Json(json!({
@@ -127,6 +166,7 @@ fn mobile_http_error(status: StatusCode, reason: &str, err: impl Into<String>) -
                 "code": code,
                 "reason": reason,
                 "message": message,
+                "hint": hint,
             },
         })),
     )
