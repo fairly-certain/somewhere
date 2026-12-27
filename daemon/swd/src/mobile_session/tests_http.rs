@@ -174,7 +174,7 @@ async fn http_router_end_to_end_session_lifecycle_and_shutdown_all() {
         true,
     )
     .await;
-    assert_eq!(created, StatusCode::CREATED);
+    assert_eq!(created, StatusCode::OK);
     let sid = opened["session_id"].as_str().unwrap().to_owned();
     let mob_sock = Path::new(opened["socket_path"].as_str().unwrap()).to_path_buf();
     assert_eq!(opened["fence"], 1);
@@ -224,7 +224,7 @@ async fn http_router_end_to_end_session_lifecycle_and_shutdown_all() {
         true,
     )
     .await;
-    assert_eq!(created2, StatusCode::CREATED);
+    assert_eq!(created2, StatusCode::OK);
     assert_eq!(opened2["fence"], 2);
     let mob_sock2 = Path::new(opened2["socket_path"].as_str().unwrap()).to_path_buf();
     mgr.shutdown_all().await;

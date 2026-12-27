@@ -10,8 +10,8 @@ use sw_kernel_types::EffectFuture;
 
 use super::MobileSessionGrant;
 use super::backend_plan::{
-    adb_argv, check_agent_controller, filter_notifications_for_package, is_dry_run,
-    is_valid_log_tag, opt_str, plan_mutation, request_timeout, truncate_utf8,
+    LIVENESS_TIMEOUT, adb_argv, check_agent_controller, filter_notifications_for_package,
+    is_dry_run, is_valid_log_tag, opt_str, plan_mutation, request_timeout, truncate_utf8,
 };
 use super::policy::{is_valid_android_package, sanitize_wire_message};
 
@@ -280,22 +280,21 @@ impl MobileToolBackend for GuestMobileBackend {
     ) -> EffectFuture<'a, Result<Value, ToolBackendError>> {
         Box::pin(async move {
             if matches!(tool, "get_logs" | "app_state") {
-                let timeout = request_timeout(request);
-                return tokio::time::timeout(timeout, async {
-                    self.verify_liveness(grant, false).await?;
-                    if tool == "get_logs" {
-                        self.get_logs(grant, request).await
-                    } else {
-                        self.app_state(grant, request).await
-                    }
-                })
-                .await
-                .map_err(|_| {
-                    ToolBackendError::ExecutionFailed(format!(
-                        "{tool} timed out after {}ms",
-                        timeout.as_millis()
-                    ))
-                })?;
+                // Bound remote liveness separately from the caller's adb read `timeout_ms` so WAN
+                // Boat `sw fs run` liveness (~1.7 s) does not starve a 3 s `get_logs` read budget.
+                tokio::time::timeout(LIVENESS_TIMEOUT, self.verify_liveness(grant, false))
+                    .await
+                    .map_err(|_| {
+                        ToolBackendError::ExecutionFailed(format!(
+                            "{tool} liveness timed out after {}ms",
+                            LIVENESS_TIMEOUT.as_millis()
+                        ))
+                    })??;
+                return if tool == "get_logs" {
+                    self.get_logs(grant, request).await
+                } else {
+                    self.app_state(grant, request).await
+                };
             }
             let is_mutation = matches!(
                 tool,

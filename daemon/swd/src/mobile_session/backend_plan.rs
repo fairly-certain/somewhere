@@ -12,7 +12,9 @@ use super::policy::{has_ascii_ctl_byte, is_valid_android_package};
 const MAX_TYPE_TEXT_BYTES: usize = 1_024;
 const MAX_SWIPE_DURATION_MS: i64 = 10_000;
 const MIN_READ_TIMEOUT_MS: u64 = 500;
-const MAX_READ_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_READ_TIMEOUT_MS: u64 = 5_000;
+const MAX_READ_TIMEOUT_MS: u64 = 30_000;
+pub(super) const LIVENESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn plan_mutation(
     grant: &MobileSessionGrant,
@@ -252,12 +254,12 @@ pub(super) fn check_agent_controller(report: &Value) -> Result<(), ToolBackendEr
     }
 }
 
-/// Parses `timeout_ms` from a read request, clamped to `500..=5000` ms.
+/// Parses `timeout_ms` from a read request, clamped to `500..=30000` ms (default `5000` ms).
 pub(super) fn request_timeout(request: &Value) -> Duration {
     let ms = request
         .get("timeout_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(MAX_READ_TIMEOUT_MS)
+        .unwrap_or(DEFAULT_READ_TIMEOUT_MS)
         .clamp(MIN_READ_TIMEOUT_MS, MAX_READ_TIMEOUT_MS);
     Duration::from_millis(ms)
 }

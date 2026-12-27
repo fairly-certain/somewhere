@@ -96,24 +96,38 @@ pub fn router(
         ))
 }
 
+fn mobile_http_error(status: StatusCode, reason: &str, err: impl Into<String>) -> Response {
+    let message = err.into();
+    (
+        status,
+        Json(json!({
+            "ok": false,
+            "reason": reason,
+            "message": message,
+            "error": message,
+        })),
+    )
+        .into_response()
+}
+
 async fn open_session_handler(
     State(state): State<HttpState>,
     Json(body): Json<OpenSessionBody>,
 ) -> Response {
     let Some(runner) = state.guest_runner else {
-        return (
+        return mobile_http_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "ok": false, "error": "no guest runner configured" })),
-        )
-            .into_response();
+            "SW_MOBILE_NO_RUNNER",
+            "no guest runner configured",
+        );
     };
     let ttl_seconds = body.ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS);
     if ttl_seconds <= 0 || ttl_seconds > MAX_TTL_SECONDS {
-        return (
+        return mobile_http_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "ttl_seconds must be in 1..=86400" })),
-        )
-            .into_response();
+            "SW_MOBILE_SESSION_INVALID",
+            "ttl_seconds must be in 1..=86400",
+        );
     }
     let grant = MobileSessionGrant {
         name: body.name.unwrap_or_else(|| body.device_id.clone()),
@@ -132,17 +146,11 @@ async fn open_session_handler(
         .manager
         .open_managed_session(&state.socket_dir, grant, backend)
     {
-        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
-        Err(err) if err.contains("already holds") || err.contains("pending cleanup") => (
-            StatusCode::CONFLICT,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(err) if err.contains("already holds") || err.contains("pending cleanup") => {
+            mobile_http_error(StatusCode::CONFLICT, "SW_MOBILE_LEASE_BUSY", err)
+        }
+        Err(err) => mobile_http_error(StatusCode::BAD_REQUEST, "SW_MOBILE_SESSION_INVALID", err),
     }
 }
 
@@ -161,26 +169,24 @@ async fn revoke_session_handler(
         match serde_json::from_slice::<RevokeBody>(&raw_body) {
             Ok(body) => body.reason.unwrap_or_else(|| "api revoke".into()),
             Err(err) => {
-                return (
+                return mobile_http_error(
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": format!("invalid JSON body: {err}") })),
-                )
-                    .into_response();
+                    "SW_MOBILE_SESSION_INVALID",
+                    format!("invalid JSON body: {err}"),
+                );
             }
         }
     };
     match state.manager.shutdown_session(&id, &reason).await {
         Ok(outcome) => (StatusCode::OK, Json(outcome)).into_response(),
-        Err(err) if err.starts_with("unknown mobile session ") => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
-        Err(err) => (
+        Err(err) if err.starts_with("unknown mobile session ") => {
+            mobile_http_error(StatusCode::NOT_FOUND, "SW_MOBILE_SESSION_NOT_FOUND", err)
+        }
+        Err(err) => mobile_http_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+            "SW_MOBILE_REVOKE_FAILED",
+            err,
+        ),
     }
 }
 
@@ -190,11 +196,11 @@ async fn boot_change_handler(
     Json(body): Json<BootChangeBody>,
 ) -> Response {
     if body.new_boot_id.is_empty() {
-        return (
+        return mobile_http_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "new_boot_id must be non-empty" })),
-        )
-            .into_response();
+            "SW_MOBILE_SESSION_INVALID",
+            "new_boot_id must be non-empty",
+        );
     }
     let summaries = state
         .manager
