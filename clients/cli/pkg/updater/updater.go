@@ -88,6 +88,8 @@ type InstallOptions struct {
 	From        string `json:"from,omitempty" yaml:"from,omitempty"`
 	ApplyDaemon bool   `json:"apply_daemon,omitempty" yaml:"apply_daemon,omitempty"`
 	SignersPath string `json:"signers_path,omitempty" yaml:"signers_path,omitempty"`
+	// AllowDevSigners overrides Manager.AllowDevSigners when non-nil (e.g. from config.toml).
+	AllowDevSigners []string `json:"allow_dev_signers,omitempty" yaml:"allow_dev_signers,omitempty"`
 	// Channel (stable, beta or canary) and MirrorURL override the release source's own for
 	// this run.
 	Channel   string `json:"channel,omitempty" yaml:"channel,omitempty"`
@@ -135,9 +137,10 @@ type Manager struct {
 	// Now names local-build installs; nil means time.Now.
 	Now func() time.Time
 	// TrustRoots overrides embedded trust roots in tests.
-	TrustRoots  *TrustRootsConfig
-	SignersPath string
-	Clock       Clock
+	TrustRoots      *TrustRootsConfig
+	SignersPath     string
+	AllowDevSigners []string
+	Clock           Clock
 	// HealthGateTimeout overrides DefaultHealthGateTimeout (15s).
 	HealthGateTimeout time.Duration
 	// GiveWayWait overrides DefaultGiveWayWait (3m), how long the health gate waits for the
@@ -276,7 +279,7 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 	}
 
 	// 2. Verify signed manifest BEFORE extracting or downloading component binaries.
-	verified, sigRaw, err := m.readAndVerifyManifest(temp, opts.SignersPath)
+	verified, sigRaw, err := m.readAndVerifyManifest(temp, opts.SignersPath, opts.AllowDevSigners)
 	if err != nil {
 		return Result{}, err
 	}
@@ -341,10 +344,11 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 		stageOnly:       opts.StageOnly,
 		waitForDrain:    opts.WaitForDrain,
 		ifIdle:          opts.IfIdle,
+		returnChannel:   opts.ReturnChannel,
 	})
 }
 
-func (m *Manager) readAndVerifyManifest(tempDir, optSignersPath string) (VerifiedManifest, []byte, error) {
+func (m *Manager) readAndVerifyManifest(tempDir, optSignersPath string, optAllowDevSigners []string) (VerifiedManifest, []byte, error) {
 	manifestPath := filepath.Join(tempDir, ManifestFilename)
 	manifestRaw, err := os.ReadFile(filepath.Clean(manifestPath)) // #nosec G304 -- staging temp dir.
 	if err != nil {
@@ -366,15 +370,28 @@ func (m *Manager) readAndVerifyManifest(tempDir, optSignersPath string) (Verifie
 		signersPath = optSignersPath
 	}
 	verified, err := VerifySignedManifest(manifestRaw, sigRaw, VerifyManifestOptions{
-		HomeDir:     m.HomeDir,
-		SignersPath: signersPath,
-		TrustRoots:  m.TrustRoots,
-		Clock:       m.clock(),
+		HomeDir:         m.HomeDir,
+		SignersPath:     signersPath,
+		TrustRoots:      m.TrustRoots,
+		AllowDevSigners: m.effectiveAllowDevSigners(optAllowDevSigners),
+		Clock:           m.clock(),
 	})
 	if err != nil {
 		return VerifiedManifest{}, nil, err
 	}
 	return verified, sigRaw, nil
+}
+
+func (m *Manager) effectiveAllowDevSigners(override []string) []string {
+	if override != nil {
+		return override
+	}
+	return m.AllowDevSigners
+}
+
+// ReadDevOverride reads dev-override.json from home's install root using bounded regular reads.
+func ReadDevOverride(home string) (DevOverride, bool, error) {
+	return readDevOverrideFileUnder(home, filepath.Join(InstallRoot(home), DevOverrideFilename))
 }
 
 // Rollback swaps the active and previously active release/version links without downloading.

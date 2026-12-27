@@ -2,8 +2,11 @@ package updater
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +16,8 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 )
+
+const maxComponentBinaryBytes int64 = 256 << 20
 
 // InstallLocal installs a locally built Forge from directory, laid out as
 // make build-all / build-cross writes dist/: <os>-<arch>/<component> per platform.
@@ -27,6 +32,27 @@ func (m *Manager) InstallLocalWithOptions(ctx context.Context, directory string,
 	}
 	if m.Runner == nil {
 		return Result{}, clierror.New("SW_UPDATE_INTERNAL", "updater dependencies are incomplete")
+	}
+	manifestPath := filepath.Join(directory, ManifestFilename)
+	sigPath := filepath.Join(directory, ManifestSignatureFilename)
+	hasManifest, err := pathExistsLstat(manifestPath)
+	if err != nil {
+		return Result{}, clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("cannot inspect %s", manifestPath)).WithCause(err)
+	}
+	hasSig, err := pathExistsLstat(sigPath)
+	if err != nil {
+		return Result{}, clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("cannot inspect %s", sigPath)).WithCause(err)
+	}
+	// Fail closed: if either release-manifest.json or release-manifest.sig is present,
+	// require both and verify strictly through VerifySignedManifest.
+	if hasManifest || hasSig {
+		return m.installSignedLocal(ctx, directory, manifestPath, sigPath, opts)
+	}
+	if opts.ExpectManifestDigest != "" {
+		return Result{}, clierror.New(
+			"SW_UPDATE_MANIFEST_MISSING",
+			"--expect-manifest-digest requires a signed release-manifest.json and release-manifest.sig in --from",
+		)
 	}
 	hostPlatform := m.platform()
 	present := make([]string, 0, len(platforms))
@@ -77,7 +103,7 @@ func (m *Manager) InstallLocalWithOptions(ctx context.Context, directory string,
 		return Result{}, err
 	}
 
-	manifest, canonical, digest, digest12, err := m.loadOrBuildLocalManifest(directory, name, identity.Commit, now().UTC(), present)
+	manifest, canonical, digest, digest12, err := m.buildLocalManifest(directory, name, identity.Commit, now().UTC(), present)
 	if err != nil {
 		return Result{}, err
 	}
@@ -98,35 +124,154 @@ func (m *Manager) InstallLocalWithOptions(ctx context.Context, directory string,
 	})
 }
 
-func (m *Manager) loadOrBuildLocalManifest(directory, releaseName, commit string, buildTime time.Time, present []string) (ReleaseManifest, []byte, string, string, error) {
-	manifestPath := filepath.Join(directory, ManifestFilename)
-	raw, err := os.ReadFile(filepath.Clean(manifestPath)) // #nosec G304 -- local dist directory.
+func pathExistsLstat(path string) (bool, error) {
+	_, err := os.Lstat(path)
 	if err == nil {
-		manifest, canonical, digest, digest12, parseErr := ParseReleaseManifest(raw)
-		if parseErr != nil {
-			return ReleaseManifest{}, nil, "", "", parseErr
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (m *Manager) installSignedLocal(ctx context.Context, directory, manifestPath, sigPath string, opts InstallOptions) (Result, error) {
+	manifestRaw, err := readRegularNoFollowBounded(manifestPath, MaxManifestBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Result{}, clierror.New("SW_UPDATE_MANIFEST_MISSING", "release-manifest.sig is present without release-manifest.json")
 		}
-		if manifest.Channel != ChannelLocal {
-			return ReleaseManifest{}, nil, "", "", clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("local manifest channel %q must be %q", manifest.Channel, ChannelLocal))
+		return Result{}, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot read %s", manifestPath)).WithCause(err)
+	}
+	sigRaw, err := readRegularNoFollowBounded(sigPath, MaxManifestBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Result{}, clierror.New("SW_UPDATE_SIGNATURE_MISSING", "release-manifest.json is present without release-manifest.sig; refusing unsigned local manifest")
 		}
-		for platform, plat := range manifest.Platforms {
-			for compName, comp := range plat.Components {
-				compPath := filepath.Join(directory, platform, compName)
-				gotDigest, gotSize, hashErr := fileSHA256AndSize(compPath)
-				if hashErr != nil {
-					return ReleaseManifest{}, nil, "", "", clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("local manifest references missing %s/%s", platform, compName)).WithCause(hashErr)
-				}
-				if gotDigest != comp.BinarySHA256 || gotSize != comp.Size {
-					return ReleaseManifest{}, nil, "", "", clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("local component %s/%s does not match manifest", platform, compName))
-				}
+		return Result{}, clierror.New("SW_UPDATE_SIGNATURE_INVALID", fmt.Sprintf("cannot read %s", sigPath)).WithCause(err)
+	}
+	signersPath := m.SignersPath
+	if opts.SignersPath != "" {
+		signersPath = opts.SignersPath
+	}
+	verified, err := VerifySignedManifest(manifestRaw, sigRaw, VerifyManifestOptions{
+		HomeDir:         m.HomeDir,
+		SignersPath:     signersPath,
+		TrustRoots:      m.TrustRoots,
+		AllowDevSigners: m.effectiveAllowDevSigners(opts.AllowDevSigners),
+		Clock:           m.clock(),
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if err := checkPinned(verified, opts.ExpectManifestDigest, ""); err != nil {
+		return Result{}, err
+	}
+	hostPlatform := m.platform()
+	hostRelease, hasHost := verified.Manifest.Platforms[hostPlatform]
+	if !hasHost {
+		return Result{}, clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("signed manifest in %s has no %s platform entry", directory, hostPlatform))
+	}
+	if _, hasSomewhere := hostRelease.Components["somewhere"]; !hasSomewhere {
+		return Result{}, clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("signed manifest in %s has no %s/somewhere component", directory, hostPlatform))
+	}
+	for platform, plat := range verified.Manifest.Platforms {
+		for compName, comp := range plat.Components {
+			compPath := filepath.Join(directory, platform, compName)
+			info, statErr := os.Lstat(compPath)
+			if statErr != nil {
+				return Result{}, clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("signed manifest references missing %s/%s", platform, compName)).WithCause(statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return Result{}, clierror.New("SW_UPDATE_LOCAL_INVALID", fmt.Sprintf("component %s/%s must be a regular file", platform, compName))
+			}
+			if comp.Size <= 0 || comp.Size > maxComponentBinaryBytes {
+				return Result{}, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("component %s/%s has invalid manifest size %d", platform, compName, comp.Size))
+			}
+			if info.Size() != comp.Size {
+				return Result{}, clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("component %s/%s size %d does not match verified manifest size %d", platform, compName, info.Size(), comp.Size))
+			}
+			gotDigest, gotSize, hashErr := fileSHA256AndSizeBounded(compPath, comp.Size)
+			if hashErr != nil {
+				return Result{}, clierror.New("SW_UPDATE_CHECKSUM_FAILED", fmt.Sprintf("cannot hash %s/%s", platform, compName)).WithCause(hashErr)
+			}
+			if gotDigest != comp.BinarySHA256 || gotSize != comp.Size {
+				return Result{}, clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("component %s/%s does not match verified manifest", platform, compName))
+			}
+			if err := m.verifyComponent(compPath, platform, compName); err != nil {
+				return Result{}, err
 			}
 		}
-		return manifest, canonical, digest, digest12, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return ReleaseManifest{}, nil, "", "", clierror.New("SW_UPDATE_MANIFEST_INVALID", "cannot read local release manifest").WithCause(err)
-	}
+	releaseDirName := verified.Manifest.Version + "-" + verified.Digest12
+	return m.runHostTransaction(ctx, transactionInput{
+		releaseVersion:  verified.Manifest.Version,
+		releaseDirName:  releaseDirName,
+		manifest:        verified.Manifest,
+		canonicalBytes:  verified.CanonicalBytes,
+		sigBytes:        sigRaw,
+		manifestDigest:  verified.Digest,
+		signerPrincipal: verified.SignerPrincipal,
+		sourceDir:       directory,
+		applyDaemon:     opts.ApplyDaemon,
+		stageOnly:       opts.StageOnly,
+		waitForDrain:    opts.WaitForDrain,
+		ifIdle:          opts.IfIdle,
+		returnChannel:   opts.ReturnChannel,
+	})
+}
 
+func fileSHA256AndSizeBounded(path string, expectedSize int64) (string, int64, error) {
+	if expectedSize <= 0 || expectedSize > maxComponentBinaryBytes {
+		return "", 0, fmt.Errorf("invalid expected size %d for %s", expectedSize, path)
+	}
+	f, err := openRegularNoFollow(filepath.Clean(path))
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	if info.Size() != expectedSize {
+		return "", info.Size(), fmt.Errorf("file %s size %d does not match expected %d", path, info.Size(), expectedSize)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, expectedSize+1))
+	if err != nil {
+		return "", 0, err
+	}
+	if n != expectedSize {
+		return "", n, fmt.Errorf("file %s read %d bytes, expected %d", path, n, expectedSize)
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func readRegularNoFollowBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := openRegularNoFollow(filepath.Clean(path))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func (m *Manager) buildLocalManifest(directory, releaseName, commit string, buildTime time.Time, present []string) (ReleaseManifest, []byte, string, string, error) {
 	platformsMap := make(map[string]PlatformRelease, len(present))
 	if err := scanDistLayout(directory, platformsMap); err != nil {
 		return ReleaseManifest{}, nil, "", "", err

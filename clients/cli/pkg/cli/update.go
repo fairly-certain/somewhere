@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/user"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,8 +38,8 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 			if staged != "" && (from != "" || check || stageOnly || mirrorURL != "") {
 				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--staged activates a release already committed here, so it cannot be combined with --from, --check, --stage-only or --mirror-url")
 			}
-			if expectDigest != "" && (from != "" || check) {
-				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--expect-manifest-digest pins a signed release, so it cannot be combined with --from or --check")
+			if expectDigest != "" && check {
+				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--expect-manifest-digest pins a signed release, so it cannot be combined with --check")
 			}
 			if stageOnly && (waitForDrain || ifIdle) {
 				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--stage-only never applies a release, so it cannot be combined with --wait-for-drain or --if-idle")
@@ -56,7 +57,13 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 				Channel: channel, MirrorURL: mirrorURL, StageOnly: stageOnly, WaitForDrain: waitForDrain, IfIdle: ifIdle,
 				Staged: staged, ExpectManifestDigest: expectDigest,
 			}
+			if len(options.config.Updates.AllowDevSigners) > 0 {
+				opts.AllowDevSigners = slices.Clone(options.config.Updates.AllowDevSigners)
+			}
+			applyConfigToUpdater(service, options.config)
 			if from != "" {
+				opts.ReturnChannel = resolveDevReturnChannel(options.config.Updates.Channel)
+			} else if staged != "" && strings.TrimSpace(options.config.Updates.Channel) != "" {
 				opts.ReturnChannel = resolveDevReturnChannel(options.config.Updates.Channel)
 			}
 			if check {

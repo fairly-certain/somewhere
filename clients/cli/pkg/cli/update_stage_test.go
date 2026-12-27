@@ -3,11 +3,18 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
+	"golang.org/x/crypto/ssh"
 )
 
 // stagedUpdater is an UpdateService that records the options it is given.
@@ -49,13 +56,13 @@ func TestUpdateFlagsReachTheUpdater(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := updater.InstallOptions{Channel: "beta", MirrorURL: "https://mirror.example/forge", WaitForDrain: true, IfIdle: true, ApplyDaemon: true}
-	if service.opts != want {
+	if !reflect.DeepEqual(service.opts, want) {
 		t.Fatalf("options = %+v, want %+v", service.opts, want)
 	}
 	if _, err := runUpdate(t, service, "update", "--stage-only", "--version", "v1.1.0"); err != nil {
 		t.Fatal(err)
 	}
-	if want := (updater.InstallOptions{Version: "v1.1.0", StageOnly: true}); service.opts != want {
+	if want := (updater.InstallOptions{Version: "v1.1.0", StageOnly: true}); !reflect.DeepEqual(service.opts, want) {
 		t.Fatalf("options = %+v, want %+v", service.opts, want)
 	}
 	if _, err := runUpdate(t, service, "update", "--check", "--channel", "canary"); err != nil {
@@ -204,3 +211,113 @@ func TestPromoteReleaseManifestCommandWritesThePromotedManifest(t *testing.T) {
 		t.Fatalf("missing flags: %v", err)
 	}
 }
+
+func TestUpdateStagedPreservesSavedReturnChannelAcrossConfigChange(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	stageSrc := t.TempDir()
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	platDir := filepath.Join(stageSrc, platform)
+	if err := os.MkdirAll(platDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(platDir, "somewhere")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho somewhere\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+
+	manifestPath := filepath.Join(stageSrc, updater.ManifestFilename)
+	manifest, _, err := updater.WriteReleaseManifest(updater.WriteManifestOptions{
+		Dir:       stageSrc,
+		Layout:    "dist",
+		Version:   "dev-20261227T120000Z-abc1234",
+		Channel:   updater.ChannelLocal,
+		Commit:    "abc1234",
+		BuildDate: "2026-12-27T12:00:00Z",
+		Out:       manifestPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := updater.EncodeReleaseManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigPEM, err := updater.SignSSHSig(signer, canonical, updater.DevReleaseNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageSrc, updater.ManifestSignatureFilename), sigPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &updater.Manager{
+		HomeDir:        home,
+		HostOS:         runtime.GOOS,
+		HostArch:       runtime.GOARCH,
+		CurrentVersion: "v1.0.0",
+		DiskAvailable:  func(string) (uint64, error) { return 1 << 30, nil },
+		VerifyBinary:   func(string, string) error { return nil },
+		Runner:         cliDevSignedRunner{version: manifest.Version, osName: runtime.GOOS, arch: runtime.GOARCH},
+		BinaryRevision: func(string) (string, error) { return "", nil },
+	}
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	writeCfg := func(channel string) {
+		body := "[updates]\nchannel = \"" + channel + "\"\nallow_dev_signers = [\"" + fp + "\"]\n"
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stage while configured channel is beta.
+	writeCfg("beta")
+	out, err := runUpdate(t, mgr, "--config", cfgPath, "update", "--from", stageSrc, "--stage-only", "--output", "json")
+	if err != nil {
+		t.Fatalf("stage-only failed: %v\nout=%s", err, out)
+	}
+
+	// Find staged release directory from output JSON or filesystem.
+	releasesDir := filepath.Join(home, ".local", "share", "somewhere", "releases")
+	entries, err := os.ReadDir(releasesDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 staged release dir, entries=%v err=%v", entries, err)
+	}
+	stagedDir := filepath.Join(releasesDir, entries[0].Name())
+
+	// Change configured channel to stable BEFORE activating staged release.
+	writeCfg("stable")
+	if out, err := runUpdate(t, mgr, "--config", cfgPath, "update", "--staged", stagedDir); err != nil {
+		t.Fatalf("staged activation failed: %v\nout=%s", err, out)
+	}
+
+	lease, ok, err := updater.ReadDevOverride(home)
+	if err != nil || !ok || !lease.Active || lease.ReturnChannel != updater.ChannelBeta {
+		t.Fatalf("expected persisted return_channel=beta across config change, got lease=%+v ok=%v err=%v", lease, ok, err)
+	}
+}
+
+type cliDevSignedRunner struct {
+	version string
+	osName  string
+	arch    string
+}
+
+func (r cliDevSignedRunner) Run(_ context.Context, _ runner.Command) (runner.Result, error) {
+	return runner.Result{
+		Stdout: []byte(`{"product":"somewhere","command":"somewhere","version":"` + r.version + `","commit":"abc1234","os":"` + r.osName + `","arch":"` + r.arch + `"}`),
+	}, nil
+}
+
+func (cliDevSignedRunner) Replace(runner.Command) error { return nil }

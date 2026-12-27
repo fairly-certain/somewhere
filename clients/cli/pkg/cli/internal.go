@@ -76,6 +76,7 @@ func newInternalWriteReleaseManifest() *cobra.Command {
 	cmd.Flags().StringVar(&opts.Version, "version", "", "Release version")
 	cmd.Flags().StringVar(&opts.Channel, "channel", "", "Release channel: local, canary, beta, or stable")
 	cmd.Flags().StringVar(&opts.Commit, "commit", "", "Git commit SHA")
+	cmd.Flags().BoolVar(&opts.Dirty, "dirty", false, "Mark the release manifest as built from a dirty working tree")
 	cmd.Flags().StringVar(&opts.BuildDate, "build-date", "", "RFC 3339 build timestamp")
 	cmd.Flags().StringVar(&opts.Out, "out", "", "Output release-manifest.json path")
 	cmd.Flags().StringVar(&opts.MacApp, "mac-app", "", "Optional macOS app archive zip path")

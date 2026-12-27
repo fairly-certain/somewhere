@@ -306,7 +306,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		newViewCommand(options, daemon),
 		newExecCommand(options, daemon),
 		newEnvCommand(options, daemon),
-		newDevCommand(options, daemon, deps.DevRunner),
+		newDevCommand(options, daemon, deps.DevRunner, deps.Updater),
 		newOffloadCommand(options, daemon, deps.DevRunner),
 		newSkillsCommand(options, daemon),
 		newSecretsCommand(options, daemon),

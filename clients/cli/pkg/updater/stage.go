@@ -69,6 +69,7 @@ type StagedRelease struct {
 	Channel        string `json:"channel" yaml:"channel"`
 	Path           string `json:"path" yaml:"path"`
 	ManifestDigest string `json:"manifest_digest" yaml:"manifest_digest"`
+	ReturnChannel  string `json:"return_channel,omitempty" yaml:"return_channel,omitempty"`
 	StagedAt       string `json:"staged_at" yaml:"staged_at"`
 }
 
@@ -253,6 +254,7 @@ func (m *Manager) writeDevOverride(in transactionInput) (DevOverride, error) {
 		Active:         true,
 		Version:        in.releaseVersion,
 		Commit:         in.manifest.Commit,
+		Dirty:          in.manifest.Dirty,
 		ManifestDigest: in.manifestDigest,
 		InstalledAt:    m.clock().Now().UTC().Format(time.RFC3339),
 		ReturnChannel:  normalizeReturnChannel(in.returnChannel),
@@ -350,9 +352,14 @@ func (m *Manager) writeJSON(path string, value any) error {
 }
 
 func (m *Manager) writeStaged(in transactionInput, releaseDir string) error {
+	returnChannel := ""
+	if in.manifest.Channel == ChannelLocal && strings.TrimSpace(in.returnChannel) != "" {
+		returnChannel = normalizeReturnChannel(in.returnChannel)
+	}
 	err := m.writeJSON(m.stagedPath(), StagedRelease{
 		SchemaVersion: stateSchemaVersion, Version: in.releaseVersion, Channel: in.manifest.Channel,
-		Path: releaseDir, ManifestDigest: in.manifestDigest, StagedAt: m.clock().Now().UTC().Format(time.RFC3339),
+		Path: releaseDir, ManifestDigest: in.manifestDigest, ReturnChannel: returnChannel,
+		StagedAt: m.clock().Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {
 		return clierror.New("SW_UPDATE_INSTALL_FAILED", "cannot record the staged release").WithCause(err)

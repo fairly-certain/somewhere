@@ -249,14 +249,7 @@ endif
 		mkdir -p dist/darwin-arm64 && \
 		install -m 0755 dist/openvpn/openvpn dist/darwin-arm64/sw-openvpn; \
 	fi
-	./dist/$(HOST_PLATFORM)/somewhere internal write-release-manifest \
-		--dir dist \
-		--layout dist \
-		--version "$(DAEMON_VERSION)" \
-		--channel local \
-		--commit "$(COMMIT)" \
-		--build-date "$(BUILD_DATE)" \
-		--out dist/release-manifest.json
+	rm -f dist/release-manifest.json dist/release-manifest.sig
 	./dist/$(HOST_PLATFORM)/somewhere update --from dist --apply-daemon
 	@if [ "$$($(GO) env GOOS)" = darwin ]; then \
 		src=""; \

@@ -2,6 +2,7 @@ package updater
 
 import (
 	"bytes"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -65,6 +66,7 @@ type VerifiedManifest struct {
 	Digest          string
 	Digest12        string
 	SignerPrincipal string
+	DevSigned       bool
 }
 
 // EmbeddedTrustRoots returns the parsed official_trust_roots.json embedded into the binary.
@@ -185,7 +187,7 @@ func VerifySignedManifest(manifestRaw, sigRaw []byte, opts VerifyManifestOptions
 	if len(sigRaw) == 0 {
 		return VerifiedManifest{}, clierror.New("SW_UPDATE_SIGNATURE_MISSING", "release manifest signature is missing")
 	}
-	parsedSig, err := ParseSSHSig(sigRaw, ReleaseNamespace)
+	parsedSig, err := ParseSSHSigAnyNamespace(sigRaw)
 	if err != nil {
 		return VerifiedManifest{}, err
 	}
@@ -194,25 +196,90 @@ func VerifySignedManifest(manifestRaw, sigRaw []byte, opts VerifyManifestOptions
 		now = opts.Clock.Now
 	}
 
-	principal, err := verifySignerAndKey(canonical, parsedSig, opts, now())
-	if err != nil {
-		return VerifiedManifest{}, err
+	switch parsedSig.Namespace {
+	case ReleaseNamespace:
+		// AllowDevSigners is NEVER consulted for sw-release signatures.
+		principal, err := verifySignerAndKey(canonical, parsedSig, opts, now())
+		if err != nil {
+			return VerifiedManifest{}, err
+		}
+		return VerifiedManifest{
+			Manifest:        manifest,
+			CanonicalBytes:  canonical,
+			Digest:          digest,
+			Digest12:        digest12,
+			SignerPrincipal: principal,
+			DevSigned:       false,
+		}, nil
+	case DevReleaseNamespace:
+		principal, err := verifyDevSigner(manifest, canonical, parsedSig, opts.AllowDevSigners)
+		if err != nil {
+			return VerifiedManifest{}, err
+		}
+		return VerifiedManifest{
+			Manifest:        manifest,
+			CanonicalBytes:  canonical,
+			Digest:          digest,
+			Digest12:        digest12,
+			SignerPrincipal: principal,
+			DevSigned:       true,
+		}, nil
+	default:
+		return VerifiedManifest{}, clierror.New(
+			"SW_UPDATE_SIGNATURE_NAMESPACE",
+			fmt.Sprintf("release signature namespace %q does not match %q or %q", parsedSig.Namespace, ReleaseNamespace, DevReleaseNamespace),
+		)
 	}
-	return VerifiedManifest{
-		Manifest:        manifest,
-		CanonicalBytes:  canonical,
-		Digest:          digest,
-		Digest12:        digest12,
-		SignerPrincipal: principal,
-	}, nil
+}
+
+func verifyDevSigner(manifest ReleaseManifest, canonical []byte, parsedSig *ParsedSSHSig, allowList []string) (string, error) {
+	if len(allowList) == 0 {
+		return "", clierror.New(
+			"SW_UPDATE_DEV_SIGNER_NOT_ALLOWED",
+			"dev-signed release manifests are rejected because updates.allow_dev_signers is empty",
+		).WithHint("Add the dev signer fingerprint under [updates] allow_dev_signers in ~/.config/somewhere/config.toml to opt in")
+	}
+	for _, allowed := range allowList {
+		if err := ValidateDevSignerFingerprint(allowed); err != nil {
+			return "", err
+		}
+	}
+	if manifest.Channel != ChannelLocal {
+		return "", clierror.New(
+			"SW_UPDATE_DEV_SIGNER_CHANNEL_INVALID",
+			fmt.Sprintf("dev-signed manifest cannot claim channel %q (only %q is allowed)", manifest.Channel, ChannelLocal),
+		)
+	}
+	gotFP := ssh.FingerprintSHA256(parsedSig.PublicKey)
+	matched := 0
+	for _, allowed := range allowList {
+		matched |= subtle.ConstantTimeCompare([]byte(gotFP), []byte(allowed))
+	}
+	if matched != 1 {
+		return "", clierror.New(
+			"SW_UPDATE_SIGNER_UNKNOWN",
+			fmt.Sprintf("dev signing key %s is not listed in updates.allow_dev_signers", gotFP),
+		).WithHint(fmt.Sprintf("Add %q to allow_dev_signers under [updates] in ~/.config/somewhere/config.toml to trust this dev signer", gotFP))
+	}
+	if parsedSig.Namespace != DevReleaseNamespace {
+		return "", clierror.New(
+			"SW_UPDATE_SIGNATURE_NAMESPACE",
+			fmt.Sprintf("release signature namespace %q does not match %q", parsedSig.Namespace, DevReleaseNamespace),
+		)
+	}
+	if err := parsedSig.Verify(canonical, parsedSig.PublicKey); err != nil {
+		return "", err
+	}
+	return "dev:" + gotFP, nil
 }
 
 // VerifyManifestOptions configures trust roots and clock for manifest verification.
 type VerifyManifestOptions struct {
-	HomeDir     string
-	SignersPath string
-	TrustRoots  *TrustRootsConfig
-	Clock       Clock
+	HomeDir         string
+	SignersPath     string
+	TrustRoots      *TrustRootsConfig
+	AllowDevSigners []string
+	Clock           Clock
 }
 
 type evaluatedSigner struct {

@@ -29,7 +29,7 @@ func devCommandAnnotations() map[string]string {
 	}
 }
 
-func newDevCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner) *cobra.Command {
+func newDevCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner, updateService UpdateService) *cobra.Command {
 	if commandRunner == nil {
 		commandRunner = runner.ExecRunner{}
 	}
@@ -54,6 +54,8 @@ func newDevCommand(options *globalOptions, daemon daemonPaths, commandRunner run
 		newBoundSandboxDownCommand(options, daemon, commandRunner, "Destroy the bound remote sandbox and remove its local binding", "remote-dev"),
 		newDevGCCommand(options, daemon, commandRunner),
 		newDevSnapshotCommand(options, daemon, commandRunner),
+		newDevPushCommand(options, daemon, commandRunner),
+		newDevResetCommand(options, daemon, commandRunner, updateService),
 	)
 	return cmd
 }

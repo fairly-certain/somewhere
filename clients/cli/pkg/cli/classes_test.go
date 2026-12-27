@@ -108,6 +108,8 @@ var commandClasses = map[string]commandClass{
 	"dev gc":                              classLocal,
 	"dev matrix":                          classLocal,
 	"dev pull-branch":                     classLocal,
+	"dev push":                            classLocal,
+	"dev reset":                           classLocal,
 	"dev run":                             classLocal,
 	"dev snapshot refresh":                classLocal,
 	"dev status":                          classLocal,

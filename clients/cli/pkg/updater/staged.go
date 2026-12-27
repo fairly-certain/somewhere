@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,7 +49,7 @@ func (m *Manager) InstallStaged(ctx context.Context, opts InstallOptions) (Resul
 	if err != nil {
 		return Result{}, err
 	}
-	verified, sigRaw, err := m.readAndVerifyManifest(dir, opts.SignersPath)
+	verified, sigRaw, err := m.readAndVerifyManifest(dir, opts.SignersPath, opts.AllowDevSigners)
 	if err != nil {
 		return Result{}, err
 	}
@@ -64,6 +65,12 @@ func (m *Manager) InstallStaged(ctx context.Context, opts InstallOptions) (Resul
 		return Result{}, clierror.New("SW_UPDATE_INSTALLED_MISMATCH",
 			fmt.Sprintf("the staged release directory %s does not name its manifest's version and digest", name))
 	}
+	returnChannel := opts.ReturnChannel
+	if verified.Manifest.Channel == ChannelLocal {
+		if saved := m.stagedReturnChannel(verified.Digest); saved != "" {
+			returnChannel = saved
+		}
+	}
 	// The release directory is its own source: stageAndCommitRelease finds it committed and
 	// checks its manifest, signature and every component against the verified manifest.
 	return m.runHostTransaction(ctx, transactionInput{
@@ -78,7 +85,23 @@ func (m *Manager) InstallStaged(ctx context.Context, opts InstallOptions) (Resul
 		applyDaemon:     opts.ApplyDaemon,
 		waitForDrain:    opts.WaitForDrain,
 		ifIdle:          opts.IfIdle,
+		returnChannel:   returnChannel,
 	})
+}
+
+func (m *Manager) stagedReturnChannel(manifestDigest string) string {
+	raw, err := readBoundedRegularFile(m.HomeDir, m.stagedPath(), MaxStateFileBytes)
+	if err != nil {
+		return ""
+	}
+	var staged StagedRelease
+	if err := json.Unmarshal(raw, &staged); err != nil {
+		return ""
+	}
+	if staged.ManifestDigest != manifestDigest || !isValidReturnChannel(staged.ReturnChannel) {
+		return ""
+	}
+	return staged.ReturnChannel
 }
 
 // managedReleaseDir is staged resolved to a directory directly under this host's releases/,

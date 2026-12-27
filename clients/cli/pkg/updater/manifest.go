@@ -27,6 +27,7 @@ const (
 	ManifestSignatureFilename = "release-manifest.sig"
 	ManifestSchemaVersion     = 2
 	ReleaseNamespace          = "sw-release"
+	DevReleaseNamespace       = "sw-dev-release"
 
 	ChannelLocal  = "local"
 	ChannelCanary = "canary"
@@ -41,6 +42,7 @@ type ReleaseManifest struct {
 	Version       string                     `json:"version" yaml:"version"`
 	Channel       string                     `json:"channel" yaml:"channel"`
 	Commit        string                     `json:"commit" yaml:"commit"`
+	Dirty         bool                       `json:"dirty,omitempty" yaml:"dirty,omitempty"`
 	BuildDate     string                     `json:"build_date" yaml:"build_date"`
 	Protocols     ProtocolRanges             `json:"protocols" yaml:"protocols"`
 	Platforms     map[string]PlatformRelease `json:"platforms" yaml:"platforms"`
@@ -99,6 +101,7 @@ type WriteManifestOptions struct {
 	Version    string `json:"version" yaml:"version"`
 	Channel    string `json:"channel" yaml:"channel"`
 	Commit     string `json:"commit" yaml:"commit"`
+	Dirty      bool   `json:"dirty,omitempty" yaml:"dirty,omitempty"`
 	BuildDate  string `json:"build_date" yaml:"build_date"`
 	Out        string `json:"out" yaml:"out"`
 	MacApp     string `json:"mac_app,omitempty" yaml:"mac_app,omitempty"`
@@ -278,6 +281,7 @@ func WriteReleaseManifest(opts WriteManifestOptions) (ReleaseManifest, string, e
 		BuildVersion:  opts.Version,
 		Channel:       opts.Channel,
 		Commit:        opts.Commit,
+		Dirty:         opts.Dirty,
 		BuildDate:     opts.BuildDate,
 		Protocols:     DefaultProtocols(),
 		Platforms:     make(map[string]PlatformRelease),

@@ -5,11 +5,13 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/output"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/role"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 	"github.com/spf13/cobra"
 )
 
@@ -68,6 +70,7 @@ func persistentPreRunWithMode(options *globalOptions, deps Dependencies, customL
 			if cmd.Annotations[optionalConfigAnnotation] == "true" {
 				if loaded, loadErr := load(config.Options{ExplicitPath: options.configPath, Guest: role.Current() == role.Guest}); loadErr == nil {
 					options.config = loaded
+					applyConfigToUpdater(deps.Updater, loaded)
 					return nil
 				}
 			}
@@ -78,7 +81,18 @@ func persistentPreRunWithMode(options *globalOptions, deps Dependencies, customL
 			return err
 		}
 		options.config = loaded
+		applyConfigToUpdater(deps.Updater, loaded)
 		return nil
+	}
+}
+
+func applyConfigToUpdater(service UpdateService, cfg config.Config) {
+	mgr, ok := service.(*updater.Manager)
+	if !ok || mgr == nil {
+		return
+	}
+	if len(mgr.AllowDevSigners) == 0 && len(cfg.Updates.AllowDevSigners) > 0 {
+		mgr.AllowDevSigners = slices.Clone(cfg.Updates.AllowDevSigners)
 	}
 }
 
