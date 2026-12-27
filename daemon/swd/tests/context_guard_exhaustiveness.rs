@@ -736,6 +736,7 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
         let has_pool_arg = schema.pointer("/properties/pool").is_some();
         let has_provider_binding = configured_instances.contains(decl.provider.as_str());
         let is_grant_verb = matches!(name, names::ACCESS_GRANT_V1 | names::ACCESS_REVOKE_V1);
+        let is_hostdir_enroll = matches!(name, names::MACHINE_ENROLL_V1 | names::MACHINE_DETACH_V1);
         let is_providers_observe = name == names::PROVIDERS_OBSERVE_V1;
         let is_placement_plan = name == names::PLACEMENT_PLAN_V1;
         let requires_guard = has_instance_arg
@@ -745,6 +746,7 @@ async fn every_registered_capability_and_fast_read_enforces_context_boundary_or_
             || decl.bulkhead.is_some()
             || has_provider_binding
             || is_grant_verb
+            || is_hostdir_enroll
             || is_providers_observe
             || is_placement_plan;
 

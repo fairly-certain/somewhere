@@ -374,6 +374,18 @@ pub(crate) fn enforce_capability_context_boundaries(
                 placement::wrap_compute_advise(decl, policy.clone());
                 return;
             }
+            if matches!(
+                decl.name.as_str(),
+                sw_names::MACHINE_ENROLL_V1 | sw_names::MACHINE_DETACH_V1
+            ) {
+                wrap_decl(
+                    decl,
+                    Arc::new(HostdirEnrollGuard {
+                        policy: policy.clone(),
+                    }),
+                );
+                return;
+            }
             let has_instance_arg = decl.input.value().pointer("/properties/instance").is_some();
             let has_machine_arg = decl.input.value().pointer("/properties/machine").is_some();
             let has_pool_arg = decl.input.value().pointer("/properties/pool").is_some();
@@ -429,6 +441,23 @@ impl CallGuard for GrantPrincipalGuard {
             )));
         }
         Ok(())
+    }
+}
+
+struct HostdirEnrollGuard {
+    policy: ProviderBoundaryPolicy,
+}
+
+impl CallGuard for HostdirEnrollGuard {
+    fn check(&self, call: EffectCall<'_>) -> Result<(), EffectError> {
+        if call.context.is_default() && call.delegation.is_some() {
+            return Err(boundary_error(format!(
+                "delegated call in default context cannot invoke host-directory enrolment verb {}",
+                call.capability.as_str()
+            )));
+        }
+        self.policy
+            .check_instance(call.context, call.delegation.is_some(), call.provider)
     }
 }
 

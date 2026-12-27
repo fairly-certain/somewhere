@@ -209,6 +209,12 @@ pub trait Extras {
         None
     }
 
+    /// Whether to auto-configure the built-in `hostdir` instance when `config.yaml` omits one.
+    /// The harness disables this so fixture configs expose only their declared instances.
+    fn auto_enroll_hostdir(&self) -> bool {
+        true
+    }
+
     /// Certificates the peer client trusts beside the system's, as PEM. The harness trusts
     /// its fake tailnet's.
     fn peer_roots(&self, flags: &Flags) -> Result<Vec<u8>, SwdError> {
@@ -399,8 +405,10 @@ fn compose(
         extras.configured(&instance, &mut composer);
         instances.push(instance);
     }
-    hostdir_registrar::ensure_default_instance(&mut registry, &deps, &mut instances)
-        .map_err(composition_error)?;
+    if extras.auto_enroll_hostdir() {
+        hostdir_registrar::ensure_default_instance(&mut registry, &deps, &mut instances)
+            .map_err(composition_error)?;
+    }
     // Brokered access (track D's D2): access.yaml beside forge.yaml names the destinations.
     // With none, the family registers and no machine is given a channel.
     let (access_file, destinations) = crate::access::load(config_path)?;

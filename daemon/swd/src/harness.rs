@@ -352,6 +352,11 @@ impl Extras for Harness {
         false
     }
 
+    /// A gate exposes only the provider instances its fixture config names.
+    fn auto_enroll_hostdir(&self) -> bool {
+        false
+    }
+
     /// A gate reaches a work VPN gateway only when its configuration names a placement,
     /// over the fake gateway the test serves.
     fn follow_vpn(&self, configured: bool) -> bool {
