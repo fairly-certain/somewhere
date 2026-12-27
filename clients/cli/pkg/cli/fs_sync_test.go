@@ -1394,3 +1394,235 @@ func TestFSSyncChunkedExtractRetriesBeyondOnceAndCleansLeftovers(t *testing.T) {
 	assertSyncTreesEqual(t, snapshotSyncTree(t, filepath.Join(guestHome, "app")), want)
 	assertNoSyncLeftovers(t, guestHome, guestTmp, archiveTmp)
 }
+
+func TestFSSyncScopedPathsPreservesLayoutOverlayAndDeduplicates(t *testing.T) {
+	src := t.TempDir()
+	writeSyncTree(t, src, map[string]syncTestFile{
+		"pkg/a/foo.txt":          {data: "new-foo\n", mode: 0o644},
+		"pkg/a/drop.tmp":         {data: "skip-me\n", mode: 0o644},
+		"pkg/b/syntax_error.txt": {data: "broken-unscoped\n", mode: 0o644},
+		"pkg/c/sub/nested.txt":   {data: "nested-c\n", mode: 0o755},
+		"root_other.txt":         {data: "unscoped-root\n", mode: 0o644},
+	})
+
+	// Entry collection preserves relative paths, omits unscoped files, respects excludes,
+	// and deduplicates overlapping scopes (pkg/c and pkg/c/sub/nested.txt).
+	entries, err := collectFSSyncEntriesScoped(src, []string{"pkg/a/foo.txt", "pkg/c", "pkg/c/sub/nested.txt"}, []string{"*.tmp"}, 0)
+	if err != nil {
+		t.Fatalf("collectFSSyncEntriesScoped failed: %v", err)
+	}
+	got := map[string]string{}
+	for _, e := range entries {
+		got[e.Rel] = e.kind()
+	}
+	for _, wantRel := range []string{"pkg", "pkg/a", "pkg/a/foo.txt", "pkg/c", "pkg/c/sub", "pkg/c/sub/nested.txt"} {
+		if _, ok := got[wantRel]; !ok {
+			t.Errorf("missing expected scoped entry %q (got=%v)", wantRel, got)
+		}
+	}
+	for _, forbidden := range []string{"pkg/a/drop.tmp", "pkg/b/syntax_error.txt", "root_other.txt", "foo.txt", "nested.txt"} {
+		if _, ok := got[forbidden]; ok {
+			t.Errorf("unexpected entry %q in scoped collection (got=%v)", forbidden, got)
+		}
+	}
+
+	// End-to-end overlay sync preserves pre-existing guest files outside --paths.
+	guestHome := t.TempDir()
+	guestTmp := t.TempDir()
+	archiveTmp := t.TempDir()
+	t.Setenv("TMPDIR", archiveTmp)
+	oldGuest := filepath.Join(guestHome, "repo")
+	writeSyncTree(t, oldGuest, map[string]syncTestFile{
+		"pkg/a/foo.txt":     {data: "old-foo\n", mode: 0o644},
+		"pkg/b/untouch.txt": {data: "keep-guest-b\n", mode: 0o644},
+		"guest_only.txt":    {data: "keep-guest-root\n", mode: 0o644},
+	})
+
+	f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+	stdout, stderr, err := f.run("", "fs", "sync", "9054", src, "repo", "--paths", "pkg/a/foo.txt, pkg/c, pkg/c/sub/nested.txt", "--exclude", "*.tmp", "-o", "json")
+	if err != nil {
+		t.Fatalf("scoped fs sync failed: %v stderr=%q", err, stderr)
+	}
+	var rec fsSyncRecord
+	if err := json.Unmarshal([]byte(stdout), &rec); err != nil {
+		t.Fatalf("invalid json: %v (%q)", err, stdout)
+	}
+	tree := snapshotSyncTree(t, oldGuest)
+	if tree["pkg/a/foo.txt"].Data != "new-foo\n" {
+		t.Fatalf("expected updated pkg/a/foo.txt, got %+v", tree["pkg/a/foo.txt"])
+	}
+	if tree["pkg/c/sub/nested.txt"].Data != "nested-c\n" {
+		t.Fatalf("expected synced pkg/c/sub/nested.txt, got %+v", tree["pkg/c/sub/nested.txt"])
+	}
+	if tree["pkg/b/untouch.txt"].Data != "keep-guest-b\n" || tree["guest_only.txt"].Data != "keep-guest-root\n" {
+		t.Fatalf("untouched guest files outside --paths were modified: %+v", tree)
+	}
+	if _, leaked := tree["pkg/b/syntax_error.txt"]; leaked {
+		t.Fatalf("unscoped host file pkg/b/syntax_error.txt was sent!")
+	}
+	if _, leaked := tree["pkg/a/drop.tmp"]; leaked {
+		t.Fatalf("excluded file pkg/a/drop.tmp was sent!")
+	}
+	assertNoSyncLeftovers(t, guestHome, guestTmp, archiveTmp)
+}
+
+func TestFSSyncScopedPathsRefusesReplacingGuestFileWithImplicitParentDir(t *testing.T) {
+	src := t.TempDir()
+	writeSyncTree(t, src, map[string]syncTestFile{
+		"pkg/a.txt": {data: "new-a\n", mode: 0o644},
+	})
+	guestHome := t.TempDir()
+	guestTmp := t.TempDir()
+	archiveTmp := t.TempDir()
+	t.Setenv("TMPDIR", archiveTmp)
+	guestRepo := filepath.Join(guestHome, "repo")
+	writeSyncTree(t, guestRepo, map[string]syncTestFile{
+		"pkg": {data: "keep-me", mode: 0o644},
+	})
+
+	f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+	_, _, err := f.run("", "fs", "sync", "9054", src, "repo", "--paths", "pkg/a.txt")
+	if err == nil {
+		t.Fatal("expected error when implicit parent pkg conflicts with guest regular file")
+	}
+	if !strings.Contains(err.Error(), "implicit parent") || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got, readErr := os.ReadFile(filepath.Join(guestRepo, "pkg"))
+	if readErr != nil {
+		t.Fatalf("guest file pkg was deleted or unreadable: %v", readErr)
+	}
+	if string(got) != "keep-me" {
+		t.Fatalf("guest file pkg content = %q, want %q", string(got), "keep-me")
+	}
+	assertNoSyncLeftovers(t, guestHome, guestTmp, archiveTmp)
+
+	// Symlink at an implicit parent must also be rejected without touching the symlink or its target.
+	guestHome2 := t.TempDir()
+	guestRepo2 := filepath.Join(guestHome2, "repo")
+	realDir := filepath.Join(guestHome2, "real-dir")
+	if err := os.MkdirAll(guestRepo2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, filepath.Join(guestRepo2, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	f2 := runGuestShellFake(t, guestHome2, []string{"TMPDIR=" + guestTmp}, nil)
+	if _, _, err := f2.run("", "fs", "sync", "9054", src, "repo", "--paths", "pkg/a.txt"); err == nil {
+		t.Fatal("expected error when implicit parent pkg is a symlink")
+	}
+	if _, err := os.Stat(filepath.Join(realDir, "a.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file leaked through symlinked implicit parent: err=%v", err)
+	}
+}
+
+func TestFSSyncScopedPathsLocalSymlinkParentRefusesGuestRegularFile(t *testing.T) {
+	src := t.TempDir()
+	realDir := filepath.Join(src, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "a.txt"), []byte("new-a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(src, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := collectFSSyncEntriesScoped(src, []string{"pkg/a.txt"}, nil, 0)
+	if err != nil {
+		t.Fatalf("collectFSSyncEntriesScoped failed: %v", err)
+	}
+	foundImplicit := false
+	for _, e := range entries {
+		if e.Rel == "pkg" && e.ImplicitDir && e.Mode.IsDir() {
+			foundImplicit = true
+		}
+	}
+	if !foundImplicit {
+		t.Fatalf("expected resolved symlink parent pkg to be recorded as ImplicitDir dir, got %+v", entries)
+	}
+	// Defensive check: even if an ancestor lacked ImplicitDir on its entry, implicitParentDirs must include it.
+	defensive := implicitParentDirs([]fsSyncEntry{{Rel: "pkg/sub/a.txt", Mode: 0o644}}, []string{"pkg/sub/a.txt"})
+	if len(defensive) != 2 || defensive[0] != "pkg" || defensive[1] != "pkg/sub" {
+		t.Fatalf("implicitParentDirs defensive = %v, want [pkg pkg/sub]", defensive)
+	}
+
+	guestHome := t.TempDir()
+	guestTmp := t.TempDir()
+	archiveTmp := t.TempDir()
+	t.Setenv("TMPDIR", archiveTmp)
+	guestRepo := filepath.Join(guestHome, "repo")
+	writeSyncTree(t, guestRepo, map[string]syncTestFile{
+		"pkg": {data: "sentinel-keep-me", mode: 0o644},
+	})
+
+	f := runGuestShellFake(t, guestHome, []string{"TMPDIR=" + guestTmp}, nil)
+	_, _, err = f.run("", "fs", "sync", "9054", src, "repo", "--paths", "pkg/a.txt")
+	if err == nil {
+		t.Fatal("expected error when local symlink parent pkg conflicts with guest regular file")
+	}
+	if !strings.Contains(err.Error(), "implicit parent") || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got, readErr := os.ReadFile(filepath.Join(guestRepo, "pkg"))
+	if readErr != nil {
+		t.Fatalf("guest file pkg was deleted or unreadable: %v", readErr)
+	}
+	if string(got) != "sentinel-keep-me" {
+		t.Fatalf("guest file pkg content = %q, want %q", string(got), "sentinel-keep-me")
+	}
+	assertNoSyncLeftovers(t, guestHome, guestTmp, archiveTmp)
+}
+
+func TestFSSyncScopedPathsValidationRejectsTraversalAndInvalidModes(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeSyncTree(t, root, map[string]syncTestFile{
+		"pkg/a.txt": {data: "ok", mode: 0o644},
+	})
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(root, "escape_file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{
+		"",
+		"   ",
+		"/etc/passwd",
+		"../outside",
+		"pkg/../pkg/a.txt",
+		"pkg/missing.txt",
+		"escape_file",
+		"escape_dir/secret.txt",
+		"pkg/a\x00.txt",
+		".",
+	} {
+		_, err := normalizeFSSyncScopedPaths(root, []string{bad})
+		if errorCode(err) != "SW_FS_SYNC_INVALID" {
+			t.Errorf("normalizeFSSyncScopedPaths(%q) = %v (code=%q), want SW_FS_SYNC_INVALID", bad, err, errorCode(err))
+		}
+	}
+
+	f := startExecFakeDaemon(t)
+	for _, args := range [][]string{
+		{"fs", "sync", "9054", root, "repo", "--pull", "--paths", "pkg/a.txt"},
+		{"fs", "sync", "9054", root, "repo", "--two-way", "--paths", "pkg/a.txt"},
+		{"fs", "sync", "9054", root, filepath.Join(root, "pkg/a.txt"), "repo", "--paths", "pkg/a.txt"},
+		{"fs", "sync", "9054", filepath.Join(root, "pkg/a.txt"), "repo", "--paths", "a.txt"},
+	} {
+		_, _, err := f.run("", args...)
+		if errorCode(err) != "SW_FS_SYNC_INVALID" {
+			t.Errorf("sw %v: got err=%v (code=%q), want SW_FS_SYNC_INVALID", args, err, errorCode(err))
+		}
+	}
+}

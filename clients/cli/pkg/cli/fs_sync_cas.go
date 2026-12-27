@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -187,6 +188,18 @@ func scanCASSyncEntries(entries []fsSyncEntry, chunkSize int64) ([]casFileEntry,
 	return files, locs, nil
 }
 
+func pathInFSSyncScope(rel string, scopedPaths []string) bool {
+	if len(scopedPaths) == 0 {
+		return true
+	}
+	for _, s := range scopedPaths {
+		if rel == s || strings.HasPrefix(rel, s+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func planCASSync(
 	source []casFileEntry,
 	target map[string]casFileEntry,
@@ -194,6 +207,18 @@ func planCASSync(
 	policy string,
 	allowDelete bool,
 	excludes ...string,
+) casSyncPlan {
+	return planCASSyncScoped(source, target, baseline, policy, allowDelete, excludes, nil)
+}
+
+func planCASSyncScoped(
+	source []casFileEntry,
+	target map[string]casFileEntry,
+	baseline map[string]string,
+	policy string,
+	allowDelete bool,
+	excludes []string,
+	scopedPaths []string,
 ) casSyncPlan {
 	plan := casSyncPlan{
 		Writes:       make([]casApplyItem, 0),
@@ -281,6 +306,9 @@ func planCASSync(
 			if _, stillPresent := srcPaths[p]; stillPresent {
 				continue
 			}
+			if len(scopedPaths) > 0 && !pathInFSSyncScope(p, scopedPaths) {
+				continue
+			}
 			if len(excludes) > 0 && fsSyncExcluded(p, excludes) {
 				continue
 			}
@@ -311,8 +339,30 @@ type casBaselineScope struct {
 	GuestDir        string
 	Repo            string
 	Sources         []string
+	ScopedPaths     []string
 	Excludes        []string
 	CacheDir        string
+}
+
+func normalizeCASScopedPaths(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(p)))
+		cleaned = strings.Trim(cleaned, "/")
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if _, dup := seen[cleaned]; !dup {
+			seen[cleaned] = struct{}{}
+			out = append(out, cleaned)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func casBaselineFilePath(scope casBaselineScope) (string, error) {
@@ -339,9 +389,10 @@ func casBaselineFilePath(scope casBaselineScope) (string, error) {
 	sort.Strings(normSources)
 	normExcludes := append([]string(nil), scope.Excludes...)
 	sort.Strings(normExcludes)
+	normScoped := normalizeCASScopedPaths(scope.ScopedPaths)
 
 	h := sha256.New()
-	for _, part := range []string{
+	parts := []string{
 		"v2",
 		scope.Machine,
 		scope.MachineIdentity,
@@ -350,7 +401,11 @@ func casBaselineFilePath(scope casBaselineScope) (string, error) {
 		scope.Repo,
 		strings.Join(normSources, "\x1f"),
 		strings.Join(normExcludes, "\x1f"),
-	} {
+	}
+	if len(normScoped) > 0 {
+		parts = append(parts, "scoped", strings.Join(normScoped, "\x1f"))
+	}
+	for _, part := range parts {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
 	}
@@ -395,29 +450,242 @@ root = sys.argv[1]
 if root == "~": root = os.path.expanduser("~")
 elif root.startswith("~/"): root = os.path.join(os.path.expanduser("~"), root[2:])
 elif not os.path.isabs(root): root = os.path.join(os.getcwd(), root)
+raw_stdin = sys.stdin.read() or "[]"
+payload = json.loads(raw_stdin)
+if isinstance(payload, dict):
+    digests = payload.get("digests") or []
+    scoped_paths = payload.get("scoped_paths") or []
+    excludes = payload.get("excludes") or []
+    baseline_paths = payload.get("baseline_paths") or []
+else:
+    digests = payload
+    scoped_paths = []
+    excludes = []
+    baseline_paths = []
+
+def go_path_match(pattern, name):
+    pi, ni = 0, 0
+    plen, nlen = len(pattern), len(name)
+    while pi < plen:
+        c = pattern[pi]
+        if c == "*":
+            while pi < plen and pattern[pi] == "*":
+                pi += 1
+            if pi == plen:
+                return "/" not in name[ni:]
+            while True:
+                if go_path_match(pattern[pi:], name[ni:]):
+                    return True
+                if ni >= nlen or name[ni] == "/":
+                    return False
+                ni += 1
+        if ni >= nlen:
+            return False
+        if c == "?":
+            if name[ni] == "/":
+                return False
+            pi += 1
+            ni += 1
+        elif c == "\\":
+            pi += 1
+            if pi >= plen or name[ni] != pattern[pi]:
+                return False
+            pi += 1
+            ni += 1
+        elif c == "[":
+            pi += 1
+            neg = False
+            if pi < plen and pattern[pi] == "^":
+                neg = True
+                pi += 1
+            matched = False
+            nrange = 0
+            closed = False
+            while True:
+                if pi >= plen:
+                    return False
+                if pattern[pi] == "]" and nrange > 0:
+                    pi += 1
+                    closed = True
+                    break
+                if pattern[pi] == "-" or pattern[pi] == "]":
+                    return False
+                lo = pattern[pi]
+                if lo == "\\":
+                    pi += 1
+                    if pi >= plen:
+                        return False
+                    lo = pattern[pi]
+                pi += 1
+                hi = lo
+                if pi < plen and pattern[pi] == "-":
+                    pi += 1
+                    if pi >= plen or pattern[pi] == "-" or pattern[pi] == "]":
+                        return False
+                    hi = pattern[pi]
+                    if hi == "\\":
+                        pi += 1
+                        if pi >= plen:
+                            return False
+                        hi = pattern[pi]
+                    pi += 1
+                nrange += 1
+                if lo <= name[ni] <= hi:
+                    matched = True
+            if not closed or matched == neg:
+                return False
+            ni += 1
+        else:
+            if name[ni] != c:
+                return False
+            pi += 1
+            ni += 1
+    return ni == nlen
+
+def is_excluded(rel):
+    if not excludes:
+        return False
+    base = os.path.basename(rel)
+    for pat in excludes:
+        if go_path_match(pat, rel) or go_path_match(pat, base):
+            return True
+    return False
+
+def ancestor_excluded(rel):
+    if not excludes:
+        return False
+    parts = rel.split("/")
+    for i in range(1, len(parts) + 1):
+        if is_excluded("/".join(parts[:i])):
+            return True
+    return False
+
+def in_scope(rel, scopes):
+    for sp in scopes:
+        if rel == sp or rel.startswith(sp + "/"):
+            return True
+    return False
+
+def normalize_scopes(raw_list):
+    out = []
+    seen = set()
+    for p in raw_list:
+        s = p.replace("\\", "/").strip().strip("/")
+        while "//" in s:
+            s = s.replace("//", "/")
+        if not s or s == "." or s.startswith("/"):
+            continue
+        if any(seg == ".." or seg == "." or seg == "" for seg in s.split("/")):
+            continue
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+def safe_ancestors_path(root_dir, rel):
+    parts = rel.split("/")
+    cur = root_dir
+    for seg in parts[:-1]:
+        cur = os.path.join(cur, seg)
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return None
+    return os.path.join(cur, parts[-1])
+
 entries = {}
+def record_file(rel, full):
+    if rel.startswith(".cache/sw-cas") or is_excluded(rel):
+        return
+    base = os.path.basename(rel)
+    if base.startswith(".sw-gt-") or base.startswith(".sw-cas-"):
+        return
+    safe_full = safe_ancestors_path(root, rel)
+    if safe_full is None:
+        return
+    try:
+        st = os.lstat(safe_full)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if not stat.S_ISREG(st.st_mode):
+        entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": "__non_regular__"}
+        return
+    h = hashlib.sha256()
+    try:
+        with open(safe_full, "rb") as f:
+            while True:
+                b = f.read(65536)
+                if not b: break
+                h.update(b)
+    except FileNotFoundError:
+        return
+    entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": h.hexdigest()}
+
+norm_scopes = normalize_scopes(scoped_paths)
 if os.path.isdir(root):
-    for dp, dns, fns in os.walk(root, followlinks=False):
-        dns[:] = sorted(d for d in dns if not d.startswith(".sw-"))
-        for fn in sorted(fns):
-            if fn.startswith(".sw-gt-") or fn.startswith(".sw-cas-"): continue
-            full = os.path.join(dp, fn)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            if rel.startswith(".cache/sw-cas"): continue
-            st = os.lstat(full)
-            if not stat.S_ISREG(st.st_mode):
-                entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": "__non_regular__"}
+    if norm_scopes:
+        for sp in norm_scopes:
+            if ancestor_excluded(sp):
                 continue
-            h = hashlib.sha256()
-            with open(full, "rb") as f:
-                while True:
-                    b = f.read(65536)
-                    if not b: break
-                    h.update(b)
-            entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": h.hexdigest()}
+            full = safe_ancestors_path(root, sp)
+            if full is None:
+                continue
+            try:
+                st = os.lstat(full)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                record_file(sp, full)
+                continue
+            for dp, dns, fns in os.walk(full, followlinks=False):
+                rel_dp = os.path.relpath(dp, root).replace(os.sep, "/")
+                kept_dns = []
+                for d in sorted(dns):
+                    if d.startswith(".sw-"):
+                        continue
+                    rel_d = d if rel_dp == "." else f"{rel_dp}/{d}"
+                    if rel_d.startswith(".cache/sw-cas") or is_excluded(rel_d):
+                        continue
+                    kept_dns.append(d)
+                dns[:] = kept_dns
+                for fn in sorted(fns):
+                    if fn.startswith(".sw-gt-") or fn.startswith(".sw-cas-"):
+                        continue
+                    rel = fn if rel_dp == "." else f"{rel_dp}/{fn}"
+                    if rel.startswith(".cache/sw-cas") or is_excluded(rel):
+                        continue
+                    record_file(rel, os.path.join(dp, fn))
+        for bp in normalize_scopes(baseline_paths):
+            if bp in entries or ancestor_excluded(bp) or not in_scope(bp, norm_scopes):
+                continue
+            full_bp = safe_ancestors_path(root, bp)
+            if full_bp is None:
+                continue
+            record_file(bp, full_bp)
+    else:
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            dns[:] = sorted(d for d in dns if not d.startswith(".sw-"))
+            for fn in sorted(fns):
+                if fn.startswith(".sw-gt-") or fn.startswith(".sw-cas-"): continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                if rel.startswith(".cache/sw-cas"): continue
+                st = os.lstat(full)
+                if not stat.S_ISREG(st.st_mode):
+                    entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": "__non_regular__"}
+                    continue
+                h = hashlib.sha256()
+                with open(full, "rb") as f:
+                    while True:
+                        b = f.read(65536)
+                        if not b: break
+                        h.update(b)
+                entries[rel] = {"path": rel, "size": st.st_size, "mode": st.st_mode & 0o777, "sha256": h.hexdigest()}
 cas_dir = os.path.join(os.path.expanduser("~"), ".cache", "sw-cas")
 present = []
-for d in json.loads(sys.stdin.read() or "[]"):
+for d in digests:
     if len(d) == 64 and all(c in "0123456789abcdef" for c in d):
         p = os.path.join(cas_dir, d[:2], d)
         if os.path.isfile(p):
@@ -459,44 +727,95 @@ os.replace(tmp, os.path.join(shard, digest))
 `
 
 const pyGuestCASApply = `
-import fcntl, hashlib, json, os, stat, sys
+import errno, fcntl, hashlib, json, os, stat, sys
 
-def file_sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
+def is_parent_not_dir_err(exc):
+    return isinstance(exc, NotADirectoryError) or (
+        isinstance(exc, OSError) and exc.errno in (errno.ELOOP, errno.ENOTDIR)
+    )
+
+def open_parent_dir(root_fd, rel, create=False):
+    parts = rel.split("/")
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError("invalid relative path")
+    base = parts[-1]
+    parents = parts[:-1]
+    cur = os.dup(root_fd)
+    try:
+        for seg in parents:
+            try:
+                st = os.lstat(seg, dir_fd=cur)
+            except FileNotFoundError:
+                if not create:
+                    os.close(cur)
+                    return None, base
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur)
+                except FileExistsError:
+                    pass
+                st = os.lstat(seg, dir_fd=cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(f"parent segment {seg!r} is not a directory")
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur, base
+    except BaseException:
+        os.close(cur)
+        raise
+
+def file_sha256_at(dir_fd, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise NotADirectoryError("target is not a regular file")
+        h = hashlib.sha256()
         while True:
-            b = f.read(65536)
+            b = os.read(fd, 65536)
             if not b:
                 break
             h.update(b)
-    return h.hexdigest()
+        return h.hexdigest()
+    finally:
+        os.close(fd)
 
-def publish_conflict_copy(root, tmp, rel, expected_sha):
-    base = f"{rel}.sw-conflict-{expected_sha[:8]}"
+def publish_conflict_copy(parent_fd, tmp_name, base_name, expected_sha):
+    base = f"{base_name}.sw-conflict-{expected_sha[:8]}"
     for i in range(100):
         cand = base if i == 0 else f"{base}-{i}"
-        dst = os.path.join(root, *cand.split("/"))
-        parent = os.path.dirname(dst)
-        os.makedirs(parent, mode=0o755, exist_ok=True)
         try:
-            os.link(tmp, dst)
+            os.link(tmp_name, cand, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except FileExistsError:
             try:
-                st = os.lstat(dst)
-                if stat.S_ISREG(st.st_mode) and file_sha256(dst) == expected_sha:
-                    try: os.unlink(tmp)
+                st = os.lstat(cand, dir_fd=parent_fd)
+                if stat.S_ISREG(st.st_mode) and file_sha256_at(parent_fd, cand) == expected_sha:
+                    try: os.unlink(tmp_name, dir_fd=parent_fd)
                     except OSError: pass
                     return False
             except FileNotFoundError:
                 continue
             continue
-        try: os.unlink(tmp)
+        try: os.unlink(tmp_name, dir_fd=parent_fd)
         except OSError: pass
-        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-        try: os.fsync(dfd)
-        finally: os.close(dfd)
+        os.fsync(parent_fd)
         return True
     sys.exit(44)
+
+def cleanup_staged(root_fd, items):
+    for _, _, _, rel, tmp_name in items:
+        try:
+            pfd, _ = open_parent_dir(root_fd, rel, create=False)
+        except (OSError, ValueError):
+            continue
+        if pfd is None:
+            continue
+        try:
+            os.unlink(tmp_name, dir_fd=pfd)
+        except OSError:
+            pass
+        finally:
+            os.close(pfd)
 
 root = sys.argv[1]
 if root == "~": root = os.path.expanduser("~")
@@ -509,133 +828,40 @@ lock_name = ".apply-lock-" + hashlib.sha256(os.path.realpath(root).encode("utf-8
 lock_fd = os.open(os.path.join(cas_dir, lock_name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
 fcntl.flock(lock_fd, fcntl.LOCK_EX)
 try:
-    spec = json.loads(sys.stdin.read())
-    policy = spec.get("policy") or "fail"
-    writes = spec.get("writes") or []
-    deletes = spec.get("deletes") or []
-    conflicts = []
-    runnable_writes = []
-    for item in writes:
-        rel = item["path"]
-        dst = os.path.join(root, *rel.split("/"))
-        conflict_copy = bool(item.get("conflict_copy"))
-        base_sha = item.get("base_sha256") or ""
-        try:
-            st = os.lstat(dst)
-        except FileNotFoundError:
-            st = None
-        existed_at_preflight = st is not None
-        if policy != "overwrite" and not conflict_copy and st is not None:
-            if not stat.S_ISREG(st.st_mode):
-                conflicts.append({"path": rel, "reason": "not_regular"})
-                continue
-            live_sha = file_sha256(dst)
-            if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
-                conflicts.append({
-                    "path": rel,
-                    "reason": "target_modified" if base_sha else "target_exists",
-                    "target_sha256": live_sha,
-                })
-                if policy == "keep_both":
-                    conflict_copy = True
-                else:
-                    continue
-        runnable_writes.append((item, conflict_copy, existed_at_preflight))
-
-    runnable_deletes = []
-    for d in deletes:
-        rel = d["path"]
-        dst = os.path.join(root, *rel.split("/"))
-        try:
-            st = os.lstat(dst)
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            conflicts.append({"path": rel, "reason": "delete_not_regular"})
-            continue
-        if policy != "overwrite":
-            live_sha = file_sha256(dst)
-            if live_sha != (d.get("base_sha256") or ""):
-                conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
-                continue
-        runnable_deletes.append((d, rel, dst))
-
-    if conflicts and policy == "fail":
-        print(json.dumps({"applied": False, "written": 0, "deleted": 0, "conflicts": conflicts}))
-        sys.exit(0)
-
-    staged = []
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for idx, (item, conflict_copy, existed_at_preflight) in enumerate(runnable_writes):
+        spec = json.loads(sys.stdin.read())
+        policy = spec.get("policy") or "fail"
+        writes = spec.get("writes") or []
+        deletes = spec.get("deletes") or []
+        conflicts = []
+        hard_conflict = False
+        runnable_writes = []
+        for item in writes:
             rel = item["path"]
-            dst = os.path.join(root, *rel.split("/"))
-            parent = os.path.dirname(dst)
-            os.makedirs(parent, mode=0o755, exist_ok=True)
-            tmp = os.path.join(parent, f".sw-cas-{os.getpid()}-{idx}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            h = hashlib.sha256()
-            sz = 0
-            try:
-                for d in (item.get("chunks") or []):
-                    with open(os.path.join(cas_dir, d[:2], d), "rb") as cf:
-                        data = cf.read()
-                    if hashlib.sha256(data).hexdigest() != d:
-                        sys.exit(43)
-                    os.write(fd, data)
-                    h.update(data)
-                    sz += len(data)
-                if sz != item["size"] or h.hexdigest() != item["sha256"]:
-                    sys.exit(43)
-                os.fchmod(fd, (item["mode"] & 0o777) or 0o644)
-                os.fsync(fd)
-            except BaseException:
-                os.close(fd)
-                try: os.unlink(tmp)
-                except OSError: pass
-                raise
-            os.close(fd)
-            staged.append((item, conflict_copy, existed_at_preflight, rel, parent, tmp, dst))
-
-        written = 0
-        deleted = 0
-        for idx, (item, conflict_copy, existed_at_preflight, rel, parent, tmp, dst) in enumerate(staged):
+            conflict_copy = bool(item.get("conflict_copy"))
             base_sha = item.get("base_sha256") or ""
-            if conflict_copy:
-                if publish_conflict_copy(root, tmp, rel, item["sha256"]):
-                    written += 1
-                continue
-            if policy != "overwrite":
-                try:
-                    st = os.lstat(dst)
-                except FileNotFoundError:
-                    st = None
-                if st is None:
-                    if existed_at_preflight:
-                        conflicts.append({"path": rel, "reason": "target_deleted"})
-                        if policy == "keep_both":
-                            if publish_conflict_copy(root, tmp, rel, item["sha256"]):
-                                written += 1
-                            continue
-                        try: os.unlink(tmp)
-                        except OSError: pass
-                        for _, _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
-                            try: os.unlink(rem_tmp)
-                            except OSError: pass
-                        print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
-                        sys.exit(0)
-                else:
+            try:
+                pfd, base_name = open_parent_dir(root_fd, rel, create=False)
+            except (OSError, ValueError) as exc:
+                if is_parent_not_dir_err(exc) or isinstance(exc, ValueError):
+                    conflicts.append({"path": rel, "reason": "parent_not_directory"})
+                    hard_conflict = True
+                    continue
+                raise
+            st = None
+            try:
+                if pfd is not None:
+                    try:
+                        st = os.lstat(base_name, dir_fd=pfd)
+                    except FileNotFoundError:
+                        st = None
+                existed_at_preflight = st is not None
+                if policy != "overwrite" and not conflict_copy and st is not None:
                     if not stat.S_ISREG(st.st_mode):
                         conflicts.append({"path": rel, "reason": "not_regular"})
-                        try: os.unlink(tmp)
-                        except OSError: pass
-                        if policy == "fail":
-                            for _, _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
-                                try: os.unlink(rem_tmp)
-                                except OSError: pass
-                            print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
-                            sys.exit(0)
                         continue
-                    live_sha = file_sha256(dst)
+                    live_sha = file_sha256_at(pfd, base_name)
                     if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
                         conflicts.append({
                             "path": rel,
@@ -643,53 +869,202 @@ try:
                             "target_sha256": live_sha,
                         })
                         if policy == "keep_both":
-                            if publish_conflict_copy(root, tmp, rel, item["sha256"]):
-                                written += 1
+                            conflict_copy = True
+                        else:
                             continue
-                        try: os.unlink(tmp)
+            finally:
+                if pfd is not None:
+                    os.close(pfd)
+            runnable_writes.append((item, conflict_copy, existed_at_preflight))
+
+        runnable_deletes = []
+        for d in deletes:
+            rel = d["path"]
+            try:
+                pfd, base_name = open_parent_dir(root_fd, rel, create=False)
+            except (OSError, ValueError) as exc:
+                if is_parent_not_dir_err(exc) or isinstance(exc, ValueError):
+                    conflicts.append({"path": rel, "reason": "parent_not_directory"})
+                    hard_conflict = True
+                    continue
+                raise
+            if pfd is None:
+                continue
+            try:
+                try:
+                    st = os.lstat(base_name, dir_fd=pfd)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    conflicts.append({"path": rel, "reason": "delete_not_regular"})
+                    continue
+                if policy != "overwrite":
+                    live_sha = file_sha256_at(pfd, base_name)
+                    if live_sha != (d.get("base_sha256") or ""):
+                        conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
+                        continue
+            finally:
+                os.close(pfd)
+            runnable_deletes.append((d, rel))
+
+        if hard_conflict or (conflicts and policy == "fail"):
+            print(json.dumps({"applied": False, "written": 0, "deleted": 0, "conflicts": conflicts}))
+            sys.exit(0)
+
+        staged = []
+        try:
+            for idx, (item, conflict_copy, existed_at_preflight) in enumerate(runnable_writes):
+                rel = item["path"]
+                try:
+                    pfd, base_name = open_parent_dir(root_fd, rel, create=True)
+                except (OSError, ValueError) as exc:
+                    if is_parent_not_dir_err(exc) or isinstance(exc, ValueError):
+                        conflicts.append({"path": rel, "reason": "parent_not_directory"})
+                        cleanup_staged(root_fd, staged)
+                        print(json.dumps({"applied": False, "written": 0, "deleted": 0, "conflicts": conflicts}))
+                        sys.exit(0)
+                    raise
+                tmp_name = f".sw-cas-{os.getpid()}-{idx}.tmp"
+                try:
+                    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pfd)
+                    h = hashlib.sha256()
+                    sz = 0
+                    try:
+                        for d in (item.get("chunks") or []):
+                            with open(os.path.join(cas_dir, d[:2], d), "rb") as cf:
+                                data = cf.read()
+                            if hashlib.sha256(data).hexdigest() != d:
+                                sys.exit(43)
+                            os.write(fd, data)
+                            h.update(data)
+                            sz += len(data)
+                        if sz != item["size"] or h.hexdigest() != item["sha256"]:
+                            sys.exit(43)
+                        os.fchmod(fd, (item["mode"] & 0o777) or 0o644)
+                        os.fsync(fd)
+                    except BaseException:
+                        os.close(fd)
+                        try: os.unlink(tmp_name, dir_fd=pfd)
                         except OSError: pass
-                        for _, _, _, _, _, rem_tmp, _ in staged[idx + 1:]:
-                            try: os.unlink(rem_tmp)
-                            except OSError: pass
+                        raise
+                    os.close(fd)
+                finally:
+                    os.close(pfd)
+                staged.append((item, conflict_copy, existed_at_preflight, rel, tmp_name))
+
+            written = 0
+            deleted = 0
+            for idx, (item, conflict_copy, existed_at_preflight, rel, tmp_name) in enumerate(staged):
+                base_sha = item.get("base_sha256") or ""
+                try:
+                    pfd, base_name = open_parent_dir(root_fd, rel, create=False)
+                except (OSError, ValueError) as exc:
+                    if is_parent_not_dir_err(exc) or isinstance(exc, ValueError):
+                        conflicts.append({"path": rel, "reason": "parent_not_directory"})
+                        cleanup_staged(root_fd, staged[idx:])
                         print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
                         sys.exit(0)
-            os.replace(tmp, dst)
-            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-            try: os.fsync(dfd)
-            finally: os.close(dfd)
-            written += 1
-
-        for d_item, rel, dst in runnable_deletes:
-            try:
-                st = os.lstat(dst)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                conflicts.append({"path": rel, "reason": "delete_not_regular"})
-                if policy == "fail":
+                    raise
+                if pfd is None:
+                    conflicts.append({"path": rel, "reason": "parent_not_directory"})
+                    cleanup_staged(root_fd, staged[idx:])
                     print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
                     sys.exit(0)
-                continue
-            if policy != "overwrite":
-                live_sha = file_sha256(dst)
-                if live_sha != (d_item.get("base_sha256") or ""):
-                    conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
-                    if policy == "fail":
+                try:
+                    if conflict_copy:
+                        if publish_conflict_copy(pfd, tmp_name, base_name, item["sha256"]):
+                            written += 1
+                        continue
+                    if policy != "overwrite":
+                        try:
+                            st = os.lstat(base_name, dir_fd=pfd)
+                        except FileNotFoundError:
+                            st = None
+                        if st is None:
+                            if existed_at_preflight:
+                                conflicts.append({"path": rel, "reason": "target_deleted"})
+                                if policy == "keep_both":
+                                    if publish_conflict_copy(pfd, tmp_name, base_name, item["sha256"]):
+                                        written += 1
+                                    continue
+                                try: os.unlink(tmp_name, dir_fd=pfd)
+                                except OSError: pass
+                                cleanup_staged(root_fd, staged[idx + 1:])
+                                print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                                sys.exit(0)
+                        else:
+                            if not stat.S_ISREG(st.st_mode):
+                                conflicts.append({"path": rel, "reason": "not_regular"})
+                                try: os.unlink(tmp_name, dir_fd=pfd)
+                                except OSError: pass
+                                if policy == "fail":
+                                    cleanup_staged(root_fd, staged[idx + 1:])
+                                    print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                                    sys.exit(0)
+                                continue
+                            live_sha = file_sha256_at(pfd, base_name)
+                            if live_sha != item["sha256"] and (not base_sha or live_sha != base_sha):
+                                conflicts.append({
+                                    "path": rel,
+                                    "reason": "target_modified" if base_sha else "target_exists",
+                                    "target_sha256": live_sha,
+                                })
+                                if policy == "keep_both":
+                                    if publish_conflict_copy(pfd, tmp_name, base_name, item["sha256"]):
+                                        written += 1
+                                    continue
+                                try: os.unlink(tmp_name, dir_fd=pfd)
+                                except OSError: pass
+                                cleanup_staged(root_fd, staged[idx + 1:])
+                                print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                                sys.exit(0)
+                    os.replace(tmp_name, base_name, src_dir_fd=pfd, dst_dir_fd=pfd)
+                    os.fsync(pfd)
+                    written += 1
+                finally:
+                    os.close(pfd)
+
+            for d_item, rel in runnable_deletes:
+                try:
+                    pfd, base_name = open_parent_dir(root_fd, rel, create=False)
+                except (OSError, ValueError) as exc:
+                    if is_parent_not_dir_err(exc) or isinstance(exc, ValueError):
+                        conflicts.append({"path": rel, "reason": "parent_not_directory"})
                         print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
                         sys.exit(0)
+                    raise
+                if pfd is None:
                     continue
-            os.unlink(dst)
-            parent = os.path.dirname(dst)
-            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-            try: os.fsync(dfd)
-            finally: os.close(dfd)
-            deleted += 1
-        print(json.dumps({"applied": True, "written": written, "deleted": deleted, "conflicts": conflicts}))
-    except BaseException:
-        for _, _, _, _, _, rem_tmp, _ in staged:
-            try: os.unlink(rem_tmp)
-            except OSError: pass
-        raise
+                try:
+                    try:
+                        st = os.lstat(base_name, dir_fd=pfd)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        conflicts.append({"path": rel, "reason": "delete_not_regular"})
+                        if policy == "fail":
+                            print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                            sys.exit(0)
+                        continue
+                    if policy != "overwrite":
+                        live_sha = file_sha256_at(pfd, base_name)
+                        if live_sha != (d_item.get("base_sha256") or ""):
+                            conflicts.append({"path": rel, "reason": "delete_modified", "target_sha256": live_sha})
+                            if policy == "fail":
+                                print(json.dumps({"applied": False, "written": written, "deleted": deleted, "conflicts": conflicts}))
+                                sys.exit(0)
+                            continue
+                    os.unlink(base_name, dir_fd=pfd)
+                    os.fsync(pfd)
+                    deleted += 1
+                finally:
+                    os.close(pfd)
+            print(json.dumps({"applied": True, "written": written, "deleted": deleted, "conflicts": conflicts}))
+        except BaseException:
+            cleanup_staged(root_fd, staged)
+            raise
+    finally:
+        os.close(root_fd)
 finally:
     os.close(lock_fd)
 `
@@ -702,6 +1077,7 @@ type casSyncRequest struct {
 	RawGuestPath   string
 	Repo           string
 	Sources        []string
+	ScopedPaths    []string
 	Excludes       []string
 	Entries        []fsSyncEntry
 	ConflictPolicy string
@@ -829,14 +1205,29 @@ func runIncrementalCASSync(
 		allDigests = append(allDigests, d)
 	}
 	sort.Strings(allDigests)
-	digestsJSON, _ := json.Marshal(allDigests)
+	normScoped := normalizeCASScopedPaths(req.ScopedPaths)
+	var probeStdin []byte
+	if len(normScoped) > 0 {
+		probePayload := struct {
+			Digests     []string `json:"digests"`
+			ScopedPaths []string `json:"scoped_paths"`
+			Excludes    []string `json:"excludes,omitempty"`
+		}{
+			Digests:     allDigests,
+			ScopedPaths: normScoped,
+			Excludes:    req.Excludes,
+		}
+		probeStdin, _ = json.Marshal(probePayload)
+	} else {
+		probeStdin, _ = json.Marshal(allDigests)
+	}
 
 	guestCalls := 0
 	probe, err := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:        req.Machine,
 		Argv:           []string{"python3", "-c", pyGuestCASManifest, req.GuestDir},
 		Dir:            req.Dir,
-		Stdin:          string(digestsJSON),
+		Stdin:          string(probeStdin),
 		TimeoutSeconds: req.TimeoutSeconds,
 		LocalHost:      req.LocalHost,
 	})
@@ -863,11 +1254,12 @@ func runIncrementalCASSync(
 		GuestDir:        req.GuestDir,
 		Repo:            req.Repo,
 		Sources:         req.Sources,
+		ScopedPaths:     req.ScopedPaths,
 		Excludes:        req.Excludes,
 		CacheDir:        req.CacheDir,
 	}
 	baseline := loadCASBaseline(baselineScope)
-	plan := planCASSync(sourceFiles, manifestResp.Entries, baseline, req.ConflictPolicy, req.AllowDelete, req.Excludes...)
+	plan := planCASSyncScoped(sourceFiles, manifestResp.Entries, baseline, req.ConflictPolicy, req.AllowDelete, req.Excludes, normScoped)
 
 	if req.PlanOnly {
 		var plannedBytes int64

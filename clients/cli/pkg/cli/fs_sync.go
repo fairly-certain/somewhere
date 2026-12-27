@@ -118,6 +118,8 @@ const fsSyncOverlayScript = `sw_overlay() {
 //	   an archive already uploaded and verified by uploadVerifiedFileViaDaemonExec
 //	$4 expected archive byte count (stdin mode)
 //	$5 expected archive SHA-256 (stdin mode)
+//	$6.. optional implicit parent directory paths that must not replace an
+//	   existing non-directory in the guest target
 //
 // Nothing that exists under the target changes until the archive is verified
 // and fully extracted into staging. The script works with GNU tar, busybox tar
@@ -157,6 +159,14 @@ if [ "$3" = - ]; then
 fi
 ` + fsSyncOverlayScript + `if [ -d "$target" ]; then
   merge=1
+  shift 5 2>/dev/null || shift "$#"
+  for sw_ip in "$@"; do
+    [ -n "$sw_ip" ] || continue
+    if { [ -e "$target/$sw_ip" ] || [ -L "$target/$sw_ip" ]; } && { [ ! -d "$target/$sw_ip" ] || [ -L "$target/$sw_ip" ]; }; then
+      echo "sw fs sync: implicit parent $target/$sw_ip exists and is not a directory; $target was not modified" >&2
+      exit 1
+    fi
+  done
   sw_s="$target/.sw-sync.$nonce"
 else
   if [ -e "$target" ] || [ -L "$target" ]; then echo "sw fs sync: $target exists and is not a directory; it was not modified" >&2; exit 1; fi
@@ -205,13 +215,14 @@ func fsSyncGuestShellDied(status int) bool {
 }
 
 type fsSyncEntry struct {
-	Rel     string // slash-separated path inside the guest dir
-	Source  string // host path
-	Origin  string // CLI source argument that contributed the entry
-	Mode    fs.FileMode
-	Size    int64
-	ModTime time.Time
-	Link    string
+	Rel         string // slash-separated path inside the guest dir
+	Source      string // host path
+	Origin      string // CLI source argument that contributed the entry
+	Mode        fs.FileMode
+	Size        int64
+	ModTime     time.Time
+	Link        string
+	ImplicitDir bool
 }
 
 func (e fsSyncEntry) kind() string {
@@ -251,6 +262,7 @@ type fsSyncRecord struct {
 func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var repoName, rootDir string
 	var excludes []string
+	var scopedPathsRaw []string
 	timeoutFlag := newDurationSecondsFlag(0, "")
 	var dryRun bool
 	var planOnly bool
@@ -299,6 +311,19 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --exclude pattern %q", pattern)).WithCause(matchErr)
 				}
 			}
+			var scopedPaths []string
+			if cmd.Flags().Changed("paths") {
+				if pullMode || twoWay {
+					return clierror.New("SW_FS_SYNC_INVALID", "--paths is supported for push and --incremental sync only")
+				}
+				if len(sources) != 1 {
+					return clierror.New("SW_FS_SYNC_INVALID", "--paths requires a single <local-dir> argument")
+				}
+				scopedPaths, err = normalizeFSSyncScopedPaths(sources[0], scopedPathsRaw)
+				if err != nil {
+					return err
+				}
+			}
 			if pullMode || twoWay {
 				if len(sources) != 1 {
 					return clierror.New("SW_FS_SYNC_INVALID", "--pull and --two-way require a single <local-dir> argument")
@@ -331,7 +356,12 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			if incremental {
 				maxRawBytes = 0
 			}
-			entries, err := collectFSSyncEntriesWithLimit(sources, excludes, maxRawBytes)
+			var entries []fsSyncEntry
+			if len(scopedPaths) > 0 {
+				entries, err = collectFSSyncEntriesScoped(sources[0], scopedPaths, excludes, maxRawBytes)
+			} else {
+				entries, err = collectFSSyncEntriesWithLimit(sources, excludes, maxRawBytes)
+			}
 			if err != nil {
 				return err
 			}
@@ -344,6 +374,7 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 					RawGuestPath:   args[len(args)-1],
 					Repo:           resolvedRepo,
 					Sources:        sources,
+					ScopedPaths:    scopedPaths,
 					Excludes:       excludes,
 					Entries:        entries,
 					ConflictPolicy: conflictPolicy,
@@ -391,13 +422,14 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 				return err
 			}
 			res, err := sendFSSyncArchive(cmd.Context(), access, fsSyncSend{
-				Machine:        machineArg,
-				Dir:            dir,
-				LocalHost:      localHostName(options.config),
-				GuestDir:       guestDir,
-				Archive:        archive,
-				SHA256:         rec.SHA256,
-				TimeoutSeconds: resolveMachineCPTimeout(timeoutSeconds),
+				Machine:         machineArg,
+				Dir:             dir,
+				LocalHost:       localHostName(options.config),
+				GuestDir:        guestDir,
+				Archive:         archive,
+				SHA256:          rec.SHA256,
+				TimeoutSeconds:  resolveMachineCPTimeout(timeoutSeconds),
+				ImplicitParents: implicitParentDirs(entries, scopedPaths),
 			})
 			if err != nil {
 				return err
@@ -412,6 +444,7 @@ func newFSSyncCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	command.Flags().StringVar(&repoName, "repo", "", "Resolve a relative <guest-dir> inside a manifest repository or a relative path under ~/stack")
 	command.Flags().StringVar(&rootDir, "root", "", "Resolve a relative <guest-dir> inside a directory under ~ (e.g. ~/work or eval-bench/turn8)")
 	command.Flags().StringArrayVar(&excludes, "exclude", nil, "Skip entries whose relative path or basename matches this glob (repeatable)")
+	command.Flags().StringSliceVar(&scopedPathsRaw, "paths", nil, "Sync only these comma-separated relative paths under <local-dir>, preserving relative directory structure (push and --incremental only)")
 	command.Flags().Var(timeoutFlag, "timeout", fmt.Sprintf("Per-call guest timeout in seconds or a Go duration (e.g. 10m; 1..=%d; defaults to %d)", maxMachineCPTimeoutSeconds, defaultMachineCPTimeoutSeconds))
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Print the files and sizes that would be sent without contacting the machine")
 	command.Flags().BoolVar(&planOnly, "plan", false, "Compute and print a live sync plan against the machine without modifying any files")
@@ -560,6 +593,245 @@ func collectFSSyncEntriesWithLimit(sources, excludes []string, maxRawBytes int64
 	// A guest filesystem that folds case (APFS, a macOS bind mount) would resolve
 	// "sub/file" through a symlink named "Sub", and tar would then write outside
 	// the guest dir. The exact-name collision above cannot see that pair.
+	return finalizeFSSyncEntries(byRel)
+}
+
+func isPathWithinRoot(root, candidate string) bool {
+	cleanRoot := filepath.Clean(root)
+	cleanCandidate := filepath.Clean(candidate)
+	if cleanCandidate == cleanRoot {
+		return true
+	}
+	return strings.HasPrefix(cleanCandidate, cleanRoot+string(filepath.Separator))
+}
+
+func checkFSSyncSymlinkWithinRoot(rootReal, fullPath, rawEntry string) error {
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read --paths entry %q", rawEntry)).WithCause(err)
+	}
+	if info.Mode()&fs.ModeSymlink == 0 {
+		return nil
+	}
+	resolved, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("--paths entry %q traverses an unresolvable symlink", rawEntry)).WithCause(err)
+	}
+	if !isPathWithinRoot(rootReal, resolved) {
+		return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("--paths entry %q resolves outside <local-dir>", rawEntry))
+	}
+	return nil
+}
+
+// normalizeFSSyncScopedPaths validates and normalises comma-separated --paths entries
+// against rootDir, rejecting empty/blank entries, absolute paths, NUL bytes, ".." segments,
+// missing paths, and any symlink component escaping rootDir.
+func normalizeFSSyncScopedPaths(rootDir string, rawPaths []string) ([]string, error) {
+	if len(rawPaths) == 0 {
+		return nil, clierror.New("SW_FS_SYNC_INVALID", "--paths must name at least one relative path under <local-dir>")
+	}
+	rootInfo, err := os.Lstat(rootDir)
+	if err != nil {
+		return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read <local-dir> %q", rootDir)).WithCause(err)
+	}
+	if !rootInfo.IsDir() {
+		return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("--paths requires <local-dir> %q to be a directory", rootDir))
+	}
+	rootReal, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot resolve <local-dir> %q", rootDir)).WithCause(err)
+	}
+	rootAbs, err := filepath.Abs(rootReal)
+	if err != nil {
+		return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot resolve <local-dir> %q", rootDir)).WithCause(err)
+	}
+	seen := make(map[string]struct{}, len(rawPaths))
+	out := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", "--paths contains a blank entry")
+		}
+		if strings.ContainsRune(entry, 0) {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --paths entry %q: NUL bytes are not allowed", raw))
+		}
+		slashed := filepath.ToSlash(entry)
+		if filepath.IsAbs(entry) || strings.HasPrefix(slashed, "/") || strings.HasPrefix(entry, `\`) {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --paths entry %q: must be relative to <local-dir>", raw))
+		}
+		for seg := range strings.SplitSeq(slashed, "/") {
+			if seg == ".." {
+				return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --paths entry %q: '..' segments are not allowed", raw))
+			}
+		}
+		cleaned := path.Clean(slashed)
+		if !validFSSyncRel(cleaned) {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("invalid --paths entry %q: must name a relative path inside <local-dir>", raw))
+		}
+		parts := strings.Split(cleaned, "/")
+		cur := rootAbs
+		for _, part := range parts {
+			cur = filepath.Join(cur, part)
+			if err := checkFSSyncSymlinkWithinRoot(rootAbs, cur, raw); err != nil {
+				return nil, err
+			}
+		}
+		parentReal, err := filepath.EvalSymlinks(filepath.Dir(cur))
+		if err != nil || !isPathWithinRoot(rootAbs, parentReal) {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("--paths entry %q resolves outside <local-dir>", raw))
+		}
+		if _, dup := seen[cleaned]; !dup {
+			seen[cleaned] = struct{}{}
+			out = append(out, cleaned)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func fsSyncAncestorExcluded(rel string, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	for i := 1; i <= len(parts); i++ {
+		if fsSyncExcluded(strings.Join(parts[:i], "/"), excludes) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectFSSyncEntriesScoped collects only the specified relative paths under rootDir,
+// preserving their full slash-separated relative path from rootDir (including parent
+// directory entries) and deduplicating overlapping scopes cleanly.
+func collectFSSyncEntriesScoped(rootDir string, scopedPaths, excludes []string, maxRawBytes int64) ([]fsSyncEntry, error) {
+	normalised, err := normalizeFSSyncScopedPaths(rootDir, scopedPaths)
+	if err != nil {
+		return nil, err
+	}
+	byRel := map[string]fsSyncEntry{}
+	var total int64
+	add := func(origin, source, rel string, info fs.FileInfo, implicitDir bool) error {
+		if !validFSSyncRel(rel) {
+			return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot sync %q: invalid relative path %q", source, rel))
+		}
+		if prev, ok := byRel[rel]; ok {
+			if prev.Mode.IsDir() && info.Mode().IsDir() {
+				if !implicitDir && prev.ImplicitDir {
+					prev.ImplicitDir = false
+					byRel[rel] = prev
+				}
+				return nil
+			}
+			if prev.Mode.Type() == info.Mode().Type() && filepath.Clean(prev.Source) == filepath.Clean(source) {
+				return nil
+			}
+			return clierror.New("SW_FS_SYNC_INVALID",
+				fmt.Sprintf("sources %q and %q both produce %q in the guest dir", prev.Origin, origin, rel)).
+				WithHint("Sync them to different guest dirs or exclude one with --exclude.")
+		}
+		mode := info.Mode()
+		entry := fsSyncEntry{Rel: rel, Source: source, Origin: origin, Mode: mode, ModTime: info.ModTime(), ImplicitDir: implicitDir}
+		switch {
+		case mode.IsDir():
+		case mode.IsRegular():
+			entry.Size = info.Size()
+		case mode&fs.ModeSymlink != 0:
+			link, linkErr := os.Readlink(source)
+			if linkErr != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read symlink %q", source)).WithCause(linkErr)
+			}
+			entry.Link = link
+		default:
+			return clierror.New("SW_FS_SYNC_INVALID",
+				fmt.Sprintf("cannot sync %q: unsupported file type %s (only files, directories and symlinks)", source, mode.Type()))
+		}
+		total += entry.Size
+		if maxRawBytes > 0 && total > maxRawBytes {
+			return clierror.New("SW_FS_SYNC_TOO_LARGE",
+				fmt.Sprintf("sources exceed the %d-byte sync limit", maxRawBytes)).
+				WithHint("Exclude large files with --exclude, use --incremental, or copy them with sw machine cp.")
+		}
+		byRel[rel] = entry
+		return nil
+	}
+
+	for _, rel := range normalised {
+		if fsSyncAncestorExcluded(rel, excludes) {
+			continue
+		}
+		parts := strings.Split(rel, "/")
+		for i := 1; i < len(parts); i++ {
+			parentRel := strings.Join(parts[:i], "/")
+			parentSrc := filepath.Join(rootDir, filepath.FromSlash(parentRel))
+			parentInfo, statErr := os.Lstat(parentSrc)
+			if statErr != nil {
+				return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", parentSrc)).WithCause(statErr)
+			}
+			if parentInfo.Mode()&fs.ModeSymlink != 0 {
+				resolvedInfo, resolveErr := os.Stat(parentSrc)
+				if resolveErr != nil {
+					return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read parent directory %q", parentSrc)).WithCause(resolveErr)
+				}
+				if !resolvedInfo.IsDir() {
+					return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("parent %q is not a directory", parentRel))
+				}
+				parentInfo = resolvedInfo
+			}
+			if !parentInfo.IsDir() {
+				return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("parent %q is not a directory", parentRel))
+			}
+			if err := add(rootDir, parentSrc, parentRel, parentInfo, true); err != nil {
+				return nil, err
+			}
+		}
+		fullPath := filepath.Join(rootDir, filepath.FromSlash(rel))
+		info, statErr := os.Lstat(fullPath)
+		if statErr != nil {
+			return nil, clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read source %q", fullPath)).WithCause(statErr)
+		}
+		if !info.IsDir() {
+			if err := add(rootDir, fullPath, rel, info, false); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := add(rootDir, fullPath, rel, info, false); err != nil {
+			return nil, err
+		}
+		walkErr := filepath.WalkDir(fullPath, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", p)).WithCause(err)
+			}
+			if p == fullPath {
+				return nil
+			}
+			entryRel, relErr := filepath.Rel(rootDir, p)
+			if relErr != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot sync %q", p)).WithCause(relErr)
+			}
+			entryRel = filepath.ToSlash(entryRel)
+			if fsSyncExcluded(entryRel, excludes) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			entryInfo, infoErr := d.Info()
+			if infoErr != nil {
+				return clierror.New("SW_FS_SYNC_INVALID", fmt.Sprintf("cannot read %q", p)).WithCause(infoErr)
+			}
+			return add(rootDir, p, entryRel, entryInfo, false)
+		})
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	return finalizeFSSyncEntries(byRel)
+}
+
+func finalizeFSSyncEntries(byRel map[string]fsSyncEntry) ([]fsSyncEntry, error) {
 	symlinks := map[string]string{}
 	for rel, e := range byRel {
 		if e.Mode&fs.ModeSymlink != 0 {
@@ -688,10 +960,42 @@ type fsSyncSend struct {
 	Archive   []byte
 	// ArchivePath names a file that holds the archive instead, of ArchiveBytes. Only the
 	// chunks on their way are then in memory.
-	ArchivePath    string
-	ArchiveBytes   int64
-	SHA256         string
-	TimeoutSeconds int
+	ArchivePath     string
+	ArchiveBytes    int64
+	SHA256          string
+	TimeoutSeconds  int
+	ImplicitParents []string
+}
+
+func implicitParentDirs(entries []fsSyncEntry, scopedPaths []string) []string {
+	seen := map[string]struct{}{}
+	var parents []string
+	addParent := func(rel string) {
+		if !validFSSyncRel(rel) {
+			return
+		}
+		if _, ok := seen[rel]; ok {
+			return
+		}
+		seen[rel] = struct{}{}
+		parents = append(parents, rel)
+	}
+	for _, e := range entries {
+		if e.ImplicitDir && e.Mode.IsDir() {
+			addParent(e.Rel)
+		}
+	}
+	if len(scopedPaths) > 0 {
+		for _, e := range entries {
+			for dir := path.Dir(e.Rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
+				if !pathInFSSyncScope(dir, scopedPaths) {
+					addParent(dir)
+				}
+			}
+		}
+	}
+	sort.Strings(parents)
+	return parents
 }
 
 type fsSyncSendResult struct {
@@ -818,9 +1122,11 @@ func sendFSSyncInOneCall(ctx context.Context, access daemonAccess, req fsSyncSen
 	res, err := runUploadExec(ctx, ctx, access, true, func() daemonExecRequest {
 		nonce := randomUploadNonce()
 		nonces = append(nonces, nonce)
+		argv := []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, "-", strconv.Itoa(len(archive)), req.SHA256}
+		argv = append(argv, req.ImplicitParents...)
 		execReq := daemonExecRequest{
 			Machine:        req.Machine,
-			Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, "-", strconv.Itoa(len(archive)), req.SHA256},
+			Argv:           argv,
 			Dir:            req.Dir,
 			TimeoutSeconds: req.TimeoutSeconds,
 			LocalHost:      req.LocalHost,
@@ -880,9 +1186,11 @@ func sendFSSyncInChunks(ctx context.Context, access daemonAccess, req fsSyncSend
 	if up.Chunks > 1 {
 		uploadCalls++ // finalize
 	}
+	argv := []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, guestArchive, "", ""}
+	argv = append(argv, req.ImplicitParents...)
 	res, err := runDaemonExec(ctx, access, daemonExecRequest{
 		Machine:        machine,
-		Argv:           []string{"sh", "-c", script, fsSyncArg0, req.GuestDir, nonce, guestArchive, "", ""},
+		Argv:           argv,
 		Dir:            req.Dir,
 		TimeoutSeconds: req.TimeoutSeconds,
 		LocalHost:      req.LocalHost,
