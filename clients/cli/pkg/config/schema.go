@@ -95,6 +95,9 @@ type Updates struct {
 	// LiveConvergence switches fleet convergence from dry-run to the live five-wave executor
 	// when ExperimentalConvergence is also enabled.
 	LiveConvergence bool `yaml:"live_convergence" json:"live_convergence"`
+	// AllowDevSigners lists OpenSSH SHA-256 fingerprints ("SHA256:...") permitted to verify
+	// sw-dev-release signatures on local-channel manifests. Empty rejects all dev signers.
+	AllowDevSigners []string `yaml:"allow_dev_signers,omitempty" json:"allow_dev_signers,omitempty"`
 }
 
 // CheckIntervalDuration parses Updates.CheckInterval: 15m when empty, 0 when the check is

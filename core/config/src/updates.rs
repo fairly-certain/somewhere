@@ -3,6 +3,8 @@
 //! The Go updater stages and applies; `forged` only reads and reports, so a value here never
 //! changes a running build by itself.
 
+use std::collections::BTreeSet;
+
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,7 @@ pub const KEYS: &[&str] = &[
     "idle_auto_apply",
     "experimental_convergence",
     "live_convergence",
+    "allow_dev_signers",
 ];
 
 /// `updates`.
@@ -43,6 +46,8 @@ pub struct Updates {
     pub experimental_convergence: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_convergence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_dev_signers: Option<Vec<String>>,
 }
 
 impl Updates {
@@ -125,13 +130,67 @@ impl Updates {
         self.experimental_convergence() && self.live_convergence.unwrap_or(false)
     }
 
+    /// Allowed development-signer OpenSSH SHA-256 public key fingerprints; empty by default
+    /// (fail-closed). Deduplicates valid entries while preserving order.
+    pub fn allow_dev_signers(&self) -> Result<Vec<String>, ConfigError> {
+        let Some(entries) = self.allow_dev_signers.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if !is_valid_openssh_sha256_fingerprint(entry) {
+                return Err(ConfigError::validation(format!(
+                    "updates.allow_dev_signers entry {entry:?} is not a valid OpenSSH SHA256:<43-char base64> fingerprint"
+                )));
+            }
+            if seen.insert(entry.as_str()) {
+                out.push(entry.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// Every value read, so a mistake is refused when the file is loaded.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.channel()?;
         self.manifest_url()?;
         self.check_interval()?;
+        self.allow_dev_signers()?;
         Ok(())
     }
+}
+
+fn base64_std_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strictly validates an OpenSSH SHA-256 fingerprint: `"SHA256:"` followed by exactly 43
+/// standard unpadded Base64 characters decoding to 32 bytes (trailing 2 padding bits zero).
+fn is_valid_openssh_sha256_fingerprint(entry: &str) -> bool {
+    let Some(digest) = entry.strip_prefix("SHA256:") else {
+        return false;
+    };
+    let bytes = digest.as_bytes();
+    if bytes.len() != 43 {
+        return false;
+    }
+    let mut last_val = 0u8;
+    for &b in bytes {
+        let Some(val) = base64_std_value(b) else {
+            return false;
+        };
+        last_val = val;
+    }
+    // 32 bytes (256 bits) occupy 43 * 6 = 258 bits; the final 2 bits must be zero.
+    last_val & 0b11 == 0
 }
 
 #[cfg(test)]
@@ -146,6 +205,104 @@ mod tests {
         assert_eq!(updates.check_interval(), Ok(Some(DEFAULT_CHECK_INTERVAL)));
         assert!(!updates.idle_auto_apply());
         assert!(!updates.experimental_convergence());
+        assert_eq!(updates.allow_dev_signers(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn allow_dev_signers_defaults_empty_deduplicates_and_loads_from_toml() {
+        assert!(KEYS.contains(&"allow_dev_signers"));
+        assert_eq!(Updates::default().allow_dev_signers(), Ok(Vec::new()));
+        let empty = Updates {
+            allow_dev_signers: Some(Vec::new()),
+            ..Updates::default()
+        };
+        assert_eq!(empty.allow_dev_signers(), Ok(Vec::new()));
+        assert_eq!(empty.validate(), Ok(()));
+
+        let fp_a = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let fp_b = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let fp_c = "SHA256://////////////////////////////////////////8";
+        let with_dups = Updates {
+            allow_dev_signers: Some(vec![
+                fp_a.into(),
+                fp_b.into(),
+                fp_a.into(),
+                fp_c.into(),
+                fp_b.into(),
+            ]),
+            ..Updates::default()
+        };
+        assert_eq!(
+            with_dups.allow_dev_signers(),
+            Ok(vec![fp_a.into(), fp_b.into(), fp_c.into()])
+        );
+        assert_eq!(with_dups.validate(), Ok(()));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[updates]\nallow_dev_signers = [\n  \"{fp_a}\",\n  \"{fp_b}\",\n  \"{fp_a}\",\n]\n"
+            ),
+        )
+        .expect("write config.toml");
+        let cfg = crate::load(&path).expect("load config.toml");
+        cfg.validate().expect("validate config.toml");
+        assert_eq!(
+            cfg.updates.allow_dev_signers(),
+            Ok(vec![fp_a.into(), fp_b.into()])
+        );
+    }
+
+    #[test]
+    fn allow_dev_signers_rejects_malformed_fingerprints() {
+        let valid = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let invalid_entries = [
+            "",
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", // missing SHA256: prefix
+            "sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", // wrong prefix case
+            "MD5:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff", // wrong algorithm
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF", // 42 chars (too short)
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFUA", // 44 chars (too long)
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF=", // trailing '=' padding
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", // 44 chars with '='
+            " SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", // leading space
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU ", // trailing space
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\n", // trailing newline
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSu\tU", // embedded tab
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSu\x00U", // control char
+            "SHA256:47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", // URL-safe base64 chars
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFV", // non-zero low 2 bits (V=21)
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFW", // non-zero low 2 bits (W=22)
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFX", // non-zero low 2 bits (X=23)
+            "SHA256://////////////////////////////////////////9", // non-zero low 2 bits (9=61)
+            "SHA256:///////////////////////////////////////////", // non-zero low 2 bits (/=63)
+        ];
+        for bad in invalid_entries {
+            let updates = Updates {
+                allow_dev_signers: Some(vec![valid.into(), bad.into()]),
+                ..Updates::default()
+            };
+            let err = updates
+                .validate()
+                .expect_err(&format!("expected rejection for {bad:?}"));
+            assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED", "{bad:?}: {err}");
+            assert!(
+                err.message.contains("updates.allow_dev_signers"),
+                "error must name updates.allow_dev_signers for {bad:?}: {err}"
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bad.toml");
+        std::fs::write(&path, "[updates]\nallow_dev_signers = [\"not-a-fp\"]\n")
+            .expect("write bad.toml");
+        let err = crate::load(&path)
+            .expect("load parses shape")
+            .validate()
+            .expect_err("validate refuses malformed fingerprint");
+        assert!(err.message.contains("updates.allow_dev_signers"), "{err}");
     }
 
     #[test]

@@ -147,6 +147,7 @@ credential values remain in private AWS files.
 | `updates.idle_auto_apply` | boolean | `false` | `SOMEWHERE_UPDATES_IDLE_AUTO_APPLY` | host | next invocation, and swd when it next starts | Let the host updater apply a staged release once the daemon is idle, with no interactive session or live VPN sign-in; off by default. |
 | `updates.experimental_convergence` | boolean | `false` | `SOMEWHERE_UPDATES_EXPERIMENTAL_CONVERGENCE` | host | next invocation, and swd when it next starts | Enable the fleet convergence verbs (host.upgrade.v1, fleet.converge.v1, release.quarantine.v1) on this host; off by default. |
 | `updates.live_convergence` | boolean | `false` | `SOMEWHERE_UPDATES_LIVE_CONVERGENCE` | host | next invocation, and swd when it next starts | Use the live five-wave fleet convergence executor instead of dry-run when updates.experimental_convergence is also true; off by default. |
+| `updates.allow_dev_signers` | list | `[]` | none | host | next invocation, and swd when it next starts | OpenSSH SHA-256 key fingerprints (SHA256:...) allowed to verify sw-dev-release signatures on local-channel manifests; empty rejects all dev signers. |
 <!-- settings:end -->
 
 ## Merge rules

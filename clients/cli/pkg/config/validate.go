@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/netip"
@@ -88,6 +90,7 @@ func (cfg Config) Validate() error {
 		{validProbeTargets(cfg.VPN.ProbeTargets), "vpn.probe_targets entries must be valid host:port targets"},
 		{cfg.Updates.Channel == "" || cfg.Updates.Channel == "stable" || cfg.Updates.Channel == "beta" || cfg.Updates.Channel == "canary" || cfg.Updates.Channel == "local", "updates.channel must be empty, stable, beta, canary or local"},
 		{cfg.Updates.ManifestURL == "" || strings.HasPrefix(cfg.Updates.ManifestURL, "https://") || strings.HasPrefix(cfg.Updates.ManifestURL, "file:///"), "updates.manifest_url must be empty or an https:// or file:/// URL"},
+		{validDevSignerFingerprints(cfg.Updates.AllowDevSigners), "updates.allow_dev_signers entries must be OpenSSH SHA-256 fingerprints (SHA256:<43 base64 chars>)"},
 		{cfg.Accounts.Store == "keychain" || cfg.Accounts.Store == "1password", "accounts.store must be keychain or 1password"},
 		{cfg.Accounts.Store != "1password" || cfg.Accounts.OPVault != "", "accounts.op_vault must name a vault when accounts.store is 1password"},
 		{cfg.AWS.Profile == "" || (present(cfg.AWS.CredentialsFile) && present(cfg.AWS.Region)), "configured AWS synchronization requires aws.credentials_file and aws.region"},
@@ -233,6 +236,27 @@ func validateBundleMap(prefix string, bundles map[string]BundleDesiredConfig) er
 }
 
 // validPort reports whether port is a usable TCP port number.
+func validDevSignerFingerprints(fps []string) bool {
+	for _, fp := range fps {
+		encoded, ok := strings.CutPrefix(fp, "SHA256:")
+		if !ok || len(encoded) != 43 {
+			return false
+		}
+		for i := 0; i < len(encoded); i++ {
+			c := encoded[i]
+			isValid := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+			if !isValid {
+				return false
+			}
+		}
+		decoded, err := base64.RawStdEncoding.Strict().DecodeString(encoded)
+		if err != nil || len(decoded) != sha256.Size {
+			return false
+		}
+	}
+	return true
+}
+
 func validPort(port int) bool { return port > 0 && port <= 65535 }
 
 func validSyntheticPrefix(value string) bool {

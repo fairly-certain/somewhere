@@ -164,3 +164,6 @@ updates:
   # Use the live five-wave fleet convergence executor instead of dry-run when
   # updates.experimental_convergence is also true.
   live_convergence: false
+  # OpenSSH SHA-256 fingerprints ("SHA256:...") permitted to verify sw-dev-release
+  # signatures on local-channel manifests; empty rejects all dev signers.
+  allow_dev_signers: []

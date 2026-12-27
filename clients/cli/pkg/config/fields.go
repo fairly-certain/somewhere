@@ -391,4 +391,7 @@ var fieldTable = []Field{
 	{Key: "updates.live_convergence", Env: "SOMEWHERE_UPDATES_LIVE_CONVERGENCE", Scope: ScopeHost, Applies: AppliesNextRunAndDaemon,
 		Description: "Use the live five-wave fleet convergence executor instead of dry-run when updates.experimental_convergence is also true; off by default.",
 		ptr:         func(c *Config) any { return &c.Updates.LiveConvergence }},
+	{Key: "updates.allow_dev_signers", Scope: ScopeHost, Applies: AppliesNextRunAndDaemon,
+		Description: "OpenSSH SHA-256 key fingerprints (SHA256:...) allowed to verify sw-dev-release signatures on local-channel manifests; empty rejects all dev signers.",
+		ptr:         func(c *Config) any { return &c.Updates.AllowDevSigners }},
 }
