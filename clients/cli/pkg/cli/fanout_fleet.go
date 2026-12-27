@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/fanout"
@@ -246,9 +247,10 @@ func (g *fanoutStartGate) succeeded(epoch int) {
 }
 
 type fanoutGoneRead struct {
-	done chan struct{}
-	rows []viewMachine
-	ok   bool
+	done    chan struct{}
+	waiters atomic.Int32
+	rows    []viewMachine
+	ok      bool
 }
 
 // fanoutGuest is what a machine was last asked to do.
@@ -1115,6 +1117,7 @@ func (f *fanoutFleet) goneSnapshot(ctx context.Context) ([]viewMachine, bool) {
 		return rows, true
 	}
 	if inFlight := f.goneInFlight; inFlight != nil {
+		inFlight.waiters.Add(1)
 		f.goneMu.Unlock()
 		select {
 		case <-inFlight.done:

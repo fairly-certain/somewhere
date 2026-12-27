@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -947,7 +948,16 @@ func TestFanoutGoneCoalescesConcurrentReads(t *testing.T) {
 		})
 	}
 	<-entered
-	time.Sleep(25 * time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fleet.goneMu.Lock()
+		inFlight := fleet.goneInFlight
+		fleet.goneMu.Unlock()
+		if inFlight != nil && inFlight.waiters.Load() == 7 {
+			break
+		}
+		runtime.Gosched()
+	}
 	close(release)
 	wg.Wait()
 	if !fleet.gone(t.Context(), "crew-99") {
@@ -1125,7 +1135,16 @@ func TestFanoutStartGatePaces429WithoutThunderingHerd(t *testing.T) {
 		_, err := gate.ready(t.Context(), time.Now().Add(time.Minute))
 		done <- err
 	}()
-	time.Sleep(5 * time.Millisecond)
+	waitDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(waitDeadline) {
+		gate.mu.Lock()
+		waiting := gate.wake != nil
+		gate.mu.Unlock()
+		if waiting {
+			break
+		}
+		runtime.Gosched()
+	}
 	gate.refuse(errQuota)
 	select {
 	case err := <-done:

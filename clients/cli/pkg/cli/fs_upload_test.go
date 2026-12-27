@@ -1147,11 +1147,10 @@ func TestRunUploadExecReleasesTransferSlotDuringBackoff(t *testing.T) {
 
 	<-failedAt
 	// Shortly after the first attempt returns, the single slot must be free during backoff sleep.
-	time.Sleep(10 * time.Millisecond)
 	select {
 	case access.transfers <- struct{}{}:
 		<-access.transfers
-	default:
+	case <-time.After(time.Second):
 		t.Fatal("transfer semaphore slot remained held during retry backoff sleep")
 	}
 	if err := <-done; err != nil {

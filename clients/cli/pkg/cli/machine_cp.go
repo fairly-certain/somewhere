@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -453,13 +454,17 @@ func tryNativeMachineTransfer(
 		src = remotePath
 		dst = localPath
 	}
+	sizeBytes := int64(math.MaxInt64)
+	if tr.SizeBytes <= math.MaxInt64 {
+		sizeBytes = int64(tr.SizeBytes)
+	}
 	return machineCPResult{
 		Machine:     row.Machine,
 		Instance:    row.ProviderInstance,
 		Direction:   direction,
 		Source:      src,
 		Destination: dst,
-		Bytes:       int64(tr.SizeBytes),
+		Bytes:       sizeBytes,
 		Route:       cmpOr(tr.RouteKind, route),
 		SHA256:      tr.SHA256,
 	}, true, nil
