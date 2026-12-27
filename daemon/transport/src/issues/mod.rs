@@ -14,6 +14,7 @@ mod quality_tests;
 mod signals;
 #[cfg(test)]
 mod tests;
+mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,6 +91,7 @@ pub struct IssuesInput {
     pub peer_owned: BTreeSet<String>,
     pub providers_rows: Vec<Value>,
     pub modules_rows: Vec<Value>,
+    pub updates_rows: Vec<Value>,
     pub peer_names: BTreeMap<String, String>,
 }
 
@@ -243,6 +245,7 @@ pub async fn issues_page(
         ownership_page,
         providers_page,
         mut modules_page,
+        updates_page,
         mut peers_page,
     ) = tokio::join!(
         read_optional_view(daemon, reader, &query.context, "machines"),
@@ -252,6 +255,7 @@ pub async fn issues_page(
         read_optional_view(daemon, reader, &query.context, sw_kernel::ledger::VIEW),
         read_optional_view(daemon, reader, &query.context, "providers"),
         read_optional_view_all(daemon, reader, &query.context, sw_kernel::bundle::VIEW),
+        read_optional_view(daemon, reader, &query.context, "updates"),
         read_optional_view(daemon, reader, &query.context, "peers"),
     );
 
@@ -347,6 +351,7 @@ pub async fn issues_page(
         peer_owned: daemon.peer_owned_resources().into_keys().collect(),
         providers_rows: providers_page.map(|p| p.rows).unwrap_or_default(),
         modules_rows: modules_page.map(|p| p.rows).unwrap_or_default(),
+        updates_rows: updates_page.map(|p| p.rows).unwrap_or_default(),
         peer_names: extract_peer_names(peers_page.as_ref()),
     };
 

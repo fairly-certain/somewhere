@@ -13,6 +13,10 @@
 //! `client.reload_requested` notification rule.
 
 mod check;
+mod components;
+mod components_io;
+#[cfg(test)]
+mod components_tests;
 mod gc;
 mod presence;
 pub mod quarantine;
@@ -37,6 +41,7 @@ use sw_kernel::{
 pub use self::check::{
     ClientRelease, ClientReleaseTarget, Fetch, HttpFetch, LocalSource, Observed, UpdateSource,
 };
+pub use self::components::{ComponentReceipt, ComponentRow, ComponentState, DevOverride};
 pub use self::presence::{ClientPresence, ClientPresenceStore};
 pub use self::quarantine::{QuarantineEntry, QuarantineStore};
 pub use self::repair::{PermittedNextAction, RepairMetadata, convergence_halted_metadata};

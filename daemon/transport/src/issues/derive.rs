@@ -176,6 +176,12 @@ pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
         &mut raw,
     );
     collect_module_issues(&input.modules_rows, &mut raw);
+    super::updates::collect_update_issues(
+        &input.updates_rows,
+        &input.local_daemon_id,
+        &input.peer_names,
+        &mut raw,
+    );
 
     merge_issues(raw)
 }

@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sw_compute::Clock;
 use sw_kernel::{EffectCall, EffectError, EffectFuture, Execute, Receipt};
 
+use super::components::{self, ComponentRow, DevOverride};
 use super::presence::ClientPresenceStore;
 use super::reason;
 use super::version::{self, Channel};
@@ -37,6 +38,11 @@ pub struct Observed {
     pub staged: Result<Option<String>, String>,
     /// The host updater's `update-state.json`.
     pub state: Result<Option<String>, String>,
+    /// The host updater's `dev-override.json` (`Ok(None)` when absent).
+    pub dev_override: Result<Option<String>, String>,
+    /// Component rows scanned from `~/.local/state/somewhere/components/*.json`,
+    /// enriched with `PATH` shadow and stale running binary checks.
+    pub components: Vec<ComponentRow>,
 }
 
 /// Where the check reads the host updater's state and the channel's manifest.
@@ -78,6 +84,7 @@ impl Fetch for HttpFetch {
 /// `https://` through [`Fetch`], `file:///` from disk, and the cached
 /// `release-manifest.json` beside the state when none is configured.
 pub struct LocalSource {
+    home: PathBuf,
     dir: PathBuf,
     manifest_url: Option<String>,
     fetch: Arc<dyn Fetch>,
@@ -95,6 +102,7 @@ impl std::fmt::Debug for LocalSource {
 impl LocalSource {
     pub fn under(home: &Path, manifest_url: Option<String>, fetch: Arc<dyn Fetch>) -> Self {
         Self {
+            home: home.to_path_buf(),
             dir: home.join(".local/share/somewhere"),
             manifest_url,
             fetch,
@@ -110,22 +118,135 @@ impl LocalSource {
     }
 }
 
+fn rewrite_manifest_filename(filename: &str, effective: Channel) -> Option<String> {
+    for prefix in ["release-manifest-", "channel-"] {
+        if let Some(rest) = filename.strip_prefix(prefix)
+            && let Some(ch) = rest.strip_suffix(".json")
+            && Channel::parse(ch).is_some()
+        {
+            return Some(format!("{prefix}{}.json", effective.as_str()));
+        }
+    }
+    None
+}
+
+/// Resolves a configured manifest URL for the effective channel.
+///
+/// Substitutes `{channel}` placeholders unconditionally. When `effective != configured` and no
+/// placeholder is present, rewrites known channel patterns in the path/filename while preserving
+/// scheme, authority, query string, and fragment:
+/// - `release-manifest-<known_channel>.json` -> `release-manifest-<effective>.json`
+/// - `channel-<known_channel>.json` -> `channel-<effective>.json`
+/// - `/<known_channel>/` -> `/<effective>/`
+fn resolve_manifest_url(url: &str, configured: Channel, effective: Channel) -> String {
+    if url.contains("{channel}") {
+        return url.replace("{channel}", effective.as_str());
+    }
+    if effective == configured {
+        return url.to_owned();
+    }
+    let (base, suffix) = match url.find(['?', '#']) {
+        Some(idx) => url.split_at(idx),
+        None => (url, ""),
+    };
+    let (authority, path) = match base.find("://") {
+        Some(scheme_end) => {
+            let after_scheme = &base[scheme_end + 3..];
+            match after_scheme.find('/') {
+                Some(slash) => base.split_at(scheme_end + 3 + slash),
+                None => return url.to_owned(),
+            }
+        }
+        None => ("", base),
+    };
+    let mut segments: Vec<String> = path.split('/').map(str::to_owned).collect();
+    let mut changed = false;
+    if let Some(filename) = segments.last_mut()
+        && let Some(rewritten) = rewrite_manifest_filename(filename, effective)
+    {
+        *filename = rewritten;
+        changed = true;
+    }
+    if segments.len() >= 2 {
+        let dir_end = segments.len() - 1;
+        if changed {
+            if let Some(parent) = segments.get_mut(dir_end - 1)
+                && Channel::parse(parent).is_some()
+            {
+                *parent = effective.as_str().to_owned();
+            }
+        } else if let Some(seg) = segments[..dir_end]
+            .iter_mut()
+            .rev()
+            .find(|s| Channel::parse(s).is_some())
+        {
+            *seg = effective.as_str().to_owned();
+            changed = true;
+        }
+    }
+    if !changed {
+        return url.to_owned();
+    }
+    format!("{authority}{}{suffix}", segments.join("/"))
+}
+
 impl UpdateSource for LocalSource {
-    fn read(&self, _channel: Channel) -> EffectFuture<'_, Observed> {
+    fn read(&self, channel: Channel) -> EffectFuture<'_, Observed> {
         Box::pin(async move {
+            let dev_override = components::read_regular_file_under(
+                &self.home,
+                &self.dir.join("dev-override.json"),
+                components::MAX_RECEIPT_BYTES,
+            );
+            let target_return_channel = dev_override
+                .as_ref()
+                .ok()
+                .and_then(Option::as_deref)
+                .and_then(|text| components::parse_dev_override(text).ok())
+                .filter(|d| d.active)
+                .and_then(|d| d.return_channel_parsed());
+            let effective_channel = target_return_channel.unwrap_or(channel);
             let manifest = match self.manifest_url.as_deref() {
-                Some(url) => match url.strip_prefix("file://") {
-                    Some(path) => Self::file(Path::new(path))
-                        .and_then(|t| t.ok_or_else(|| format!("{path} does not exist"))),
-                    None => self.fetch.get(url).await,
+                Some(url) => {
+                    let effective_url = resolve_manifest_url(url, channel, effective_channel);
+                    match effective_url.strip_prefix("file://") {
+                        Some(path) => Self::file(Path::new(path))
+                            .and_then(|t| t.ok_or_else(|| format!("{path} does not exist"))),
+                        None => self.fetch.get(&effective_url).await,
+                    }
+                    .map(Some)
                 }
-                .map(Some),
-                None => Self::file(&self.dir.join("release-manifest.json")),
+                None => {
+                    let channel_file = self.dir.join(format!(
+                        "release-manifest-{}.json",
+                        effective_channel.as_str()
+                    ));
+                    match components::read_regular_file_under(
+                        &self.home,
+                        &channel_file,
+                        MAX_MANIFEST_BYTES,
+                    ) {
+                        Ok(None) => Self::file(&self.dir.join("release-manifest.json")),
+                        other => other,
+                    }
+                }
             };
+            let home = self.home.clone();
+            let dev_override_for_scan = dev_override.clone();
+            let mut scan_tasks = tokio::task::JoinSet::new();
+            scan_tasks
+                .spawn_blocking(move || components::scan_components(&home, &dev_override_for_scan));
+            let scanned = scan_tasks
+                .join_next()
+                .await
+                .and_then(Result::ok)
+                .unwrap_or_default();
             Observed {
                 manifest,
                 staged: Self::file(&self.dir.join("staged.json")),
                 state: Self::file(&self.dir.join("update-state.json")),
+                dev_override,
+                components: scanned,
             }
         })
     }
@@ -260,6 +381,24 @@ pub(super) fn host_row(
             message,
         });
     };
+    let active_dev = match observed.dev_override {
+        Ok(None) => None,
+        Err(why) => {
+            err(reason::SW_UPDATES_STATE_UNREADABLE, why);
+            None
+        }
+        Ok(Some(text)) => match components::parse_dev_override(&text) {
+            Ok(d) if d.active => Some(d),
+            Ok(_) => None,
+            Err(why) => {
+                err(reason::SW_UPDATES_STATE_UNREADABLE, why);
+                None
+            }
+        },
+    };
+    let return_channel = active_dev
+        .as_ref()
+        .and_then(DevOverride::return_channel_parsed);
     let mut manifest: Option<(Manifest, String)> = None;
     match observed.manifest {
         Ok(None) => {}
@@ -278,13 +417,18 @@ pub(super) fn host_row(
                     ),
                 );
             }
-            Ok(m) if m.channel != channel.as_str() => err(
-                reason::SW_UPDATES_CHANNEL_MISMATCH,
-                format!(
-                    "the release manifest is for the {} channel, not {channel}",
-                    m.channel
-                ),
-            ),
+            Ok(m)
+                if m.channel != channel.as_str()
+                    && return_channel.is_none_or(|rc| rc.as_str() != m.channel) =>
+            {
+                err(
+                    reason::SW_UPDATES_CHANNEL_MISMATCH,
+                    format!(
+                        "the release manifest is for the {} channel, not {channel}",
+                        m.channel
+                    ),
+                )
+            }
             Ok(m) => {
                 let digest = sw_digest::digest::<sw_digest::Payload>(&text)
                     .map(|d| d.to_string())
@@ -376,12 +520,30 @@ pub(super) fn host_row(
     if !host.pinned_operations.is_empty() {
         row.insert("pinned_operations".into(), json!(host.pinned_operations));
     }
+    let return_manifest = return_channel.and_then(|rc| {
+        manifest
+            .as_ref()
+            .filter(|(m, d)| m.channel == rc.as_str() && !d.is_empty())
+    });
+    if let Some(dev) = &active_dev {
+        row.insert("dev_override".into(), dev.to_row_value());
+        if let Some((m, digest)) = return_manifest {
+            row.insert("return_to_channel_available".into(), json!(true));
+            row.insert("return_to_channel_version".into(), json!(m.version));
+            row.insert("return_to_channel_manifest_digest".into(), json!(digest));
+        } else {
+            row.insert("return_to_channel_available".into(), json!(false));
+        }
+    }
     let catalog = manifest.map(|(m, _)| m.clients).unwrap_or_default();
     if !catalog.is_empty() {
         row.insert("clients".into(), json!(catalog));
     }
-    if let Some(error) = errors.into_iter().next().or(host.error) {
+    if let Some(error) = errors.first().cloned().or(host.error) {
         row.insert("error".into(), json!(error));
+    }
+    if !errors.is_empty() {
+        row.insert("errors".into(), json!(errors));
     }
     (row, catalog)
 }
@@ -402,7 +564,8 @@ impl Check {
             .and_then(Value::as_str)
             .and_then(Channel::parse)
             .unwrap_or(self.channel);
-        let observed = self.source.read(channel).await;
+        let mut observed = self.source.read(channel).await;
+        let components = std::mem::take(&mut observed.components);
         let now = self.clock.now();
         let (host, catalog) = host_row(channel, &self.current_version, observed, now);
         self.store.set_catalog(catalog);
@@ -425,6 +588,11 @@ impl Check {
         };
         let mut rows = vec![Value::Object(host)];
         rows.extend(self.store.rows().into_iter().map(Value::Object));
+        rows.extend(
+            components
+                .into_iter()
+                .map(|row| Value::Object(row.into_view_row(now))),
+        );
         let mut output = Map::new();
         output.insert("rows".into(), Value::Array(rows));
         Ok(Receipt {
@@ -481,6 +649,8 @@ mod tests {
             manifest: Ok(manifest.map(str::to_owned)),
             staged: Ok(None),
             state: Ok(None),
+            dev_override: Ok(None),
+            components: Vec::new(),
         }
     }
 
@@ -712,6 +882,344 @@ mod tests {
                 "min_daemon_api",
                 "version"
             ]
+        );
+    }
+
+    #[test]
+    fn dev_override_adds_lease_and_return_availability_keeping_contract_state() {
+        let canary =
+            r#"{"schema_version":2,"version":"v0.2.0-canary.42.abcdef1","channel":"canary"}"#;
+        let lease = r#"{"schema_version":1,"active":true,"version":"dev-20261227T120000Z-fdf718e","commit":"fdf718e7","dirty":false,"manifest_digest":"sha256:00","installed_at":"2026-12-27T12:00:00Z","return_channel":"canary"}"#;
+        let active = Observed {
+            dev_override: Ok(Some(lease.into())),
+            ..observed(Some(canary))
+        };
+        let (row, _) = host_row(Channel::Local, "v0.1.0", active, now());
+        assert_eq!(row["state"], "available");
+        assert_eq!(row["dev_override"]["active"], true);
+        assert_eq!(row["dev_override"]["commit"], "fdf718e7");
+        assert_eq!(row["dev_override"]["return_channel"], "canary");
+        assert_eq!(row["return_to_channel_available"], true);
+        assert_eq!(row["return_to_channel_version"], "v0.2.0-canary.42.abcdef1");
+        assert!(
+            row["return_to_channel_manifest_digest"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("sha256:") && d.len() == 71)
+        );
+        assert!(row.get("error").is_none());
+
+        // Active dev_override (return_channel: canary) + stable manifest must NOT offer return.
+        let wrong_channel_stable = Observed {
+            dev_override: Ok(Some(lease.into())),
+            ..observed(Some(MANIFEST))
+        };
+        let (row, _) = host_row(Channel::Stable, "v0.42.0", wrong_channel_stable, now());
+        assert_eq!(row["return_to_channel_available"], false);
+        assert!(row.get("return_to_channel_version").is_none());
+        assert!(row.get("return_to_channel_manifest_digest").is_none());
+
+        let wrong_channel_local = Observed {
+            dev_override: Ok(Some(lease.into())),
+            ..observed(Some(MANIFEST))
+        };
+        let (row, _) = host_row(Channel::Local, "v0.42.0", wrong_channel_local, now());
+        assert_eq!(row["state"], "error");
+        assert_eq!(row["return_to_channel_available"], false);
+        assert!(row.get("return_to_channel_version").is_none());
+        assert!(row.get("return_to_channel_manifest_digest").is_none());
+
+        // Active dev_override with no manifest sets return_to_channel_available to false.
+        let no_manifest = Observed {
+            dev_override: Ok(Some(lease.into())),
+            ..observed(None)
+        };
+        let (row, _) = host_row(Channel::Local, "v0.42.0", no_manifest, now());
+        assert_eq!(row["state"], "up_to_date");
+        assert_eq!(row["return_to_channel_available"], false);
+        assert!(row.get("return_to_channel_version").is_none());
+        assert!(row.get("return_to_channel_manifest_digest").is_none());
+
+        // Inactive dev_override omits additive fields.
+        let inactive = Observed {
+            dev_override: Ok(Some(r#"{"schema_version":1,"active":false}"#.into())),
+            ..observed(Some(MANIFEST))
+        };
+        let (row, _) = host_row(Channel::Stable, "v0.42.0", inactive, now());
+        assert!(row.get("dev_override").is_none());
+        assert!(row.get("return_to_channel_available").is_none());
+        assert!(row.get("return_to_channel_version").is_none());
+        assert!(row.get("return_to_channel_manifest_digest").is_none());
+
+        // Corrupt or incomplete dev-override.json fails closed with SW_UPDATES_STATE_UNREADABLE.
+        for bad in [
+            "{corrupt",
+            "{}",
+            r#"{"schema_version":1,"active":true,"version":"dev-1","return_channel":"canary"}"#,
+            r#"{"schema_version":1,"active":true,"version":"dev-1","commit":"abc1234"}"#,
+            r#"{"schema_version":1,"active":true,"version":"dev-1","commit":"abc1234","return_channel":"local"}"#,
+        ] {
+            let corrupt = Observed {
+                dev_override: Ok(Some(bad.into())),
+                ..observed(Some(MANIFEST))
+            };
+            let (row, _) = host_row(Channel::Stable, "v0.42.0", corrupt, now());
+            assert_eq!(row["state"], "error", "{bad}");
+            assert_eq!(
+                row["error"]["reason"],
+                reason::SW_UPDATES_STATE_UNREADABLE.as_str(),
+                "{bad}"
+            );
+            assert!(row["errors"].as_array().is_some_and(|e| !e.is_empty()));
+        }
+
+        // Corrupt dev-override.json alongside applying state MUST keep the error surfaced.
+        let corrupt_applying = Observed {
+            dev_override: Ok(Some("{}".into())),
+            state: Ok(Some(r#"{"state":"applying"}"#.into())),
+            ..observed(Some(MANIFEST))
+        };
+        let (row, _) = host_row(Channel::Stable, "v0.42.0", corrupt_applying, now());
+        assert_eq!(row["state"], "applying");
+        assert_eq!(
+            row["error"]["reason"],
+            reason::SW_UPDATES_STATE_UNREADABLE.as_str()
+        );
+        assert_eq!(
+            row["errors"][0]["reason"],
+            reason::SW_UPDATES_STATE_UNREADABLE.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_emits_component_rows_after_clients() {
+        let store = Arc::new(ClientPresenceStore::new(8));
+        let clock = Arc::new(ManualClock::new(now()));
+        let mut obs = observed(Some(MANIFEST));
+        obs.components.push(ComponentRow {
+            component: "sw-artifact-cache".into(),
+            version: "0.2.0".into(),
+            commit: Some("abc1234".into()),
+            channel: Some("canary".into()),
+            dev_override: false,
+            state: components::ComponentState::RestartPending,
+            installed_path: Some("/opt/sw/sw-artifact-cache".into()),
+            shadow_path: None,
+            service_unit: Some("sw-artifact-cache.service".into()),
+            detail: Some("running binary is stale".into()),
+        });
+        let check = Check {
+            source: Arc::new(Fixed(obs)),
+            store,
+            clock,
+            channel: Channel::Stable,
+            current_version: "v0.42.0".into(),
+        };
+        let receipt = check.run(&json!({})).await.expect("check");
+        let rows = receipt.output["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["key"], "host");
+        assert_eq!(rows[1]["key"], "component:sw-artifact-cache");
+        assert_eq!(rows[1]["kind"], "component");
+        assert_eq!(rows[1]["state"], "restart_pending");
+    }
+
+    struct RecordingFetch {
+        seen: std::sync::Mutex<Vec<String>>,
+        body: String,
+    }
+
+    impl Fetch for RecordingFetch {
+        fn get<'a>(&'a self, url: &'a str) -> EffectFuture<'a, Result<String, String>> {
+            self.seen.lock().unwrap().push(url.to_owned());
+            let body = self.body.clone();
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    #[test]
+    fn resolve_manifest_url_rewrites_placeholders_and_channel_patterns_safely() {
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/{channel}/release-manifest.json",
+                Channel::Stable,
+                Channel::Stable
+            ),
+            "https://releases.invalid/stable/release-manifest.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/{channel}/release-manifest.json",
+                Channel::Local,
+                Channel::Canary
+            ),
+            "https://releases.invalid/canary/release-manifest.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/stable/release-manifest.json?channel=stable#stable",
+                Channel::Stable,
+                Channel::Canary
+            ),
+            "https://releases.invalid/canary/release-manifest.json?channel=stable#stable"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/local/release-manifest.json",
+                Channel::Local,
+                Channel::Canary
+            ),
+            "https://releases.invalid/canary/release-manifest.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/release-manifest-stable.json",
+                Channel::Stable,
+                Channel::Canary
+            ),
+            "https://releases.invalid/release-manifest-canary.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/channel-beta.json",
+                Channel::Beta,
+                Channel::Canary
+            ),
+            "https://releases.invalid/channel-canary.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/stable/release-manifest-stable.json",
+                Channel::Stable,
+                Channel::Canary
+            ),
+            "https://releases.invalid/canary/release-manifest-canary.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "file:///Users/local/cache/release-manifest-stable.json",
+                Channel::Stable,
+                Channel::Canary
+            ),
+            "file:///Users/local/cache/release-manifest-canary.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://stable.invalid/custom/manifest.json",
+                Channel::Stable,
+                Channel::Canary
+            ),
+            "https://stable.invalid/custom/manifest.json"
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                "https://releases.invalid/stable/release-manifest.json",
+                Channel::Stable,
+                Channel::Stable
+            ),
+            "https://releases.invalid/stable/release-manifest.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_source_polls_return_channel_and_emits_dev_override_error_row() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".local/share/somewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canary =
+            r#"{"schema_version":2,"version":"v0.2.0-canary.42.abcdef1","channel":"canary"}"#;
+        let lease = r#"{"schema_version":1,"active":true,"version":"dev-20261227T120000Z-fdf718e","commit":"fdf718e7","dirty":false,"return_channel":"canary"}"#;
+
+        // Without active dev_override, manifest_url is not rewritten and no dev-override row appears.
+        let fetch = Arc::new(RecordingFetch {
+            seen: std::sync::Mutex::new(Vec::new()),
+            body: MANIFEST.into(),
+        });
+        let src = LocalSource::under(
+            home.path(),
+            Some("https://releases.invalid/stable/release-manifest.json".into()),
+            fetch.clone(),
+        );
+        let obs = src.read(Channel::Stable).await;
+        assert_eq!(
+            *fetch.seen.lock().unwrap(),
+            vec!["https://releases.invalid/stable/release-manifest.json"]
+        );
+        assert!(obs.components.is_empty());
+
+        // Active dev_override rewrites HTTPS manifest_url to return_channel.
+        std::fs::write(dir.join("dev-override.json"), lease).unwrap();
+        let fetch = Arc::new(RecordingFetch {
+            seen: std::sync::Mutex::new(Vec::new()),
+            body: canary.into(),
+        });
+        let src = LocalSource::under(
+            home.path(),
+            Some("https://releases.invalid/stable/release-manifest.json".into()),
+            fetch.clone(),
+        );
+        let obs = src.read(Channel::Stable).await;
+        assert_eq!(
+            *fetch.seen.lock().unwrap(),
+            vec!["https://releases.invalid/canary/release-manifest.json"]
+        );
+        assert_eq!(obs.manifest, Ok(Some(canary.to_owned())));
+        assert!(obs.components.is_empty());
+
+        // Active dev_override rewrites file:// URL to return_channel directory.
+        let stable_dir = home.path().join("mirror/stable");
+        let canary_dir = home.path().join("mirror/canary");
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        std::fs::create_dir_all(&canary_dir).unwrap();
+        std::fs::write(stable_dir.join("release-manifest.json"), MANIFEST).unwrap();
+        std::fs::write(canary_dir.join("release-manifest.json"), canary).unwrap();
+        let file_url = format!(
+            "file://{}",
+            stable_dir.join("release-manifest.json").display()
+        );
+        let src = LocalSource::under(home.path(), Some(file_url), Arc::new(NoNetwork));
+        let obs = src.read(Channel::Stable).await;
+        assert_eq!(obs.manifest, Ok(Some(canary.to_owned())));
+
+        // Active dev_override with manifest_url = None prefers release-manifest-canary.json over stale release-manifest.json.
+        std::fs::write(dir.join("release-manifest.json"), MANIFEST).unwrap();
+        std::fs::write(dir.join("release-manifest-canary.json"), canary).unwrap();
+        let src = LocalSource::under(home.path(), None, Arc::new(NoNetwork));
+        let obs = src.read(Channel::Local).await;
+        assert_eq!(obs.manifest, Ok(Some(canary.to_owned())));
+        assert!(obs.components.is_empty());
+
+        // Malformed dev-override.json emits BOTH host error AND component:dev-override error row.
+        std::fs::write(dir.join("dev-override.json"), "{corrupt").unwrap();
+        let check = Check {
+            source: Arc::new(LocalSource::under(home.path(), None, Arc::new(NoNetwork))),
+            store: Arc::new(ClientPresenceStore::new(8)),
+            clock: Arc::new(ManualClock::new(now())),
+            channel: Channel::Stable,
+            current_version: "v0.42.0".into(),
+        };
+        let receipt = check.run(&json!({})).await.expect("check");
+        let rows = receipt.output["rows"].as_array().expect("rows");
+        assert_eq!(rows[0]["key"], "host");
+        assert_eq!(rows[0]["state"], "error");
+        assert_eq!(
+            rows[0]["error"]["reason"],
+            reason::SW_UPDATES_STATE_UNREADABLE.as_str()
+        );
+        let dev_row = rows
+            .iter()
+            .find(|r| r["key"] == "component:dev-override")
+            .expect("component:dev-override row");
+        assert_eq!(dev_row["kind"], "component");
+        assert_eq!(dev_row["component"], "dev-override");
+        assert_eq!(dev_row["state"], "error");
+        assert_eq!(
+            dev_row["installed_path"],
+            dir.join("dev-override.json").display().to_string()
+        );
+        assert!(
+            dev_row["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("dev-override.json"))
         );
     }
 }
