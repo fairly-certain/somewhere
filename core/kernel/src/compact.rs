@@ -638,3 +638,11 @@ mod artifacts_undo_child_tests;
 mod interaction_oracle_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_admitted;
+#[cfg(test)]
+mod tests_restarts;
+#[cfg(test)]
+mod tests_schedules;
+#[cfg(test)]
+mod tests_unchanged;

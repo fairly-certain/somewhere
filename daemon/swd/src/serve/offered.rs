@@ -348,6 +348,15 @@ const P3_REMOVED_LEGACY_VPN: &[&str] = &[
     "vpn.setup.v1",
 ];
 
+/// Phase 2 ingress bindings and witness capabilities added in 9abaa4e0.
+const P2_INGRESS_BINDINGS: &[&str] = &[
+    "ingress.bind.v1",
+    "ingress.bindings.observe.v1",
+    "ingress.bindings.sweep.v1",
+    "ingress.unbind.v1",
+    "ingress.witness.v1",
+];
+
 const P4_FILE_TRANSFER: &[&str] = &[
     "artifacts.materialize.v1",
     "artifacts.publish.v1",
@@ -426,6 +435,7 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(W1_GWR1_SERVICES.iter().map(|c| (*c).to_owned()));
         then.extend(W4_PIPELINES.iter().map(|c| (*c).to_owned()));
         then.extend(P1_INGRESS.iter().map(|c| (*c).to_owned()));
+        then.extend(P2_INGRESS_BINDINGS.iter().map(|c| (*c).to_owned()));
         then.extend(P4_FILE_TRANSFER.iter().map(|c| (*c).to_owned()));
         for removed in W4_REMOVED_QA.iter().chain(P3_REMOVED_LEGACY_VPN.iter()) {
             then.remove(*removed);

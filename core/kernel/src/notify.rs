@@ -24,17 +24,26 @@ use serde_json::{Map, Value, json};
 use sw_digest::{Digest, Fold};
 
 use crate::context::ContextId;
-use crate::cursor::Cursor;
-use crate::entry::{Admitted, Body, Entry, ResultRecorded};
+use crate::entry::{Entry, ResultRecorded};
 use crate::error::{Code, Refusal};
-use crate::fold::{Budget, CoverageStatus, KeyedLatest, SourceRead, Spec, ViewPage, cut};
-use crate::principal::{CapabilityName, Principal};
+use crate::fold::{CoverageStatus, KeyedLatest, SourceRead, Spec};
+use crate::principal::CapabilityName;
 use crate::reason;
-use crate::state::{Reply, TerminalKind};
+use crate::state::TerminalKind;
 
 pub use sw_kernel_types::notify::{
     Clause, Message, NotificationRule, Predicate, Refetch, RuleError, RuleSource, Side, VIEW, text,
 };
+
+mod operations;
+mod prune;
+mod view;
+
+use operations::operation_row;
+#[cfg(test)]
+use prune::MAX_NOTIFICATION_EMPTY_SOURCES;
+use prune::{has_expired_in_fold, prune_expired_in_fold};
+pub(crate) use view::held_view;
 
 /// The fields a `{field}` template names.
 fn template_fields(template: &str) -> Vec<String> {
@@ -70,15 +79,6 @@ pub(crate) fn expand(template: &str, row: &Map<String, Value>) -> Option<String>
     }
     out.push_str(rest);
     Some(out)
-}
-
-/// The kinds of principal the operation-settled rule reads.
-fn principal_kind(principal: &Principal, delegated: bool) -> &'static str {
-    match principal {
-        Principal::Person(_) if !delegated => "person",
-        Principal::Person(_) | Principal::Agent { .. } => "agent",
-        Principal::Daemon(_) => "daemon",
-    }
 }
 
 /// How a person's root write ended, as the operation-settled rule reads it: the person's
@@ -431,418 +431,13 @@ impl Router {
             }
         }
     }
-
-    /// The View at `cursor` under `budget` for `context`: one row per subject, in `order`
-    /// (`oldest` first by default, or `newest` first when requested via `order=newest`).
-    pub(crate) fn view_in_context(
-        &self,
-        cursor: Cursor,
-        budget: Budget,
-        offset: usize,
-        arguments: &BTreeMap<String, String>,
-        context: &ContextId,
-        now: Timestamp,
-    ) -> Result<ViewPage, Refusal> {
-        let order = Order::parse("notifications", arguments)?;
-        let fold_digest = self
-            .digest()
-            .map_err(|e| Refusal::new(Code::Failed, reason::SW_VIEW_UNKNOWN, e.to_string()))?;
-        let empty;
-        let active_fold = match self.fold_for(context) {
-            Some(f) => f,
-            None => {
-                empty = KeyedLatest::new(self.fold.spec());
-                &empty
-            }
-        };
-        let mut ordered: Vec<(Timestamp, usize, Value)> = Vec::new();
-        for (seen_rank, (subject, latest, _)) in active_fold.rows(now).into_iter().enumerate() {
-            let Some(rule) = latest
-                .current
-                .get("rule")
-                .and_then(Value::as_str)
-                .and_then(|id| self.rules.iter().find(|c| c.rule.id == id))
-            else {
-                continue;
-            };
-            if let Some(retain) = rule.rule.retain
-                && now.duration_since(latest.observed_at) > retain
-            {
-                continue;
-            }
-            let value = |v: &Value| {
-                v.get("value")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let current = value(&latest.current);
-            let previous = latest.previous.as_ref().map(value);
-            let alert = rule.rule.alert_when.alerts(previous.as_ref(), &current);
-            let shown = |fields: &Map<String, Value>, at: Option<Timestamp>| {
-                let mut out = fields.clone();
-                if let Some(at) = at {
-                    out.insert("observed_at".into(), json!(at));
-                }
-                Value::Object(out)
-            };
-            let mut row = Map::new();
-            row.insert("rule".into(), json!(rule.rule.id));
-            row.insert("subject".into(), json!(subject));
-            row.insert(
-                "previous".into(),
-                previous.as_ref().map_or(Value::Null, |p| shown(p, None)),
-            );
-            row.insert("current".into(), shown(&current, Some(latest.observed_at)));
-            row.insert("changes".into(), json!(latest.changes));
-            row.insert("alert".into(), json!(alert));
-            if alert {
-                row.insert("alerted_at".into(), json!(latest.changed_at));
-                if let Some(message) = &rule.rule.message {
-                    row.insert("message".into(), json!(message(&current)));
-                }
-                let refetch = match &rule.rule.refetch {
-                    Some(r) => {
-                        let arguments: Map<String, Value> = r
-                            .arguments
-                            .iter()
-                            .map(|(k, v)| {
-                                let v = v
-                                    .as_str()
-                                    .and_then(|t| expand(t, &current))
-                                    .map_or_else(|| v.clone(), Value::String);
-                                (k.clone(), v)
-                            })
-                            .collect();
-                        json!({"view": r.view, "arguments": arguments})
-                    }
-                    None => json!({"view": "operation", "arguments": {"operation": latest.source}}),
-                };
-                row.insert("refetch".into(), refetch);
-            } else {
-                row.insert(
-                    "reason".into(),
-                    json!(if previous.is_none() {
-                        "first fold"
-                    } else {
-                        "alert_when does not hold"
-                    }),
-                );
-            }
-            ordered.push((latest.changed_at, seen_rank, Value::Object(row)));
-        }
-        match order {
-            Order::Oldest => {}
-            Order::Newest => {
-                ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            }
-        }
-        let rows: Vec<Value> = ordered.into_iter().map(|(_, _, row)| row).collect();
-        let size = crate::fold::canonical_value_len;
-        let page = cut(&rows, size, |_| false, budget, cursor, offset);
-        let echoed = arguments
-            .contains_key(ORDER_ARG)
-            .then(|| json!({ ORDER_ARG: order.as_str() }));
-        Ok(ViewPage {
-            view: VIEW.into(),
-            fold: fold_digest,
-            cursor,
-            budget,
-            rows: page
-                .kept
-                .iter()
-                .filter_map(|&i| rows.get(i).cloned())
-                .collect(),
-            coverage: active_fold.coverage(now),
-            omissions: page.omissions,
-            skipped: active_fold.skipped().to_vec(),
-            scope: None,
-            current: None,
-            contradictions: Vec::new(),
-            evidence: Vec::new(),
-            arguments: echoed,
-        })
-    }
-
-    /// Evaluates the `notifications` View for `context` with an unbounded budget and folds the
-    /// resulting rows into a temporary `KeyedLatest` so compiled `Packet`s declaring
-    /// `notify::VIEW` read live and persisted notifications scoped to `context`.
-    pub(crate) fn packet_held_in_context(
-        &self,
-        cursor: Cursor,
-        context: &ContextId,
-        now: Timestamp,
-    ) -> Result<(KeyedLatest<String, Value>, Vec<crate::fold::Coverage>), Refusal> {
-        let page =
-            self.view_in_context(cursor, Budget::default(), 0, &BTreeMap::new(), context, now)?;
-        let rows: Vec<(String, Value)> = page
-            .rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let key = row
-                    .get("subject")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| i.to_string(), str::to_owned);
-                (key, row)
-            })
-            .collect();
-        let mut fold = KeyedLatest::new(Spec {
-            replace: true,
-            stale: None,
-            unavailable: None,
-        });
-        fold.apply(SourceRead {
-            source: VIEW.into(),
-            observed_at: now,
-            received_at: now,
-            status: CoverageStatus::Checked,
-            complete: true,
-            rows,
-            detail: None,
-            evidence: None,
-        });
-        Ok((fold, page.coverage))
-    }
-}
-
-/// Projects a folded notifications snapshot into a `HeldView` for `PacketQuery`.
-pub(crate) fn held_view<'a>(
-    fold: &'a KeyedLatest<String, Value>,
-    coverage: &[crate::fold::Coverage],
-    now: Timestamp,
-) -> crate::packet::HeldView<'a> {
-    let rows = fold
-        .rows(now)
-        .into_iter()
-        .map(|(key, latest, freshness)| crate::packet::HeldRow {
-            key,
-            latest,
-            freshness,
-        })
-        .collect();
-    crate::packet::HeldView {
-        rows,
-        coverage: coverage.to_vec(),
-        by_index: BTreeMap::new(),
-    }
-}
-
-/// A person's root write as the operation-settled rule observes it at `entry`, its
-/// acceptance (the intent entry) or its settlement: its ID, capability, state, effect
-/// class, principal kind, the machine its arguments name and, once settled, its summary,
-/// how it ended and how long it ran from when it could run. The daemon's own Operations,
-/// an agent's, children, recurring reads and the kernel's capabilities are not read.
-fn operation_row(journal: &[Entry], entry: &Entry) -> Option<Value> {
-    let settled = match &entry.body {
-        Body::Intent(_) => false,
-        Body::Settled(_) => true,
-        Body::Accepted(_)
-        | Body::Admitted(_)
-        | Body::EffectBegun(_)
-        | Body::Receipt(_)
-        | Body::Result(_)
-        | Body::Published(_)
-        | Body::Note(_)
-        | Body::Resnapshot(_) => return None,
-    };
-    let (Some(first), Some(second)) = (journal.first(), journal.get(1)) else {
-        return None;
-    };
-    let (Body::Accepted(accepted), Body::Intent(intent)) = (&first.body, &second.body) else {
-        return None;
-    };
-    let kind = principal_kind(&accepted.principal, accepted.delegation.is_some());
-    if kind != "person"
-        || accepted.capability.as_str().starts_with("kernel.")
-        || intent.parent.is_some()
-        || intent.schedule.is_some()
-    {
-        return None;
-    }
-    let mut row = Map::new();
-    row.insert("id".into(), json!(entry.operation.to_string()));
-    row.insert("capability".into(), json!(accepted.capability.as_str()));
-    row.insert("state".into(), json!("accepted"));
-    row.insert("effect".into(), json!(intent.effect.as_str()));
-    row.insert("principal_kind".into(), json!(kind));
-    if let Some(machine) = intent.arguments.get("machine").and_then(Value::as_str) {
-        row.insert("machine".into(), json!(machine));
-    }
-    if settled {
-        let mut began = first.at;
-        let mut cancelled = false;
-        let mut result = None;
-        for e in journal {
-            match &e.body {
-                Body::Admitted(admitted) => match admitted {
-                    Admitted::Answer { reply, .. } => match reply {
-                        Some(Reply::Once | Reply::Always) => began = e.at,
-                        Some(Reply::Reject) | None => {}
-                    },
-                    Admitted::Cancel { .. } => cancelled = true,
-                    Admitted::Steer { .. }
-                    | Admitted::Queue { .. }
-                    | Admitted::Undo { .. }
-                    | Admitted::Abandon { .. }
-                    | Admitted::GiveWay { .. }
-                    | Admitted::Event { .. }
-                    | Admitted::Wait { .. }
-                    | Admitted::Progress { .. }
-                    | Admitted::Child { .. }
-                    | Admitted::Acquire { .. }
-                    | Admitted::Resolve { .. }
-                    | Admitted::Reopen { .. }
-                    | Admitted::Establish { .. }
-                    | Admitted::Repin { .. }
-                    | Admitted::Resume { .. }
-                    | Admitted::NextRead { .. }
-                    | Admitted::Trigger { .. }
-                    | Admitted::Read { .. }
-                    | Admitted::Register { .. }
-                    | Admitted::Step { .. }
-                    | Admitted::Proxied { .. } => {}
-                },
-                Body::Result(r) => result = Some(r),
-                Body::Accepted(_)
-                | Body::Intent(_)
-                | Body::EffectBegun(_)
-                | Body::Receipt(_)
-                | Body::Published(_)
-                | Body::Settled(_)
-                | Body::Note(_)
-                | Body::Resnapshot(_) => {}
-            }
-        }
-        let result = result?;
-        row.insert("state".into(), json!(result.state));
-        let summary = if result.summary.is_empty() {
-            result.error.as_ref().map(|e| e.message.clone())
-        } else {
-            Some(result.summary.clone())
-        };
-        if let Some(summary) = summary {
-            row.insert("summary".into(), json!(summary));
-        }
-        let ended = match result.error.as_ref() {
-            Some(e) if e.reason == crate::reason::SW_DECISION_REJECTED => EndedBy::Rejection,
-            _ if cancelled && result.state == TerminalKind::Cancelled => EndedBy::Cancel,
-            _ => EndedBy::Run,
-        };
-        row.insert("ended_by".into(), json!(ended.as_str()));
-        row.insert(
-            "duration_seconds".into(),
-            json!(entry.at.duration_since(began).as_secs().max(0)),
-        );
-    }
-    Some(Value::Object(row))
-}
-
-/// Maximum rowless per-operation coverage sources retained in a notification fold before
-/// older empty/superseded sources are retired.
-const MAX_NOTIFICATION_EMPTY_SOURCES: usize = 64;
-
-fn is_terminal_operation_state(row: &Value) -> bool {
-    matches!(
-        row.pointer("/value/state").and_then(Value::as_str),
-        Some("succeeded" | "failed" | "cancelled" | "faulted" | "outcome_unknown")
-    )
-}
-
-fn expired_sources_in_fold(
-    rules: &[CompiledRule],
-    fold: &KeyedLatest<String, Value>,
-    at: Timestamp,
-) -> Option<BTreeSet<String>> {
-    let is_expired = |row: &crate::fold::Latest<Value>| {
-        let Some(rule_id) = row.current.get("rule").and_then(Value::as_str) else {
-            return false;
-        };
-        let Some(compiled) = rules.iter().find(|c| c.rule.id == rule_id) else {
-            return false;
-        };
-        if compiled.rule.source == RuleSource::Operations
-            && !is_terminal_operation_state(&row.current)
-        {
-            return false;
-        }
-        compiled
-            .rule
-            .retain
-            .is_some_and(|limit| at.duration_since(row.observed_at) > limit)
-    };
-    let mut retired_sources = BTreeSet::new();
-    let mut has_expired_rows = false;
-    for (_, row) in fold.values() {
-        if is_expired(row) {
-            has_expired_rows = true;
-            retired_sources.insert(row.source.clone());
-        }
-    }
-    // Also retire older rowless capability-read sources (`op_...`) once coverage grows beyond
-    // `MAX_NOTIFICATION_EMPTY_SOURCES` (or exceeds the longest configured `retain`), while
-    // `retire_where` keeps every source that still backs a live row and keeps `OPERATIONS_SOURCE`.
-    let max_retain = rules.iter().filter_map(|c| c.rule.retain).max();
-    let coverage = fold.coverage(at);
-    let non_ops: Vec<_> = coverage
-        .iter()
-        .filter(|c| c.source != OPERATIONS_SOURCE)
-        .collect();
-    let excess = non_ops.len().saturating_sub(MAX_NOTIFICATION_EMPTY_SOURCES);
-    for (idx, entry) in non_ops.iter().enumerate() {
-        let aged_out = max_retain.is_some_and(|limit| {
-            entry
-                .observed_at
-                .is_some_and(|obs| at.duration_since(obs) > limit)
-        });
-        if idx < excess || aged_out {
-            retired_sources.insert(entry.source.clone());
-        }
-    }
-    if !has_expired_rows && retired_sources.is_empty() {
-        return None;
-    }
-    Some(retired_sources)
-}
-
-fn has_expired_in_fold(
-    rules: &[CompiledRule],
-    fold: &KeyedLatest<String, Value>,
-    at: Timestamp,
-) -> bool {
-    expired_sources_in_fold(rules, fold, at).is_some()
-}
-
-fn prune_expired_in_fold(
-    rules: &[CompiledRule],
-    fold: &mut KeyedLatest<String, Value>,
-    at: Timestamp,
-) -> usize {
-    let Some(retired_sources) = expired_sources_in_fold(rules, fold, at) else {
-        return 0;
-    };
-    let is_expired = |row: &crate::fold::Latest<Value>| {
-        let Some(rule_id) = row.current.get("rule").and_then(Value::as_str) else {
-            return false;
-        };
-        let Some(compiled) = rules.iter().find(|c| c.rule.id == rule_id) else {
-            return false;
-        };
-        if compiled.rule.source == RuleSource::Operations
-            && !is_terminal_operation_state(&row.current)
-        {
-            return false;
-        }
-        compiled
-            .rule
-            .retain
-            .is_some_and(|limit| at.duration_since(row.observed_at) > limit)
-    };
-    fold.retire_where(
-        |_, row| is_expired(row),
-        |src| retired_sources.contains(src),
-    )
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_compaction;
+#[cfg(test)]
+mod tests_operations;
+#[cfg(test)]
+mod tests_prune;
