@@ -80,6 +80,7 @@ pub mod facts;
 pub mod fork;
 pub mod forward;
 pub mod freshness;
+mod freshness_persist;
 mod freshness_poll;
 pub mod guest;
 pub mod guest_release;
@@ -626,6 +627,7 @@ fn register_all(
     handles
         .activity
         .configure_instances(host.as_str(), qualifiers);
+    let lease_activity = durability.wire_activity(&handles);
     composer.activity_sink(handles.activity.clone());
     let freshness = Arc::new(InventoryFreshness::new(handles));
     let instances = durability.build_instances(
@@ -663,7 +665,7 @@ fn register_all(
         forward::register(composer, &instances, settings.forwarder.clone())?;
         url::register(composer, &instances, durability.preview_urls.as_ref())?;
         resize::register(composer, &instances, settings.resizer.clone())?;
-        reap::register(composer, &instances)?;
+        reap::register(composer, &instances, lease_activity.clone())?;
     }
     if let Some(registrar) = settings.hostdir.as_ref() {
         enroll::register(composer, Some(&instances), registrar.clone())?;
@@ -671,11 +673,11 @@ fn register_all(
     if writes && !reads.is_empty() {
         idle::register(
             composer,
-            &host,
+            &instances,
             settings.idle_timeout,
             idle_actions,
-            durability.activity.clone(),
-            durability.clock_guard.clone(),
+            durability,
+            lease_activity,
         )?;
     }
     if writes {

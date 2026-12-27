@@ -1,9 +1,12 @@
 //! Pre-flight write-ahead intent and metadata-fallback helpers for `lifecycle/staging.rs`.
 
 use jiff::{SignedDuration, Timestamp};
-use serde_json::json;
+use serde_json::{Value, json};
 use sw_compute::{InventoryQuery, LookupContext, OperationContext, Resource, resource_of};
-use sw_kernel_types::{ContextId, Delegation, Disposition, EffectError, Observation};
+use sw_kernel_types::{
+    ContextId, Delegation, Disposition, EffectError, Observation, OperationId, OperationState,
+    Terminal,
+};
 
 use super::{LifecycleDurability, Resolved};
 use crate::handlers::{Instances, refused};
@@ -54,6 +57,105 @@ pub(super) fn record_created_context(
             context.as_str(),
         )?;
     }
+    Ok(())
+}
+
+/// Resolves a sealed `machine.checkpoint.v1` Operation ID (`op_...`) in `request.from` to the
+/// provider capture ID that `Captures::restore` expects. Non-`op_` values pass through unchanged.
+/// Fails closed if the operation is missing, belongs to another context or provider instance,
+/// did not succeed, carries no seal, or yields no readable capture ID.
+pub(super) async fn resolve_from_checkpoint(
+    instances: &Instances,
+    stage: Stage,
+    resolved: &mut Resolved,
+    context: &ContextId,
+) -> Result<(), EffectError> {
+    if stage != Stage::Machine || resolved.request.operation != LifecycleKind::Create {
+        return Ok(());
+    }
+    let Some(from_id) = resolved.request.from.clone() else {
+        return Ok(());
+    };
+    if !from_id.starts_with("op_") {
+        return Ok(());
+    }
+    let unsealed = |why: String| {
+        refused(
+            crate::reason::SW_CHECKPOINT_UNSEALED,
+            format!("{from_id} is not a sealed {}: {why}", crate::CHECKPOINT),
+        )
+    };
+    let op_id: OperationId = from_id
+        .parse()
+        .map_err(|_| unsealed("not a valid Operation ID".into()))?;
+    let daemon = instances.daemon.get().ok_or_else(|| EffectError {
+        retryable: true,
+        ..unsealed("the daemon is not open yet".into())
+    })?;
+    let read = daemon
+        .operation(op_id)
+        .await
+        .map_err(|e| unsealed(e.to_string()))?
+        .ok_or_else(|| {
+            refused(
+                sw_kernel_types::reason::SW_OPERATION_UNKNOWN,
+                format!("{from_id} is not a known Operation on this daemon"),
+            )
+        })?;
+    if read.context != *context {
+        return Err(refused(
+            sw_kernel_types::reason::SW_OPERATION_UNKNOWN,
+            format!(
+                "{from_id} is not a known Operation in context {}",
+                context.as_str()
+            ),
+        ));
+    }
+    if read.capability.as_str() != crate::CHECKPOINT {
+        return Err(unsealed(format!("it is a {}", read.capability)));
+    }
+    if read.state != OperationState::Settled(Terminal::Succeeded) {
+        return Err(unsealed(format!(
+            "its state is {:?}, not succeeded",
+            read.state
+        )));
+    }
+    let seal = read
+        .sealed
+        .ok_or_else(|| unsealed("its result records no seal".into()))?;
+    let member = |n: &str| read.arguments.get(n).and_then(Value::as_str);
+    let cp_machine = member("machine").unwrap_or_default();
+    let cp_instance = member("instance");
+    let (cp_id, cp_served, cp_name) = instances
+        .target(cp_machine, cp_instance)
+        .map_err(|_| unsealed("its machine or provider instance is unknown".into()))?;
+    if cp_id != resolved.instance {
+        return Err(unsealed(format!(
+            "it belongs to provider instance {cp_id}, not {}",
+            resolved.instance
+        )));
+    }
+    let canonical = format!("{}/{}", cp_served.kind, cp_name.name);
+    if seal.resource != canonical {
+        return Err(unsealed(format!(
+            "it sealed {}, not {canonical}",
+            seal.resource
+        )));
+    }
+    let captures = cp_served.captures.as_ref().ok_or_else(|| {
+        unsealed(format!(
+            "the {} instance {cp_id} serves no captures",
+            cp_served.kind
+        ))
+    })?;
+    let capture = captures.sealed(&seal.capture).ok_or_else(|| {
+        unsealed(format!(
+            "its seal names no capture the {} instance {cp_id} reads",
+            cp_served.kind
+        ))
+    })?;
+    super::ttl::assert_checkpoint_not_retired(daemon, &from_id).await?;
+    resolved.request.from = Some(capture.0);
     Ok(())
 }
 
@@ -157,7 +259,8 @@ pub(super) fn prepare_making(
         let secs_i64 = i64::try_from(secs).ok()?;
         anchor.checked_add(SignedDuration::from_secs(secs_i64)).ok()
     });
-    match making {
+    let has_ttl = resolved.request.ttl_seconds.is_some();
+    let is_allocate = match making {
         Making::Allocate { request, .. } => {
             stamp_create_request(request, attempt_key, idle_action, None, default_lease);
             true
@@ -185,6 +288,7 @@ pub(super) fn prepare_making(
                 *reap_action = Some(crate::intent::reap_action_for(idle_action));
             }
             if lease_until.is_none()
+                && !has_ttl
                 && let Some(until) = default_lease
             {
                 *lease_until = Some(until);
@@ -195,7 +299,11 @@ pub(super) fn prepare_making(
             false
         }
         Making::Restore { .. } => false,
+    };
+    if has_ttl {
+        super::ttl::apply_canonical_ttl(making, &resolved.request, anchor_now);
     }
+    is_allocate
 }
 
 /// Restores the original attempt's `effective_metadata`, `effective_lease_until`, and
@@ -493,5 +601,511 @@ pub(super) async fn reconcile_with_metadata_fallback(
             Ok(Err(other))
         }
         other => Ok(Err(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use sw_compose::{
+        CheckpointSummary, ComposeFuture, CoreError, DaemonHandle, DaemonInfo, FamilyDaemon,
+        FamilyDaemonSlot, OperationSummary,
+    };
+    use sw_compute::{
+        Action, CaptureId, CaptureReceipt, CaptureRequest, Captures, InstanceId, Inventory,
+        InventoryPage, InventoryQuery, Isolation, Lifecycle, LifecycleAction, MachineState,
+        Platform, ProviderError, ProviderKind, Resource, ResourceGeneration, ResourceId,
+        RestoreInto, TransitionReceipt, TransitionRequest,
+    };
+    use sw_kernel_types::checkpoint::Seal;
+    use sw_kernel_types::{
+        CapabilityName, Cursor, DaemonId, DecisionId, Disposition, Epoch, IntentKey, Observation,
+        OperationId, OperationState, Principal, ProviderClass, Scope, ViewPage, ViewRequest,
+    };
+
+    use super::*;
+    use crate::freshness::{FreshnessHandles, InventoryFreshness};
+    use crate::handlers::{Idleness, Served};
+    use crate::provisioning::Verbs;
+
+    #[derive(Debug)]
+    struct MockCaptures {
+        restored: std::sync::Mutex<Vec<(CaptureId, RestoreInto)>>,
+    }
+
+    impl Captures for MockCaptures {
+        fn plan(&self, _: &CaptureRequest) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn sealed(&self, capture: &Value) -> Option<CaptureId> {
+            capture
+                .get("capture")
+                .and_then(Value::as_str)
+                .map(|c| CaptureId(c.to_owned()))
+        }
+        fn apply<'a>(
+            &'a self,
+            _: &'a OperationContext,
+            req: CaptureRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<CaptureReceipt, ProviderError>> {
+            if let CaptureRequest::Restore { capture, into } = req {
+                self.restored
+                    .lock()
+                    .expect("lock")
+                    .push((capture.clone(), into));
+                return Box::pin(async move {
+                    Ok(CaptureReceipt {
+                        action: Action::RESTORE,
+                        capture,
+                        resource: dummy_resource("new-vm"),
+                        repeated: false,
+                        native: json!({}),
+                    })
+                });
+            }
+            unreachable!("only restore expected")
+        }
+        fn reconcile<'a>(
+            &'a self,
+            _: &'a LookupContext,
+            _: &'a CaptureRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<Disposition, ProviderError>> {
+            Box::pin(async {
+                Ok(Disposition::Unknown {
+                    observation: Observation {
+                        provider: "boat".into(),
+                        native: json!({}),
+                    },
+                })
+            })
+        }
+        fn export<'a>(
+            &'a self,
+            _: &'a OperationContext,
+            _: &'a Value,
+            _: &'a Path,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<sw_compute::ExportedCapture, ProviderError>>
+        {
+            unreachable!("not used")
+        }
+        fn import<'a>(
+            &'a self,
+            _: &'a OperationContext,
+            _: &'a Path,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<sw_compute::ImportedCapture, ProviderError>>
+        {
+            unreachable!("not used")
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopInv;
+    impl Inventory for NoopInv {
+        fn observe(
+            &self,
+            _: InventoryQuery,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<InventoryPage, ProviderError>> {
+            Box::pin(async {
+                Ok(InventoryPage {
+                    resources: Vec::new(),
+                    coverage: Vec::new(),
+                    etag: None,
+                    not_modified: false,
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopLc;
+    impl Lifecycle for NoopLc {
+        fn transition<'a>(
+            &'a self,
+            _: &'a OperationContext,
+            req: TransitionRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<TransitionReceipt, ProviderError>> {
+            Box::pin(async move {
+                Ok(TransitionReceipt {
+                    action: req.action,
+                    resource: dummy_resource(&req.resource),
+                    changed: false,
+                    repeated: false,
+                    native: json!({}),
+                })
+            })
+        }
+        fn reconcile<'a>(
+            &'a self,
+            _: &'a LookupContext,
+            _: &'a TransitionRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<Disposition, ProviderError>> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockDaemon {
+        info: DaemonInfo,
+        ops: BTreeMap<OperationId, OperationSummary>,
+    }
+
+    impl DaemonHandle for MockDaemon {
+        fn info(&self) -> &DaemonInfo {
+            &self.info
+        }
+        fn now(&self) -> Timestamp {
+            self.info.started
+        }
+        fn view<'a>(&'a self, _: ViewRequest) -> ComposeFuture<'a, Result<ViewPage, CoreError>> {
+            unreachable!()
+        }
+        fn by_key<'a>(
+            &'a self,
+            _: Scope,
+            _: IntentKey,
+        ) -> ComposeFuture<'a, Result<Option<OperationId>, CoreError>> {
+            unreachable!()
+        }
+        fn operation_summary<'a>(
+            &'a self,
+            id: OperationId,
+        ) -> ComposeFuture<'a, Result<Option<OperationSummary>, CoreError>> {
+            let found = self.ops.get(&id).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+        fn operations_of<'a>(
+            &'a self,
+            caps: Vec<CapabilityName>,
+        ) -> ComposeFuture<'a, Result<Vec<OperationSummary>, CoreError>> {
+            let found: Vec<OperationSummary> = self
+                .ops
+                .values()
+                .filter(|op| caps.contains(&op.capability))
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(found) })
+        }
+        fn grant_holds<'a>(&'a self, _: DecisionId) -> ComposeFuture<'a, Result<bool, CoreError>> {
+            unreachable!()
+        }
+        fn checkpoint<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> ComposeFuture<'a, Result<Option<CheckpointSummary>, CoreError>> {
+            unreachable!()
+        }
+        fn snapshot_store_into<'a>(&'a self, _: &'a Path) -> ComposeFuture<'a, Result<(), String>> {
+            unreachable!()
+        }
+    }
+
+    fn dummy_resource(name: &str) -> Resource {
+        Resource {
+            id: ResourceId(format!("res_{name}")),
+            name: name.to_owned(),
+            external_id: None,
+            generation: ResourceGeneration(1),
+            state: MachineState::Stopped,
+            platform: Platform::default(),
+            memory_mib: None,
+            actions: LifecycleAction::both(),
+            idle_since: None,
+            provenance: None,
+            channel: None,
+            address: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_summary(
+        id: OperationId,
+        context: ContextId,
+        cap: &str,
+        instance: &str,
+        machine: &str,
+        state: OperationState,
+        sealed: Option<Seal>,
+        ts: Timestamp,
+    ) -> OperationSummary {
+        OperationSummary {
+            id,
+            parent: None,
+            context,
+            capability: CapabilityName::new(cap).unwrap(),
+            principal: "alice@test".parse::<Principal>().unwrap(),
+            delegation: None,
+            arguments: json!({"machine": machine, "instance": instance}),
+            accepted_at: ts,
+            state,
+            result_output: Some(Default::default()),
+            sealed,
+        }
+    }
+
+    fn mk_resolved(instance: &str, captures: Arc<MockCaptures>, from: &str) -> Resolved {
+        let req = LifecycleRequest {
+            operation: LifecycleKind::Create,
+            machine: "new-vm".into(),
+            branch: None,
+            from: Some(from.into()),
+            seed: None,
+            resource_profile: None,
+            memory_mib: None,
+            offline: false,
+            no_credentials: false,
+            no_agent_credentials: false,
+            refresh_db: false,
+            resume: false,
+            repair: false,
+            lease_until: None,
+            ttl_seconds: None,
+            ttl_mode: None,
+            reap_action: None,
+            metadata: BTreeMap::new(),
+        };
+        Resolved {
+            instance: InstanceId::new(instance).unwrap(),
+            provisioning: crate::provisioning::Provisioning::Verbs(Verbs {
+                inventory: Arc::new(NoopInv),
+                allocator: None,
+                lifecycle: Arc::new(NoopLc),
+                captures: Some(captures),
+                channels: None,
+                executor: None,
+                profile: None,
+            }),
+            request: req,
+            reverts: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_from_checkpoint_passes_snapshot_and_resolves_or_refuses_op_ids() {
+        let ts: Timestamp = "2026-12-27T12:00:00Z".parse().unwrap();
+        let op_ok = OperationId::from_parts(ts, 1);
+        let op_other_ctx = OperationId::from_parts(ts, 2);
+        let op_other_inst = OperationId::from_parts(ts, 3);
+        let op_not_cp = OperationId::from_parts(ts, 4);
+        let op_unsealed = OperationId::from_parts(ts, 5);
+        let op_missing = OperationId::from_parts(ts, 6);
+
+        let work: ContextId = "work".parse().unwrap();
+        let ops_ctx: ContextId = "ops".parse().unwrap();
+
+        let seal = |res: &str, cap: &str| {
+            Some(Seal {
+                resource: res.into(),
+                boundary: Cursor {
+                    authority: DaemonId::from_parts(ts, 1),
+                    epoch: Epoch::FIRST,
+                    seq: sw_kernel_types::Seq::new(1),
+                },
+                capture: json!({"capture": cap}),
+            })
+        };
+        let ok_state = OperationState::Settled(Terminal::Succeeded);
+        let failed_state =
+            OperationState::Settled(Terminal::Failed(crate::reason::SW_CHECKPOINT_UNSEALED));
+
+        let mut ops = BTreeMap::new();
+        ops.insert(
+            op_ok,
+            mk_summary(
+                op_ok,
+                work.clone(),
+                crate::CHECKPOINT,
+                "boat",
+                "boat/src",
+                ok_state.clone(),
+                seal("boat/src", "forge-boat-snap-1"),
+                ts,
+            ),
+        );
+        ops.insert(
+            op_other_ctx,
+            mk_summary(
+                op_other_ctx,
+                ops_ctx,
+                crate::CHECKPOINT,
+                "boat",
+                "boat/src",
+                ok_state.clone(),
+                seal("boat/src", "forge-boat-secret"),
+                ts,
+            ),
+        );
+        ops.insert(
+            op_other_inst,
+            mk_summary(
+                op_other_inst,
+                work.clone(),
+                crate::CHECKPOINT,
+                "local",
+                "local/src",
+                ok_state.clone(),
+                seal("local/src", "local-cap"),
+                ts,
+            ),
+        );
+        ops.insert(
+            op_not_cp,
+            mk_summary(
+                op_not_cp,
+                work.clone(),
+                crate::START,
+                "boat",
+                "boat/src",
+                ok_state,
+                None,
+                ts,
+            ),
+        );
+        ops.insert(
+            op_unsealed,
+            mk_summary(
+                op_unsealed,
+                work.clone(),
+                crate::CHECKPOINT,
+                "boat",
+                "boat/src",
+                failed_state,
+                None,
+                ts,
+            ),
+        );
+
+        let slot = FamilyDaemonSlot::default();
+        slot.fill(&FamilyDaemon::new(Arc::new(MockDaemon {
+            info: DaemonInfo {
+                id: DaemonId::from_parts(ts, 1),
+                epoch: Epoch::FIRST,
+                lifetime: OperationId::from_parts(ts, 99),
+                build: "test".into(),
+                started: ts,
+                protocol: BTreeMap::new(),
+            },
+            ops,
+        })));
+
+        let captures = Arc::new(MockCaptures {
+            restored: std::sync::Mutex::new(Vec::new()),
+        });
+        let served = |kind: &str| Served {
+            kind: ProviderKind::new(kind).unwrap(),
+            emulator_path: None,
+            class: ProviderClass::EvidenceOnly,
+            isolation: Isolation::Container,
+            inventory: Some(Arc::new(NoopInv)),
+            lifecycle: Some(Arc::new(NoopLc)),
+            provisioning: crate::provisioning::Provisioning::None,
+            ready: None,
+            guest: None,
+            idleness: Idleness::Reported,
+            captures: Some(captures.clone()),
+            executor: None,
+            file_transfer: None,
+            preview: None,
+            channel: false,
+            restores: None,
+            data_locality: None,
+            cost: None,
+            economics: None,
+        };
+        let instances = Instances::new(
+            InstanceId::new("boat").unwrap(),
+            "host".into(),
+            BTreeMap::from([
+                (InstanceId::new("boat").unwrap(), served("boat")),
+                (InstanceId::new("local").unwrap(), served("local")),
+            ]),
+            slot,
+            Arc::new(InventoryFreshness::new(FreshnessHandles::new())),
+            &crate::GuestUpgradeOptions::default(),
+            None,
+        );
+
+        // 1. Direct snapshot name passes through unchanged to Captures::restore.
+        let mut direct = mk_resolved("boat", captures.clone(), "blood-0.0.25-wasm");
+        resolve_from_checkpoint(&instances, Stage::Machine, &mut direct, &work)
+            .await
+            .expect("direct snapshot passes through");
+        assert_eq!(direct.request.from.as_deref(), Some("blood-0.0.25-wasm"));
+
+        // 2. Sealed checkpoint op_... resolves to provider capture ID and flows to RestoreInto::New.
+        let mut from_op = mk_resolved("boat", captures.clone(), &op_ok.to_string());
+        resolve_from_checkpoint(&instances, Stage::Machine, &mut from_op, &work)
+            .await
+            .expect("sealed op resolves");
+        assert_eq!(from_op.request.from.as_deref(), Some("forge-boat-snap-1"));
+        let crate::provisioning::Provisioning::Verbs(verbs) = &from_op.provisioning else {
+            panic!("expected verbs");
+        };
+        let making = verbs
+            .making(&from_op.instance, &from_op.request, Some(op_ok))
+            .expect("making");
+        let op_ctx = OperationContext::unleased(
+            op_ok,
+            sw_kernel_types::DaemonIdentity::alone(DaemonId::from_parts(ts, 1)),
+            CapabilityName::new(crate::stages::Stage::Machine.capability()).unwrap(),
+            None,
+        );
+        making.apply(&op_ctx).await.expect("restore");
+        {
+            let restored = captures.restored.lock().expect("lock");
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].0.0, "forge-boat-snap-1");
+            assert!(matches!(restored[0].1, RestoreInto::New { ref name, .. } if name == "new-vm"));
+        }
+
+        // 3. Fail-closed refusals for missing, cross-context, cross-provider, wrong-cap, failed.
+        let err_missing = resolve_from_checkpoint(
+            &instances,
+            Stage::Machine,
+            &mut mk_resolved("boat", captures.clone(), &op_missing.to_string()),
+            &work,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_missing.reason,
+            sw_kernel_types::reason::SW_OPERATION_UNKNOWN
+        );
+
+        let err_ctx = resolve_from_checkpoint(
+            &instances,
+            Stage::Machine,
+            &mut mk_resolved("boat", captures.clone(), &op_other_ctx.to_string()),
+            &work,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_ctx.reason,
+            sw_kernel_types::reason::SW_OPERATION_UNKNOWN
+        );
+
+        for (bad_op, label) in [
+            (op_other_inst, "cross-provider"),
+            (op_not_cp, "wrong-capability"),
+            (op_unsealed, "failed-unsealed"),
+        ] {
+            let err = resolve_from_checkpoint(
+                &instances,
+                Stage::Machine,
+                &mut mk_resolved("boat", captures.clone(), &bad_op.to_string()),
+                &work,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.reason,
+                crate::reason::SW_CHECKPOINT_UNSEALED,
+                "{label}: {err:?}"
+            );
+        }
     }
 }

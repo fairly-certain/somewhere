@@ -100,6 +100,10 @@ expression: "serde_json::to_string_pretty(&trace).unwrap()"
         },
         {
           "failed_on": "principal",
+          "id": "daemon-reaps-expired-leases"
+        },
+        {
+          "failed_on": "principal",
           "id": "daemon-resets-pool-members"
         },
         {

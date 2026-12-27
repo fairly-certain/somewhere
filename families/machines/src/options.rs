@@ -59,6 +59,11 @@ pub struct DurabilityOptions {
     pub daily_spend: Option<Arc<sw_compute::DailySpendTracker>>,
     /// Optional durable file path for persisting non-default machine context ownership across restarts.
     pub machine_contexts_path: Option<PathBuf>,
+    /// Optional durable file path for persisting sliding-TTL machine activity timestamps across restarts.
+    pub machine_activity_path: Option<PathBuf>,
+    /// Optional per-instance context bindings for scheduling `machine.idle-sweep.v1` in each owning
+    /// (or sharing) active context.
+    pub sweep_contexts: std::collections::BTreeMap<InstanceId, Vec<ContextId>>,
     /// Optional wall-clock source overriding the daemon clock slot for lifecycle intent/lease timing.
     pub now: Option<Arc<dyn Fn() -> Option<jiff::Timestamp> + Send + Sync>>,
     /// Optional slot populated during registration with the startup unsettled-intent reconciler.
@@ -81,6 +86,8 @@ impl std::fmt::Debug for DurabilityOptions {
             .field("daily_spend_path", &self.daily_spend_path)
             .field("daily_spend", &self.daily_spend)
             .field("machine_contexts_path", &self.machine_contexts_path)
+            .field("machine_activity_path", &self.machine_activity_path)
+            .field("sweep_contexts", &self.sweep_contexts)
             .field("now", &self.now.as_ref().map(|_| "<fn>"))
             .field("startup_reconciler", &self.startup_reconciler.is_some())
             .field("inventory_freshness", &self.inventory_freshness.is_some())
@@ -99,6 +106,25 @@ impl DurabilityOptions {
                     let _ = sw_store::durable::replace(path, bytes);
                 },
             ))
+        })
+    }
+
+    /// Wires durable activity persistence, `started_at`, and combined lease activity source.
+    pub(crate) fn wire_activity(
+        &self,
+        handles: &crate::FreshnessHandles,
+    ) -> Arc<dyn idle::ActivitySource> {
+        let started_at = self.now.as_ref().and_then(|f| f());
+        if let Some(path) = &self.machine_activity_path {
+            handles
+                .activity
+                .configure_persistence(path.clone(), started_at);
+        } else if let Some(at) = started_at {
+            handles.activity.record_daemon_started(at);
+        }
+        Arc::new(idle::lease::CombinedActivity {
+            primary: self.activity.clone(),
+            secondary: Some(handles.activity.clone()),
         })
     }
 

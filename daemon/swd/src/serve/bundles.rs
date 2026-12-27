@@ -393,7 +393,7 @@ pub(super) fn compose_machine_durability(
         Arc::new(std::sync::OnceLock::new());
     let policy =
         Arc::new(crate::context_guards::ProviderBoundaryPolicy::from_composer(composer, config));
-    let (durability, startup_intents_slot) = super::bootstrap::machine_durability_options(
+    let (mut durability, startup_intents_slot) = super::bootstrap::machine_durability_options(
         paths,
         config,
         clock,
@@ -402,6 +402,8 @@ pub(super) fn compose_machine_durability(
         freshness_slot.clone(),
         policy,
     )?;
+    durability.machine_activity_path = Some(paths.state.join("machine-activity.json"));
+    durability.sweep_contexts = super::catalogue::sweep_contexts_for_config(config);
     Ok(MachineDurability {
         daily_spend,
         preview_slot,

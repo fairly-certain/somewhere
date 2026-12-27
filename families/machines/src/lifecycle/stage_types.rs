@@ -69,6 +69,12 @@ pub(super) struct StageShape {
     #[schemars(with = "String")]
     pub(super) lease_until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "sw_verb::schema::integer")]
+    pub(super) ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "ttl_mode_schema")]
+    pub(super) ttl_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "reap_action_schema")]
     pub(super) reap_action: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -79,6 +85,10 @@ pub(super) struct StageShape {
 
 pub(super) fn reap_action_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["stop", "delete"]})
+}
+
+pub(super) fn ttl_mode_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "enum": ["sliding", "fixed"]})
 }
 
 /// The lifecycle a stage runs for.

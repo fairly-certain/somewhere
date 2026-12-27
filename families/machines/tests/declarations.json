@@ -825,7 +825,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:7a7af4318f341a969404cecd64777d3a175839ead6f75877e605c8dfee4f2a1d",
+    "input": "sha256:8a0088ed8f444572b13050ebcecf26ccb203fe8c3ad7fe4148aafb42a8b35fae",
     "instance": null,
     "interruptible": false,
     "leases": [
@@ -834,7 +834,7 @@
     "name": "machine.create.v1",
     "origin": "None",
     "output": "sha256:48d78f0ceee9e591391bea4e1713e0c1a79d7f6e79ff14c3ac16241b9ac5d261",
-    "pins": "None",
+    "pins": "Some(Holds(\"/from\"))",
     "provider": "local",
     "publishes": [
       "operation"
@@ -1494,12 +1494,12 @@
         }
       }
     },
-    "describe": "Describe { summary: \"Verify an expired-lease orphan live and reap it (stop or delete) with a durable audit receipt.\", use_when: Some(\"Never directly: called by the elected HRW primary daemon when an owning peer misses heartbeats past its liveness grace and a managed machine's lease has expired.\"), avoid_when: None, prerequisites: [], example: Some(Object {\"account_scope\": String(\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"), \"lease_until\": String(\"2026-11-26T10:00:00Z\"), \"machine\": String(\"cloud/sandbox-1\"), \"owner_daemon\": String(\"dmn_01M6FYH37WM416B4G08RYAJBBG\"), \"reap_action\": String(\"delete\")}), arguments: {\"account_scope\": \"Non-secret SHA-256 account_scope hash this daemon owns.\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"lease_until\": \"Lease expiration timestamp (RFC 3339 or Unix epoch seconds).\", \"machine\": \"Its provider/name, as the machines View names it.\", \"owner_daemon\": \"Owning daemon ID whose lease expired while offline.\", \"reap_action\": \"Action to execute: stop (default) or delete.\", \"reaped_by\": \"Optional daemon ID executing the reap; defaults to this daemon.\"} }",
+    "describe": "Describe { summary: \"Verify an expired-lease orphan live and reap it (stop or delete) with a durable audit receipt.\", use_when: Some(\"Never directly: called by the elected HRW primary daemon when an owning peer misses heartbeats past its liveness grace and a managed machine's lease has expired.\"), avoid_when: None, prerequisites: [], example: Some(Object {\"account_scope\": String(\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"), \"lease_until\": String(\"2026-11-26T10:00:00Z\"), \"machine\": String(\"cloud/sandbox-1\"), \"owner_daemon\": String(\"dmn_01M6FYH37WM416B4G08RYAJBBG\"), \"reap_action\": String(\"delete\")}), arguments: {\"account_scope\": \"Non-secret SHA-256 account_scope hash this daemon owns.\", \"instance\": \"The provider instance ID; the host's own when absent.\", \"lease_until\": \"Lease expiration timestamp (RFC 3339 or Unix epoch seconds).\", \"local_ttl\": \"When true, validate and reap a local-owner expired TTL lease against fresh live inventory.\", \"machine\": \"Its provider/name, as the machines View names it.\", \"owner_daemon\": \"Owning daemon ID whose lease expired while offline.\", \"reap_action\": \"Action to execute: stop (default) or delete.\", \"reaped_by\": \"Optional daemon ID executing the reap; defaults to this daemon.\", \"resource_generation\": \"Optional expected resource generation checked against live inventory.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:00f6632c0934a5a2300d8c1af5e8a499d016af45bf97c8174ef9ab284c1975aa",
+    "input": "sha256:98fe7795121b3ebd0a6a896af5513b92e8f6a2749b43edaf87482c993e7616f0",
     "instance": null,
     "interruptible": false,
     "leases": [
@@ -2328,7 +2328,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": false,
     "leases": [
@@ -2413,7 +2413,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": true,
     "leases": [
@@ -2498,7 +2498,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": true,
     "leases": [
@@ -2583,7 +2583,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": true,
     "leases": [
@@ -2668,7 +2668,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": true,
     "leases": [
@@ -2838,7 +2838,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": false,
     "leases": [
@@ -2854,7 +2854,7 @@
       "operation"
     ],
     "reads_snapshots": false,
-    "recovery": "RecoveryDecl { semantic: 1, histories: [InterruptedHistory { of: Own { semantic: 1 }, arguments: Object {\"machine\": String(\"int-0002\"), \"operation\": String(\"create\")}, at: NothingDone { answers: Absent } }, InterruptedHistory { of: Own { semantic: 1 }, arguments: Object {\"machine\": String(\"int-0002\"), \"operation\": String(\"create\")}, at: EffectRan }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:31640f4a35c37e1006a7cb6bdd23da6636cb9b707a271c36f8b1ec926d770eeb)), arguments: Object {\"instance\": String(\"fc\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: NothingDone { answers: Absent } }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:31640f4a35c37e1006a7cb6bdd23da6636cb9b707a271c36f8b1ec926d770eeb)), arguments: Object {\"instance\": String(\"fc\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: EffectRan }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:b718d43d82e020ac66ea663e69fb84a3ed66d3e52f6c41f581e577690ee21815)), arguments: Object {\"instance\": String(\"local\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: NothingDone { answers: Absent } }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:b718d43d82e020ac66ea663e69fb84a3ed66d3e52f6c41f581e577690ee21815)), arguments: Object {\"instance\": String(\"local\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: EffectRan }], cannot_perform: None }",
+    "recovery": "RecoveryDecl { semantic: 1, histories: [InterruptedHistory { of: Own { semantic: 1 }, arguments: Object {\"machine\": String(\"int-0002\"), \"operation\": String(\"create\")}, at: NothingDone { answers: Absent } }, InterruptedHistory { of: Own { semantic: 1 }, arguments: Object {\"machine\": String(\"int-0002\"), \"operation\": String(\"create\")}, at: EffectRan }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:24ce28cbdbf199dbf9a47ff578169046bd7be9564aeb4c6f1ac642a8968dec38)), arguments: Object {\"instance\": String(\"fc\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: NothingDone { answers: Absent } }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:24ce28cbdbf199dbf9a47ff578169046bd7be9564aeb4c6f1ac642a8968dec38)), arguments: Object {\"instance\": String(\"fc\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: EffectRan }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:1c4b8f5691f5bf6199353dd12d8670f1d680b4bdbee0d89c4cf585810ade6936)), arguments: Object {\"instance\": String(\"local\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: NothingDone { answers: Absent } }, InterruptedHistory { of: Earlier(Digest<Recovery>(sha256:1c4b8f5691f5bf6199353dd12d8670f1d680b4bdbee0d89c4cf585810ade6936)), arguments: Object {\"instance\": String(\"local\"), \"machine\": String(\"int-0003\"), \"operation\": String(\"create\")}, at: EffectRan }], cannot_perform: None }",
     "recovery_budget": "10m",
     "releases": false,
     "resource": "Some(Member(\"/machine\"))",
@@ -2924,7 +2924,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": false,
     "leases": [
@@ -3180,7 +3180,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": false,
     "leases": [
@@ -3265,7 +3265,7 @@
     "evidence": false,
     "fixed_resources": [],
     "follow_up": false,
-    "input": "sha256:a215e5e8df66ea947487b97a36a1dc81a863dd69dc490eea9df5ada144b09d71",
+    "input": "sha256:c5140608d57e3b8ef79fbecdaa85f969d8dcc664520ce3188bb71adb643e2021",
     "instance": null,
     "interruptible": false,
     "leases": [

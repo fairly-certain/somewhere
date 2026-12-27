@@ -142,6 +142,13 @@ statements:
     effect: allow
     reason: "A daemon stops the machines its idle sweep (machine.idle-sweep.v1) finds idle past machines.idle_timeout. The owner turns the sweep off with machines.idle_timeout 0, or makes these stops ask or denies them in policy.yaml."
 
+  - id: daemon-reaps-expired-leases
+    when:
+      principal: "dmn_*"
+      action: machine.reap.v1
+    effect: allow
+    reason: "A daemon reaps machines whose explicit TTL lease has expired (machine.reap.v1 validates management, lease expiry, activity extension, and live state before stopping or deleting)."
+
   - id: daemon-resets-pool-members
     when:
       principal: "dmn_*"

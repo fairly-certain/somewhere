@@ -39,7 +39,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sw_compute::{IdleAction, InstanceId};
 use sw_kernel_types::{
@@ -60,12 +59,17 @@ mod allowance;
 mod delete;
 mod delete_stop;
 mod intent_hooks;
+mod shapes;
 mod stage_types;
 mod staging;
+mod ttl;
 mod undo;
 
 pub use allowance::PersonAllowancePolicy;
 use delete::{DELETE_TIMEOUT, Delete};
+#[cfg(test)]
+use shapes::ParentShape;
+use shapes::{Composed, CreateParentInput, ParentArguments, ParentInput};
 #[cfg(test)]
 use staging::{stage_class, stage_decl};
 pub(crate) use sw_compute::DailySpendTracker;
@@ -84,94 +88,6 @@ const COMPOSE_TIMEOUT: SignedDuration = SignedDuration::from_mins(1);
 
 /// How long a workflow Lease lasts: a lifecycle may run for hours.
 const WORKFLOW_TTL: SignedDuration = SignedDuration::from_hours(24);
-
-/// A parent's arguments: the request without its operation, the instance, and whether it
-/// only validates. Admission checked them against the input schema, which names every
-/// member, and the request the provisioner reads refuses any other.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ParentArguments {
-    machine: String,
-    #[serde(default)]
-    instance: Option<String>,
-    #[serde(default)]
-    dry_run: bool,
-    #[serde(flatten)]
-    options: Map<String, Value>,
-}
-
-/// A parent's input: its arguments, with the members its schema names.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars")]
-#[serde(transparent)]
-pub(crate) struct ParentInput(#[schemars(with = "ParentShape")] ParentArguments);
-
-/// The members a parent's schema names: the lifecycle request and whether it only
-/// validates.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ParentShape {
-    pub(crate) machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub(crate) branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub(crate) from: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub(crate) seed: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub(crate) resource_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub(crate) memory_mib: Option<u64>,
-    #[serde(default)]
-    pub(crate) offline: bool,
-    #[serde(default)]
-    pub(crate) no_credentials: bool,
-    #[serde(default)]
-    pub(crate) no_agent_credentials: bool,
-    #[serde(default)]
-    pub(crate) refresh_db: bool,
-    #[serde(default)]
-    pub(crate) resume: bool,
-    #[serde(default)]
-    pub(crate) repair: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub(crate) lease_until: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "staging::reap_action_schema")]
-    pub(crate) reap_action: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) metadata: BTreeMap<String, String>,
-    #[serde(default)]
-    pub(crate) dry_run: bool,
-}
-
-/// A parent's output: the lifecycle's result and its stages.
-#[derive(Debug, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::open)]
-#[expect(dead_code, reason = "only its schema is read")]
-pub(crate) struct Composed {
-    machine: ComposedMachine,
-}
-
-/// A parent's result as its output's schema names it.
-#[derive(Debug, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::open)]
-#[expect(dead_code, reason = "only its schema is read")]
-struct ComposedMachine {
-    #[schemars(schema_with = "sw_verb::schema::object")]
-    result: Value,
-    #[schemars(schema_with = "sw_verb::schema::array")]
-    stages: Value,
-}
 
 sw_verb::variants! {
     /// `machine.create.v1`.
@@ -211,8 +127,10 @@ fn request_of(
     let mut members = options.clone();
     members.insert("operation".into(), json!(operation));
     members.insert("machine".into(), json!(machine));
-    serde_json::from_value(Value::Object(members))
-        .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))
+    let request: LifecycleRequest = serde_json::from_value(Value::Object(members))
+        .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))?;
+    ttl::validate_request_ttl(&request)?;
+    Ok(request)
 }
 
 impl Instances {
@@ -394,10 +312,10 @@ fn child(step: Step, operation: LifecycleKind, parent: &ParentArguments) -> Opti
 
 /// The parent's own effect: it composes its children's results, or, for a dry run, says
 /// what the plan would run.
-struct Compose<S> {
+struct Compose<S, I = ParentInput> {
     instances: Arc<Instances>,
     operation: LifecycleKind,
-    variant: PhantomData<fn() -> S>,
+    variant: PhantomData<fn() -> (S, I)>,
 }
 
 /// One step as the parent's result lists it: a stage ran when it reports so, and a start when
@@ -448,7 +366,7 @@ fn merge(into: &mut Map<String, Value>, result: &Map<String, Value>) {
     }
 }
 
-impl<S> Compose<S> {
+impl<S, I> Compose<S, I> {
     fn new(instances: &Arc<Instances>, operation: LifecycleKind) -> Self {
         Self {
             instances: instances.clone(),
@@ -534,9 +452,12 @@ impl<S> Compose<S> {
     }
 }
 
-impl<S: Variant> Verb for Compose<S> {
+impl<S: Variant, I> Verb for Compose<S, I>
+where
+    I: serde::de::DeserializeOwned + JsonSchema + Into<ParentArguments> + Send + 'static,
+{
     const NAME: &'static str = S::NAME;
-    type Input = ParentInput;
+    type Input = I;
     type Output = Out<Composed>;
     type Class = S::Class;
     type Failure = Failure;
@@ -546,12 +467,8 @@ impl<S: Variant> Verb for Compose<S> {
         S::describe()
     }
 
-    async fn run(
-        &self,
-        parent: ParentInput,
-        call: EffectCall<'_>,
-    ) -> Result<Ran<Out<Composed>>, Failure> {
-        of_receipt(self.effect(parent.0, call).await?, Out::new)
+    async fn run(&self, parent: I, call: EffectCall<'_>) -> Result<Ran<Out<Composed>>, Failure> {
+        of_receipt(self.effect(parent.into(), call).await?, Out::new)
     }
 }
 
@@ -629,6 +546,9 @@ pub(crate) fn register(
                     .then(|| Arc::new(cleanup_create) as sw_kernel_types::CleanupPlan),
             });
             o.compensation = compensation;
+            if operation == LifecycleKind::Create {
+                o.pins = Some(sw_kernel_types::Pin::Holds("/from".into()));
+            }
             if operation == LifecycleKind::Provision {
                 o.when_busy = WhenBusy::Steer;
                 o.steerable = vec![STEERABLE.into()];
@@ -637,21 +557,21 @@ pub(crate) fn register(
         let decl = match operation {
             LifecycleKind::Create => sw_verb::complete(
                 sw_verb::declare(
-                    Compose::<CreateParent>::new(instances, operation),
+                    Compose::<CreateParent, CreateParentInput>::new(instances, operation),
                     host.as_str(),
                 )
                 .options(options),
             ),
             LifecycleKind::Provision => sw_verb::complete(
                 sw_verb::declare(
-                    Compose::<ProvisionParent>::new(instances, operation),
+                    Compose::<ProvisionParent, ParentInput>::new(instances, operation),
                     host.as_str(),
                 )
                 .options(options),
             ),
             LifecycleKind::Refresh => sw_verb::complete(
                 sw_verb::declare(
-                    Compose::<RefreshParent>::new(instances, operation),
+                    Compose::<RefreshParent, ParentInput>::new(instances, operation),
                     host.as_str(),
                 )
                 .options(options),

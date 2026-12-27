@@ -1084,6 +1084,7 @@
       },
       "output": {
         "machine": {
+          "capture": "capture-1",
           "changed": false,
           "instance": "local",
           "name": "test/int-1",
@@ -1129,6 +1130,7 @@
       },
       "output": {
         "machine": {
+          "capture": "capture-1",
           "changed": false,
           "instance": "fc",
           "name": "firecracker/int-7",
@@ -2267,7 +2269,7 @@
     "case": "create, a member not in the request",
     "error": {
       "code": "failed",
-      "message": "unknown field `colour`, expected one of `operation`, `machine`, `branch`, `from`, `seed`, `resource_profile`, `memory_mib`, `offline`, `no_credentials`, `no_agent_credentials`, `refresh_db`, `resume`, `repair`, `lease_until`, `reap_action`, `metadata`",
+      "message": "unknown field `colour`, expected one of `operation`, `machine`, `branch`, `from`, `seed`, `resource_profile`, `memory_mib`, `offline`, `no_credentials`, `no_agent_credentials`, `refresh_db`, `resume`, `repair`, `lease_until`, `ttl_seconds`, `ttl_mode`, `reap_action`, `metadata`",
       "reason": "SW_MACHINE_NAME_INVALID",
       "retryable": false
     }
@@ -2482,7 +2484,7 @@
     "case": "provision, a member not in the request",
     "error": {
       "code": "failed",
-      "message": "unknown field `colour`, expected one of `operation`, `machine`, `branch`, `from`, `seed`, `resource_profile`, `memory_mib`, `offline`, `no_credentials`, `no_agent_credentials`, `refresh_db`, `resume`, `repair`, `lease_until`, `reap_action`, `metadata`",
+      "message": "unknown field `colour`, expected one of `operation`, `machine`, `branch`, `from`, `seed`, `resource_profile`, `memory_mib`, `offline`, `no_credentials`, `no_agent_credentials`, `refresh_db`, `resume`, `repair`, `lease_until`, `ttl_seconds`, `ttl_mode`, `reap_action`, `metadata`",
       "reason": "SW_MACHINE_NAME_INVALID",
       "retryable": false
     }
@@ -2667,7 +2669,7 @@
     "case": "refresh, a member not in the request",
     "error": {
       "code": "failed",
-      "message": "unknown field `colour`, expected one of `operation`, `machine`, `branch`, `from`, `seed`, `resource_profile`, `memory_mib`, `offline`, `no_credentials`, `no_agent_credentials`, `refresh_db`, `resume`, `repair`, `lease_until`, `reap_action`, `metadata`",
+      "message": "unknown field `colour`, expected one of `operation`, `machine`, `branch`, `from`, `seed`, `resource_profile`, `memory_mib`, `offline`, `no_credentials`, `no_agent_credentials`, `refresh_db`, `resume`, `repair`, `lease_until`, `ttl_seconds`, `ttl_mode`, `reap_action`, `metadata`",
       "reason": "SW_MACHINE_NAME_INVALID",
       "retryable": false
     }
@@ -9456,11 +9458,12 @@
         "considered": [],
         "idle_timeout_seconds": 1800,
         "instance": "local",
+        "stop_requested": 0,
         "stopped": 0
       },
       "provider": "local",
       "resource_generation": null,
-      "summary": "Considered 0 running machines on local; stopping 0 idle past 1800 s."
+      "summary": "Considered 0 running machines on local; requesting stop for 0 idle past 1800 s."
     }
   },
   {
@@ -9478,11 +9481,12 @@
         "considered": [],
         "idle_timeout_seconds": 1800,
         "instance": "",
+        "stop_requested": 0,
         "stopped": 0
       },
       "provider": "",
       "resource_generation": null,
-      "summary": "Considered 0 running machines on ; stopping 0 idle past 1800 s."
+      "summary": "Considered 0 running machines on ; requesting stop for 0 idle past 1800 s."
     }
   },
   {

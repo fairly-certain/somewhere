@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{
-    AllocationRequest, InstanceId, Inventory, InventoryQuery, LifecycleAction, MachineState,
-    OperationContext, ProviderError, ReapAction, Resource, TransitionRequest, reason as prov,
+    InstanceId, Inventory, InventoryQuery, LifecycleAction, MachineState, OperationContext,
+    ReapAction, Resource, ResourceGeneration, TransitionRequest, reason as prov,
 };
 use sw_kernel_types::{EffectCall, EffectError, RecordedClockGap};
 use sw_verb::schemars::JsonSchema;
@@ -25,10 +25,12 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
 use crate::RegisterError;
 use crate::handlers::{Instances, Served, refused};
-use crate::provisioning::Provisioning;
+use crate::idle::ActivitySource;
 use crate::reason;
 use crate::row::MachineRow;
 use crate::verb::{Failure, ran};
+
+mod local;
 
 /// Durable audit capability name for cross-daemon expired-lease reaping.
 pub const REAP: &str = sw_names::MACHINE_REAP_V1;
@@ -241,15 +243,23 @@ pub struct ReapArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner_daemon: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lease_until: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub reap_action: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub reaped_by: Option<String>,
+    #[serde(default)]
+    pub local_ttl: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "sw_verb::schema::integer")]
+    pub resource_generation: Option<u64>,
 }
 
 /// Durable audit receipt emitted by `machine.reap.v1`.
@@ -274,17 +284,18 @@ fn retryable_read(message: String) -> EffectError {
     }
 }
 
-fn stop_req(machine: &str) -> TransitionRequest {
+fn stop_req(machine: &str, generation: Option<ResourceGeneration>) -> TransitionRequest {
     TransitionRequest {
         resource: machine.to_owned(),
         action: LifecycleAction::Stop,
-        generation: None,
+        generation,
         force: false,
     }
 }
 
 pub(crate) struct Reap {
     instances: Arc<Instances>,
+    activity: Arc<dyn ActivitySource>,
 }
 
 impl Reap {
@@ -336,112 +347,6 @@ impl Reap {
             "live verification of {id}/{machine} did not settle"
         )))
     }
-
-    fn verify_live_guards(
-        &self,
-        resource: &Resource,
-        qualified: &str,
-        owner_daemon: &str,
-        account_scope: &str,
-        now: Timestamp,
-    ) -> Result<Timestamp, EffectError> {
-        let unsupported = |msg| refused(prov::SW_PROVIDER_ACTION_UNSUPPORTED, msg);
-        let changed = |msg| refused(prov::SW_PROVIDER_TARGET_CHANGED, msg);
-        if meta_non_empty(&resource.metadata, META_MANAGED) != Some("true") {
-            return Err(unsupported(format!(
-                "refusing to reap unmanaged machine {qualified}: {META_MANAGED} must be \"true\""
-            )));
-        }
-        let Some(live_lease) = resource
-            .metadata
-            .get(META_LEASE_UNTIL)
-            .and_then(|v| parse_lease_until(v))
-        else {
-            return Err(unsupported(format!(
-                "refusing to reap {qualified}: missing or invalid {META_LEASE_UNTIL} metadata"
-            )));
-        };
-        let reap_after = live_lease
-            .checked_add(DEFAULT_LEASE_EXPIRY_GRACE)
-            .unwrap_or(Timestamp::MAX);
-        if self.instances.daemon.get().is_some() && now <= reap_after {
-            return Err(changed(format!(
-                "refusing to reap {qualified}: live lease_until ({live_lease}) plus {}s grace has not expired at {now}",
-                DEFAULT_LEASE_EXPIRY_GRACE.as_secs()
-            )));
-        }
-        if let Some(live_owner) = meta_non_empty(&resource.metadata, META_OWNER_DAEMON)
-            && live_owner != owner_daemon
-        {
-            return Err(changed(format!(
-                "refusing to reap {qualified}: live owner_daemon is {live_owner}, not {owner_daemon}"
-            )));
-        }
-        if let Some(live_scope) = meta_non_empty(&resource.metadata, META_ACCOUNT_SCOPE)
-            && live_scope != account_scope
-        {
-            return Err(changed(format!(
-                "refusing to reap {qualified}: live account_scope is {live_scope}, not {account_scope}"
-            )));
-        }
-        Ok(live_lease)
-    }
-
-    async fn delete_resource(
-        &self,
-        op: &OperationContext,
-        id: &InstanceId,
-        served: &Served,
-        machine: &str,
-        resource: Resource,
-    ) -> Result<(bool, bool, Option<String>, Option<u64>), EffectError> {
-        let no_del = || {
-            refused(
-                reason::SW_MACHINE_INSTANCE_UNKNOWN,
-                format!("the {id} instance deletes no machines"),
-            )
-        };
-        let (ext0, gen0) = (resource.external_id.clone(), Some(resource.generation.0));
-        match &served.provisioning {
-            Provisioning::Verbs(verbs) => {
-                let target = if resource.state == MachineState::Running {
-                    let stopped = verbs.lifecycle.transition(op, stop_req(machine)).await?;
-                    match verbs.listed(machine).await? {
-                        None => return Ok((true, false, ext0, gen0)),
-                        Some(l)
-                            if l.state != MachineState::Stopped
-                                && stopped.resource.state == MachineState::Stopped =>
-                        {
-                            stopped.resource
-                        }
-                        Some(l) => l,
-                    }
-                } else {
-                    resource
-                };
-                let (ext, g) = (target.external_id.or(ext0), Some(target.generation.0));
-                let allocator = verbs.allocator.as_ref().ok_or_else(no_del)?;
-                let plan = allocator.plan(AllocationRequest::Delete {
-                    id: target.id,
-                    generation: target.generation,
-                })?;
-                match allocator.apply(op, plan).await {
-                    Ok(_) => Ok((true, false, ext, g)),
-                    Err(ProviderError::Refused(r))
-                        if r.reason == prov::SW_PROVIDER_TARGET_ABSENT =>
-                    {
-                        Ok((false, true, ext, g))
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            }
-            Provisioning::Program(program) => {
-                let d = program.delete(op, machine, true).await?;
-                Ok((d.deleted, !d.deleted, ext0, gen0))
-            }
-            Provisioning::None => Err(no_del()),
-        }
-    }
 }
 
 impl Verb for Reap {
@@ -472,6 +377,8 @@ impl Verb for Reap {
             ("reap_action", "Action to execute: stop (default) or delete."),
             ("account_scope", "Non-secret SHA-256 account_scope hash this daemon owns."),
             ("reaped_by", "Optional daemon ID executing the reap; defaults to this daemon."),
+            ("local_ttl", "When true, validate and reap a local-owner expired TTL lease against fresh live inventory."),
+            ("resource_generation", "Optional expected resource generation checked against live inventory."),
         ])
     }
 
@@ -482,25 +389,38 @@ impl Verb for Reap {
     ) -> Result<Ran<ReapResult>, Failure> {
         let invalid = |msg| refused(reason::SW_MACHINE_NAME_INVALID, msg);
         let unknown = |msg| refused(reason::SW_MACHINE_INSTANCE_UNKNOWN, msg);
-        let owner_daemon = input.owner_daemon.trim().to_owned();
-        let account_scope = input.account_scope.trim().to_owned();
-        if owner_daemon.is_empty() || account_scope.is_empty() {
-            return Err(invalid("owner_daemon and account_scope must not be empty".into()).into());
-        }
-        let requested_lease = parse_lease_until(&input.lease_until).ok_or_else(|| {
-            invalid(format!(
-                "lease_until {:?} is not RFC 3339 or Unix epoch seconds",
-                input.lease_until
-            ))
-        })?;
-        let action = match input.reap_action.as_deref() {
-            None => ReapAction::Stop,
-            Some(raw) => ReapAction::parse(raw).ok_or_else(|| {
+        let requested_action = match input.reap_action.as_deref() {
+            None => None,
+            Some(raw) => Some(ReapAction::parse(raw).ok_or_else(|| {
                 invalid(format!(
                     "reap_action {raw:?} must be \"stop\" or \"delete\""
                 ))
-            })?,
+            })?),
         };
+        let mut owner_daemon = input.owner_daemon.trim().to_owned();
+        let mut account_scope = input.account_scope.trim().to_owned();
+        let mut requested_lease = None;
+        let mut action = requested_action.unwrap_or(ReapAction::Stop);
+        if !input.local_ttl {
+            if owner_daemon.is_empty() || account_scope.is_empty() {
+                return Err(
+                    invalid("owner_daemon and account_scope must not be empty".into()).into(),
+                );
+            }
+            requested_lease = Some(parse_lease_until(&input.lease_until).ok_or_else(|| {
+                invalid(format!(
+                    "lease_until {:?} is not RFC 3339 or Unix epoch seconds",
+                    input.lease_until
+                ))
+            })?);
+        } else if !input.lease_until.trim().is_empty() {
+            requested_lease = Some(parse_lease_until(&input.lease_until).ok_or_else(|| {
+                invalid(format!(
+                    "lease_until {:?} is not RFC 3339 or Unix epoch seconds",
+                    input.lease_until
+                ))
+            })?);
+        }
         let (id, served, name) = self
             .instances
             .target(&input.machine, input.instance.as_deref())?;
@@ -508,11 +428,19 @@ impl Verb for Reap {
             .inventory
             .clone()
             .ok_or_else(|| unknown(format!("the {id} instance keeps no inventory")))?;
-        if action == ReapAction::Stop && served.lifecycle.is_none() {
-            return Err(unknown(format!("the {id} instance transitions no machines")).into());
+        if !input.local_ttl {
+            if action == ReapAction::Stop && served.lifecycle.is_none() {
+                return Err(unknown(format!("the {id} instance transitions no machines")).into());
+            }
+            if action == ReapAction::Delete && !served.provisioning.creates() {
+                return Err(unknown(format!("the {id} instance deletes no machines")).into());
+            }
         }
-        if action == ReapAction::Delete && !served.provisioning.creates() {
-            return Err(unknown(format!("the {id} instance deletes no machines")).into());
+        if let Some(daemon) = self.instances.daemon.get() {
+            self.instances
+                .freshness
+                .activity
+                .record_daemon_started(daemon.info().started);
         }
 
         let op = OperationContext::of(&call, None);
@@ -525,26 +453,84 @@ impl Verb for Reap {
             .daemon
             .get()
             .map_or(Timestamp::UNIX_EPOCH, |d| d.now());
-        let reaped_by = input
+        let supplied_reaped_by = input
             .reaped_by
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| self.instances.daemon.get().map(|d| d.info().id.to_string()))
-            .unwrap_or_else(|| "local".to_owned());
+            .filter(|s| !s.is_empty());
+        let reaped_by = if input.local_ttl {
+            let local_id = self
+                .instances
+                .daemon
+                .get()
+                .map(|d| d.info().id.to_string())
+                .unwrap_or_else(|| "local".to_owned());
+            if let Some(supplied) = supplied_reaped_by
+                && supplied != local_id
+            {
+                return Err(refused(
+                    prov::SW_PROVIDER_ACTION_UNSUPPORTED,
+                    format!(
+                        "refusing local TTL reap of {qualified}: reaped_by {supplied:?} does not match local daemon {local_id:?}"
+                    ),
+                )
+                .into());
+            }
+            local_id
+        } else {
+            supplied_reaped_by
+                .map(str::to_owned)
+                .or_else(|| self.instances.daemon.get().map(|d| d.info().id.to_string()))
+                .unwrap_or_else(|| "local".to_owned())
+        };
 
-        let mut effective_lease = requested_lease;
+        let mut effective_lease = requested_lease.unwrap_or(now);
         let (changed, already_absent, aliases, del_ext, del_gen) = match live {
-            None => (false, true, Vec::new(), None, None),
+            None => {
+                if input.local_ttl && owner_daemon.is_empty() {
+                    owner_daemon = reaped_by.clone();
+                }
+                if input.local_ttl && account_scope.is_empty() {
+                    account_scope = "local".to_owned();
+                }
+                (false, true, Vec::new(), None, None)
+            }
             Some(resource) => {
-                effective_lease = self.verify_live_guards(
-                    &resource,
-                    &qualified,
-                    &owner_daemon,
-                    &account_scope,
-                    now,
-                )?;
+                if input.local_ttl {
+                    let v = local::verify_local_ttl_guards(local::LocalTtlCheck {
+                        resource: &resource,
+                        instance: id.as_str(),
+                        qualified: &qualified,
+                        reaped_by: &reaped_by,
+                        requested_action,
+                        expected_generation: input.resource_generation,
+                        now,
+                        activity: self.activity.as_ref(),
+                    })?;
+                    effective_lease = v.effective_expiry;
+                    action = v.action;
+                    owner_daemon = v.owner_daemon;
+                    account_scope = v.account_scope;
+                    if action == ReapAction::Stop && served.lifecycle.is_none() {
+                        return Err(
+                            unknown(format!("the {id} instance transitions no machines")).into(),
+                        );
+                    }
+                    if action == ReapAction::Delete && !served.provisioning.creates() {
+                        return Err(
+                            unknown(format!("the {id} instance deletes no machines")).into()
+                        );
+                    }
+                } else {
+                    effective_lease = local::verify_cross_daemon_live_guards(
+                        self.instances.daemon.get().is_some(),
+                        &resource,
+                        &qualified,
+                        &owner_daemon,
+                        &account_scope,
+                        now,
+                    )?;
+                }
                 let mut aliases = vec![resource.id.0.clone()];
                 if let Some(ext) = &resource.external_id {
                     aliases.push(ext.clone());
@@ -557,15 +543,25 @@ impl Verb for Reap {
                         let lc = served.lifecycle.as_ref().ok_or_else(|| {
                             unknown(format!("the {id} instance transitions no machines"))
                         })?;
-                        let done = lc.transition(&op, stop_req(&name.name)).await?;
+                        let done = lc
+                            .transition(&op, stop_req(&name.name, Some(resource.generation)))
+                            .await?;
                         (done.changed, false, aliases, None, None)
                     }
                     ReapAction::Delete => {
                         self.instances
                             .stage_pending_context_aliases(&id, &qualified, &aliases)?;
-                        let (c, a, ext, g) = self
-                            .delete_resource(&op, &id, served, &name.name, resource)
-                            .await?;
+                        let post_stop = input.local_ttl.then_some(local::PostStopTtlGuard {
+                            instance: id.as_str(),
+                            qualified: &qualified,
+                            reaped_by: &reaped_by,
+                            now,
+                            activity: self.activity.as_ref(),
+                        });
+                        let (c, a, ext, g) = local::delete_resource(
+                            &op, &id, served, &name.name, resource, post_stop,
+                        )
+                        .await?;
                         (c, a, aliases, ext, g)
                     }
                 }
@@ -627,9 +623,11 @@ impl Verb for Reap {
 pub(crate) fn register(
     composer: &mut Composer,
     instances: &Arc<Instances>,
+    activity: Arc<dyn ActivitySource>,
 ) -> Result<(), RegisterError> {
     let verb = Reap {
         instances: instances.clone(),
+        activity,
     };
     let host = instances.host.as_str();
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(

@@ -96,12 +96,27 @@ pub(crate) struct ProviderBoundaryPolicy {
 }
 
 impl ProviderBoundaryPolicy {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        Self::build(std::iter::empty(), config, &Pools::default())
+    }
+
     pub(crate) fn from_composer(composer: &Composer, config: &Config) -> Self {
         Self::from_composer_and_pools(composer, config, &Pools::default())
     }
 
     pub(crate) fn from_composer_and_pools(
         composer: &Composer,
+        config: &Config,
+        pools: &Pools,
+    ) -> Self {
+        let extra = composer
+            .instances()
+            .map(|inst| (inst.id.as_str(), inst.kind.as_str()));
+        Self::build(extra, config, pools)
+    }
+
+    fn build<'a>(
+        extra: impl Iterator<Item = (&'a str, &'a str)>,
         config: &Config,
         pools: &Pools,
     ) -> Self {
@@ -113,10 +128,9 @@ impl ProviderBoundaryPolicy {
                 list.push(id.to_owned());
             }
         };
-        for inst in composer.instances() {
-            let id = inst.id.as_str();
+        for (id, kind) in extra {
             known.insert(id.to_owned());
-            add_kind(inst.kind.as_str(), id);
+            add_kind(kind, id);
         }
         for spec in &config.instances {
             known.insert(spec.id.clone());

@@ -368,6 +368,8 @@ mod tests {
             resume: false,
             repair: false,
             lease_until: None,
+            ttl_seconds: None,
+            ttl_mode: None,
             reap_action: None,
             metadata: BTreeMap::new(),
         }

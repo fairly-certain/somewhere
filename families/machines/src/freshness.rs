@@ -6,6 +6,7 @@
 //! - **Tier 3**: per-`(instance, query)` runtime-agnostic async [`Singleflight`] coalescer.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jiff::Timestamp;
@@ -16,6 +17,9 @@ use sw_compute::MachineState;
 use sw_kernel_types::schedule::AdaptiveDelay;
 use sw_kernel_types::{OperationId, TerminalKind};
 
+use crate::freshness_persist::{
+    PersistedMachineActivity, invalidate_snapshot, load_persisted_activity, write_snapshot,
+};
 pub use crate::freshness_poll::{InventoryFreshness, PollDecision, PollFence};
 use crate::row::MachineRow;
 pub use crate::singleflight::{InventoryFlightKey, Singleflight};
@@ -100,14 +104,44 @@ struct ActivityState {
     last_by_machine: BTreeMap<(String, String), Timestamp>,
     in_flight_by_op: BTreeMap<OperationId, InFlightTransition>,
     in_flight_by_machine: BTreeMap<(String, String), InFlightTransition>,
+    dirty: bool,
+    loaded_unclean: bool,
+    defer_from: Option<Timestamp>,
 }
 
 impl ActivityState {
-    fn touch(&mut self, instance: &str, bare: &str, at: Timestamp) {
+    fn advance_defer_from(&mut self, at: Timestamp) {
+        if self.defer_from.is_none_or(|prev| at > prev) {
+            self.defer_from = Some(at);
+        }
+    }
+
+    /// Records `at` for `(instance, bare)`, returning `true` when the stored timestamp advanced.
+    fn touch(&mut self, instance: &str, bare: &str, at: Timestamp) -> bool {
         let key = (instance.to_owned(), bare.to_owned());
-        let entry = self.last_by_machine.entry(key).or_insert(at);
-        if at > *entry {
-            *entry = at;
+        match self.last_by_machine.get_mut(&key) {
+            Some(entry) if at > *entry => {
+                *entry = at;
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.last_by_machine.insert(key, at);
+                true
+            }
+        }
+    }
+
+    fn to_persisted(&self, clean_shutdown: bool) -> PersistedMachineActivity {
+        let last_activity_at = self
+            .last_by_machine
+            .iter()
+            .map(|((inst, bare), ts)| (format!("{inst}/{bare}"), *ts))
+            .collect();
+        PersistedMachineActivity {
+            last_activity_at,
+            clean_shutdown,
+            defer_from: self.defer_from,
         }
     }
 }
@@ -119,6 +153,8 @@ pub struct MachineActivityStore {
     default_instance: Mutex<String>,
     qualifiers: Mutex<BTreeMap<String, String>>,
     tombstones: Option<Arc<DeletionTombstones>>,
+    persistence_path: Mutex<Option<PathBuf>>,
+    started_at: Mutex<Option<Timestamp>>,
     state: Mutex<ActivityState>,
 }
 
@@ -133,6 +169,17 @@ impl MachineActivityStore {
         Self::with_wiring(default_instance, BTreeMap::new(), None)
     }
 
+    /// Opens a durable activity store backed by `path` (atomic replace via `sw_store::durable`).
+    pub fn open_durable(
+        default_instance: impl Into<String>,
+        path: PathBuf,
+        started_at: Option<Timestamp>,
+    ) -> Self {
+        let store = Self::new(default_instance);
+        store.configure_persistence(path, started_at);
+        store
+    }
+
     pub fn with_wiring(
         default_instance: impl Into<String>,
         qualifiers: BTreeMap<String, String>,
@@ -142,7 +189,123 @@ impl MachineActivityStore {
             default_instance: Mutex::new(default_instance.into()),
             qualifiers: Mutex::new(qualifiers),
             tombstones,
+            persistence_path: Mutex::new(None),
+            started_at: Mutex::new(None),
             state: Mutex::new(ActivityState::default()),
+        }
+    }
+
+    /// Configures durable persistence at `path`, loads any existing entries, and records `started_at`.
+    pub fn configure_persistence(&self, path: PathBuf, started_at: Option<Timestamp>) {
+        let mut active_snap = None;
+        match load_persisted_activity(&path) {
+            Ok(Some(loaded)) => {
+                let mut st = lock(&self.state);
+                for ((inst, bare), ts) in loaded.entries {
+                    st.touch(&inst, &bare, ts);
+                }
+                if let Some(floor) = loaded.defer_from {
+                    st.advance_defer_from(floor);
+                }
+                if loaded.clean_shutdown {
+                    st.loaded_unclean = false;
+                    active_snap = Some(st.to_persisted(false));
+                } else {
+                    st.loaded_unclean = true;
+                }
+            }
+            Ok(None) => {
+                lock(&self.state).loaded_unclean = true;
+            }
+            Err(err) => {
+                lock(&self.state).loaded_unclean = true;
+                tracing::warn!(error = %err, "machine-activity.json could not be loaded; sliding TTL expiry will defer from daemon start");
+            }
+        }
+        *lock(&self.persistence_path) = Some(path);
+        if let Some(snap) = active_snap
+            && !self.persist_snapshot(&snap)
+        {
+            lock(&self.state).loaded_unclean = true;
+        }
+        let existing_started = *lock(&self.started_at);
+        if let Some(at) = started_at {
+            self.record_daemon_started(at);
+        } else if let Some(at) = existing_started {
+            let mut st = lock(&self.state);
+            if st.loaded_unclean {
+                st.advance_defer_from(at);
+            }
+        }
+    }
+
+    /// Returns whether this store loaded from an absent, corrupt, or unclean snapshot and must
+    /// defer pre-restart sliding-TTL timestamps from daemon start.
+    pub fn loaded_unclean(&self) -> bool {
+        lock(&self.state).loaded_unclean
+    }
+
+    /// Returns the persisted deferral floor from the most recent unclean restart, if any.
+    pub fn deferral_floor(&self) -> Option<Timestamp> {
+        lock(&self.state).defer_from
+    }
+
+    /// Persists the current activity snapshot with `clean_shutdown: true` when persistence is
+    /// configured and no write failed during this session (`!dirty`).
+    pub fn flush_clean_shutdown(&self) {
+        let Some(path) = lock(&self.persistence_path).clone() else {
+            return;
+        };
+        let snap = {
+            let st = lock(&self.state);
+            (!st.dirty).then(|| st.to_persisted(true))
+        };
+        if let Some(snap) = snap
+            && let Err(err) = write_snapshot(&path, &snap)
+        {
+            lock(&self.state).dirty = true;
+            invalidate_snapshot(&path);
+            tracing::warn!(path = %path.display(), error = %err, "failed to flush clean shutdown marker to machine-activity.json");
+        }
+    }
+
+    /// Records the daemon start instant used to defer sliding-TTL expiry when activity history is unavailable.
+    pub fn record_daemon_started(&self, at: Timestamp) {
+        let effective = {
+            let mut slot = lock(&self.started_at);
+            if slot.is_none_or(|prev| at > prev) {
+                *slot = Some(at);
+            }
+            *slot
+        };
+        if let Some(floor) = effective {
+            let mut st = lock(&self.state);
+            if st.loaded_unclean {
+                st.advance_defer_from(floor);
+            }
+        }
+    }
+
+    /// Returns the recorded daemon start instant, if known.
+    pub fn started_at(&self) -> Option<Timestamp> {
+        *lock(&self.started_at)
+    }
+
+    fn persist_snapshot(&self, snapshot: &PersistedMachineActivity) -> bool {
+        let Some(path) = lock(&self.persistence_path).clone() else {
+            return true;
+        };
+        match write_snapshot(&path, snapshot) {
+            Ok(()) => {
+                lock(&self.state).dirty = false;
+                true
+            }
+            Err(err) => {
+                lock(&self.state).dirty = true;
+                invalidate_snapshot(&path);
+                tracing::warn!(path = %path.display(), error = %err, "failed to persist machine-activity.json");
+                false
+            }
         }
     }
 
@@ -156,7 +319,14 @@ impl MachineActivityStore {
     }
 
     pub fn record_activity(&self, instance: &str, machine: &str, at: Timestamp) {
-        lock(&self.state).touch(instance, bare_name(machine), at);
+        let snapshot = {
+            let mut st = lock(&self.state);
+            let changed = st.touch(instance, bare_name(machine), at);
+            (changed || st.dirty).then(|| st.to_persisted(false))
+        };
+        if let Some(snap) = snapshot {
+            self.persist_snapshot(&snap);
+        }
     }
 
     /// Returns the newest observed activity timestamp for `(instance, machine)`, if any.
@@ -181,12 +351,17 @@ impl MachineActivityStore {
             kind,
             began_at: at,
         };
-        let mut st = lock(&self.state);
-        st.touch(instance, &bare, at);
-        st.in_flight_by_op.insert(operation, tr.clone());
-        st.in_flight_by_machine
-            .insert((instance.to_owned(), bare.clone()), tr);
-        drop(st);
+        let snapshot = {
+            let mut st = lock(&self.state);
+            let changed = st.touch(instance, &bare, at);
+            st.in_flight_by_op.insert(operation, tr.clone());
+            st.in_flight_by_machine
+                .insert((instance.to_owned(), bare.clone()), tr);
+            (changed || st.dirty).then(|| st.to_persisted(false))
+        };
+        if let Some(snap) = snapshot {
+            self.persist_snapshot(&snap);
+        }
         if kind == TransitionKind::Creating
             && let Some(tombstones) = &self.tombstones
         {
@@ -195,11 +370,12 @@ impl MachineActivityStore {
     }
 
     pub fn settle_transition(&self, operation: OperationId, terminal: TerminalKind, at: Timestamp) {
-        let removed = {
+        let (removed, snapshot) = {
             let mut st = lock(&self.state);
             let removed = st.in_flight_by_op.remove(&operation);
+            let mut changed = false;
             if let Some(ref tr) = removed {
-                st.touch(&tr.instance, &tr.machine, at);
+                changed = st.touch(&tr.instance, &tr.machine, at);
                 let key = (tr.instance.clone(), tr.machine.clone());
                 if st
                     .in_flight_by_machine
@@ -209,8 +385,14 @@ impl MachineActivityStore {
                     st.in_flight_by_machine.remove(&key);
                 }
             }
-            removed
+            (
+                removed,
+                (changed || st.dirty).then(|| st.to_persisted(false)),
+            )
         };
+        if let Some(snap) = snapshot {
+            self.persist_snapshot(&snap);
+        }
         if let Some(tr) = removed
             && terminal == TerminalKind::Succeeded
             && let Some(tombstones) = &self.tombstones
@@ -296,6 +478,30 @@ impl MachineActivityStore {
         } else {
             (lock(&self.default_instance).clone(), target.to_owned())
         }
+    }
+}
+
+impl Drop for MachineActivityStore {
+    fn drop(&mut self) {
+        self.flush_clean_shutdown();
+    }
+}
+
+impl crate::idle::ActivitySource for MachineActivityStore {
+    fn last_activity_at(&self, instance: &str, machine: &str) -> Option<Timestamp> {
+        self.last_activity(instance, machine)
+    }
+
+    fn started_at(&self) -> Option<Timestamp> {
+        self.started_at()
+    }
+
+    fn requires_restart_deferral(&self) -> bool {
+        self.loaded_unclean()
+    }
+
+    fn deferral_floor(&self) -> Option<Timestamp> {
+        self.deferral_floor()
     }
 }
 

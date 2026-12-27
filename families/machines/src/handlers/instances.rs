@@ -184,6 +184,49 @@ pub(crate) fn refused(reason: sw_kernel_types::Reason, message: String) -> Effec
     }
 }
 
+/// Builds the receipt for `machine.checkpoint.v1`, surfacing the provider's capture ID on
+/// `output["machine"]["capture"]` without disturbing existing checkpoint seal or row fields.
+pub(crate) fn checkpoint_receipt(
+    instances: &Instances,
+    id: &InstanceId,
+    kind: &ProviderKind,
+    done: &sw_compute::CaptureReceipt,
+) -> sw_kernel_types::Receipt {
+    with_capture(
+        super::machine_receipt(
+            instances,
+            id,
+            kind,
+            &done.resource,
+            false,
+            &done.native,
+            |row| {
+                format!(
+                    "{} was captured while {}; the checkpoint seals the journal cursor the capture covers.",
+                    row.machine, done.resource.state
+                )
+            },
+        ),
+        &done.capture.0,
+    )
+}
+
+/// Inserts the provider's capture ID onto `receipt.output["machine"]["capture"]` without
+/// disturbing existing checkpoint seal or row fields.
+pub(crate) fn with_capture(
+    mut receipt: sw_kernel_types::Receipt,
+    capture: &str,
+) -> sw_kernel_types::Receipt {
+    if let Some(machine) = receipt
+        .output
+        .get_mut("machine")
+        .and_then(Value::as_object_mut)
+    {
+        machine.insert("capture".into(), json!(capture));
+    }
+    receipt
+}
+
 impl Instances {
     pub(crate) fn new(
         host: InstanceId,

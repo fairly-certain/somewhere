@@ -416,20 +416,7 @@ impl Checkpoint {
     }
 
     fn receipt(&self, id: &InstanceId, kind: &ProviderKind, done: &CaptureReceipt) -> Receipt {
-        machine_receipt(
-            &self.instances,
-            id,
-            kind,
-            &done.resource,
-            false,
-            &done.native,
-            |row| {
-                format!(
-                    "{} was captured while {}; the checkpoint seals the journal cursor the capture covers.",
-                    row.machine, done.resource.state
-                )
-            },
-        )
+        instances::checkpoint_receipt(&self.instances, id, kind, done)
     }
 }
 
@@ -719,5 +706,31 @@ mod tests {
             ),
             "int-9440 is stopped."
         );
+    }
+
+    #[test]
+    fn checkpoint_receipt_surfaces_capture_id_under_machine_without_dropping_fields() {
+        let receipt = Receipt {
+            provider: "boat".into(),
+            native: json!({"snapshot": "forge-boat-abc"}),
+            output: Map::from_iter([(
+                "machine".into(),
+                json!({
+                    "name": "boat/sbx-1",
+                    "instance": "boat",
+                    "changed": false,
+                    "state": "stopped",
+                    "row": {"observed": "stopped"}
+                }),
+            )]),
+            summary: "captured".into(),
+            resource_generation: Some(4),
+        };
+        let out = instances::with_capture(receipt, "forge-boat-abc");
+        let machine = out.output.get("machine").expect("machine object");
+        assert_eq!(machine["capture"], "forge-boat-abc");
+        assert_eq!(machine["name"], "boat/sbx-1");
+        assert_eq!(machine["state"], "stopped");
+        assert_eq!(machine["row"]["observed"], "stopped");
     }
 }

@@ -22,14 +22,14 @@ use sw_verb::{
 
 use super::intent_hooks::{
     adopt_if_own, apply_with_intent, prepare_making, reconcile_machine_stage_verbs,
-    record_created_context, stamp_context_metadata,
+    record_created_context, resolve_from_checkpoint, stamp_context_metadata,
 };
 #[cfg(test)]
 use super::stage_types::StageShape;
-pub(super) use super::stage_types::reap_action_schema;
 use super::stage_types::{
     MACHINE_STAGE_SEMANTIC, StageArguments, StageInput, Staged, made_report, made_running,
 };
+pub(super) use super::stage_types::{reap_action_schema, ttl_mode_schema};
 use super::{LifecycleDurability, Resolved, no_lifecycle};
 use crate::RegisterError;
 use crate::handlers::{Instances, refused};
@@ -336,6 +336,7 @@ impl<S> StageHandler<S> {
             .unwrap_or_default()
             .to_owned();
         let mut resolved = resolved?;
+        resolve_from_checkpoint(&self.instances, self.stage, &mut resolved, call.context).await?;
         let anchor_now = self
             .durability
             .now
@@ -346,45 +347,16 @@ impl<S> StageHandler<S> {
         stamp_context_metadata(self.stage, &mut resolved.request, call.context);
         if self.stage == Stage::Machine && resolved.request.operation == LifecycleKind::Create {
             let now = anchor_now;
-            let mut under_offload = false;
-            let op_summary = if let Some(daemon) = self.instances.daemon.get() {
-                let current = daemon
-                    .operation(call.attempt.operation)
-                    .await
-                    .ok()
-                    .flatten();
-                if let Some(ref cur) = current {
-                    let mut next_parent = cur.parent;
-                    for _ in 0..4 {
-                        let Some(pid) = next_parent else { break };
-                        let Ok(Some(parent)) = daemon.operation(pid).await else {
-                            break;
-                        };
-                        if parent.capability.as_str() == sw_names::OFFLOAD_RUN_V1 {
-                            under_offload = true;
-                            break;
-                        }
-                        next_parent = parent.parent;
-                    }
-                }
-                current
-            } else {
-                None
-            };
-            let person_id = if let Some(d) = call.delegation {
-                d.for_person.to_string()
-            } else if let Some(summary) = op_summary {
-                summary.principal.to_string()
-            } else {
-                call.daemon.id.to_string()
-            };
+            let (person_id, under_offload) =
+                super::ttl::resolve_caller_and_offload(&self.instances, &call).await;
             if let Some(served) = self.instances.by_id.get(&resolved.instance) {
+                let effective_lease = super::ttl::effective_lease_until(&resolved.request, now);
                 let enforced = super::allowance::enforce(
                     &self.instances,
                     resolved.instance.as_str(),
                     served,
                     resolved.request.memory_mib,
-                    resolved.request.lease_until,
+                    effective_lease,
                     now,
                     &person_id,
                     call.delegation,
@@ -395,6 +367,7 @@ impl<S> StageHandler<S> {
                 .await?;
                 daily_charge = enforced.daily_charge;
                 if resolved.request.lease_until.is_none()
+                    && resolved.request.ttl_seconds.is_none()
                     && let Some(secs) = enforced.default_lease_seconds
                     && let Ok(secs_i64) = i64::try_from(secs)
                     && let Ok(lease) = now.checked_add(SignedDuration::from_secs(secs_i64))
@@ -466,8 +439,28 @@ impl<S> StageHandler<S> {
     ) -> Result<Reconciled<Out<Staged>>, Failure> {
         let at = LookupContext::of(&call);
         let mut resolved = self.resolve(staged)?;
-        stamp_context_metadata(self.stage, &mut resolved.request, call.context);
         let provider = resolved.instance.to_string();
+        let resolved_from_intent = match super::ttl::resolve_lookup_capture(
+            self.stage,
+            &mut resolved,
+            &self.durability,
+            at.key.as_str(),
+        ) {
+            Ok(found) => found,
+            Err(err) => {
+                return passed(sw_kernel_types::Disposition::Unknown {
+                    observation: Observation {
+                        provider,
+                        native: json!({"stage": Stage::Machine, "intent_store_error": err}),
+                    },
+                });
+            }
+        };
+        if !resolved_from_intent {
+            resolve_from_checkpoint(&self.instances, self.stage, &mut resolved, call.context)
+                .await?;
+        }
+        stamp_context_metadata(self.stage, &mut resolved.request, call.context);
         match &resolved.provisioning {
             // The machine stage's one effect is the allocation or the restore, so its
             // lookup is theirs: completed with the machine the attempt made, or absent.
@@ -693,6 +686,8 @@ mod tests {
             resume: true,
             repair: true,
             lease_until: Some("2026-11-27T12:00:00Z".into()),
+            ttl_seconds: None,
+            ttl_mode: None,
             reap_action: Some("stop".into()),
             metadata: BTreeMap::from([("sw.managed".into(), "true".into())]),
             operation: "provision".into(),

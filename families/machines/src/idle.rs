@@ -47,13 +47,16 @@ use sw_kernel_types::{
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
-use crate::clock_guard::{
-    ClockJumpGuard, effective_idle_since, evaluate_verdict, oldest_running_read, row_read_at,
-};
+use crate::clock_guard::{ClockJumpGuard, effective_idle_since, evaluate_verdict, row_read_at};
+use crate::handlers::Instances;
+use crate::options::DurabilityOptions;
 use crate::verb::{Failure, Out, described, of_receipt_as_written};
 use crate::{RegisterError, name};
 
+pub mod lease;
 mod probe;
+
+pub use lease::{META_TTL_MODE, META_TTL_SECONDS, evaluate_lease_expiry};
 
 pub use probe::{Activity, BUSY_PROBE, LastBusy, PROBE_TIMEOUT, busy_probe, busy_probe_with_ports};
 pub(crate) use probe::{MAX_CONCURRENT_PROBES, join_bounded};
@@ -65,6 +68,23 @@ pub(crate) use probe::{Now, Probe};
 pub trait ActivitySource: Send + Sync + std::fmt::Debug {
     /// Returns the newest observed operation activity instant for `machine` on `instance`.
     fn last_activity_at(&self, instance: &str, machine: &str) -> Option<Timestamp>;
+
+    /// Returns the daemon start instant when known, used to defer sliding-TTL expiry if
+    /// pre-restart activity history is unavailable.
+    fn started_at(&self) -> Option<Timestamp> {
+        None
+    }
+
+    /// Returns whether persisted activity history was missing, corrupt, or unclean at startup,
+    /// requiring pre-restart sliding-TTL timestamps (`last_activity < started_at`) to defer.
+    fn requires_restart_deferral(&self) -> bool {
+        false
+    }
+
+    /// Returns the persisted deferral floor from the most recent unclean restart, if any.
+    fn deferral_floor(&self) -> Option<Timestamp> {
+        None
+    }
 }
 
 /// The capability.
@@ -163,6 +183,12 @@ pub struct Considered {
     /// When the row's measure was read, if longer ago than one interval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_since: Option<Timestamp>,
+    /// True when this verdict came from an expired explicit TTL lease (dispatched via `machine.reap.v1`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease_expired: bool,
+    /// Effective lease expiry timestamp when `lease_expired` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_expiry: Option<Timestamp>,
 }
 
 /// The sweep's handler.
@@ -171,6 +197,8 @@ struct Sweep {
     timeout: Option<SignedDuration>,
     idle_actions: BTreeMap<InstanceId, IdleAction>,
     activity: Option<Arc<dyn ActivitySource>>,
+    lease_activity: Option<Arc<dyn ActivitySource>>,
+    freshness_activity: Option<Arc<crate::freshness::MachineActivityStore>>,
     clock_guard: Arc<ClockJumpGuard>,
 }
 
@@ -195,7 +223,16 @@ impl Sweep {
         now: Timestamp,
         timeout: SignedDuration,
     ) -> Vec<Considered> {
-        self.consider_with_gaps(rows, current, instance, now, timeout, &[], None)
+        self.consider_with_gaps(
+            rows,
+            current,
+            instance,
+            &sw_kernel_types::ContextId::default(),
+            now,
+            Some(timeout),
+            &[],
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -204,8 +241,9 @@ impl Sweep {
         rows: &[Value],
         current: Option<&str>,
         instance: &str,
+        context: &sw_kernel_types::ContextId,
         now: Timestamp,
-        timeout: SignedDuration,
+        timeout: Option<SignedDuration>,
         daemon_gaps: &[RecordedClockGap],
         last_gap: Option<ClockGap>,
     ) -> Vec<Considered> {
@@ -213,47 +251,102 @@ impl Sweep {
             .ok()
             .and_then(|id| self.idle_actions.get(&id).copied())
             .unwrap_or_default();
+        let lease_activity = self.lease_activity.as_deref().or(self.activity.as_deref());
         let mut out = Vec::new();
         for row in rows {
             let Some(machine) = row.get("current") else {
                 continue;
             };
             let text = |pointer: &str| machine.pointer(pointer).and_then(Value::as_str);
-            if text("/provider_instance") != Some(instance) || text("/observed") != Some("running")
-            {
+            if text("/provider_instance") != Some(instance) {
+                continue;
+            }
+            let row_ctx = text("/context")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            if row_ctx != context.as_str() {
+                continue;
+            }
+            let observed = text("/observed").unwrap_or_default();
+            if matches!(observed, "destroyed" | "deleted") {
                 continue;
             }
             let machine_name = text("/machine").unwrap_or_default().to_owned();
-            let reported = text("/fleet/idle_since").and_then(|t| t.parse::<Timestamp>().ok());
-            let idle_since =
-                effective_idle_since(reported, self.activity.as_deref(), instance, &machine_name);
-            let measure = self.clock_guard.classify_row(
-                row_read_at(row),
+            let read_at = row_read_at(row);
+            let lease_verdict = lease::evaluate_lease_expiry_with_deadline(
+                machine,
+                read_at,
+                current,
+                instance,
                 now,
                 INTERVAL,
+                lease_activity,
+                &self.clock_guard,
                 daemon_gaps,
                 last_gap,
             );
-            let (action, reason, stale_since) = evaluate_verdict(
-                idle_since,
-                current,
-                measure,
-                now,
-                timeout,
-                INTERVAL,
-                idle_action,
-            );
+            let is_running = observed == "running";
+            let (idle_since, lease_expired, effective_expiry, verdict) = if is_running
+                && let Some(timeout) = timeout
+            {
+                let reported = text("/fleet/idle_since").and_then(|t| t.parse::<Timestamp>().ok());
+                let idle_since =
+                    effective_idle_since(reported, lease_activity, instance, &machine_name);
+                let (from_lease, expiry, chosen) = match lease_verdict {
+                    // Explicit lease verdict (including active-lease Skip!) always takes precedence
+                    // over ordinary idle_timeout so an active TTL protects scratch VMs from early deletion.
+                    Some((v, r, s, exp)) => {
+                        (matches!(v, Verdict::Stop | Verdict::Delete), exp, (v, r, s))
+                    }
+                    None => {
+                        let measure = self.clock_guard.classify_row(
+                            read_at,
+                            now,
+                            INTERVAL,
+                            daemon_gaps,
+                            last_gap,
+                        );
+                        (
+                            false,
+                            None,
+                            evaluate_verdict(
+                                idle_since,
+                                current,
+                                measure,
+                                now,
+                                timeout,
+                                INTERVAL,
+                                idle_action,
+                            ),
+                        )
+                    }
+                };
+                (idle_since, from_lease, expiry, chosen)
+            } else if let Some((v, r, s, exp)) = lease_verdict {
+                (
+                    None,
+                    matches!(v, Verdict::Stop | Verdict::Delete),
+                    exp,
+                    (v, r, s),
+                )
+            } else {
+                continue;
+            };
+            let (action, reason, stale_since) = verdict;
             out.push(Considered {
                 machine: machine_name,
                 generation: machine
                     .pointer("/resource/generation")
                     .and_then(Value::as_u64)
                     .unwrap_or_default(),
-                state: "running".into(),
+                state: observed.to_owned(),
                 idle_since,
                 action,
                 reason,
                 stale_since,
+                lease_expired,
+                effective_expiry,
             });
         }
         out.sort_by(|a, b| a.machine.cmp(&b.machine));
@@ -278,15 +371,22 @@ impl Verb for Sweep {
     async fn run(
         &self,
         args: SweepArguments,
-        _: EffectCall<'_>,
+        call: EffectCall<'_>,
     ) -> Result<Ran<Out<Swept>>, Failure> {
-        Ok(of_receipt_as_written(self.sweep(args.0).await?, Out::new))
+        Ok(of_receipt_as_written(
+            self.sweep(args.0, call.context).await?,
+            Out::new,
+        ))
     }
 }
 
 impl Sweep {
     /// The run's receipt, as the handler built it before it was a verb.
-    async fn sweep(&self, instance: Option<String>) -> Result<Receipt, EffectError> {
+    async fn sweep(
+        &self,
+        instance: Option<String>,
+        context: &sw_kernel_types::ContextId,
+    ) -> Result<Receipt, EffectError> {
         let instance = instance.ok_or_else(|| failed("the sweep names its instance"))?;
         let timeout = self.timeout.filter(|t| t.is_positive());
         let mut output = Map::new();
@@ -295,19 +395,13 @@ impl Sweep {
             "idle_timeout_seconds".into(),
             json!(timeout.map_or(0, |t| t.as_secs())),
         );
-        let Some(timeout) = timeout else {
-            output.insert("stopped".into(), json!(0));
-            output.insert("considered".into(), json!([]));
-            return Ok(receipt(
-                &instance,
-                output,
-                "The idle policy is off: machines.idle_timeout is 0.".into(),
-            ));
-        };
         let daemon = self
             .daemon
             .get()
             .ok_or_else(|| failed("the daemon is not open yet"))?;
+        if let Some(store) = &self.freshness_activity {
+            store.record_daemon_started(daemon.info().started);
+        }
         let page = daemon
             .view(ViewRequest {
                 view: crate::VIEW.into(),
@@ -317,7 +411,7 @@ impl Sweep {
                 principal: None,
                 delegation: None,
                 arguments: Default::default(),
-                context: Default::default(),
+                context: context.clone(),
             })
             .await
             .map_err(|e| failed(format!("the machines View: {e}")))?;
@@ -335,17 +429,27 @@ impl Sweep {
             Some(_) => None,
         };
         self.clock_guard.tick();
-        let oldest = oldest_running_read(&page.rows, &instance);
+        let oldest = lease::oldest_considered_read(&page.rows, &instance);
         let (daemon_gaps, last_gap) = self.clock_guard.query_daemon_gaps(daemon, oldest).await;
         let considered = self.consider_with_gaps(
             &page.rows,
             current.as_deref(),
             &instance,
+            context,
             daemon.now(),
             timeout,
             &daemon_gaps,
             last_gap,
         );
+        if timeout.is_none() && considered.is_empty() {
+            output.insert("stopped".into(), json!(0));
+            output.insert("considered".into(), json!([]));
+            return Ok(receipt(
+                &instance,
+                output,
+                "The idle policy is off: machines.idle_timeout is 0.".into(),
+            ));
+        }
         let stopped = considered
             .iter()
             .filter(|c| c.action == Verdict::Stop)
@@ -354,22 +458,31 @@ impl Sweep {
             .iter()
             .filter(|c| c.action == Verdict::Delete)
             .count();
-        let summary = if deleted == 0 {
-            format!(
-                "Considered {} running machines on {instance}; stopping {stopped} idle past {} s.",
+        let summary = match (timeout, deleted) {
+            (Some(timeout), 0) => format!(
+                "Considered {} running machines on {instance}; requesting stop for {stopped} idle past {} s.",
                 considered.len(),
                 timeout.as_secs()
-            )
-        } else {
-            format!(
-                "Considered {} running machines on {instance}; stopping {stopped} and deleting {deleted} idle past {} s.",
+            ),
+            (Some(timeout), _) => format!(
+                "Considered {} running machines on {instance}; requesting stop for {stopped} and delete for {deleted} idle past {} s.",
                 considered.len(),
                 timeout.as_secs()
-            )
+            ),
+            (None, 0) => format!(
+                "Considered {} lease-managed machines on {instance}; requesting stop for {stopped} (idle timeout is off).",
+                considered.len()
+            ),
+            (None, _) => format!(
+                "Considered {} lease-managed machines on {instance}; requesting stop for {stopped} and delete for {deleted} (idle timeout is off).",
+                considered.len()
+            ),
         };
         output.insert("stopped".into(), json!(stopped));
+        output.insert("stop_requested".into(), json!(stopped));
         if deleted > 0 {
             output.insert("deleted".into(), json!(deleted));
+            output.insert("delete_requested".into(), json!(deleted));
         }
         output.insert(
             "considered".into(),
@@ -400,6 +513,11 @@ pub fn stop_key(machine: &str, generation: u64) -> String {
 /// configured with `idle_action: delete`.
 pub fn delete_key(machine: &str, generation: u64) -> String {
     format!("idle-sweep-delete:{machine}:{generation}")
+}
+
+/// The key of the local-TTL reap the sweep dispatches for a machine whose explicit lease expired.
+pub fn reap_key(machine: &str, generation: u64, effective_expiry_secs: i64) -> String {
+    format!("idle-sweep-reap:{machine}:{generation}:{effective_expiry_secs}")
 }
 
 fn bg_child(key: String, cap: &str, arguments: Value) -> Option<ChildSpec> {
@@ -437,7 +555,31 @@ fn stops(output: &Map<String, Value>) -> Vec<ChildSpec> {
         .filter_map(|c| {
             let machine = c.get("machine")?.as_str()?;
             let generation = c.get("generation")?.as_u64()?;
+            let lease_expired = c
+                .get("lease_expired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match c.get("action").and_then(Value::as_str)? {
+                "stop" | "delete" if lease_expired => {
+                    let expiry_secs = c
+                        .get("effective_expiry")
+                        .and_then(|v| {
+                            v.as_i64().or_else(|| {
+                                v.as_str()?.parse::<Timestamp>().ok().map(|t| t.as_second())
+                            })
+                        })
+                        .unwrap_or(0);
+                    bg_child(
+                        reap_key(machine, generation, expiry_secs),
+                        crate::REAP,
+                        json!({
+                            "machine": machine,
+                            "instance": instance,
+                            "local_ttl": true,
+                            "resource_generation": generation,
+                        }),
+                    )
+                }
                 "stop" => bg_child(
                     stop_key(machine, generation),
                     crate::STOP,
@@ -455,24 +597,31 @@ fn stops(output: &Map<String, Value>) -> Vec<ChildSpec> {
         .collect()
 }
 
-/// Registers the sweep over the host's instance, which the daemon follows from each start.
+/// Registers the sweep over every configured instance that has inventory and lifecycle or
+/// provisioning, which the daemon follows from each start.
 pub(crate) fn register(
     composer: &mut Composer,
-    host: &InstanceId,
+    instances: &Arc<Instances>,
     timeout: Option<SignedDuration>,
     idle_actions: BTreeMap<InstanceId, IdleAction>,
-    activity: Option<Arc<dyn ActivitySource>>,
-    clock_guard: Option<Arc<ClockJumpGuard>>,
+    durability: &DurabilityOptions,
+    lease_activity: Arc<dyn ActivitySource>,
 ) -> Result<(), RegisterError> {
-    let source = format!("{host}/idle-sweep");
+    let host = &instances.host;
+    let fallback = host.to_string();
     // A fresh inventory read, which may measure a machine idle, sweeps again at once.
     let triggered_by = vec![name(crate::INVENTORY)?];
     let sweep = Sweep {
         daemon: composer.daemon(),
         timeout,
         idle_actions,
-        activity,
-        clock_guard: clock_guard.unwrap_or_else(|| Arc::new(ClockJumpGuard::new())),
+        activity: durability.activity.clone(),
+        lease_activity: Some(lease_activity),
+        freshness_activity: Some(instances.freshness.activity.clone()),
+        clock_guard: durability
+            .clock_guard
+            .clone()
+            .unwrap_or_else(|| Arc::new(ClockJumpGuard::new())),
     };
     composer.capability(sw_verb::complete(
         sw_verb::declare(sweep, host.as_str()).options(|o| {
@@ -482,7 +631,14 @@ pub(crate) fn register(
                 interval: INTERVAL,
                 jitter: SignedDuration::from_secs(30),
                 while_failing: None,
-                source: Arc::new(move |_| Ok(source.clone())),
+                source: Arc::new(move |args| {
+                    let id = args
+                        .get("instance")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&fallback);
+                    Ok(format!("{id}/idle-sweep"))
+                }),
                 budget: SourceBudget {
                     capacity: 2,
                     refill: Rate {
@@ -494,11 +650,39 @@ pub(crate) fn register(
             o.triggered_by = triggered_by;
         }),
     )?);
-    composer.follow(StartRead {
-        name: format!("idle-sweep-{host}"),
-        capability: name(SWEEP)?,
-        arguments: json!({"instance": host}),
-    });
+    for (id, served) in &instances.by_id {
+        if served.inventory.is_some()
+            && (served.lifecycle.is_some() || served.provisioning.creates())
+        {
+            match durability.sweep_contexts.get(id) {
+                Some(ctxs) if !ctxs.is_empty() => {
+                    let multi = ctxs.len() > 1;
+                    for ctx in ctxs {
+                        let sched_name = if !multi || ctx.is_default() {
+                            format!("idle-sweep-{id}")
+                        } else {
+                            format!("idle-sweep-{id}-{ctx}")
+                        };
+                        composer.follow_in(
+                            ctx.clone(),
+                            StartRead {
+                                name: sched_name,
+                                capability: name(SWEEP)?,
+                                arguments: json!({"instance": id}),
+                            },
+                        );
+                    }
+                }
+                _ => {
+                    composer.follow(StartRead {
+                        name: format!("idle-sweep-{id}"),
+                        capability: name(SWEEP)?,
+                        arguments: json!({"instance": id}),
+                    });
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -537,8 +721,44 @@ mod tests {
             timeout,
             idle_actions: BTreeMap::new(),
             activity: None,
+            lease_activity: None,
+            freshness_activity: None,
             clock_guard: Arc::new(ClockJumpGuard::new()),
         }
+    }
+
+    #[test]
+    fn active_lease_protects_machine_from_premature_idle_delete() {
+        let mut sweep = test_sweep(Some(SignedDuration::from_mins(30)));
+        sweep
+            .idle_actions
+            .insert(InstanceId::new("boat").unwrap(), IdleAction::Delete);
+        let now: Timestamp = "2026-12-27T12:45:00Z".parse().unwrap();
+        let row = json!({
+            "current": {
+                "machine": "boat/scratch-1",
+                "provider_instance": "boat",
+                "observed": "running",
+                "resource": {"generation": 2},
+                "fleet": {"idle_since": "2026-12-27T12:00:00Z"},
+                "metadata": {
+                    "sw.managed": "true",
+                    "sw.lease_until": "2026-12-27T14:00:00Z",
+                    "sw.ttl_seconds": "7200",
+                    "sw.ttl_mode": "sliding",
+                    "sw.reap_action": "delete"
+                }
+            },
+            "received_at": "2026-12-27T12:44:00Z"
+        });
+        let considered = sweep.consider(&[row], None, "boat", now, SignedDuration::from_mins(30));
+        assert_eq!(considered.len(), 1);
+        assert_eq!(considered[0].action, Verdict::Skip, "{considered:?}");
+        assert!(
+            considered[0].reason.contains("lease active until"),
+            "{considered:?}"
+        );
+        assert!(!considered[0].lease_expired);
     }
 
     #[test]

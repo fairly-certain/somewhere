@@ -31,6 +31,7 @@
         { "id": "people-and-agents-do-not-run-daemon-operations", "failed_on": "action" },
         { "id": "no-secrets-to-model-providers", "failed_on": "action" },
         { "id": "daemon-sleeps-idle-machines", "failed_on": "principal" },
+        { "id": "daemon-reaps-expired-leases", "failed_on": "principal" },
         { "id": "daemon-resets-pool-members", "failed_on": "principal" },
         { "id": "project-requires-trust-ask", "failed_on": "action" }
       ],

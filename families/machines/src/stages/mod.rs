@@ -180,6 +180,12 @@ pub struct LifecycleRequest {
     /// Optional absolute wall-clock lease expiry timestamp for ephemeral sandboxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_until: Option<Timestamp>,
+    /// Optional explicit TTL duration in seconds (`60..=2_592_000`), materialised canonically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    /// Optional TTL mode (`"sliding"` or `"fixed"`); requires `ttl_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_mode: Option<String>,
     /// Optional action when `lease_until` elapses (`stop` or `delete`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reap_action: Option<ReapAction>,

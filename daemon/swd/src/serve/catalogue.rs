@@ -236,3 +236,82 @@ pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {
         bindings,
     ])
 }
+
+/// Computes per-instance sweep scheduling contexts matching [`ProviderBoundaryPolicy::allows_instance`]
+/// (non-delegated): `default` first when allowed, followed by sorted configured contexts that may access
+/// the instance.
+pub(super) fn sweep_contexts_for_config(
+    config: &crate::config::Config,
+) -> BTreeMap<sw_compute::InstanceId, Vec<ContextId>> {
+    let policy = crate::context_guards::ProviderBoundaryPolicy::from_config(config);
+    let configured: BTreeSet<ContextId> = config
+        .contexts
+        .keys()
+        .filter_map(|name| name.parse::<ContextId>().ok())
+        .filter(|ctx| !ctx.is_default())
+        .collect();
+    let default_ctx = ContextId::default();
+    let mut map = BTreeMap::new();
+    for spec in &config.instances {
+        let Ok(id) = sw_compute::InstanceId::new(spec.id.clone()) else {
+            continue;
+        };
+        let mut ctxs = Vec::new();
+        if policy.allows_instance(&default_ctx, false, &spec.id) {
+            ctxs.push(default_ctx.clone());
+        }
+        for ctx in &configured {
+            if policy.allows_instance(ctx, false, &spec.id) {
+                ctxs.push(ctx.clone());
+            }
+        }
+        if ctxs.is_empty() {
+            ctxs.push(default_ctx.clone());
+        }
+        map.insert(id, ctxs);
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(id: &str) -> crate::config::InstanceSpec {
+        crate::config::InstanceSpec {
+            id: id.into(),
+            kind: "cloud".into(),
+            configuration: serde_json::Value::Object(serde_json::Map::new()),
+            placement: crate::config::PlacementTerms::default(),
+        }
+    }
+
+    fn ctx_cfg(providers: &[&str]) -> sw_config::ContextConfig {
+        sw_config::ContextConfig {
+            providers: providers.iter().map(|s| (*s).into()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sweep_contexts_match_provider_boundary_policy() {
+        let mut cfg = crate::config::Config {
+            instances: vec![spec("ops-cloud"), spec("def-cloud"), spec("shared")],
+            ..Default::default()
+        };
+        cfg.contexts
+            .insert("default".into(), ctx_cfg(&["def-cloud"]));
+        cfg.contexts.insert("ops".into(), ctx_cfg(&["ops-cloud"]));
+        cfg.contexts.insert("open".into(), ctx_cfg(&[]));
+        let map = sweep_contexts_for_config(&cfg);
+        let names = |id: &str| -> Vec<String> {
+            map[&sw_compute::InstanceId::new(id).unwrap()]
+                .iter()
+                .map(|c| c.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(names("ops-cloud"), vec!["default", "ops"]);
+        assert_eq!(names("def-cloud"), vec!["default"]);
+        assert_eq!(names("shared"), vec!["default", "open"]);
+    }
+}

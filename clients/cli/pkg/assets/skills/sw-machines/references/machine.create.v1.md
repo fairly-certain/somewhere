@@ -24,6 +24,8 @@ Create a ticket machine for a branch and provision it, stage by stage.
   - `resource_profile` string
   - `resume` boolean
   - `seed` string
+  - `ttl_mode` string
+  - `ttl_seconds` integer
 
 ```sh
 sw mcp call machine.create.v1 '{"branch":"INT-9313","machine":"apple/int-9313"}' --key <key>
