@@ -23,6 +23,207 @@ const (
 	viewDecisions = "decisions"
 )
 
+type fleetProviderRow struct {
+	Instance     string   `json:"instance"`
+	Kind         string   `json:"kind"`
+	Capabilities []string `json:"capabilities"`
+	Isolation    string   `json:"isolation"`
+	Constraints  *struct {
+		Isolation string `json:"isolation"`
+	} `json:"constraints,omitempty"`
+}
+
+func isNonVMKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "docker", "podman", "hostdir", "container", "process", "lxc", "runc":
+		return true
+	default:
+		return false
+	}
+}
+
+func isManagedVMKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "firecracker", "fc", "apple", "vz", "qemu", "kvm", "vm", "microvm":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchFleetProviderRow(instance, prefix string, providers []fleetProviderRow) (fleetProviderRow, bool) {
+	if instance != "" {
+		for _, p := range providers {
+			if p.Instance == instance {
+				return p, true
+			}
+		}
+	}
+	if prefix != "" {
+		for _, p := range providers {
+			if p.Instance == prefix || strings.EqualFold(p.Kind, prefix) {
+				return p, true
+			}
+		}
+	}
+	return fleetProviderRow{}, false
+}
+
+func readRequiredView(ctx context.Context, client daemonClient, name string) (viewRead, error) {
+	read, err := client.view(ctx, name)
+	if err != nil {
+		return viewRead{}, refusedAt(err)
+	}
+	return read, nil
+}
+
+func discoverEligibleSandboxes(ctx context.Context, client daemonClient, requireMachines bool) ([]string, error) {
+	var (
+		machinesRead viewRead
+		err          error
+	)
+	if requireMachines {
+		machinesRead, err = readRequiredView(ctx, client, viewMachines)
+	} else {
+		machinesRead, err = readOptionalView(ctx, client, viewMachines)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(machinesRead.Rows) == 0 {
+		return nil, nil
+	}
+	providersRead, err := readOptionalView(ctx, client, viewProviders)
+	if err != nil {
+		return nil, err
+	}
+	localDaemonID, _ := client.authority(ctx)
+	localDaemonID = strings.TrimSpace(localDaemonID)
+	if localDaemonID == "" {
+		if peersRead, pErr := readOptionalView(ctx, client, viewPeers); pErr == nil {
+			for _, raw := range peersRead.Rows {
+				var p struct {
+					Self   bool   `json:"self"`
+					Daemon string `json:"daemon"`
+					Peer   struct {
+						Self   bool   `json:"self"`
+						Daemon string `json:"daemon"`
+					} `json:"peer"`
+				}
+				if json.Unmarshal(unwrapViewRow(raw), &p) == nil {
+					if p.Self && strings.TrimSpace(p.Daemon) != "" {
+						localDaemonID = strings.TrimSpace(p.Daemon)
+						break
+					}
+					if p.Peer.Self && strings.TrimSpace(p.Peer.Daemon) != "" {
+						localDaemonID = strings.TrimSpace(p.Peer.Daemon)
+						break
+					}
+				}
+			}
+		}
+	}
+	var providers []fleetProviderRow
+	for _, raw := range providersRead.Rows {
+		var p fleetProviderRow
+		if json.Unmarshal(unwrapViewRow(raw), &p) == nil && (p.Instance != "" || p.Kind != "") {
+			providers = append(providers, p)
+		}
+	}
+	type sandboxKey struct {
+		owner   string
+		inst    string
+		machine string
+	}
+	seen := make(map[sandboxKey]bool)
+	var entries []sandboxKey
+	for _, raw := range machinesRead.Rows {
+		var env struct {
+			Owner string `json:"owner"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		var row struct {
+			Owner                string  `json:"owner"`
+			Machine              string  `json:"machine"`
+			ProviderInstance     string  `json:"provider_instance"`
+			Provider             string  `json:"provider"`
+			Isolation            string  `json:"isolation"`
+			Observed             string  `json:"observed"`
+			State                string  `json:"state"`
+			GuestdVersion        *string `json:"guestd_version"`
+			GuestControlProtocol *int64  `json:"guest_control_protocol"`
+			Resource             struct {
+				State string `json:"state"`
+			} `json:"resource"`
+			Fleet struct {
+				Provider string `json:"provider"`
+			} `json:"fleet"`
+		}
+		if json.Unmarshal(unwrapViewRow(raw), &row) != nil || strings.TrimSpace(row.Machine) == "" {
+			continue
+		}
+		machine := strings.TrimSpace(row.Machine)
+		prefix, _, _ := strings.Cut(machine, "/")
+		inst := strings.TrimSpace(cmpOr(row.ProviderInstance, row.Fleet.Provider))
+		owner := strings.TrimSpace(cmpOr(row.Owner, env.Owner))
+		power := strings.ToLower(strings.TrimSpace(cmpOr(row.Observed, cmpOr(row.State, row.Resource.State))))
+		isPeer := owner != "" && (localDaemonID == "" || !strings.EqualFold(owner, localDaemonID))
+		isSleeping := slices.Contains([]string{"stopped", "sleeping", "suspended", "hibernated", "paused"}, power)
+		// Match daemon auto-discovery: never submit already-running (or non-sleeping) peer VMs
+		// as explicit Wave 3 targets, which would refuse and halt before sleeping sweeps run.
+		if isPeer && !isSleeping {
+			continue
+		}
+		provName := cmpOr(row.Provider, row.Fleet.Provider)
+		rowIso := strings.ToLower(strings.TrimSpace(row.Isolation))
+		if rowIso == "container" || rowIso == "process" || isNonVMKind(prefix) || isNonVMKind(provName) {
+			continue
+		}
+		var eligible bool
+		if p, ok := matchFleetProviderRow(inst, prefix, providers); ok {
+			pIso := strings.ToLower(strings.TrimSpace(p.Isolation))
+			if pIso == "" && p.Constraints != nil {
+				pIso = strings.ToLower(strings.TrimSpace(p.Constraints.Isolation))
+			}
+			if isNonVMKind(p.Kind) || pIso == "container" || pIso == "process" {
+				continue
+			}
+			eligible = slices.Contains(p.Capabilities, capability.GuestUpgradeV1) ||
+				pIso == "vm" || pIso == "microvm" || isManagedVMKind(p.Kind)
+		} else {
+			eligible = isManagedVMKind(prefix) || isManagedVMKind(provName) ||
+				rowIso == "vm" || rowIso == "microvm" ||
+				row.GuestdVersion != nil || row.GuestControlProtocol != nil
+		}
+		if !eligible {
+			continue
+		}
+		key := sandboxKey{owner: owner, inst: inst, machine: machine}
+		if !seen[key] {
+			seen[key] = true
+			entries = append(entries, key)
+		}
+	}
+	nameCounts := make(map[string]int, len(entries))
+	for _, e := range entries {
+		nameCounts[strings.ToLower(e.machine)]++
+	}
+	outSet := make(map[string]bool, len(entries))
+	var out []string
+	for _, e := range entries {
+		name := e.machine
+		if nameCounts[strings.ToLower(e.machine)] > 1 && e.inst != "" {
+			name = e.inst + "::" + e.machine
+		}
+		if !outSet[name] {
+			outSet[name] = true
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 type fleetQuarantineRow struct {
 	Key            string  `json:"key"`
 	Kind           string  `json:"kind"`
@@ -428,8 +629,10 @@ func submitAndFollowFleetIntent(
 func newFleetConvergeCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
 		version, channel, manifest, signature, canaryHost, key string
-		batchSize                                              int
+		sandboxes                                              []string
+		batchSize, maxConcurrent                               int
 		dryRun, allowQuarantined, deferOffline, tree, noWait   bool
+		includeSleeping                                        bool
 	)
 	command := &cobra.Command{
 		Use:         "converge",
@@ -463,6 +666,9 @@ func newFleetConvergeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			if cmd.Flags().Changed("batch-size") && (batchSize < 1 || batchSize > 100) {
 				return printRefusal(cmd, options.format, clierror.New("SW_CONVERGE_ARGUMENTS", "--batch-size must be between 1 and 100"))
 			}
+			if cmd.Flags().Changed("max-concurrent") && maxConcurrent < 1 {
+				return printRefusal(cmd, options.format, clierror.New("SW_CONVERGE_ARGUMENTS", "--max-concurrent must be >= 1"))
+			}
 			if cmd.Flags().Changed("signature") && strings.TrimSpace(signature) == "" {
 				return printRefusal(cmd, options.format, clierror.New("SW_CONVERGE_ARGUMENTS", "--signature cannot be empty"))
 			}
@@ -483,11 +689,40 @@ func newFleetConvergeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			if batchSize > 0 {
 				arguments["batch_size"] = batchSize
 			}
+			if includeSleeping {
+				arguments["include_sleeping"] = true
+			}
+			if cmd.Flags().Changed("max-concurrent") {
+				arguments["max_concurrent"] = maxConcurrent
+			}
 			if deferOffline {
 				arguments["defer_offline"] = true
 			}
 			if allowQuarantined {
 				arguments["allow_quarantined"] = true
+			}
+			if cmd.Flags().Changed("sandboxes") {
+				var selected []string
+				for _, s := range sandboxes {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						selected = append(selected, trimmed)
+					}
+				}
+				if len(selected) > 0 {
+					arguments["sandboxes"] = selected
+				}
+			} else {
+				access, err := daemon.open(cmd)
+				if err != nil {
+					return printRefusal(cmd, options.format, err)
+				}
+				discovered, err := discoverEligibleSandboxes(cmd.Context(), access.client, includeSleeping)
+				if err != nil {
+					return printRefusal(cmd, options.format, err)
+				}
+				if len(discovered) > 0 {
+					arguments["sandboxes"] = discovered
+				}
 			}
 			if dryRun {
 				access, err := daemon.open(cmd)
@@ -534,7 +769,10 @@ func newFleetConvergeCommand(options *globalOptions, daemon daemonPaths) *cobra.
 	command.Flags().StringVar(&manifest, "manifest", "", "Manifest sha256:<64-hex> digest")
 	command.Flags().StringVar(&signature, "signature", "", "Optional release manifest signature verification token")
 	command.Flags().StringVar(&canaryHost, "canary-host", "", "Wave 0 canary host name")
+	command.Flags().StringSliceVar(&sandboxes, "sandboxes", nil, "Explicit Wave 3 sandbox names (auto-discovered VM sandboxes when omitted)")
 	command.Flags().IntVar(&batchSize, "batch-size", 0, "Wave 3 sandbox batch size (1-100)")
+	command.Flags().BoolVar(&includeSleeping, "include-sleeping", false, "Wake, upgrade, verify, and re-sleep stopped sandboxes during Wave 3")
+	command.Flags().IntVar(&maxConcurrent, "max-concurrent", 1, "Maximum concurrent sleeping sandboxes woken during Wave 3 (>= 1)")
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Validate arguments and quarantine state without dispatching convergence")
 	command.Flags().BoolVar(&allowQuarantined, "allow-quarantined", false, "Bypass quarantine refusal when explicitly confirmed")
 	command.Flags().BoolVar(&deferOffline, "defer-offline", false, "Defer unreachable targets for wake-on-reconnect instead of halting")

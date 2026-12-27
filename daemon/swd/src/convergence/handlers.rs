@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sw_compute::Clock;
 use sw_core::{Composer, DaemonSlot};
@@ -23,80 +22,21 @@ use super::{
 use crate::SwdError;
 use crate::updates::{ClientPresenceStore, QuarantineStore};
 
-const HOST_UPGRADE_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["target_version"],"properties":{"target_version":{"type":"string","minLength":1,"maxLength":128},"host":{"type":"string","maxLength":128},"channel":{"type":"string","enum":["stable","beta","canary","local"]},"manifest_digest":{"type":"string","maxLength":128},"allow_quarantined":{"type":"boolean"},"dry_run":{"type":"boolean"}}}"#;
-const HOST_UPGRADE_OUTPUT: &str = r#"{"type":"object","properties":{"host":{"type":"string"},"target_version":{"type":"string"},"upgraded":{"type":"boolean"},"dry_run":{"type":"boolean"},"executor":{"type":"string","enum":["live","simulated"]},"manifest_digest":{"type":"string"},"activation":{"type":"string"},"pending_privileged":{"type":"boolean"},"rows":{"type":"array"}}}"#;
-
-const BUNDLE_SYNC_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["bundle"],"properties":{"bundle":{"type":"string","minLength":1,"maxLength":128},"version":{"type":"string","maxLength":128},"digest":{"type":"string","maxLength":128},"target_host":{"type":"string","maxLength":128},"trust":{"type":"string","enum":["trusted","untrusted"]},"dry_run":{"type":"boolean"}}}"#;
-const BUNDLE_SYNC_OUTPUT: &str = r#"{"type":"object","properties":{"bundle":{"type":"string"},"synced":{"type":"boolean"},"dry_run":{"type":"boolean"},"trust":{"type":"string","enum":["trusted","untrusted"]},"rows":{"type":"array"}}}"#;
-
-const FLEET_CONVERGE_INPUT: &str = r#"{"type":"object","additionalProperties":false,"required":["target_version"],"properties":{"target_version":{"type":"string","minLength":1,"maxLength":128},"channel":{"type":"string","enum":["stable","beta","canary","local"]},"manifest_digest":{"type":"string","maxLength":128},"canary_host":{"type":"string","maxLength":128},"gateways":{"type":"array","items":{"type":"string"}},"hosts":{"type":"array","items":{"type":"string"}},"bundles":{"type":"array","items":{"type":"string"}},"sandboxes":{"type":"array","items":{"type":"string"}},"batch_size":{"type":"integer","minimum":1,"maximum":100},"defer_offline":{"type":"boolean"},"allow_quarantined":{"type":"boolean"},"max_retries":{"type":"integer","minimum":0,"maximum":10}}}"#;
-const FLEET_CONVERGE_OUTPUT: &str = r#"{"type":"object","properties":{"target_version":{"type":"string"},"waves_completed":{"type":"array"},"converged_targets":{"type":"array"},"deferred_targets":{"type":"array"},"clients_reloaded":{"type":"integer"},"retries_performed":{"type":"integer"},"activation":{"type":"object"},"rows":{"type":"array"}}}"#;
+#[path = "handlers_schema.rs"]
+mod schema;
+use self::schema::{
+    BUNDLE_SYNC_INPUT, BUNDLE_SYNC_OUTPUT, BundleSyncArgs, FLEET_CONVERGE_INPUT,
+    FLEET_CONVERGE_OUTPUT, FleetConvergeArgs, HOST_UPGRADE_INPUT, HOST_UPGRADE_OUTPUT,
+    HostUpgradeArgs,
+};
 
 /// How long `host.upgrade.v1` and `bundle.sync.v1` run before they halt and answer why:
 /// inside their 5-minute bound, so the driver never aborts them first.
 const HOST_BOUND: SignedDuration = SignedDuration::from_secs(270);
 /// How long `fleet.converge.v1` runs before it halts and answers why: inside its 15 minutes.
 const FLEET_BOUND: SignedDuration = SignedDuration::from_secs(870);
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostUpgradeArgs {
-    target_version: String,
-    #[serde(default)]
-    host: Option<String>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    manifest_digest: Option<String>,
-    #[serde(default)]
-    allow_quarantined: Option<bool>,
-    #[serde(default)]
-    dry_run: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BundleSyncArgs {
-    bundle: String,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    digest: Option<String>,
-    #[serde(default)]
-    target_host: Option<String>,
-    #[serde(default)]
-    trust: Option<String>,
-    #[serde(default)]
-    dry_run: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FleetConvergeArgs {
-    target_version: String,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    manifest_digest: Option<String>,
-    #[serde(default)]
-    canary_host: Option<String>,
-    #[serde(default)]
-    gateways: Vec<String>,
-    #[serde(default)]
-    hosts: Vec<String>,
-    #[serde(default)]
-    bundles: Vec<String>,
-    #[serde(default)]
-    sandboxes: Vec<String>,
-    #[serde(default)]
-    batch_size: Option<usize>,
-    #[serde(default)]
-    defer_offline: Option<bool>,
-    #[serde(default)]
-    allow_quarantined: Option<bool>,
-    #[serde(default)]
-    max_retries: Option<u32>,
-}
+/// Fresh bounded cleanup window for reconciling wake obligations after timeout/cancel drop.
+const CLEANUP_BOUND: SignedDuration = SignedDuration::from_secs(60);
 
 pub(crate) struct HostUpgrade {
     daemon: DaemonSlot,
@@ -423,6 +363,8 @@ impl Execute for FleetConverge {
             )
             .await?;
 
+            let max_concurrent =
+                super::sleeping_sweep::validate_max_concurrent(args.max_concurrent)?;
             let plan = WavePlan {
                 target_version: args.target_version.clone(),
                 manifest_digest: args.manifest_digest.clone(),
@@ -432,6 +374,9 @@ impl Execute for FleetConverge {
                 bundles: args.bundles.clone(),
                 sandboxes: args.sandboxes.clone(),
                 batch_size: args.batch_size.unwrap_or(2).max(1),
+                include_sleeping: args.include_sleeping.unwrap_or(false),
+                max_concurrent,
+                security_mandatory: args.security_mandatory.unwrap_or(false),
                 defer_offline: args.defer_offline.unwrap_or(false),
                 max_retries: args.max_retries.unwrap_or(1),
             };
@@ -455,7 +400,7 @@ impl Execute for FleetConverge {
             .await?;
 
             let now = self.clock.now();
-            let row = json!({
+            let mut row = json!({
                 "key": "converge:last",
                 "kind": "convergence",
                 "target_version": report.target_version,
@@ -467,6 +412,14 @@ impl Execute for FleetConverge {
                 "activation": report.activation.get("activation"),
                 "updated_at": now,
             });
+            if let Some(obj) = row.as_object_mut() {
+                if report.skipped_sleeping > 0 {
+                    obj.insert("skipped_sleeping".into(), json!(report.skipped_sleeping));
+                }
+                if report.deferred_due_to_pressure {
+                    obj.insert("deferred_due_to_pressure".into(), json!(true));
+                }
+            }
             let mut all_rows = vec![row];
             all_rows.extend(report.reload_rows.iter().cloned());
             let mut output = match serde_json::to_value(&report) {
@@ -492,16 +445,32 @@ impl Execute for FleetConverge {
             })
             .await;
             match answer {
-                Some(answer) => {
+                Some(Ok(receipt)) => {
                     guard.disarm();
-                    answer
+                    Ok(receipt)
+                }
+                Some(Err(err)) => {
+                    let _ = within(
+                        self.clock.as_ref(),
+                        CLEANUP_BOUND,
+                        self.executor.reconcile_wake_obligations(&ctx.run),
+                    )
+                    .await;
+                    guard.disarm();
+                    Err(err)
                 }
                 None => {
                     let halted = guard.halt().await;
+                    let woke = within(
+                        self.clock.as_ref(),
+                        CLEANUP_BOUND,
+                        self.executor.reconcile_wake_obligations(&ctx.run),
+                    )
+                    .await;
                     Err(failed_err(
                         reason::SW_CONVERGE_DISPATCH_TIMEOUT,
                         format!(
-                            "fleet.converge.v1 did not finish within {:#} and was halted: {halted}",
+                            "fleet.converge.v1 did not finish within {:#} and was halted: {halted} (wake_cleanup: {woke:?})",
                             FLEET_BOUND
                         ),
                     ))

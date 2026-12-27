@@ -11,8 +11,11 @@ mod guard;
 pub mod handlers;
 pub mod live;
 pub mod peer_release;
+pub mod reason;
 pub mod reconnect;
+pub mod sleeping_sweep;
 pub mod waves;
+mod waves_sandboxes;
 
 use std::sync::Arc;
 
@@ -37,53 +40,6 @@ pub(crate) trait Verb {
 
 pub const HALTED_RULE: &str = "fleet.converge.halted";
 pub const CONVERGE_EVIDENCE_KIND: &str = "fleet.converge.halted";
-
-pub mod reason {
-    use sw_kernel::Reason;
-
-    pub const SW_RELEASE_QUARANTINED: Reason = Reason::new("SW_RELEASE_QUARANTINED");
-    pub const SW_CONVERGE_HALTED: Reason = Reason::new("SW_CONVERGE_HALTED");
-    pub const SW_CONVERGE_ARGUMENTS: Reason = Reason::new("SW_CONVERGE_ARGUMENTS");
-    pub const SW_CONVERGE_DISABLED: Reason = Reason::new("SW_CONVERGE_DISABLED");
-    pub const SW_HOST_UPGRADE_FAILED: Reason = Reason::new("SW_HOST_UPGRADE_FAILED");
-    pub const SW_BUNDLE_SYNC_FAILED: Reason = Reason::new("SW_BUNDLE_SYNC_FAILED");
-    /// A target is neither this host nor an enrolled peer.
-    pub const SW_CONVERGE_TARGET_UNKNOWN: Reason = Reason::new("SW_CONVERGE_TARGET_UNKNOWN");
-    /// No capability on this daemon can converge the target.
-    pub const SW_CONVERGE_UNSUPPORTED: Reason = Reason::new("SW_CONVERGE_UNSUPPORTED");
-    /// The release's signed manifest or guest agent is not staged on this host.
-    pub const SW_CONVERGE_RELEASE_MISSING: Reason = Reason::new("SW_CONVERGE_RELEASE_MISSING");
-    /// A dispatched step waits on a person's decision.
-    pub const SW_CONVERGE_APPROVAL_REQUIRED: Reason = Reason::new("SW_CONVERGE_APPROVAL_REQUIRED");
-    /// A dispatched step did not settle within the executor's bound.
-    pub const SW_CONVERGE_DISPATCH_TIMEOUT: Reason = Reason::new("SW_CONVERGE_DISPATCH_TIMEOUT");
-    /// A target cannot roll back by itself; its release stays quarantined.
-    pub const SW_CONVERGE_ROLLBACK_UNSUPPORTED: Reason =
-        Reason::new("SW_CONVERGE_ROLLBACK_UNSUPPORTED");
-    /// The staged or applied release's manifest digest is not the pinned one.
-    pub const SW_HOST_UPGRADE_DIGEST_MISMATCH: Reason =
-        Reason::new("SW_HOST_UPGRADE_DIGEST_MISMATCH");
-    /// The host updater staged the release and deferred applying it.
-    pub const SW_HOST_UPGRADE_DEFERRED: Reason = Reason::new("SW_HOST_UPGRADE_DEFERRED");
-    /// A pinned digest or channel cannot be checked, or the target cannot be upgraded this
-    /// way (a `local` channel, a remote owner's guest agent).
-    pub const SW_CONVERGE_TARGET_UNSUPPORTED: Reason =
-        Reason::new("SW_CONVERGE_TARGET_UNSUPPORTED");
-    /// A peer answered a live upgrade without live evidence (a simulated executor).
-    pub const SW_CONVERGE_PEER_NOT_LIVE: Reason = Reason::new("SW_CONVERGE_PEER_NOT_LIVE");
-    /// The release's signed manifest names another channel than the one requested.
-    pub const SW_HOST_UPGRADE_CHANNEL_MISMATCH: Reason =
-        Reason::new("SW_HOST_UPGRADE_CHANNEL_MISMATCH");
-    /// A quarantine or rollback record could not be written durably.
-    pub const SW_CONVERGE_STATE_UNWRITTEN: Reason = Reason::new("SW_CONVERGE_STATE_UNWRITTEN");
-    /// This host is the canary, but its release activates only after the run returns, so it
-    /// gives no live health signal before the later waves would run.
-    pub const SW_CONVERGE_LOCAL_CANARY_UNVERIFIED: Reason =
-        Reason::new("SW_CONVERGE_LOCAL_CANARY_UNVERIFIED");
-    /// The canary's step succeeded, but its release was not verified active within the
-    /// settle wait, so the later waves are not released.
-    pub const SW_CONVERGE_CANARY_UNVERIFIED: Reason = Reason::new("SW_CONVERGE_CANARY_UNVERIFIED");
-}
 
 /// Result of dispatching one convergence target step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +105,140 @@ pub trait ConvergenceExecutor: Send + Sync + std::fmt::Debug {
         target_version: &'a str,
         manifest_digest: Option<&'a str>,
     ) -> EffectFuture<'a, TargetOutcome>;
+
+    /// Reads the power state and optional `guest_control` protocol version of `sandbox`.
+    fn sandbox_state<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, sleeping_sweep::SandboxState> {
+        let _ = (ctx, sandbox);
+        Box::pin(async { sleeping_sweep::SandboxState::default() })
+    }
+
+    /// Discovers eligible VM sandboxes in `ctx.context` when `fleet.converge.v1` omits
+    /// `sandboxes`. Returns `Err(why)` when the `machines` View cannot be read (fail closed).
+    fn discover_sandboxes<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+    ) -> EffectFuture<'a, Result<Vec<String>, String>> {
+        let _ = ctx;
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Returns the owning peer daemon ID of `sandbox`, or `None` when owned locally.
+    fn sandbox_owner<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, Option<String>> {
+        let _ = (ctx, sandbox);
+        Box::pin(async { None })
+    }
+
+    /// Reads sleeping-sweep metadata (`security_mandatory`, `protocols.guest_control.min`)
+    /// from the staged target release manifest; fails closed on missing/unverified manifests.
+    fn release_sweep_meta<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        target_version: &'a str,
+        manifest_digest: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<sleeping_sweep::ReleaseSweepMeta, String>> {
+        let _ = (ctx, target_version, manifest_digest);
+        Box::pin(async { Ok(sleeping_sweep::ReleaseSweepMeta::default()) })
+    }
+
+    /// Wakes a sleeping sandbox (`machine.start.v1`) during a sleeping VM sweep.
+    fn wake_sandbox<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = ctx;
+        let name = sandbox.to_owned();
+        Box::pin(async move {
+            TargetOutcome::Succeeded {
+                detail: json!({"machine": name, "state": "running", "changed": true}),
+            }
+        })
+    }
+
+    /// Wakes a sleeping sandbox, returning structured `changed` ownership and exact identity.
+    fn wake_sandbox_resolved<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, sleeping_sweep::WakeResult> {
+        Box::pin(async move {
+            sleeping_sweep::wake_result_from_outcome(self.wake_sandbox(ctx, sandbox).await, None)
+        })
+    }
+
+    /// Upgrades a sandbox using the exact identity and wake receipt captured at wake time.
+    fn upgrade_sandbox_resolved<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+        resolved: Option<&'a sleeping_sweep::ResolvedSandbox>,
+        target_version: &'a str,
+        manifest_digest: Option<&'a str>,
+        wake_detail: Option<&'a Value>,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = (resolved, wake_detail);
+        self.upgrade_sandbox(ctx, sandbox, target_version, manifest_digest)
+    }
+
+    /// Puts a woken sandbox back to sleep (`machine.stop.v1`) after a sleeping VM sweep step.
+    fn sleep_sandbox<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = ctx;
+        let name = sandbox.to_owned();
+        Box::pin(async move {
+            TargetOutcome::Succeeded {
+                detail: json!({"machine": name, "state": "stopped"}),
+            }
+        })
+    }
+
+    /// Sleeps a woken sandbox using the exact identity captured at wake time.
+    fn sleep_sandbox_resolved<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+        resolved: Option<&'a sleeping_sweep::ResolvedSandbox>,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        let _ = resolved;
+        self.sleep_sandbox(ctx, sandbox)
+    }
+
+    /// Reconciles persisted wake obligations for `run_id` outside any cancelled parent future.
+    fn reconcile_wake_obligations<'a>(&'a self, run_id: &'a str) -> EffectFuture<'a, Value> {
+        let _ = run_id;
+        Box::pin(async { Value::Null })
+    }
+
+    /// Returns the pressure gate checked before waking each sleeping VM.
+    fn pressure_gate(&self) -> Arc<dyn sleeping_sweep::PressureGate> {
+        Arc::new(sleeping_sweep::AllowAllPressureGate)
+    }
+
+    /// Returns a pressure gate incorporating per-peer telemetry for `ctx.context`.
+    fn pressure_gate_for<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+    ) -> EffectFuture<'a, Arc<dyn sleeping_sweep::PressureGate>> {
+        let _ = ctx;
+        let gate = self.pressure_gate();
+        Box::pin(async move { gate })
+    }
+
+    /// Optionally attaches a custom pressure gate (used by live wiring and tests).
+    fn attach_pressure_gate(&self, gate: Arc<dyn sleeping_sweep::PressureGate>) {
+        let _ = gate;
+    }
 
     fn rollback_target<'a>(
         &'a self,
@@ -364,6 +454,36 @@ impl ConvergenceExecutor for DefaultConvergenceExecutor {
                     "target_version": target_version,
                     "manifest_digest": manifest_digest,
                 }),
+            }
+        })
+    }
+
+    fn wake_sandbox<'a>(
+        &'a self,
+        _ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(async move {
+            if !self.experimental_enabled {
+                return Self::disabled_outcome(handlers::FleetConverge::NAME);
+            }
+            TargetOutcome::Succeeded {
+                detail: json!({"machine": sandbox, "state": "running", "changed": true}),
+            }
+        })
+    }
+
+    fn sleep_sandbox<'a>(
+        &'a self,
+        _ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(async move {
+            if !self.experimental_enabled {
+                return Self::disabled_outcome(handlers::FleetConverge::NAME);
+            }
+            TargetOutcome::Succeeded {
+                detail: json!({"machine": sandbox, "state": "stopped"}),
             }
         })
     }

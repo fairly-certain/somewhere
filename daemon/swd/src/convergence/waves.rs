@@ -9,6 +9,8 @@ use serde_json::json;
 use sw_compute::Clock;
 use sw_kernel::{Code, EffectError};
 
+use super::sleeping_sweep::SleepingSweepReport;
+use super::waves_sandboxes::execute_wave_3;
 use super::{
     CONVERGE_EVIDENCE_KIND, ConvergenceExecutor, ConvergenceState, DeferredTarget, StepContext,
     TargetOutcome, failed_err, reason,
@@ -51,6 +53,9 @@ pub(crate) struct WavePlan {
     pub bundles: Vec<String>,
     pub sandboxes: Vec<String>,
     pub batch_size: usize,
+    pub include_sleeping: bool,
+    pub max_concurrent: usize,
+    pub security_mandatory: bool,
     pub defer_offline: bool,
     pub max_retries: u32,
 }
@@ -72,13 +77,31 @@ pub struct WaveExecutionReport {
     pub deferred_targets: Vec<DeferredTarget>,
     pub clients_reloaded: usize,
     pub retries_performed: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_sleeping: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deferred_due_to_pressure: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_sandboxes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_reading: Option<super::sleeping_sweep::PressureReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeping_sweep: Option<SleepingSweepReport>,
     /// What the run's finish scheduled: the detached activation of a local host it staged.
     pub activation: serde_json::Value,
     #[serde(skip_serializing)]
     pub reload_rows: Vec<serde_json::Value>,
 }
 
-enum StepKind<'a> {
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+pub(super) enum StepKind<'a> {
     Host(&'a str),
     Gateway(&'a str),
     Bundle(&'a str),
@@ -140,24 +163,24 @@ async fn dispatch_with_backoff(
 }
 
 /// The run's shared inputs, read by every step.
-struct Run<'r> {
-    executor: &'r dyn ConvergenceExecutor,
-    state: &'r ConvergenceState,
-    clock: &'r dyn Clock,
-    ctx: &'r StepContext,
-    plan: &'r WavePlan,
+pub(super) struct Run<'r> {
+    pub(super) executor: &'r dyn ConvergenceExecutor,
+    pub(super) state: &'r ConvergenceState,
+    pub(super) clock: &'r dyn Clock,
+    pub(super) ctx: &'r StepContext,
+    pub(super) plan: &'r WavePlan,
 }
 
 /// The run's progress so far.
 #[derive(Default)]
-struct Progress {
-    waves_completed: Vec<String>,
-    converged: Vec<TargetProgress>,
-    deferred: Vec<DeferredTarget>,
-    retries_total: u32,
+pub(super) struct Progress {
+    pub(super) waves_completed: Vec<String>,
+    pub(super) converged: Vec<TargetProgress>,
+    pub(super) deferred: Vec<DeferredTarget>,
+    pub(super) retries_total: u32,
 }
 
-async fn run_step(
+pub(super) async fn run_step(
     run: &Run<'_>,
     progress: &mut Progress,
     wave_idx: usize,
@@ -242,19 +265,43 @@ async fn verify_canary(
 /// Whether any wave after the canary's would act: they must not advance past a canary whose
 /// release is not verified active. Wave 5 asks every registered client to reload onto the
 /// release, so a registered client is a later wave too.
-fn later_waves(plan: &WavePlan, canary: &str, clients: &ClientPresenceStore) -> bool {
+fn later_waves(
+    plan: &WavePlan,
+    canary: &str,
+    clients: &ClientPresenceStore,
+    effective_sandboxes: &[String],
+) -> bool {
     !plan.gateways.is_empty()
         || plan.hosts.iter().any(|h| h != canary)
         || !plan.bundles.is_empty()
-        || !plan.sandboxes.is_empty()
+        || !effective_sandboxes.is_empty()
         || clients.has_clients()
 }
 
-async fn trip_circuit_breaker(
+pub(super) async fn trip_circuit_breaker(
     run: &Run<'_>,
     progress: &Progress,
     wave_idx: usize,
     target: &str,
+    error_message: &str,
+) -> Result<(), EffectError> {
+    trip_circuit_breaker_with_reason(
+        run,
+        progress,
+        wave_idx,
+        target,
+        reason::SW_CONVERGE_HALTED,
+        error_message,
+    )
+    .await
+}
+
+pub(super) async fn trip_circuit_breaker_with_reason(
+    run: &Run<'_>,
+    progress: &Progress,
+    wave_idx: usize,
+    target: &str,
+    err_reason: sw_kernel::Reason,
     error_message: &str,
 ) -> Result<(), EffectError> {
     let wave = WAVES[wave_idx];
@@ -304,7 +351,7 @@ async fn trip_circuit_breaker(
     run.state.record_halted(evidence);
     Err(EffectError {
         code: Code::Failed,
-        reason: reason::SW_CONVERGE_HALTED,
+        reason: err_reason,
         message: format!(
             "fleet.converge.halted at wave {wave_idx} ({wave}) on {target} (version {target_version}, rollback_ok={rollback_ok}): {error_message}"
         ),
@@ -342,10 +389,24 @@ pub(crate) async fn execute_waves(
     };
     let mut p = Progress::default();
 
+    // Resolve sandboxes before checking Wave 0 canary so auto-discovered VMs never bypass
+    // canary verification and unreadable `machines` Views fail closed immediately.
+    let explicit_sandboxes = !plan.sandboxes.is_empty();
+    let effective_sandboxes = if explicit_sandboxes {
+        plan.sandboxes.clone()
+    } else {
+        executor.discover_sandboxes(ctx).await.map_err(|why| {
+            failed_err(
+                reason::SW_CONVERGE_VIEW_UNREADABLE,
+                format!("failed to read machines View for sandbox discovery: {why}"),
+            )
+        })?
+    };
+
     // A canary that is only staged here gives no health signal before the later waves run:
     // they would advance past a release nothing has run yet.
     if let Some(canary) = &plan.canary_host
-        && later_waves(plan, canary, clients)
+        && later_waves(plan, canary, clients, &effective_sandboxes)
         && executor.activates_after_run(canary).await
     {
         return Err(failed_err(
@@ -359,7 +420,7 @@ pub(crate) async fn execute_waves(
     // Wave 0: Canary host, verified active before any later wave runs.
     if let Some(canary) = &plan.canary_host {
         let detail = run_step(&run, &mut p, 0, canary, StepKind::Host(canary)).await?;
-        if later_waves(plan, canary, clients) {
+        if later_waves(plan, canary, clients, &effective_sandboxes) {
             verify_canary(&run, &p, canary, detail).await?;
         }
     }
@@ -383,13 +444,7 @@ pub(crate) async fn execute_waves(
     }
     p.waves_completed.push(WAVES[2].to_owned());
 
-    // Wave 3: Running sandboxes in bounded batches of `batch_size`
-    let batch_size = plan.batch_size.max(1);
-    for chunk in plan.sandboxes.chunks(batch_size) {
-        for sandbox in chunk {
-            run_step(&run, &mut p, 3, sandbox, StepKind::Sandbox(sandbox)).await?;
-        }
-    }
+    let wave3 = execute_wave_3(&run, &mut p, &effective_sandboxes, explicit_sandboxes).await?;
     p.waves_completed.push(WAVES[3].to_owned());
 
     // Wave 4: Connected thin clients reload
@@ -450,360 +505,16 @@ pub(crate) async fn execute_waves(
         deferred_targets: p.deferred,
         clients_reloaded: reload_count,
         retries_performed: p.retries_total,
+        skipped_sleeping: wave3.skipped_sleeping,
+        deferred_due_to_pressure: wave3.deferred_due_to_pressure,
+        deferred_sandboxes: wave3.deferred_sandboxes,
+        pressure_reading: wave3.pressure_reading,
+        sleeping_sweep: wave3.sleeping_sweep,
         activation,
         reload_rows: reload_values,
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::convergence::live::fakes::{FakeDispatch, world};
-    use crate::convergence::live::{Dispatched, Route};
-
-    #[tokio::test]
-    async fn waves_defer_an_offline_peer_and_converge_it_on_reconnect() {
-        let w = world(
-            FakeDispatch::default()
-                .with_peer("host-2", "dmn_peer2")
-                .with_peer("host-3", "dmn_peer3"),
-        );
-        w.dispatch.script(
-            sw_names::HOST_UPGRADE_V1,
-            "dmn_peer3",
-            vec![Dispatched::Unreachable {
-                message: "asleep".into(),
-            }],
-        );
-        let state = ConvergenceState::new();
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        let plan = WavePlan {
-            target_version: "v0.47.0".into(),
-            manifest_digest: None,
-            canary_host: None,
-            gateways: Vec::new(),
-            hosts: vec!["local".into(), "host-2".into(), "host-3".into()],
-            bundles: Vec::new(),
-            sandboxes: Vec::new(),
-            batch_size: 2,
-            defer_offline: true,
-            max_retries: 0,
-        };
-        let clock: &dyn Clock = w.clock.as_ref();
-        let ctx = crate::convergence::context::test_context();
-        let report = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
-            .await
-            .expect("converges");
-        assert_eq!(report.waves_completed.len(), 5);
-        assert_eq!(report.converged_targets.len(), 2, "this host and host-2");
-        assert_eq!(report.deferred_targets.len(), 1);
-        assert_eq!(report.deferred_targets[0].target, "host-3");
-        assert!(report.deferred_targets[0].wake_on_reconnect);
-
-        let woke = state
-            .wake_reconnected(&w.executor, &w.quarantines, "host-3")
-            .await;
-        assert_eq!(
-            woke,
-            vec![(
-                DeferredTarget::key_of(&ctx.run, "hosts_bundles", "host-3"),
-                crate::convergence::Woke::Converged
-            )]
-        );
-        assert!(state.deferred_list().is_empty());
-    }
-
-    #[tokio::test]
-    async fn this_host_as_canary_is_refused_before_later_waves_it_cannot_vouch_for() {
-        let w = world(FakeDispatch::default().with_peer("host-2", "dmn_peer2"));
-        let state = ConvergenceState::new();
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        let plan = |canary: &str, hosts: Vec<String>| WavePlan {
-            target_version: "v0.47.0".into(),
-            manifest_digest: None,
-            canary_host: Some(canary.into()),
-            gateways: Vec::new(),
-            hosts,
-            bundles: Vec::new(),
-            sandboxes: Vec::new(),
-            batch_size: 2,
-            defer_offline: false,
-            max_retries: 0,
-        };
-        let clock: &dyn Clock = w.clock.as_ref();
-        let ctx = crate::convergence::context::test_context();
-        let err = execute_waves(
-            &w.executor,
-            &state,
-            &clients,
-            clock,
-            &ctx,
-            &plan("ws-1", vec!["ws-1".into(), "host-2".into()]),
-        )
-        .await
-        .expect_err("a staged-only canary proves nothing before wave 2");
-        assert_eq!(err.reason, reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED);
-        assert!(w.updater.requests.lock().unwrap().is_empty());
-        assert!(w.dispatch.calls().is_empty(), "no wave ran");
-        assert!(state.halted_evidence().is_empty(), "refused, not halted");
-
-        // Alone, this host may be its own canary: no later wave depends on it.
-        let report = execute_waves(
-            &w.executor,
-            &state,
-            &clients,
-            clock,
-            &ctx,
-            &plan("local", vec!["local".into()]),
-        )
-        .await
-        .expect("this host alone converges");
-        assert_eq!(report.activation["activation"], "scheduled_detached");
-        // Alone but with a connected client: Wave 5 would reload it before this host's
-        // release is verified active.
-        clients.register_test_client("desk-1", w.clock.now());
-        let mut client_ctx = ctx.clone();
-        client_ctx.run = "op_client_canary".into();
-        let launched = w.launcher.launched.lock().unwrap().len();
-        let err = execute_waves(
-            &w.executor,
-            &state,
-            &clients,
-            clock,
-            &client_ctx,
-            &plan("local", vec!["local".into()]),
-        )
-        .await
-        .expect_err("a connected client is a later wave");
-        assert_eq!(err.reason, reason::SW_CONVERGE_LOCAL_CANARY_UNVERIFIED);
-        assert_eq!(
-            w.launcher.launched.lock().unwrap().len(),
-            launched,
-            "refused before any wave: no activation was scheduled and no client reloaded"
-        );
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        // A peer canary whose row advertises the staged release as running releases the
-        // later waves.
-        w.dispatch.views.lock().unwrap().insert(
-            "peers".into(),
-            vec![serde_json::json!({"daemon": "dmn_peer2", "release": {"version": "v0.47.0", "manifest_digest": crate::convergence::live::fakes::DIGEST}})],
-        );
-        let mut peer_ctx = ctx.clone();
-        peer_ctx.run = "op_peer_canary".into();
-        execute_waves(
-            &w.executor,
-            &state,
-            &clients,
-            clock,
-            &peer_ctx,
-            &plan("host-2", vec!["local".into(), "host-2".into()]),
-        )
-        .await
-        .expect("a peer canary is allowed");
-    }
-
-    #[tokio::test]
-    async fn a_peer_canary_only_scheduled_never_releases_the_later_waves() {
-        let w = world(
-            FakeDispatch::default()
-                .with_peer("host-2", "dmn_peer2")
-                .with_peer("host-3", "dmn_peer3"),
-        );
-        // The peer advertises its old release: its activation never showed it running.
-        w.dispatch.views.lock().unwrap().insert(
-            "peers".into(),
-            vec![serde_json::json!({"daemon": "dmn_peer2", "release": {"version": "v0.46.0", "manifest_digest": crate::convergence::live::fakes::OTHER}})],
-        );
-        let state = ConvergenceState::new();
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        let plan = WavePlan {
-            target_version: "v0.47.0".into(),
-            manifest_digest: None,
-            canary_host: Some("host-2".into()),
-            gateways: Vec::new(),
-            hosts: vec!["host-2".into(), "host-3".into()],
-            bundles: Vec::new(),
-            sandboxes: Vec::new(),
-            batch_size: 2,
-            defer_offline: false,
-            max_retries: 0,
-        };
-        let clock: &dyn Clock = w.clock.as_ref();
-        let ctx = crate::convergence::context::test_context();
-        let run = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan);
-        let advance = async {
-            loop {
-                tokio::task::yield_now().await;
-                w.clock.advance(SignedDuration::from_secs(5));
-            }
-        };
-        let err = tokio::select! {
-            r = run => r.expect_err("an unverified canary halts the run"),
-            () = advance => unreachable!(),
-        };
-        assert_eq!(err.reason, reason::SW_CONVERGE_HALTED);
-        assert!(
-            err.message.contains("scheduled_detached"),
-            "{}",
-            err.message
-        );
-        let evidence = state.halted_evidence();
-        assert_eq!(evidence[0]["wave"], "canary");
-        assert_eq!(evidence[0]["failed_target"], "host-2");
-        let upgraded: Vec<_> = w
-            .dispatch
-            .calls_to(sw_names::HOST_UPGRADE_V1)
-            .into_iter()
-            .map(|c| c.route)
-            .collect();
-        assert_eq!(
-            upgraded,
-            vec![Route::Peer {
-                daemon: "dmn_peer2".into()
-            }],
-            "host-3 in Wave 2 never ran"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_halted_runs_deferrals_are_dropped_and_never_replayed() {
-        let w = world(
-            FakeDispatch::default()
-                .with_peer("host-2", "dmn_peer2")
-                .with_peer("host-3", "dmn_peer3"),
-        );
-        w.dispatch.script(
-            sw_names::HOST_UPGRADE_V1,
-            "dmn_peer2",
-            vec![Dispatched::Unreachable {
-                message: "asleep".into(),
-            }],
-        );
-        w.dispatch.script(
-            sw_names::HOST_UPGRADE_V1,
-            "dmn_peer3",
-            vec![Dispatched::Failed {
-                reason: "SW_UPDATE_HEALTH_GATE_FAILED".into(),
-                message: "unhealthy".into(),
-            }],
-        );
-        let state = ConvergenceState::new();
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        let plan = WavePlan {
-            target_version: "v0.47.0".into(),
-            manifest_digest: None,
-            canary_host: None,
-            gateways: Vec::new(),
-            hosts: vec!["host-2".into(), "host-3".into()],
-            bundles: Vec::new(),
-            sandboxes: Vec::new(),
-            batch_size: 2,
-            defer_offline: true,
-            max_retries: 0,
-        };
-        let clock: &dyn Clock = w.clock.as_ref();
-        let ctx = crate::convergence::context::test_context();
-        execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
-            .await
-            .expect_err("host-3 halts the run");
-        assert!(
-            state.deferred_list().is_empty(),
-            "host-2's deferral was held and is dropped with the halt"
-        );
-        assert!(state.waiting_targets().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_pinned_run_never_sends_the_host_manifest_digest_to_a_bundle() {
-        use crate::convergence::live::fakes::{DIGEST, staged_digest};
-        let w = world(
-            FakeDispatch::default()
-                .with_peer("host-2", "dmn_peer2")
-                .with_capability(sw_names::KERNEL_MODULE_UPGRADE_V1),
-        );
-        let state = ConvergenceState::new();
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        let pinned = staged_digest("v0.47.0", "beta");
-        let plan = WavePlan {
-            target_version: "v0.47.0".into(),
-            manifest_digest: Some(pinned.clone()),
-            canary_host: None,
-            gateways: Vec::new(),
-            hosts: vec!["local".into()],
-            bundles: vec!["acme-core".into()],
-            sandboxes: Vec::new(),
-            batch_size: 2,
-            defer_offline: false,
-            max_retries: 0,
-        };
-        let clock: &dyn Clock = w.clock.as_ref();
-        let ctx = crate::convergence::context::test_context();
-        let report = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
-            .await
-            .expect("converges");
-        let bundle = w.dispatch.calls_to(sw_names::KERNEL_MODULE_UPGRADE_V1);
-        assert_eq!(bundle.len(), 1);
-        assert!(
-            bundle[0].arguments.get("digest").is_none(),
-            "the host release digest is not a bundle generation: {}",
-            bundle[0].arguments
-        );
-        assert_ne!(pinned, DIGEST);
-        // This host was only staged, and its activation scheduled at the end.
-        assert_eq!(report.activation["activation"], "scheduled_detached");
-        assert_eq!(w.launcher.launched.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_failed_peer_wave_halts_quarantines_and_reports_why_it_cannot_roll_back() {
-        let w = world(
-            FakeDispatch::default()
-                .with_peer("host-2", "dmn_peer2")
-                .with_capability(sw_names::RELEASE_QUARANTINE_V1),
-        );
-        w.dispatch.script(
-            sw_names::HOST_UPGRADE_V1,
-            "dmn_peer2",
-            vec![Dispatched::Failed {
-                reason: "SW_UPDATE_HEALTH_GATE_FAILED".into(),
-                message: "swd did not answer /v1/health".into(),
-            }],
-        );
-        let state = ConvergenceState::new();
-        let clients = Arc::new(ClientPresenceStore::new(sw_contract::CONTRACT_VERSION));
-        let plan = WavePlan {
-            target_version: "v0.47.0".into(),
-            manifest_digest: None,
-            canary_host: None,
-            gateways: Vec::new(),
-            hosts: vec!["local".into(), "host-2".into()],
-            bundles: Vec::new(),
-            sandboxes: Vec::new(),
-            batch_size: 2,
-            defer_offline: false,
-            max_retries: 0,
-        };
-        let clock: &dyn Clock = w.clock.as_ref();
-        let ctx = crate::convergence::context::test_context();
-        let err = execute_waves(&w.executor, &state, &clients, clock, &ctx, &plan)
-            .await
-            .expect_err("halts");
-        assert_eq!(err.reason, reason::SW_CONVERGE_HALTED);
-        let evidence = state.halted_evidence();
-        assert_eq!(evidence.len(), 1);
-        assert_eq!(evidence[0]["failed_target"], "host-2");
-        assert_eq!(
-            evidence[0]["rollback_ok"], false,
-            "a peer cannot roll back remotely"
-        );
-        assert!(
-            evidence[0]["rollback_detail"]
-                .as_str()
-                .unwrap()
-                .contains("SW_CONVERGE_ROLLBACK_UNSUPPORTED")
-        );
-        assert!(w.quarantines.active("v0.47.0").is_some());
-    }
-}
+#[path = "waves_tests.rs"]
+mod tests;

@@ -306,11 +306,12 @@ pub fn default_hooks(
         apply_daemon: true,
     };
     let program = live::ProcessHostUpdater::discover(home);
+    let dispatch = Arc::new(
+        live::DaemonDispatch::durable(composer.daemon(), clock.clone(), &dir)
+            .map_err(unreadable)?,
+    );
     let ports = live::LivePorts {
-        dispatch: Arc::new(
-            live::DaemonDispatch::durable(composer.daemon(), clock.clone(), &dir)
-                .map_err(unreadable)?,
-        ),
+        dispatch: dispatch.clone(),
         updater: Arc::new(live::ProcessHostUpdater::new(
             runner.clone(),
             program.clone(),
@@ -323,6 +324,7 @@ pub fn default_hooks(
         state_dir: Some(dir),
     };
     let executor = live::LiveConvergenceExecutor::new(settings, ports).map_err(unreadable)?;
+    executor.attach_wake_lookup(dispatch);
     Ok(ConvergenceHooks {
         quarantines,
         executor: Arc::new(executor),
@@ -418,6 +420,7 @@ pub fn register_with_convergence(
             clock: clock.clone(),
             channel: settings.channel,
             current_version: settings.current_version.clone(),
+            daemon: Some(composer.daemon()),
         })),
         sw_core::DAEMON_PROVIDER,
     )

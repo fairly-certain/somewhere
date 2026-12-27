@@ -123,7 +123,16 @@ pub(crate) fn target_of(arguments: &Value) -> String {
 
 impl FleetDispatch for FakeDispatch {
     fn resolve<'a>(&'a self, target: &'a str) -> EffectFuture<'a, Option<Route>> {
-        Box::pin(async move { self.routes.lock().unwrap().get(target).cloned() })
+        Box::pin(async move {
+            let routes = self.routes.lock().unwrap();
+            if let Some(route) = routes.get(target) {
+                return Some(route.clone());
+            }
+            routes
+                .values()
+                .find(|r| matches!(r, Route::Peer { daemon } if daemon == target))
+                .cloned()
+        })
     }
 
     fn has_capability(&self, capability: &str) -> bool {
@@ -185,7 +194,7 @@ impl FleetDispatch for FakeDispatch {
                 ctx: ctx.clone(),
             });
             let mut scripted = self.scripted.lock().unwrap();
-            if let Some(queue) = scripted.get_mut(&(capability.to_owned(), target))
+            if let Some(queue) = scripted.get_mut(&(capability.to_owned(), target.clone()))
                 && !queue.is_empty()
             {
                 return queue.remove(0);
@@ -203,6 +212,23 @@ impl FleetDispatch for FakeDispatch {
                     output["upgraded"] = json!(false);
                     output["activation"] = json!("scheduled_detached");
                 }
+            } else if capability == sw_names::GUEST_UPGRADE_V1 {
+                if let Some(ver) = output.get("target_version").cloned() {
+                    output["guestd_version"] = ver;
+                }
+                output["status"] = json!("upgraded");
+                output["upgraded"] = json!(true);
+            } else if capability == sw_names::MACHINE_START_V1 {
+                let name = output
+                    .get("machine")
+                    .cloned()
+                    .unwrap_or_else(|| json!(target));
+                output["machine"] = json!({
+                    "name": name,
+                    "state": "running",
+                    "changed": true,
+                    "generation": 5,
+                });
             }
             Dispatched::Succeeded { output }
         })

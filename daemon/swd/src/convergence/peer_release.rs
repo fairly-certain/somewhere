@@ -215,6 +215,7 @@ pub fn attach(
     federation: &Arc<Federation>,
     paths: &crate::serve::Paths,
     config: &sw_config::Config,
+    pressure: &Arc<crate::host_pressure::HostPressureTracker>,
 ) {
     let publisher = PeerReleasePublisher::new(
         federation.clone(),
@@ -229,6 +230,12 @@ pub fn attach(
     publisher.publish();
     hooks.state.set_peer_release(publisher);
     hooks.executor.attach_federation(federation.clone());
+    hooks
+        .executor
+        .attach_pressure_gate(Arc::new(super::sleeping_sweep::HostPressureGate::new(
+            pressure.clone(),
+            super::sleeping_sweep::DEFAULT_MIN_AVAILABLE_MIB,
+        )));
 }
 
 #[cfg(test)]

@@ -118,6 +118,10 @@ impl DaemonDispatch {
         self
     }
 
+    pub(super) fn daemon_slot(&self) -> &DaemonSlot {
+        &self.daemon
+    }
+
     /// Records `child` of `ctx`'s run durably before anything waits on it. When it cannot be
     /// recorded, it is cancelled at once and the step fails: a crash would orphan it.
     async fn track(&self, daemon: &Daemon, ctx: &StepContext, child: &Live) -> Option<Dispatched> {

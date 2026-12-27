@@ -28,13 +28,15 @@ type convergeTestDaemon struct {
 	schemas      map[string]map[string]any
 	schemaDigest map[string]string
 
-	mu        sync.Mutex
-	peers     []any
-	updates   []any
-	machines  []any
-	decisions []any
-	submitted []contract.Intent
-	answers   []struct {
+	mu          sync.Mutex
+	peers       []any
+	updates     []any
+	machines    []any
+	machinesErr map[string]any
+	providers   []any
+	decisions   []any
+	submitted   []contract.Intent
+	answers     []struct {
 		op     string
 		intent contract.Intent
 	}
@@ -53,18 +55,21 @@ func newConvergeTestDaemon(t *testing.T) *convergeTestDaemon {
 			"type": "object", "additionalProperties": false,
 			"required": []any{"target_version"},
 			"properties": map[string]any{
-				"target_version":    map[string]any{"type": "string"},
-				"channel":           map[string]any{"type": "string"},
-				"manifest_digest":   map[string]any{"type": "string"},
-				"canary_host":       map[string]any{"type": "string"},
-				"gateways":          map[string]any{"type": "array"},
-				"hosts":             map[string]any{"type": "array"},
-				"bundles":           map[string]any{"type": "array"},
-				"sandboxes":         map[string]any{"type": "array"},
-				"batch_size":        map[string]any{"type": "integer"},
-				"defer_offline":     map[string]any{"type": "boolean"},
-				"allow_quarantined": map[string]any{"type": "boolean"},
-				"max_retries":       map[string]any{"type": "integer"},
+				"target_version":     map[string]any{"type": "string"},
+				"channel":            map[string]any{"type": "string"},
+				"manifest_digest":    map[string]any{"type": "string"},
+				"canary_host":        map[string]any{"type": "string"},
+				"gateways":           map[string]any{"type": "array"},
+				"hosts":              map[string]any{"type": "array"},
+				"bundles":            map[string]any{"type": "array"},
+				"sandboxes":          map[string]any{"type": "array"},
+				"batch_size":         map[string]any{"type": "integer"},
+				"include_sleeping":   map[string]any{"type": "boolean"},
+				"max_concurrent":     map[string]any{"type": "integer"},
+				"security_mandatory": map[string]any{"type": "boolean"},
+				"defer_offline":      map[string]any{"type": "boolean"},
+				"allow_quarantined":  map[string]any{"type": "boolean"},
+				"max_retries":        map[string]any{"type": "integer"},
 			},
 		},
 		capability.ReleaseQuarantineV1: {
@@ -170,10 +175,19 @@ func (d *convergeTestDaemon) handler() http.Handler {
 		}
 		d.writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "failed", "message": "unknown schema"}})
 	})
-	for _, viewName := range []string{"peers", "updates", "machines", "decisions"} {
+	for _, viewName := range []string{"peers", "updates", "machines", "providers", "decisions"} {
 		name := viewName
 		mux.HandleFunc("GET /v1/views/"+name, func(w http.ResponseWriter, _ *http.Request) {
 			d.mu.Lock()
+			if name == "machines" && d.machinesErr != nil {
+				errBody := d.machinesErr
+				d.mu.Unlock()
+				d.writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"contract_version": 8,
+					"error":            errBody,
+				})
+				return
+			}
 			var rows []any
 			switch name {
 			case "peers":
@@ -182,6 +196,8 @@ func (d *convergeTestDaemon) handler() http.Handler {
 				rows = d.updates
 			case "machines":
 				rows = d.machines
+			case "providers":
+				rows = d.providers
 			case "decisions":
 				rows = d.decisions
 			}
@@ -282,6 +298,8 @@ func TestFleetConvergeValidationAndIntentPayloads(t *testing.T) {
 		{"fleet", "converge", "--version", "v0.45.0", "--channel", "nightly"},
 		{"fleet", "converge", "--version", "v0.45.0", "--batch-size", "0"},
 		{"fleet", "converge", "--version", "v0.45.0", "--batch-size", "101"},
+		{"fleet", "converge", "--version", "v0.45.0", "--max-concurrent", "0"},
+		{"fleet", "converge", "--version", "v0.45.0", "--max-concurrent", "-1"},
 		{"fleet", "converge", "--version", "v0.45.0", "--signature", "   "},
 		{"fleet", "quarantine", "v0.45.0"},
 		{"fleet", "snooze", "bad_id"},
@@ -318,7 +336,7 @@ func TestFleetConvergeValidationAndIntentPayloads(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	stdout, _, err = d.run(t, "fleet", "converge",
 		"--version", "v0.45.0", "--channel", "canary", "--manifest", digest,
-		"--canary-host", "srv-1", "--batch-size", "3", "--defer-offline",
+		"--canary-host", "srv-1", "--batch-size", "3", "--include-sleeping", "--max-concurrent", "2", "--defer-offline",
 		"--allow-quarantined", "--key", "conv-key-1", "--no-wait", "-o", "json")
 	if err != nil {
 		t.Fatalf("converge submit failed: %v\n%s", err, stdout)
@@ -330,6 +348,7 @@ func TestFleetConvergeValidationAndIntentPayloads(t *testing.T) {
 	if in.Capability != capability.FleetConvergeV1 || in.Key != "conv-key-1" ||
 		in.Arguments["target_version"] != "v0.45.0" || in.Arguments["channel"] != "canary" ||
 		in.Arguments["manifest_digest"] != digest || in.Arguments["canary_host"] != "srv-1" ||
+		in.Arguments["include_sleeping"] != true || in.Arguments["max_concurrent"] != float64(2) ||
 		in.Arguments["defer_offline"] != true || in.Arguments["allow_quarantined"] != true {
 		t.Fatalf("unexpected converge intent: %+v", in)
 	}
@@ -469,4 +488,159 @@ func TestFleetConvergeTreeDecisionsApproveAndSnooze(t *testing.T) {
 		t.Fatalf("expected snooze intent in %+v", d.submitted)
 	}
 	_ = output.JSON
+}
+
+func TestFleetConvergeAutoDiscoversEligibleVMSandboxes(t *testing.T) {
+	d := newConvergeTestDaemon(t)
+	d.mu.Lock()
+	d.providers = []any{
+		map[string]any{
+			"instance": "fc", "kind": "firecracker",
+			"capabilities": []string{"machine.start.v1", "guest.upgrade.v1"},
+			"constraints":  map[string]any{"isolation": "vm"},
+		},
+		map[string]any{
+			"instance": "docker", "kind": "docker",
+			"capabilities": []string{"machine.start.v1"},
+			"constraints":  map[string]any{"isolation": "container"},
+		},
+	}
+	d.machines = []any{
+		map[string]any{
+			"key": "res_vm1", "owner": d.authority,
+			"current": map[string]any{
+				"machine": "firecracker/vm-1", "provider_instance": "fc", "observed": "stopped",
+				"fleet": map[string]any{"name": "vm-1", "provider": "fc", "state": "stopped"},
+			},
+		},
+		map[string]any{
+			"key": "res_vm2", "owner": d.authority,
+			"current": map[string]any{
+				"machine": "apple/vm-2", "provider_instance": "apple", "observed": "sleeping",
+				"fleet": map[string]any{"name": "vm-2", "provider": "apple", "state": "sleeping"},
+			},
+		},
+		map[string]any{
+			"key": "res_docker", "owner": d.authority,
+			"current": map[string]any{
+				"machine": "docker/web", "provider_instance": "docker", "observed": "stopped",
+				"fleet": map[string]any{"name": "web", "provider": "docker", "state": "stopped"},
+			},
+		},
+		map[string]any{
+			"key": "res_hostdir", "owner": d.authority,
+			"current": map[string]any{
+				"machine": "hostdir/app", "provider_instance": "hostdir", "observed": "stopped",
+				"fleet": map[string]any{"name": "app", "provider": "hostdir", "state": "stopped"},
+			},
+		},
+		map[string]any{
+			"key": "res_peer_running", "owner": "dmn_remote_peer",
+			"current": map[string]any{
+				"machine": "firecracker/peer-running", "provider_instance": "fc-peer", "observed": "running",
+				"fleet": map[string]any{"name": "peer-running", "provider": "fc-peer", "state": "running"},
+			},
+		},
+		map[string]any{
+			"key": "res_peer_sleeping", "owner": "dmn_remote_peer",
+			"current": map[string]any{
+				"machine": "firecracker/peer-sleeping", "provider_instance": "fc-peer", "observed": "stopped",
+				"fleet": map[string]any{"name": "peer-sleeping", "provider": "fc-peer", "state": "stopped"},
+			},
+		},
+	}
+	d.mu.Unlock()
+
+	// Dry-run auto-populates eligible local VMs and sleeping peer VMs, excluding running peer VMs.
+	dryOut, _, err := d.run(t, "fleet", "converge", "--version", "v0.48.0", "--include-sleeping", "--dry-run", "-o", "json")
+	if err != nil {
+		t.Fatalf("dry-run failed: %v\n%s", err, dryOut)
+	}
+	var dryPlan struct {
+		Arguments map[string]any `json:"arguments"`
+	}
+	if err := json.Unmarshal([]byte(dryOut), &dryPlan); err != nil {
+		t.Fatalf("decode dry-run: %v\n%s", err, dryOut)
+	}
+	dryRaw, _ := json.Marshal(dryPlan.Arguments["sandboxes"])
+	if string(dryRaw) != `["apple/vm-2","firecracker/peer-sleeping","firecracker/vm-1"]` {
+		t.Fatalf("unexpected dry-run sandboxes: %s", dryRaw)
+	}
+
+	// Live submit auto-populates arguments["sandboxes"] with eligible VMs only.
+	if _, _, err := d.run(t, "fleet", "converge", "--version", "v0.48.0", "--include-sleeping", "--key", "sweep-auto", "--no-wait"); err != nil {
+		t.Fatalf("converge --include-sleeping failed: %v", err)
+	}
+	if len(d.submitted) != 1 {
+		t.Fatalf("expected 1 submitted intent, got %d", len(d.submitted))
+	}
+	gotRaw, _ := json.Marshal(d.submitted[0].Arguments["sandboxes"])
+	if string(gotRaw) != `["apple/vm-2","firecracker/peer-sleeping","firecracker/vm-1"]` {
+		t.Fatalf("expected auto-discovered VM sandboxes, got %s (args=%+v)", gotRaw, d.submitted[0].Arguments)
+	}
+
+	// Explicit --sandboxes overrides discovery.
+	if _, _, err := d.run(t, "fleet", "converge", "--version", "v0.48.0", "--sandboxes", "fc/custom-1,fc/custom-2", "--key", "sweep-explicit", "--no-wait"); err != nil {
+		t.Fatalf("converge --sandboxes failed: %v", err)
+	}
+	if len(d.submitted) != 2 {
+		t.Fatalf("expected 2 submitted intents, got %d", len(d.submitted))
+	}
+	expRaw, _ := json.Marshal(d.submitted[1].Arguments["sandboxes"])
+	if string(expRaw) != `["fc/custom-1","fc/custom-2"]` {
+		t.Fatalf("expected explicit sandboxes, got %s", expRaw)
+	}
+}
+
+func TestFleetConvergeDisambiguatesMultiInstanceAndFailsClosedOnMachinesError(t *testing.T) {
+	d := newConvergeTestDaemon(t)
+	d.mu.Lock()
+	d.providers = []any{
+		map[string]any{"instance": "fc-a", "kind": "firecracker", "capabilities": []string{"guest.upgrade.v1"}, "constraints": map[string]any{"isolation": "vm"}},
+		map[string]any{"instance": "fc-b", "kind": "firecracker", "capabilities": []string{"guest.upgrade.v1"}, "constraints": map[string]any{"isolation": "vm"}},
+	}
+	d.machines = []any{
+		map[string]any{
+			"key": "res_a", "owner": d.authority,
+			"current": map[string]any{"machine": "firecracker/box", "provider_instance": "fc-a", "observed": "stopped"},
+		},
+		map[string]any{
+			"key": "res_b", "owner": d.authority,
+			"current": map[string]any{"machine": "firecracker/box", "provider_instance": "fc-b", "observed": "stopped"},
+		},
+	}
+	d.mu.Unlock()
+
+	if _, _, err := d.run(t, "fleet", "converge", "--version", "v0.48.0", "--include-sleeping", "--key", "multi-inst", "--no-wait"); err != nil {
+		t.Fatalf("multi-instance converge failed: %v", err)
+	}
+	if len(d.submitted) != 1 {
+		t.Fatalf("expected 1 intent, got %d", len(d.submitted))
+	}
+	gotRaw, _ := json.Marshal(d.submitted[0].Arguments["sandboxes"])
+	if string(gotRaw) != `["fc-a::firecracker/box","fc-b::firecracker/box"]` {
+		t.Fatalf("expected instance-qualified sandboxes, got %s", gotRaw)
+	}
+
+	// machines View error must fail closed instead of submitting empty sandboxes.
+	d.mu.Lock()
+	d.machinesErr = map[string]any{"code": contract.ErrorCodeFailed, "reason": "SW_VIEW_UNAVAILABLE", "message": "machines store offline"}
+	d.mu.Unlock()
+	if _, _, err := d.run(t, "fleet", "converge", "--version", "v0.48.0", "--include-sleeping", "--key", "err-fail-closed", "--no-wait"); err == nil {
+		t.Fatal("expected fail-closed error when machines View fails")
+	}
+	if len(d.submitted) != 1 {
+		t.Fatalf("must not submit intent when machines View errors; got %d", len(d.submitted))
+	}
+
+	// Even SW_VIEW_UNKNOWN must fail closed when --include-sleeping is requested.
+	d.mu.Lock()
+	d.machinesErr = map[string]any{"code": contract.ErrorCodeFailed, "reason": "SW_VIEW_UNKNOWN", "message": "machines view missing"}
+	d.mu.Unlock()
+	if _, _, err := d.run(t, "fleet", "converge", "--version", "v0.48.0", "--include-sleeping", "--key", "unknown-fail-closed", "--no-wait"); err == nil {
+		t.Fatal("expected fail-closed error when machines View returns SW_VIEW_UNKNOWN with --include-sleeping")
+	}
+	if len(d.submitted) != 1 {
+		t.Fatalf("must not submit intent when machines View is unknown under --include-sleeping; got %d", len(d.submitted))
+	}
 }

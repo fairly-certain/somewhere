@@ -8,8 +8,10 @@
 //! against the manifest the guest is actually sent.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
+use sw_compute::{Clock, SystemClock};
 
 use super::{ReleaseArtifacts, ReleaseLocator};
 
@@ -43,21 +45,54 @@ pub(crate) fn same_version(a: &str, b: &str) -> bool {
 pub(crate) const CHANNEL_MISMATCH: &str = "is signed for another channel";
 
 /// Finds releases the host updater committed under `~/.local/share/somewhere`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StagedReleaseLocator {
     root: PathBuf,
+    trust_roots: Option<Value>,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl std::fmt::Debug for StagedReleaseLocator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedReleaseLocator")
+            .field("root", &self.root)
+            .field("custom_trust_roots", &self.trust_roots.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StagedReleaseLocator {
     /// Releases under `home`.
     pub fn under(home: &Path) -> Self {
-        Self {
-            root: home.join(".local").join("share").join("somewhere"),
-        }
+        Self::at(home.join(".local").join("share").join("somewhere"))
     }
 
     pub fn at(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            trust_roots: None,
+            clock: None,
+        }
+    }
+
+    /// Overrides the trust roots used to verify `release-manifest.sig` (tests).
+    #[must_use]
+    pub fn with_trust_roots(mut self, trust_roots: Value) -> Self {
+        self.trust_roots = Some(trust_roots);
+        self
+    }
+
+    /// Sets the clock used to evaluate signing-key validity windows (tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now(&self) -> jiff::Timestamp {
+        self.clock
+            .as_ref()
+            .map_or_else(|| SystemClock.now(), |c| c.now())
     }
 
     /// The release directories that may hold `version`: `staged.json`'s, `current`, then
@@ -103,6 +138,8 @@ impl ReleaseLocator for StagedReleaseLocator {
     ) -> Result<ReleaseArtifacts, String> {
         let mut mismatched = Vec::new();
         let mut other_channels = Vec::new();
+        let mut unverified = Vec::new();
+        let now = self.now();
         for dir in self.candidates(version) {
             let Ok(manifest_json) = std::fs::read_to_string(dir.join("release-manifest.json"))
             else {
@@ -125,8 +162,38 @@ impl ReleaseLocator for StagedReleaseLocator {
                 mismatched.push(format!("{} has {digest}", dir.display()));
                 continue;
             }
-            let manifest_sig = std::fs::read_to_string(dir.join("release-manifest.sig"))
-                .map_err(|e| format!("{} has no release-manifest.sig: {e}", dir.display()))?;
+            let manifest_sig = match std::fs::read_to_string(dir.join("release-manifest.sig")) {
+                Ok(s) => s,
+                Err(e) => {
+                    unverified.push(format!(
+                        "{} has no release-manifest.sig: {e}",
+                        dir.display()
+                    ));
+                    continue;
+                }
+            };
+            let verified_digest = match sw_family_machines::guest_release::verify_manifest_signature(
+                &manifest_json,
+                &manifest_sig,
+                self.trust_roots.as_ref(),
+                now,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    unverified.push(format!(
+                        "{} failed release manifest signature verification: {e}",
+                        dir.display()
+                    ));
+                    continue;
+                }
+            };
+            if !verified_digest.eq_ignore_ascii_case(&digest) {
+                unverified.push(format!(
+                    "{} verified digest {verified_digest} != {digest}",
+                    dir.display()
+                ));
+                continue;
+            }
             let guest_binary = dir.join(platform).join("sw-guestd");
             if !guest_binary.is_file() {
                 return Err(format!("{} is missing", guest_binary.display()));
@@ -139,6 +206,12 @@ impl ReleaseLocator for StagedReleaseLocator {
                 platform: platform.to_owned(),
                 channel: named_channel,
             });
+        }
+        if !unverified.is_empty() {
+            return Err(format!(
+                "staged release {version} manifest is unverified: {}",
+                unverified.join("; ")
+            ));
         }
         if let Some(expected) = pinned
             && !mismatched.is_empty()
@@ -182,29 +255,90 @@ mod tests {
     )]
 
     use serde_json::json;
+    use ssh_key::{HashAlg, LineEnding, PrivateKey};
+    use sw_compute::ManualClock;
 
     use super::*;
 
-    const MANIFEST: &str = r#"{"schema_version":2,"version":"v0.47.0","channel":"stable"}"#;
+    fn test_manifest(version: &str, channel: &str, security_mandatory: bool) -> String {
+        json!({
+            "schema_version": 2,
+            "version": version,
+            "channel": channel,
+            "security_mandatory": security_mandatory,
+            "platforms": {
+                "linux-amd64": {
+                    "components": {
+                        "sw-guestd": {
+                            "binary": "linux-amd64/sw-guestd",
+                            "binary_sha256": "a".repeat(64),
+                            "size": 4
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
 
-    fn release(root: &Path, name: &str, manifest: &str, platforms: &[&str]) -> PathBuf {
+    fn signing_fixture() -> (PrivateKey, Value, Arc<dyn Clock>) {
+        let kp = ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]);
+        let key = PrivateKey::from(kp);
+        let pub_openssh = key.public_key().to_openssh().expect("openssh pubkey");
+        let roots = json!({
+            "schema_version": 1,
+            "namespace": "sw-release",
+            "rotation_policy": {"min_overlap_days": 30, "revoked_key_ids": []},
+            "signers": [{
+                "key_id": "test-key-1",
+                "principal": "release@fairlycertain.dev",
+                "status": "active",
+                "valid_from": "2026-01-01T00:00:00Z",
+                "valid_until": "2027-12-31T23:59:59Z",
+                "allowed_signer": format!("release@fairlycertain.dev namespaces=\"sw-release\" {pub_openssh}"),
+            }]
+        });
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(
+            "2026-12-10T09:00:00Z".parse().expect("ts"),
+        ));
+        (key, roots, clock)
+    }
+
+    fn sign_manifest(key: &PrivateKey, manifest: &str) -> String {
+        let canon = sw_digest::canonicalize(manifest).expect("canon");
+        key.sign("sw-release", HashAlg::Sha256, canon.as_bytes())
+            .expect("sign")
+            .to_pem(LineEnding::LF)
+            .expect("pem")
+    }
+
+    fn release(root: &Path, name: &str, manifest: &str, sig: &str, platforms: &[&str]) -> PathBuf {
         let dir = root.join("releases").join(name);
         for platform in platforms {
-            std::fs::create_dir_all(dir.join(platform)).unwrap();
-            std::fs::write(dir.join(platform).join("sw-guestd"), b"\x7fELF").unwrap();
+            std::fs::create_dir_all(dir.join(platform)).expect("mkdir");
+            std::fs::write(dir.join(platform).join("sw-guestd"), b"\x7fELF").expect("write");
         }
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("release-manifest.json"), manifest).unwrap();
-        std::fs::write(dir.join("release-manifest.sig"), "SIG").unwrap();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("release-manifest.json"), manifest).expect("write manifest");
+        std::fs::write(dir.join("release-manifest.sig"), sig).expect("write sig");
         dir
     }
 
     #[test]
     fn the_digest_is_hashed_from_the_manifest_bytes_on_every_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("share");
-        let staged = release(&root, "v0.47.0-0123456789ab", MANIFEST, &["linux-amd64"]);
-        let real = manifest_digest(MANIFEST).unwrap();
+        let (key, roots, clock) = signing_fixture();
+        let manifest = test_manifest("v0.47.0", "stable", false);
+        let sig = sign_manifest(&key, &manifest);
+        let staged = release(
+            &root,
+            "v0.47.0-0123456789ab",
+            &manifest,
+            &sig,
+            &["linux-amd64"],
+        );
+        let real = manifest_digest(&manifest).expect("digest");
         assert!(real.starts_with("sha256:") && real.len() == 71, "{real}");
         // staged.json claims a digest it does not have: the bytes decide.
         std::fs::write(
@@ -212,11 +346,13 @@ mod tests {
             json!({"version": "v0.47.0", "path": staged, "manifest_digest": "sha256:11"})
                 .to_string(),
         )
-        .unwrap();
-        let locator = StagedReleaseLocator::at(root.clone());
+        .expect("staged.json");
+        let locator = StagedReleaseLocator::at(root.clone())
+            .with_trust_roots(roots)
+            .with_clock(clock);
         let found = locator
             .artifacts("0.47.0", "linux-amd64", None, Some("stable"))
-            .unwrap();
+            .expect("verified artifacts");
         assert_eq!(found.manifest_digest, real);
         assert_eq!(found.platform, "linux-amd64");
         assert_eq!(
@@ -225,25 +361,25 @@ mod tests {
         );
 
         // A scan without staged.json still hashes what it finds and honours a pin.
-        std::fs::remove_file(root.join("staged.json")).unwrap();
+        std::fs::remove_file(root.join("staged.json")).expect("rm");
         assert_eq!(
             locator
                 .artifacts("v0.47.0", "linux-amd64", Some(&real), None)
-                .unwrap()
+                .expect("pinned")
                 .manifest_digest,
             real
         );
         let other = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
         let err = locator
             .artifacts("v0.47.0", "linux-amd64", Some(other), None)
-            .unwrap_err();
+            .expect_err("wrong pin");
         assert!(err.contains("pinned manifest digest"), "{err}");
 
         // The guest agent is chosen by the target's platform, never assumed.
         assert!(
             locator
                 .artifacts("v0.47.0", "linux-arm64", None, None)
-                .unwrap_err()
+                .expect_err("missing platform")
                 .contains("linux-arm64/sw-guestd")
         );
         assert!(
@@ -255,18 +391,58 @@ mod tests {
         // The manifest's signed channel must be the requested one.
         let err = locator
             .artifacts("v0.47.0", "linux-amd64", None, Some("beta"))
-            .unwrap_err();
+            .expect_err("wrong channel");
         assert!(err.contains(CHANNEL_MISMATCH), "{err}");
         assert_eq!(
-            locator.manifest_at(staged.to_str().unwrap()).unwrap(),
-            MANIFEST
+            locator
+                .manifest_at(staged.to_str().expect("str"))
+                .expect("manifest"),
+            manifest
         );
     }
 
     #[test]
+    fn tampered_or_unsigned_staged_manifest_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("share");
+        let (key, roots, clock) = signing_fixture();
+        let original = test_manifest("v0.48.0", "beta", false);
+        let sig = sign_manifest(&key, &original);
+        // Flip security_mandatory without re-signing -> signature must fail closed!
+        let tampered = test_manifest("v0.48.0", "beta", true);
+        release(&root, "v0.48.0-tampered", &tampered, &sig, &["linux-amd64"]);
+        let locator = StagedReleaseLocator::at(root.clone())
+            .with_trust_roots(roots.clone())
+            .with_clock(clock.clone());
+        let err = locator
+            .artifacts("v0.48.0", "linux-amd64", None, Some("beta"))
+            .expect_err("tampered manifest must fail signature verification");
+        assert!(err.contains("unverified"), "{err}");
+
+        // Unsigned (missing sig) release must also fail closed.
+        let unsigned_root = dir.path().join("unsigned");
+        let unsigned_dir = release(
+            &unsigned_root,
+            "v0.48.0-unsigned",
+            &original,
+            "",
+            &["linux-amd64"],
+        );
+        std::fs::remove_file(unsigned_dir.join("release-manifest.sig")).expect("rm sig");
+        let unsigned_locator = StagedReleaseLocator::at(unsigned_root)
+            .with_trust_roots(roots)
+            .with_clock(clock);
+        let err = unsigned_locator
+            .artifacts("v0.48.0", "linux-amd64", None, Some("beta"))
+            .expect_err("unsigned manifest must fail closed");
+        assert!(err.contains("unverified"), "{err}");
+    }
+
+    #[test]
     fn a_manifest_reads_its_version_and_channel() {
+        let manifest = test_manifest("v0.47.0", "stable", false);
         assert_eq!(
-            manifest_identity(MANIFEST),
+            manifest_identity(&manifest),
             (Some("v0.47.0".into()), Some("stable".into()))
         );
         assert_eq!(manifest_identity("not json"), (None, None));

@@ -14,7 +14,11 @@
 use serde_json::{Map, Value, json};
 
 use super::journal::{Applied, Change};
+use super::sandbox_discovery::split_qualified_sandbox;
 use super::{LiveConvergenceExecutor, Route, releases};
+use crate::convergence::sleeping_sweep::{
+    ReleaseSweepMeta, SandboxState, classify_sandbox_power, sandbox_guest_protocol,
+};
 use crate::convergence::{StepContext, TargetOutcome, reason};
 
 /// The journal and route name of a bundle, apart from any host of the same name.
@@ -148,10 +152,23 @@ impl LiveConvergenceExecutor {
     /// a row another daemon owns, or a platform no release carries a guest agent for is
     /// refused here, before any release or binary is read; a missing platform is never taken
     /// to be this host's.
-    async fn sandbox_row(
+    /// Resolves a single `machines` row matching `sandbox` in `ctx.context`.
+    pub(super) async fn resolve_sandbox(
         &self,
         ctx: &StepContext,
         sandbox: &str,
+        allow_peer: bool,
+    ) -> Result<Sandbox, TargetOutcome> {
+        self.resolve_sandbox_filtered(ctx, sandbox, None, allow_peer)
+            .await
+    }
+
+    async fn resolve_sandbox_filtered(
+        &self,
+        ctx: &StepContext,
+        sandbox: &str,
+        instance_filter: Option<&str>,
+        allow_peer: bool,
     ) -> Result<Sandbox, TargetOutcome> {
         let refuse = |message: String| TargetOutcome::Failed {
             reason: reason::SW_CONVERGE_TARGET_UNSUPPORTED,
@@ -163,20 +180,26 @@ impl LiveConvergenceExecutor {
             .view_rows("machines", &ctx.context)
             .await
             .map_err(|e| refuse(format!("{e}; sandbox {sandbox} cannot be resolved")))?;
+        let (qualified_inst, target_name) = split_qualified_sandbox(sandbox);
+        let effective_inst = instance_filter.or(qualified_inst);
         let text = |row: &Value, k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
-        let bare = !sandbox.contains('/');
+        let bare = !target_name.contains('/');
         let named: Vec<&Value> = rows
             .iter()
             .filter(|row| text(row, "context").is_none_or(|c| c == context))
             .filter(|row| {
+                effective_inst
+                    .is_none_or(|inst| text(row, "provider_instance").as_deref() == Some(inst))
+            })
+            .filter(|row| {
                 let machine = text(row, "machine");
-                machine.as_deref() == Some(sandbox)
-                    || text(row, "key").as_deref() == Some(sandbox)
-                    || row.pointer("/resource/id").and_then(Value::as_str) == Some(sandbox)
+                machine.as_deref() == Some(target_name)
+                    || text(row, "key").as_deref() == Some(target_name)
+                    || row.pointer("/resource/id").and_then(Value::as_str) == Some(target_name)
                     || (bare
                         && machine
                             .as_deref()
-                            .is_some_and(|m| m.ends_with(&format!("/{sandbox}"))))
+                            .is_some_and(|m| m.ends_with(&format!("/{target_name}"))))
             })
             .collect();
         let row = match named.as_slice() {
@@ -196,29 +219,155 @@ impl LiveConvergenceExecutor {
             }
         };
         let machine = text(row, "machine").unwrap_or_else(|| sandbox.to_owned());
-        if let Some(owner) = text(row, "owner")
-            && self.dispatch.local_daemon().as_deref() != Some(owner.as_str())
+        let owner = text(row, "owner");
+        let route = if let Some(owner_id) = owner.as_deref()
+            && self.dispatch.local_daemon().as_deref() != Some(owner_id)
         {
-            return Err(refuse(format!(
-                "sandbox {machine} is owned by peer {owner}: this host never sends its own guest agent path or architecture to another host; converge {owner}'s host and upgrade the sandbox there"
-            )));
-        }
-        // The exact instance the row names, so a second instance of the same kind is never
-        // the one upgraded.
+            if !allow_peer {
+                return Err(refuse(format!(
+                    "sandbox {machine} is owned by peer {owner_id}: this host never sends its own guest agent path or architecture to another host; converge {owner_id}'s host and upgrade the sandbox there"
+                )));
+            }
+            match self.route(owner_id).await {
+                Some(r) => r,
+                None => {
+                    return Err(TargetOutcome::DeferredOffline {
+                        reason: format!("peer {owner_id} owning sandbox {machine} is unreachable"),
+                    });
+                }
+            }
+        } else {
+            Route::Local
+        };
         let instance = text(row, "provider_instance").filter(|i| !i.is_empty());
-        match text(row, "platform").filter(|p| !p.is_empty() && p != "unknown") {
-            Some(p) if GUEST_PLATFORMS.contains(&p.as_str()) => Ok(Sandbox {
-                machine,
-                instance,
-                platform: p,
-            }),
+        let platform = text(row, "platform").filter(|p| !p.is_empty() && p != "unknown");
+        Ok(Sandbox {
+            machine,
+            instance,
+            platform,
+            owner,
+            route,
+            raw_row: row.clone(),
+        })
+    }
+
+    async fn sandbox_row(
+        &self,
+        ctx: &StepContext,
+        sandbox: &str,
+        instance_filter: Option<&str>,
+    ) -> Result<Sandbox, TargetOutcome> {
+        let refuse = |message: String| TargetOutcome::Failed {
+            reason: reason::SW_CONVERGE_TARGET_UNSUPPORTED,
+            message,
+        };
+        let sb = self
+            .resolve_sandbox_filtered(ctx, sandbox, instance_filter, false)
+            .await?;
+        match sb.platform.as_deref() {
+            Some(p) if GUEST_PLATFORMS.contains(&p) => Ok(sb),
             Some(p) => Err(refuse(format!(
-                "sandbox {machine} runs {p}, for which no release carries a guest agent"
+                "sandbox {} runs {p}, for which no release carries a guest agent",
+                sb.machine
             ))),
             None => Err(refuse(format!(
-                "the machines View names no platform for sandbox {machine}, so its guest agent cannot be chosen; refresh it with machine.refresh.v1"
+                "the machines View names no platform for sandbox {}, so its guest agent cannot be chosen; refresh it with machine.refresh.v1",
+                sb.machine
             ))),
         }
+    }
+
+    /// Finds the unique `machines` View row matching `sandbox` in `ctx.context`, or `Ok(None)`
+    /// if missing/ambiguous. Supports `<provider_instance>::<machine>` qualification.
+    pub(super) async fn find_sandbox_row(
+        &self,
+        ctx: &StepContext,
+        sandbox: &str,
+    ) -> Result<Option<Value>, String> {
+        let (inst, name) = split_qualified_sandbox(sandbox);
+        self.find_sandbox_row_exact(ctx, inst, name).await
+    }
+
+    /// Finds the unique `machines` View row matching `(instance, machine)` in `ctx.context`.
+    pub(super) async fn find_sandbox_row_exact(
+        &self,
+        ctx: &StepContext,
+        instance_filter: Option<&str>,
+        sandbox: &str,
+    ) -> Result<Option<Value>, String> {
+        let context = ctx.context.as_str();
+        let rows = self.dispatch.view_rows("machines", &ctx.context).await?;
+        let text = |row: &Value, k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
+        let bare = !sandbox.contains('/');
+        let named: Vec<Value> = rows
+            .into_iter()
+            .filter(|row| text(row, "context").is_none_or(|c| c == context))
+            .filter(|row| {
+                instance_filter
+                    .is_none_or(|inst| text(row, "provider_instance").as_deref() == Some(inst))
+            })
+            .filter(|row| {
+                let machine = text(row, "machine");
+                machine.as_deref() == Some(sandbox)
+                    || text(row, "key").as_deref() == Some(sandbox)
+                    || row.pointer("/resource/id").and_then(Value::as_str) == Some(sandbox)
+                    || (bare
+                        && machine
+                            .as_deref()
+                            .is_some_and(|m| m.ends_with(&format!("/{sandbox}"))))
+            })
+            .collect();
+        match named.as_slice() {
+            [] => Ok(None),
+            [row] => Ok(Some(row.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) async fn sandbox_state_step(
+        &self,
+        ctx: &StepContext,
+        sandbox: &str,
+    ) -> SandboxState {
+        let Ok(Some(row)) = self.find_sandbox_row(ctx, sandbox).await else {
+            return SandboxState::default();
+        };
+        SandboxState {
+            power: classify_sandbox_power(&row),
+            guest_control_protocol: sandbox_guest_protocol(&row),
+        }
+    }
+
+    pub(super) async fn release_sweep_meta_step(
+        &self,
+        ctx: &StepContext,
+        version: &str,
+        pinned: Option<&str>,
+    ) -> Result<ReleaseSweepMeta, String> {
+        let channel = match self.channel_for(ctx) {
+            Ok(c) => c,
+            Err(TargetOutcome::Failed { message, .. }) => return Err(message),
+            Err(other) => return Err(format!("{other:?}")),
+        };
+        let mut errors = Vec::new();
+        for platform in GUEST_PLATFORMS {
+            match self
+                .releases
+                .artifacts(version, platform, pinned, channel.as_deref())
+            {
+                Ok(artifacts) => {
+                    return ReleaseSweepMeta::try_from_manifest_json(&artifacts.manifest_json)
+                        .map_err(|e| {
+                            format!("release {version} ({platform}) manifest invalid: {e}")
+                        });
+                }
+                Err(why) => errors.push(format!("{platform}: {why}")),
+            }
+        }
+        Err(format!(
+            "release {version} manifest is missing or unverified for sleeping VM sweep ({}); stage it before running Wave 3",
+            errors.join("; ")
+        ))
     }
 
     pub(super) async fn upgrade_sandbox_step(
@@ -228,15 +377,29 @@ impl LiveConvergenceExecutor {
         version: &str,
         pinned: Option<&str>,
     ) -> TargetOutcome {
+        self.upgrade_sandbox_with_instance(ctx, sandbox, None, version, pinned)
+            .await
+    }
+
+    pub(super) async fn upgrade_sandbox_with_instance(
+        &self,
+        ctx: &StepContext,
+        sandbox: &str,
+        instance_filter: Option<&str>,
+        version: &str,
+        pinned: Option<&str>,
+    ) -> TargetOutcome {
         let guest = sw_names::GUEST_UPGRADE_V1;
         let Sandbox {
             machine,
             instance,
             platform,
-        } = match self.sandbox_row(ctx, sandbox).await {
+            ..
+        } = match self.sandbox_row(ctx, sandbox, instance_filter).await {
             Ok(row) => row,
             Err(refused) => return refused,
         };
+        let platform = platform.unwrap_or_default();
         // The release's signed channel must be the one the run follows.
         let channel = match self.channel_for(ctx) {
             Ok(c) => c,
@@ -291,8 +454,9 @@ impl LiveConvergenceExecutor {
         if let Some(instance) = &instance {
             args["instance"] = json!(instance);
         }
+        let key_target = super::sandbox_wake::sandbox_key_target(instance.as_deref(), &machine);
         let outcome = self
-            .carry(ctx, &Route::Local, guest, args, &machine, version)
+            .carry(ctx, &Route::Local, guest, args, &key_target, version)
             .await;
         match outcome {
             TargetOutcome::Succeeded { mut detail } => {
@@ -308,10 +472,12 @@ impl LiveConvergenceExecutor {
     }
 }
 
-/// The sandbox a `machines` row names, the provider instance it runs on, and the guest
-/// platform it runs.
-struct Sandbox {
-    machine: String,
-    instance: Option<String>,
-    platform: String,
+/// The sandbox a `machines` row names, its provider instance, guest platform, owner, and route.
+pub(super) struct Sandbox {
+    pub(super) machine: String,
+    pub(super) instance: Option<String>,
+    pub(super) platform: Option<String>,
+    pub(super) owner: Option<String>,
+    pub(super) route: Route,
+    pub(super) raw_row: Value,
 }

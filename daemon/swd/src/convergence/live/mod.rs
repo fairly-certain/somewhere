@@ -31,11 +31,15 @@ pub mod dispatch;
 mod host;
 pub mod journal;
 mod lifecycle;
+mod peer_pressure;
 mod ports;
 mod reconcile;
 pub mod releases;
+mod sandbox_discovery;
+mod sandbox_wake;
 mod targets;
 pub mod updater;
+pub mod wake_obligations;
 mod wire;
 
 use std::fmt;
@@ -57,6 +61,11 @@ pub use self::ports::{
 };
 pub use self::releases::StagedReleaseLocator;
 pub use self::updater::{ProcessHostUpdater, ReleaseArtifacts};
+use self::wake_obligations::{WakeObligations, WakeOperationLookup};
+use super::sleeping_sweep::{
+    DEFAULT_MIN_AVAILABLE_MIB, HostPressureGate, PressureGate, ReleaseSweepMeta, ResolvedSandbox,
+    SandboxState, WakeResult,
+};
 use super::{ConvergenceExecutor, StepContext, TargetOutcome, reason};
 use crate::updates::QuarantineStore;
 
@@ -116,6 +125,9 @@ pub struct LiveConvergenceExecutor {
     program: PathBuf,
     activations: Activations,
     journal: RollbackJournal,
+    wake_obligations: WakeObligations,
+    wake_lookup: std::sync::Mutex<Option<Arc<dyn WakeOperationLookup>>>,
+    pressure_gate: std::sync::Mutex<Option<Arc<dyn PressureGate>>>,
 }
 
 impl fmt::Debug for LiveConvergenceExecutor {
@@ -133,9 +145,17 @@ impl LiveConvergenceExecutor {
     /// under `ports.state_dir`, and reconciling the activations it launched
     /// ([`Self::reconcile_activations`]).
     pub fn new(settings: LiveSettings, ports: LivePorts) -> Result<Self, String> {
-        let (activations, journal) = match &ports.state_dir {
-            Some(dir) => (Activations::durable(dir)?, RollbackJournal::durable(dir)?),
-            None => (Activations::default(), RollbackJournal::default()),
+        let (activations, journal, wake_obligations) = match &ports.state_dir {
+            Some(dir) => (
+                Activations::durable(dir)?,
+                RollbackJournal::durable(dir)?,
+                WakeObligations::durable(dir)?,
+            ),
+            None => (
+                Activations::default(),
+                RollbackJournal::default(),
+                WakeObligations::default(),
+            ),
         };
         let executor = Self {
             settings,
@@ -148,7 +168,17 @@ impl LiveConvergenceExecutor {
             program: ports.program,
             activations,
             journal,
+            wake_obligations,
+            wake_lookup: std::sync::Mutex::new(None),
+            pressure_gate: std::sync::Mutex::new(None),
         };
+        let pending_wakes = executor.wake_obligations.list(None).len();
+        if pending_wakes > 0 {
+            tracing::warn!(
+                pending_wakes,
+                "fleet.converge: persisted wake obligations await recover() reconciliation"
+            );
+        }
         let reconciled = executor.reconcile_activations();
         if reconciled.as_array().is_some_and(|r| !r.is_empty()) {
             tracing::info!(%reconciled, "fleet.converge: reconciled detached activations at start");
@@ -156,9 +186,25 @@ impl LiveConvergenceExecutor {
         Ok(executor)
     }
 
+    /// Attaches an optional lookup port for reconciling ambiguous mid-start wake obligations.
+    pub fn attach_wake_lookup(&self, lookup: Arc<dyn WakeOperationLookup>) {
+        *self
+            .wake_lookup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lookup);
+    }
+
     /// The checkpoint of `target`'s staged release in `run`, when it staged one.
     pub fn pending_activation(&self, run: &str, target: &str) -> Option<PendingActivation> {
         self.activations.get(run, target)
+    }
+
+    /// Persisted wake obligations currently held for `run_filter` (all runs when `None`).
+    pub fn wake_obligations_list(
+        &self,
+        run_filter: Option<&str>,
+    ) -> Vec<wake_obligations::WakeObligation> {
+        self.wake_obligations.list(run_filter)
     }
 
     async fn route(&self, target: &str) -> Option<Route> {
@@ -328,6 +374,129 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
         Box::pin(self.upgrade_sandbox_step(ctx, sandbox, target_version, manifest_digest))
     }
 
+    fn upgrade_sandbox_resolved<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+        resolved: Option<&'a ResolvedSandbox>,
+        target_version: &'a str,
+        manifest_digest: Option<&'a str>,
+        wake_detail: Option<&'a Value>,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(self.upgrade_sandbox_resolved_step(
+            ctx,
+            sandbox,
+            resolved,
+            target_version,
+            manifest_digest,
+            wake_detail,
+        ))
+    }
+
+    fn discover_sandboxes<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+    ) -> EffectFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(self.discover_sandboxes_step(ctx))
+    }
+
+    fn sandbox_owner<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, Option<String>> {
+        Box::pin(self.sandbox_owner_step(ctx, sandbox))
+    }
+
+    fn sandbox_state<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, SandboxState> {
+        Box::pin(self.sandbox_state_step(ctx, sandbox))
+    }
+
+    fn release_sweep_meta<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        target_version: &'a str,
+        manifest_digest: Option<&'a str>,
+    ) -> EffectFuture<'a, Result<ReleaseSweepMeta, String>> {
+        Box::pin(self.release_sweep_meta_step(ctx, target_version, manifest_digest))
+    }
+
+    fn wake_sandbox<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(async move {
+            match self.wake_sandbox_resolved_step(ctx, sandbox).await {
+                WakeResult::Succeeded(w) => TargetOutcome::Succeeded { detail: w.detail },
+                WakeResult::Failed(other) => other,
+            }
+        })
+    }
+
+    fn wake_sandbox_resolved<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, WakeResult> {
+        Box::pin(self.wake_sandbox_resolved_step(ctx, sandbox))
+    }
+
+    fn sleep_sandbox<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(self.sleep_sandbox_resolved_step(ctx, sandbox, None))
+    }
+
+    fn sleep_sandbox_resolved<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+        sandbox: &'a str,
+        resolved: Option<&'a ResolvedSandbox>,
+    ) -> EffectFuture<'a, TargetOutcome> {
+        Box::pin(self.sleep_sandbox_resolved_step(ctx, sandbox, resolved))
+    }
+
+    fn reconcile_wake_obligations<'a>(&'a self, run_id: &'a str) -> EffectFuture<'a, Value> {
+        Box::pin(self.reconcile_wake_obligations_step(Some(run_id)))
+    }
+
+    fn pressure_gate(&self) -> Arc<dyn PressureGate> {
+        if let Some(gate) = self
+            .pressure_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+        {
+            return gate;
+        }
+        Arc::new(HostPressureGate::from_system(
+            self.clock.clone(),
+            DEFAULT_MIN_AVAILABLE_MIB,
+        ))
+    }
+
+    fn pressure_gate_for<'a>(
+        &'a self,
+        ctx: &'a StepContext,
+    ) -> EffectFuture<'a, Arc<dyn PressureGate>> {
+        Box::pin(self.pressure_gate_for_step(ctx))
+    }
+
+    fn attach_pressure_gate(&self, gate: Arc<dyn PressureGate>) {
+        *self
+            .pressure_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+    }
+
     fn rollback_target<'a>(
         &'a self,
         ctx: &'a StepContext,
@@ -410,6 +579,7 @@ impl ConvergenceExecutor for LiveConvergenceExecutor {
             json!({
                 "cancelled_children": self.dispatch.recover_children().await,
                 "activations": self.reconcile_activations(),
+                "wake_obligations": self.reconcile_wake_obligations_step(None).await,
             })
         })
     }
@@ -438,3 +608,6 @@ mod tests_activation;
 
 #[cfg(test)]
 mod tests_lifecycle;
+
+#[cfg(test)]
+mod tests_sleeping_sweep;

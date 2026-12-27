@@ -341,9 +341,11 @@ impl LiveConvergenceExecutor {
         })
     }
 
-    /// Cancels the run's children still running and discards the activations it staged.
+    /// Cancels the run's children still running, discards the activations it staged, and
+    /// reconciles any persisted wake obligations so woken VMs are re-slept.
     pub(super) async fn halt_run(&self, ctx: &StepContext) -> Value {
         let cancelled = self.dispatch.cancel_children(ctx).await;
+        let wake_obligations = self.reconcile_wake_obligations_step(Some(&ctx.run)).await;
         let mut discarded = Vec::new();
         for pending in self.activations.staged_in(&ctx.run) {
             match self
@@ -356,6 +358,6 @@ impl LiveConvergenceExecutor {
                 }
             }
         }
-        json!({"cancelled": cancelled, "discarded": discarded})
+        json!({"cancelled": cancelled, "discarded": discarded, "wake_obligations": wake_obligations})
     }
 }

@@ -456,7 +456,7 @@ fn compose(
     )?;
     let machine_ctx = crate::contexts::machine_context_options(config_path, config);
     let guest_upgrade =
-        extras.guest_upgrade_options(crate::contexts::machine_guest_upgrade_options());
+        extras.guest_upgrade_options(workspace::machine_guest_upgrade_options(paths));
     // What each instance serves, for placement and the `providers` View: the machines
     // family's capabilities on it. A kind lists none. The workspace family's run on a
     // workspace, not on an instance's machines, and no instance ever listed them.
@@ -596,7 +596,7 @@ fn compose(
         // The catalogue Views, which a replica folds whether or not this daemon runs machines.
         catalogue::views()?,
     ));
-    crate::convergence::peer_release::attach(&convergence, &federation, paths, config);
+    crate::convergence::peer_release::attach(&convergence, &federation, paths, config, &pressure);
     forwards.attach_peer_dialer(federation.clone());
     web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
         federation.clone(),
