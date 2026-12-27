@@ -385,6 +385,13 @@ const neverDirectly = "Never directly"
 // dispatches, or a read it follows on its schedule.
 func (r Row) DaemonRun() bool { return strings.HasPrefix(r.Selection.UseWhen, neverDirectly) }
 
+// daemonViewRead reports whether a daemon-run row is a genuine read/observe capability
+// whose selection guidance names the View swd keeps current on its schedule. Mutating
+// daemon-run writes remain excluded from both "Views swd keeps current" and callable lists.
+func (r Row) daemonViewRead() bool {
+	return r.DaemonRun() && r.Effect == "repeatable_read" && len(viewsIn(r.Selection.UseWhen)) > 0
+}
+
 // fastRead reports whether a capability is served statelessly outside any Operation on
 // swd's fast path when policy allows.
 func (r Row) fastRead() bool {
@@ -429,7 +436,7 @@ func (reg Registry) Callable() []Row {
 func (reg Registry) kept() []Row {
 	var rows []Row
 	for _, r := range slices.Concat(reg.Rows, reg.OperationIntents) {
-		if !r.DaemonRun() || len(viewsIn(r.Selection.UseWhen)) > 0 {
+		if !r.DaemonRun() || r.daemonViewRead() {
 			rows = append(rows, r)
 		}
 	}
@@ -592,7 +599,7 @@ func FilesWithOptions(reg Registry, opts FilesOptions) (map[string][]byte, error
 				}
 			}
 		}
-		if row.DaemonRun() && len(viewsIn(row.Selection.UseWhen)) == 0 {
+		if row.DaemonRun() && !row.daemonViewRead() {
 			continue
 		}
 		if isDynamicBundle(row.Bundle) || g.Bundle != "" {
@@ -824,7 +831,7 @@ func (s skill) render(split bool) map[string][]byte {
 			"- Check routing/dry-run: `sw offload advise --mode remote [--residency eu] [--instance <id>] -- <cmd>` or `sw offload run --dry-run --mode remote -- <cmd>`.\n" +
 			"- Sync a local Git repo and run a command remotely with streaming output: `sw dev up --provider <instance>` → `sw dev run -- <cmd>` → `sw dev down` (syncs commits, uncommitted edits, and untracked non-ignored files; destroys the sandbox on `sw dev down`).\n" +
 			"- Split work into independent pieces over many machines and collect the files: `sw fanout --machines 16 --sync . --jobs 0-33 --collect 'out/{n}.*' --out DIR -- <cmd> '{n}'` (retries, repeats slow pieces and destroys the machines at the end; --memory-mib for larger machines; needs --allow-payg on a payg provider).\n" +
-			"- **PAYG guardrail:** Never launch or run on a `payg` provider (e.g. `daytona`, `modal`) without explicit user approval (`--allow-payg --budget-per-hour <usd>` for `sw offload` / `sw run`; `sw fanout` takes `--allow-payg` only).\n\n")
+			"- **PAYG note:** Providers tagged `payg` (such as `daytona` or `modal`) may incur usage charges; check `sw provider list` and follow your workspace/user provider policy before launching (`--allow-payg --budget-per-hour <usd>` for `sw offload` / `sw run`; `sw fanout` takes `--allow-payg` only).\n\n")
 	case "sw-ingress":
 		b.WriteString("## How to act\n\n" +
 			"Prefer the thin `sw` CLI commands for preview URLs, temporary HTTPS sharing, and context checks:\n\n" +
@@ -913,11 +920,11 @@ func (s skill) render(split bool) map[string][]byte {
 	return files
 }
 
-// daemonReads are the skill's daemon-run rows whose guidance names the View to read.
+// daemonReads are the skill's daemon-run read/observe rows whose guidance names the View to read.
 func (s skill) daemonReads() []Row {
 	var rows []Row
 	for _, r := range s.rows {
-		if r.DaemonRun() && len(viewsIn(r.Selection.UseWhen)) > 0 {
+		if r.daemonViewRead() {
 			rows = append(rows, r)
 		}
 	}

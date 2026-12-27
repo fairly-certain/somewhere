@@ -35,8 +35,7 @@ Inside a running machine, prefer typed `workspace.*` tools (or `sw fs ...`) over
 
 ### Local Rust builds (Ohm) & cache hygiene
 
-- Use `RUSTUP_TOOLCHAIN=ohm make ...` (or `cargo +ohm`) for local host Rust iteration (`check`, `clippy`, `fmt`, `test`, `build`). `Makefile` (`OHM_DEV_GOALS`) and `tools/scripts/git-hooks/pre-commit.sh` auto-export `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir` and `RUSTFLAGS=""` on Linux `x86_64` so Ohm uses its bundled `wild` linker. Direct `cargo +ohm` calls still need both env vars on Linux `x86_64`.
-- Never set `RUSTC_WRAPPER` (`kache` is dropped globally). `dist`, release, and `make land` targets always isolate stock Rust (`1.100.0`, plain `cargo`) by unsetting `RUSTUP_TOOLCHAIN`, `RUSTFLAGS`, and `CARGO_BUILD_BUILD_DIR`.
+- Local iteration uses `RUSTUP_TOOLCHAIN=ohm` (`Makefile` `OHM_DEV_GOALS` and pre-commit auto-set `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir` and `RUSTFLAGS=""` on Linux `x86_64`; pass both for direct `cargo +ohm`). Never set `RUSTC_WRAPPER`. Release, `dist`, and `make land` targets isolate stock Rust (`1.100.0`).
 - **CI Go-cache privacy:** never enable `actions/setup-go` caching on jobs that download private `somewhere-net` (`somewhere` is public, so base-branch caches are readable by PRs).
 - **Sensitive sandbox uploads:** never write secrets into `/etc/profile.d/*` or inline `sw fs write` intents; use `sw fs write --mode 0600 --stream` with guest `EXIT` trap and host `finally` cleanup, unsetting inherited env before sourcing.
 - **Remote `mbx` cache policy:** remote `mbx` caches default to `read-only` outside CI unless `MBX_REMOTE_TRUST_WRITES=true` is explicitly opted in (verify via `mbx doctor`); `MBX_REMOTE_S3_REGION=auto` is reserved for Cloudflare R2 (`*.r2.cloudflarestorage.com`).
@@ -44,7 +43,7 @@ Inside a running machine, prefer typed `workspace.*` tools (or `sw fs ...`) over
 ### Remote compute offloading & desktop QA
 
 Use remote sandboxes for heavy Rust/Go compiles, release builds, `targeted` suites, 200x flake-stress runs, and concurrent builds ([remote build workflow](docs/machines/dogfooding.md#route-a-build), [remote providers](docs/machines/remote-providers.md)):
-- Check `sw compute brief` and `sw provider list` first. Prefer `local_free` > `included_pool` > `payg`, respect `quota_exhausted` / `SW_BUDGET_EXCEEDED`, and limit simultaneous full-repo `sw dev up` uploads to two per provider bundle.
+- Check `sw compute brief` and `sw provider list` first. Prefer `local_free` > `included_pool` > `payg` and respect `quota_exhausted` / `SW_BUDGET_EXCEEDED`.
 - Bind warm checkouts with `make worktree-add LANE=<lane> NAME=<name> REMOTE=<instance>` or `sw dev up --provider <instance>`; use `sw offload run <workload> --mode remote` for declared workloads, `make remote-stress CMD='...'` for 200x flake-stress, and `make provider-matrix` for multi-provider conformance.
 - **Remote desktop UI QA:** run `uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py smoke --app <somewhere-desktop|plugged-in-desktop> --instance <provider> --local-src <dir>` (Xvfb + openbox + lavapipe + MIT `cua-driver`; host cache credentials stay isolated unless `--forward-cache-credentials` is passed).
 - **Provider separation:** shared blueprints (`blueprints/*.env.ts`) take `MachineRef` or `SOMEWHERE_PROVIDER ?? "auto"`; provider-specific images, snapshots, regions, and caps live in `~/.config/somewhere/config.toml` (`instances[]`) or `<repo>/somewhere.toml`. External providers live in `providers/{compute,network}/<name>/` on `@somewhere/provider-sdk` (`sw provider conform`).

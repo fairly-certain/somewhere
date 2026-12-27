@@ -45,7 +45,13 @@ func registry() generate.Registry {
 			row("machine.delete.v1", "Delete a machine.", "The person asks to.", `{"machine":"apple/int-9313"}`, "machine"),
 			row("machine.stage.base.v1", "Run the base stage.", "Never directly: its lifecycle dispatches it.", `{"machine":"apple/int-9313"}`),
 			row("vpn.setup.resolver-guards.v1", "Install the resolver guards.", "Never directly: vpn.setup.v1 dispatches it in order.", `{}`),
-			row("vpn.observe.v1", "Read the gateway into the vpn View.", "Never directly: the daemon reads it on its schedule; read sw://views/vpn.", `{}`),
+			{
+				Capability: "vpn.observe.v1", Effect: "repeatable_read", WhenBusy: "reject",
+				Summary:   "Read the gateway into the vpn View.",
+				Selection: generate.Selection{UseWhen: "Never directly: the daemon reads it on its schedule; read sw://views/vpn."},
+				Example:   json.RawMessage(`{}`), Arguments: machine,
+				Schema: json.RawMessage(`{"type":"object","properties":{"instance":{"type":"string"},"machine":{"type":"string"}}}`),
+			},
 			row("vpn.off.v1", "Turn the work VPN off.", "The person asks to.", `null`),
 		},
 		OperationIntents: []generate.Row{{
@@ -978,5 +984,98 @@ func TestMobileSkillIsGeneratedWithTwoLaneRuleAndSafeExamples(t *testing.T) {
 	}
 	for _, p := range skills.Validate(set) {
 		t.Error(p)
+	}
+}
+
+func TestDaemonViewsNeverListMutatingWrites(t *testing.T) {
+	reg := generate.Registry{
+		Generation: 6,
+		Rows: []generate.Row{
+			{
+				Capability: "updates.check.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Check the release channel into the updates View.",
+				Selection:  generate.Selection{UseWhen: "Never directly: the daemon checks for updates on its schedule; read sw://views/updates."},
+				Example:    json.RawMessage(`{}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			{
+				Capability: "host.upgrade.v1",
+				Effect:     "idempotent_write",
+				Summary:    "Stage and apply a host release upgrade.",
+				Selection:  generate.Selection{UseWhen: "Never directly: invoked by fleet.converge.v1 or sw update; read sw://views/updates."},
+				Example:    json.RawMessage(`{}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			{
+				Capability: "bundle.sync.v1",
+				Effect:     "reconcilable_write",
+				Summary:    "Synchronize a capability bundle.",
+				Selection:  generate.Selection{UseWhen: "Never directly: invoked by fleet.converge.v1; read sw://views/updates."},
+				Example:    json.RawMessage(`{}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			{
+				Capability: "updates.gc.v1",
+				Effect:     "non_replayable",
+				Summary:    "Prune stale update staging files.",
+				Selection:  generate.Selection{UseWhen: "Never directly: invoked when updates fail with ENOSPC; read sw://views/updates."},
+				Example:    json.RawMessage(`{}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			{
+				Capability: "readiness.check.daemon.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Check swd's readiness.",
+				Selection:  generate.Selection{UseWhen: "swd is not ready."},
+				Example:    json.RawMessage(`{}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+		},
+	}
+	files := generated(t, reg)
+	daemon := string(files["sw-daemon/SKILL.md"])
+	_, views, ok := strings.Cut(daemon, "## Views swd keeps current\n")
+	if !ok {
+		t.Fatalf("sw-daemon/SKILL.md missing Views swd keeps current section:\n%s", daemon)
+	}
+	views, _, _ = strings.Cut(views, "\n## ")
+	if !strings.Contains(views, "(updates.check.v1)") {
+		t.Errorf("expected repeatable_read updates.check.v1 under Views swd keeps current:\n%s", views)
+	}
+	for _, writeCap := range []string{"host.upgrade.v1", "bundle.sync.v1", "updates.gc.v1"} {
+		if strings.Contains(views, writeCap) {
+			t.Errorf("mutating capability %s leaked into Views swd keeps current:\n%s", writeCap, views)
+		}
+	}
+}
+
+func TestComputeSkillUsesNonBlockingPAYGNote(t *testing.T) {
+	reg := generate.Registry{
+		Generation: 6,
+		Rows: []generate.Row{
+			{
+				Capability: "compute.advise.v1",
+				Effect:     "repeatable_read",
+				Summary:    "Advise placement.",
+				Selection:  generate.Selection{UseWhen: "Choosing compute."},
+				Example:    json.RawMessage(`{"workload":"check"}`),
+				Schema:     json.RawMessage(`{"type":"object","properties":{"workload":{"type":"string"}}}`),
+			},
+		},
+	}
+	files := generated(t, reg)
+	compute := string(files["sw-compute/SKILL.md"])
+	if strings.Contains(compute, "Never launch or run on a `payg` provider") {
+		t.Errorf("sw-compute/SKILL.md still contains hardcoded PAYG ban:\n%s", compute)
+	}
+	for _, want := range []string{
+		"**PAYG note:**",
+		"follow your workspace/user provider policy before launching",
+		"--allow-payg --budget-per-hour <usd>",
+	} {
+		if !strings.Contains(compute, want) {
+			t.Errorf("sw-compute/SKILL.md missing %q:\n%s", want, compute)
+		}
 	}
 }
