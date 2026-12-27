@@ -124,7 +124,10 @@ pub use ask::remote_row as remote_decision_row;
 pub use bucket::Buckets;
 pub use bundle::{Builtin, Bundle, BundleSource, Host, ModuleHandlers, Offered, ready_subject};
 pub use catalogue::{CATALOGUE, HISTORY, catalogue_json};
-pub use compact::{CAPABILITY as COMPACT_CAPABILITY, CompactError, Deleted, Plan, plan};
+pub use compact::{
+    ArtifactRetention, CAPABILITY as COMPACT_CAPABILITY, CompactError, Deleted, Plan, StoreReclaim,
+    plan, reclaim_store_offline,
+};
 pub use consumer_cursor::ConsumerCursor;
 pub use entry::{
     Accepted, Admitted, Applied, ArtifactRef, Body, ChildRef, EffectBegun, Entry, EntryKind,

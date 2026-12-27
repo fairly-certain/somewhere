@@ -597,8 +597,30 @@ pub(crate) fn prune_outbox(tx: &Txn<'_, Full>, retain: usize) -> Result<usize, S
     .map_err(StoreError::from)
 }
 
+mod artifacts;
+pub use artifacts::{ArtifactRetention, StoreReclaim, reclaim_store_offline};
+pub(crate) use artifacts::{PrunedArtifacts, prune_settled_artifacts};
+
 #[cfg(test)]
 mod admitted_oracle_tests;
+#[cfg(test)]
+mod artifacts_dynamic_tests;
+#[cfg(test)]
+mod artifacts_guard_tests;
+#[cfg(test)]
+mod artifacts_offline_fold_tests;
+#[cfg(test)]
+mod artifacts_offline_tests;
+#[cfg(test)]
+mod artifacts_protect_tests;
+#[cfg(test)]
+mod artifacts_regression_tests;
+#[cfg(test)]
+mod artifacts_tests;
+#[cfg(test)]
+mod artifacts_tighten_tests;
+#[cfg(test)]
+mod artifacts_undo_child_tests;
 #[cfg(test)]
 mod interaction_oracle_tests;
 #[cfg(test)]

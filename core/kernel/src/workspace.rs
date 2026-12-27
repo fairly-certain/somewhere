@@ -71,6 +71,15 @@ impl Workspaces {
     pub(crate) fn steps(&self, workspace: &str) -> &[StepRecord] {
         self.steps.get(workspace).map_or(&[], Vec::as_slice)
     }
+
+    /// Every snapshot artifact referenced by committed steps across all workspaces.
+    pub(crate) fn snapshot_refs(&self) -> std::collections::BTreeSet<crate::id::EvidenceId> {
+        self.steps
+            .values()
+            .flatten()
+            .filter_map(|step| step.snapshot.as_ref().map(|s| s.reference))
+            .collect()
+    }
 }
 
 /// Where a writer's step stands against the kernel's state when its effect answers: the

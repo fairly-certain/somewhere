@@ -33,6 +33,9 @@ func TestW2R6DestroyGuardHardeningAndExactNumerics(t *testing.T) {
 			if in.Capability == capability.ClaimsAssertV1 {
 				return contract.OperationStateFailed, map[string]any{"message": "claim assertion refused"}
 			}
+			if in.Capability == capability.MachineExecV1 {
+				return contract.OperationStateSucceeded, map[string]any{"ok": true, "status": float64(0)}
+			}
 			return contract.OperationStateSucceeded, map[string]any{"ok": true}
 		}
 		if _, _, err := f.run(nil, "up", "--dir", projDir); err == nil || !strings.Contains(err.Error(), "claim assertion refused") {

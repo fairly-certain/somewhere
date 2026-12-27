@@ -791,7 +791,7 @@ impl Core {
         self.retention.just_settled.retain(|id| *id != op);
     }
 
-    fn is_pinned_settled(&self, record: &Operation) -> bool {
+    pub(crate) fn is_pinned_settled(&self, record: &Operation) -> bool {
         if self.leases.all().any(|l| l.holder == record.id) {
             return true;
         }

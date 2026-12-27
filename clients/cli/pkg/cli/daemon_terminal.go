@@ -260,6 +260,11 @@ func terminalWindow(stdin io.Reader) (cols, rows int, isTTY bool) {
 // attachTerminal bridges local stdin/stdout/stderr (and raw TTY + SIGWINCH when tty is true)
 // to /v1/terminal/{operation} until the remote command exits or ctx is cancelled.
 func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTimeout time.Duration, stdin io.Reader, stdout, stderr io.Writer, tty bool) (exitCode int, attached bool, err error) {
+	exitCode, attached, _, err = c.attachTerminalWithStatus(ctx, opID, attachTimeout, stdin, stdout, stderr, tty)
+	return exitCode, attached, err
+}
+
+func (c daemonClient) attachTerminalWithStatus(ctx context.Context, opID string, attachTimeout time.Duration, stdin io.Reader, stdout, stderr io.Writer, tty bool) (exitCode int, attached bool, sawExitStatus bool, err error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -386,6 +391,7 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTim
 		case contract.TerminalFrameKindExit:
 			if frame.Status != nil {
 				exitCode = *frame.Status
+				sawExitStatus = true
 			}
 			sawExit = true
 		case contract.TerminalFrameKindError:
@@ -398,24 +404,24 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTim
 	})
 	if errors.Is(streamErr, errTerminalOperationWaiting) {
 		if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
-			return 0, false, resolvedErr
+			return 0, false, false, resolvedErr
 		}
-		return 0, false, errTerminalOperationWaiting
+		return 0, false, false, errTerminalOperationWaiting
 	}
 	if errors.Is(streamErr, errTerminalAlreadySettled) {
 		if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
-			return 0, false, resolvedErr
+			return 0, false, false, resolvedErr
 		}
 		if !tty && stdin != nil {
 			var probe [1]byte
 			if n, _ := stdin.Read(probe[:]); n > 0 {
-				return 0, false, clierror.New(
+				return 0, false, false, clierror.New(
 					"SW_EXEC_STDIN_NOT_DELIVERED",
 					"the command settled before streamed stdin could be delivered; refusing to report success for unexecuted input",
 				).WithOperation(opID).WithHint("Update swd or retry without streaming stdin.")
 			}
 		}
-		return 0, false, nil
+		return 0, false, false, nil
 	}
 	var stdinErr error
 	if stdinStarted {
@@ -435,15 +441,15 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTim
 	if streamErr != nil {
 		if isTerminalNotFound(streamErr) {
 			if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
-				return exitCode, false, resolvedErr
+				return exitCode, false, sawExitStatus, resolvedErr
 			}
 		}
-		return exitCode, true, streamErr
+		return exitCode, true, sawExitStatus, streamErr
 	}
 	if stdinErr != nil {
 		if isTerminalNotFound(stdinErr) {
 			if resolvedErr := c.diagnoseTerminalAbsence(ctx, opID); resolvedErr != nil {
-				return exitCode, true, resolvedErr
+				return exitCode, true, sawExitStatus, resolvedErr
 			}
 		}
 		if !sawExit {
@@ -454,7 +460,7 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTim
 			if isTerminalNotFound(stdinErr) {
 				ce = ce.WithHint(fmt.Sprintf("The remote terminal session closed before stdin finished streaming. Inspect the operation with `sw operation follow %s` or use `sw fs write --from` / `sw machine cp` for large uploads.", opID))
 			}
-			return exitCode, true, ce
+			return exitCode, true, sawExitStatus, ce
 		}
 		if !tty && exitCode == 0 {
 			ce := clierror.New(
@@ -464,10 +470,10 @@ func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTim
 			if isTerminalNotFound(stdinErr) {
 				ce = ce.WithHint(fmt.Sprintf("The remote command exited before stdin finished streaming. Inspect the operation with `sw operation follow %s` or retry with chunked `sw fs write --from`.", opID))
 			}
-			return exitCode, true, ce
+			return exitCode, true, sawExitStatus, ce
 		}
 	}
-	return exitCode, sawExit || true, nil
+	return exitCode, sawExit || true, sawExitStatus, nil
 }
 
 type daemonExecRequest struct {
@@ -636,16 +642,52 @@ func hydrateExecStream(ctx context.Context, client daemonClient, raw any, defaul
 	return text, nil
 }
 
+func parseExecStatus(value any) (int, bool) {
+	switch s := value.(type) {
+	case float64:
+		return int(s), true
+	case int:
+		return s, true
+	case int64:
+		return int(s), true
+	case json.Number:
+		n, err := s.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
 // hydrateExecResult populates result from op.Result, transparently fetching bulk-spilled
-// stdout/stderr or whole-result evidence artifacts so large outputs are never silently dropped.
-func hydrateExecResult(ctx context.Context, client daemonClient, op contract.Operation, result *daemonExecResult, alreadyStreamed bool) error {
+// stdout/stderr or whole-result evidence artifacts so large outputs are never silently dropped
+// and reclaimed/missing exec outputs never masquerade as exit 0.
+func hydrateExecResult(ctx context.Context, client daemonClient, op contract.Operation, result *daemonExecResult, alreadyStreamed, hasLiveStatus bool) error {
 	var fields map[string]any
 	if op.Result != nil {
 		fields = *op.Result
 	}
+	if fields != nil {
+		if ref, _ := fields["output_artifact"].(string); ref != "" {
+			_, hasStatus := parseExecStatus(fields["status"])
+			if !alreadyStreamed || !hasStatus {
+				obj, err := client.readEvidenceObject(ctx, ref)
+				if err != nil {
+					return fmt.Errorf("read spilled exec output %s for %s (retained output may have been reclaimed): %w", ref, op.ID, err)
+				}
+				if len(obj) == 0 {
+					return fmt.Errorf("spilled exec output %s for %s is empty", ref, op.ID)
+				}
+				fields = mergeSpilledOutput(fields, obj)
+			}
+		}
+	}
+	var lastArtifactErr error
 	// Older forged builds without bulk declarations spill the entire ExecResult object into
 	// op.Result["artifacts"] and leave machine/status/stdout/stderr absent inline.
-	if _, hasStatus := fields["status"]; !hasStatus && fields != nil {
+	if _, hasStatus := parseExecStatus(fields["status"]); !hasStatus && fields != nil {
 		if rawArtifacts, ok := fields["artifacts"].([]any); ok && len(rawArtifacts) > 0 {
 			for i := len(rawArtifacts) - 1; i >= 0; i-- {
 				ref, _, _, found := extractArtifactPointer(rawArtifacts[i])
@@ -653,10 +695,14 @@ func hydrateExecResult(ctx context.Context, client daemonClient, op contract.Ope
 					continue
 				}
 				obj, err := client.readEvidenceObject(ctx, ref)
-				if err != nil || obj == nil {
+				if err != nil {
+					lastArtifactErr = err
 					continue
 				}
-				if _, has := obj["status"]; has {
+				if obj == nil {
+					continue
+				}
+				if _, has := parseExecStatus(obj["status"]); has {
 					fields = obj
 					if !alreadyStreamed {
 						if _, hasOut := fields["stdout"]; !hasOut {
@@ -676,6 +722,9 @@ func hydrateExecResult(ctx context.Context, client daemonClient, op contract.Ope
 		}
 	}
 	if fields == nil {
+		if !hasLiveStatus {
+			return fmt.Errorf("exec result for %s has no recoverable exit status (retained output may have been reclaimed)", op.ID)
+		}
 		return nil
 	}
 	if m, ok := fields["machine"].(string); ok && m != "" {
@@ -684,23 +733,37 @@ func hydrateExecResult(ctx context.Context, client daemonClient, op contract.Ope
 			result.Provider = prov
 		}
 	}
-	if s, ok := fields["status"].(float64); ok {
-		result.Status = int(s)
+	statusRecovered := false
+	if s, ok := parseExecStatus(fields["status"]); ok {
+		result.Status = s
+		statusRecovered = true
 	}
 	if tr, ok := fields["truncated"].(bool); ok {
 		result.Truncated = tr
 	}
+	var streamErr error
 	if !alreadyStreamed {
 		stdout, outErr := hydrateExecStream(ctx, client, fields["stdout"], "/stdout")
-		if outErr != nil {
-			return outErr
+		if outErr == nil {
+			result.Stdout = stdout
+		} else {
+			streamErr = outErr
 		}
 		stderr, errErr := hydrateExecStream(ctx, client, fields["stderr"], "/stderr")
-		if errErr != nil {
-			return errErr
+		if errErr == nil {
+			result.Stderr = stderr
+		} else if streamErr == nil {
+			streamErr = errErr
 		}
-		result.Stdout = stdout
-		result.Stderr = stderr
+	}
+	if !hasLiveStatus && !statusRecovered {
+		if lastArtifactErr != nil {
+			return fmt.Errorf("exec result for %s has no recoverable exit status (retained output may have been reclaimed): %w", op.ID, lastArtifactErr)
+		}
+		return fmt.Errorf("exec result for %s has no recoverable exit status (retained output may have been reclaimed)", op.ID)
+	}
+	if streamErr != nil {
+		return streamErr
 	}
 	return nil
 }
@@ -762,6 +825,7 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 	result.Interactive = req.Interactive
 
 	attached := false
+	hasLiveStatus := false
 	var streamOutBuf, streamErrBuf bytes.Buffer
 	if (req.Interactive || useStream) && !terminal(op.State) && op.State != contract.OperationStateWaiting {
 		stdinReader := req.StdinReader
@@ -776,8 +840,9 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 		if req.StderrWriter != nil {
 			errWriter = io.MultiWriter(req.StderrWriter, &streamErrBuf)
 		}
-		exitCode, didAttach, attachErr := access.client.attachTerminal(ctx, op.ID, terminalAttachTimeout(req.TimeoutSeconds, req.Interactive), stdinReader, outWriter, errWriter, req.Interactive)
+		exitCode, didAttach, sawStatus, attachErr := access.client.attachTerminalWithStatus(ctx, op.ID, terminalAttachTimeout(req.TimeoutSeconds, req.Interactive), stdinReader, outWriter, errWriter, req.Interactive)
 		attached = didAttach
+		hasLiveStatus = sawStatus
 		result.Stdout = streamOutBuf.String()
 		result.Stderr = streamErrBuf.String()
 		if attachErr != nil {
@@ -799,7 +864,9 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 				cancelBestEffort(access, op.ID)
 				return result, clierror.New("SW_EXEC_CANCELLED", "exec cancelled").WithOperation(op.ID).WithQuiet().WithExitCode(exitOperationCancelled)
 			}
-			result.Status = exitCode
+			if sawStatus {
+				result.Status = exitCode
+			}
 		}
 	}
 
@@ -815,7 +882,7 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 	}
 	if op.State != contract.OperationStateSucceeded {
 		// Best-effort hydrate any partial stdout/stderr captured before timeout or failure.
-		_ = hydrateExecResult(ctx, access.client, op, &result, attached)
+		_ = hydrateExecResult(ctx, access.client, op, &result, attached, hasLiveStatus)
 		if !attached {
 			if result.Stdout != "" && req.StdoutWriter != nil {
 				_, _ = io.WriteString(req.StdoutWriter, result.Stdout)
@@ -826,8 +893,8 @@ func runDaemonExec(ctx context.Context, access daemonAccess, req daemonExecReque
 		}
 		return result, operationFailureError(op)
 	}
-	if err := hydrateExecResult(ctx, access.client, op, &result, attached); err != nil {
-		return result, clierror.New("SW_EXEC_OUTPUT_TRUNCATED", err.Error()).WithOperation(op.ID).WithHint("Read the retained output with `sw view evidence --arg ref=<ev_...>`.")
+	if err := hydrateExecResult(ctx, access.client, op, &result, attached, hasLiveStatus); err != nil {
+		return result, clierror.New("SW_EXEC_OUTPUT_TRUNCATED", err.Error()).WithOperation(op.ID).WithHint(fmt.Sprintf("The retained output may have been reclaimed. Check `sw operation follow %s` or re-run with a fresh `--key`.", op.ID))
 	}
 	if !attached {
 		if result.Stdout != "" && req.StdoutWriter != nil {

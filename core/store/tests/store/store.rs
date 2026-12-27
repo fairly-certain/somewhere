@@ -670,3 +670,231 @@ fn fresh_store_opens_with_incremental_auto_vacuum_and_reclaims_freed_artifact_pa
         .unwrap();
     assert_eq!(cache_av, 2);
 }
+
+#[test]
+fn enable_incremental_vacuum_migrates_legacy_store_and_preserves_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let blob = vec![0xCDu8; 128 * 1024];
+
+    // Create a legacy auto_vacuum = 0 store with deleted artifacts and one surviving note/artifact.
+    let mut store = {
+        let (store, _) = Store::open(&path, &CATALOGUE).unwrap();
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+            .unwrap();
+        let av: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        assert_eq!(av, 0, "fixture must start as legacy auto_vacuum = 0");
+        drop(conn);
+        let (store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+        assert_eq!(opening, Opening::Existing);
+        store
+    };
+    // Warm the cached reader handle to verify enable_incremental_vacuum closes it before VACUUM.
+    let cached_av: i64 = store
+        .with_reader(|c| Ok(c.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(cached_av, 0);
+
+    note(&mut store, "surviving-note");
+    store
+        .full(|tx| {
+            for i in 0..16 {
+                tx.execute(
+                    "INSERT INTO artifacts (ref, operation, content, format, bytes, body, retained_at, owner, derived_from)
+                     VALUES (?1, ?2, ?3, 'application/json', ?4, ?5, '2026-12-06T00:00:00Z', 'dmn_1', NULL)",
+                    rusqlite::params![
+                        format!("ev_leg_{i:04}"),
+                        "op_1",
+                        format!("sha256:{i:064x}"),
+                        i64::try_from(blob.len()).unwrap(),
+                        &blob,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+        .full(|tx| {
+            tx.execute("DELETE FROM artifacts WHERE ref != 'ev_leg_0000'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.reclaim_pages(16_384).unwrap(),
+        0,
+        "reclaim_pages is a no-op before migrating auto_vacuum = 0"
+    );
+
+    let report = store.enable_incremental_vacuum().unwrap();
+    assert_eq!(report.auto_vacuum_before, 0);
+    assert_eq!(report.auto_vacuum_after, 2);
+    assert!(
+        report.bytes_after < report.bytes_before / 2,
+        "expected legacy store to shrink below 50%: {report:?}"
+    );
+    assert!(
+        report.freed_pages >= 300,
+        "expected >= 300 freed pages: {report:?}"
+    );
+
+    // Remaining note and artifact survive intact.
+    assert_eq!(count(&store), 1);
+    let kept_bytes: i64 = store
+        .with_reader(|c| {
+            Ok(c.query_row(
+                "SELECT length(body) FROM artifacts WHERE ref = 'ev_leg_0000'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(kept_bytes, i64::try_from(blob.len()).unwrap());
+
+    // Future deletions reclaim incrementally without VACUUM.
+    store
+        .full(|tx| {
+            tx.execute("DELETE FROM artifacts WHERE ref = 'ev_leg_0000'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let reclaimed = store.reclaim_pages(16_384).unwrap();
+    assert!(
+        reclaimed >= 20,
+        "expected incremental reclaim after migration, got {reclaimed}"
+    );
+}
+
+#[test]
+fn enable_incremental_vacuum_drains_existing_incremental_store_freelist() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inc.db");
+    let blob = vec![0xEFu8; 128 * 1024];
+    let (mut store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert_eq!(opening, Opening::Created);
+    store
+        .full(|tx| {
+            for i in 0..12 {
+                tx.execute(
+                    "INSERT INTO artifacts (ref, operation, content, format, bytes, body, retained_at, owner, derived_from)
+                     VALUES (?1, ?2, ?3, 'application/json', ?4, ?5, '2026-12-06T00:00:00Z', 'dmn_1', NULL)",
+                    rusqlite::params![
+                        format!("ev_inc_{i:04}"),
+                        "op_1",
+                        format!("sha256:{i:064x}"),
+                        i64::try_from(blob.len()).unwrap(),
+                        &blob,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Warm reader handle and delete all rows so freelist fills.
+    let _ = store
+        .with_reader(|c| {
+            Ok(c.query_row("SELECT count(*) FROM artifacts", [], |r| r.get::<_, i64>(0))?)
+        })
+        .unwrap();
+    store
+        .full(|tx| {
+            tx.execute("DELETE FROM artifacts", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let report = store.enable_incremental_vacuum().unwrap();
+    assert_eq!(report.auto_vacuum_before, 2);
+    assert_eq!(report.auto_vacuum_after, 2);
+    assert!(
+        report.bytes_after < report.bytes_before / 3,
+        "expected incremental store to shrink below 33%: {report:?}"
+    );
+    assert!(
+        report.freed_pages >= 250,
+        "expected >= 250 freed pages: {report:?}"
+    );
+    let free_after: i64 = store
+        .with_reader(|c| Ok(c.pragma_query_value(None, "freelist_count", |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(free_after, 0);
+}
+
+#[test]
+fn open_existing_refuses_missing_empty_unreadable_and_locked_without_mutating() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing file: refused without creating the file.
+    let missing = dir.path().join("missing.db");
+    let err = Store::open_existing(&missing, &CATALOGUE).unwrap_err();
+    assert_eq!(err.reason(), "SW_STORE_FAILED");
+    assert!(
+        !missing.exists(),
+        "open_existing must not create missing DB"
+    );
+
+    // Empty file: refused without initializing tables.
+    let empty = dir.path().join("empty.db");
+    std::fs::write(&empty, []).unwrap();
+    let err = Store::open_existing(&empty, &CATALOGUE).unwrap_err();
+    assert_eq!(err.reason(), "SW_STORE_FAILED");
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+
+    // Unreadable file: refused without renaming aside.
+    let bad = dir.path().join("bad.db");
+    std::fs::write(&bad, b"corrupt bytes").unwrap();
+    let err = Store::open_existing(&bad, &CATALOGUE).unwrap_err();
+    assert_eq!(err.reason(), "SW_STORE_FAILED");
+    assert!(bad.exists());
+    assert!(asides(dir.path()).is_empty());
+
+    // Locked existing store: refused with SW_STORE_LOCKED and contents untouched.
+    let live = dir.path().join("live.db");
+    {
+        let (mut store, _) = Store::open(&live, &CATALOGUE).unwrap();
+        note(&mut store, "keep-me");
+        let err = Store::open_existing(&live, &CATALOGUE).unwrap_err();
+        assert_eq!(err.reason(), "SW_STORE_LOCKED");
+    }
+    let reopened = Store::open_existing(&live, &CATALOGUE).unwrap();
+    assert_eq!(count(&reopened), 1);
+}
+
+#[test]
+fn enable_incremental_vacuum_fails_loudly_when_wal_checkpoint_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("busy.db");
+    let (mut store, opening) = Store::open(&path, &CATALOGUE).unwrap();
+    assert_eq!(opening, Opening::Created);
+    note(&mut store, "before-reader");
+
+    // Hold an open read transaction on an external connection so WAL truncation is blocked.
+    let external = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    external
+        .execute_batch("BEGIN; SELECT count(*) FROM notes;")
+        .unwrap();
+
+    // Commit a new write to the WAL after the reader snapshot started.
+    note(&mut store, "after-reader");
+
+    let err = store.enable_incremental_vacuum().unwrap_err();
+    assert_eq!(err.reason(), "SW_STORE_FAILED");
+    assert!(
+        err.to_string().contains("busy="),
+        "expected explicit busy checkpoint error, got: {err}"
+    );
+
+    // Dropping the reader allows truncation to succeed cleanly.
+    external.execute_batch("COMMIT;").unwrap();
+    drop(external);
+    let report = store.enable_incremental_vacuum().unwrap();
+    assert_eq!(report.auto_vacuum_after, 2);
+}

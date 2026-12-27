@@ -84,6 +84,12 @@ sw_kernel::ArtifactRef.bytes: u64
 sw_kernel::ArtifactRef.content: Digest<Payload>
 sw_kernel::ArtifactRef.reference: EvidenceId
 sw_kernel::ArtifactRef: struct ArtifactRef {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+sw_kernel::ArtifactRetention.batch_limit: usize
+sw_kernel::ArtifactRetention.max_age: Option<SignedDuration>
+sw_kernel::ArtifactRetention.max_bytes: Option<u64>
+sw_kernel::ArtifactRetention: impl ArtifactRetention :: fn unlimited_batch(self) -> Self
+sw_kernel::ArtifactRetention: impl Default for ArtifactRetention
+sw_kernel::ArtifactRetention: struct ArtifactRetention {}  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 sw_kernel::AsWritten: pub use sw_kernel_types::AsWritten
 sw_kernel::Attempt: pub use sw_kernel_types::Attempt
 sw_kernel::AttemptBudget: pub use sw_kernel_types::AttemptBudget
@@ -406,6 +412,7 @@ sw_kernel::Kernel: impl crate::Kernel :: fn clock_moved_at(&mut self, gap: crate
 sw_kernel::Kernel: impl crate::Kernel :: fn failing_schedules(&self) -> Vec<crate::FailingSchedule>
 sw_kernel::Kernel: impl crate::Kernel :: fn last_clock_gap(&self) -> Option<crate::awake::ClockGap>
 sw_kernel::Kernel: impl crate::Kernel :: fn live_schedules_for(&self, capability: &crate::CapabilityName, principal: &crate::Principal) -> Vec<(crate::OperationId, crate::ContextId)>
+sw_kernel::Kernel: impl crate::Kernel :: fn reclaim_store(&mut self, now: Timestamp, policy: ArtifactRetention) -> Result<StoreReclaim, KernelError>
 sw_kernel::Kernel: impl crate::Kernel :: fn replace_bundle_declarations(&mut self, bundle: &str, views: Vec<ViewDecl>, rules: Vec<crate::notify::NotificationRule>) -> Result<(), crate::KernelError>
 sw_kernel::Kernel: impl crate::Kernel :: fn set_settled_limit(&mut self, limit: usize)
 sw_kernel::Kernel: impl crate::Kernel :: fn settled_in_memory(&self) -> usize
@@ -417,6 +424,7 @@ sw_kernel::Kernel: impl crate::Kernel :: fn view_refresh_targets(&self, view: &s
 sw_kernel::Kernel: impl std::fmt::Debug for Kernel
 sw_kernel::Kernel: struct Kernel {..}
 sw_kernel::KernelConfig.admission: Option<AdmissionBudget>
+sw_kernel::KernelConfig.artifact_retention: Option<crate::ArtifactRetention>
 sw_kernel::KernelConfig.build: String
 sw_kernel::KernelConfig.builtin: Option<crate::bundle::Builtin>
 sw_kernel::KernelConfig.bundle_notifications: BTreeMap<String, String>
@@ -807,6 +815,11 @@ sw_kernel::Step.interrupts: Vec<Attempt>
 sw_kernel::Step.overdue: Vec<crate::wake::Overdue>
 sw_kernel::Step.published: Vec<(Cursor, Entry)>
 sw_kernel::Step: struct Step {}  #[derive(Debug, Default)]
+sw_kernel::StoreReclaim.artifact_bytes_deleted: u64
+sw_kernel::StoreReclaim.artifacts_deleted: usize
+sw_kernel::StoreReclaim.outbox_pruned: usize
+sw_kernel::StoreReclaim.reclaim: ReclaimReport
+sw_kernel::StoreReclaim: struct StoreReclaim {}  #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 sw_kernel::Subject: pub use sw_kernel_types::Subject
 sw_kernel::SubjectState.failed: bool
 sw_kernel::SubjectState.satisfied: bool
@@ -1239,6 +1252,7 @@ sw_kernel::proxy::carried: fn carried(principal: &Principal, run: Option<&Run>) 
 sw_kernel::proxy::intent_scope: fn intent_scope(intent: &Intent) -> Result<ProxyScope, Refusal>
 sw_kernel::ready_subject: fn ready_subject(capability: &CapabilityName) -> Result<WaitSubject, crate::state::ParseSubjectError>
 sw_kernel::reason: pub use sw_kernel_types::reason
+sw_kernel::reclaim_store_offline: fn reclaim_store_offline(path: &std::path::Path, registry: &crate::Registry, views: &[crate::ViewDecl], notifications: &[crate::NotificationRule], now: Timestamp, policy: ArtifactRetention) -> Result<StoreReclaim, KernelError>
 sw_kernel::redact_sensitive: pub use sw_kernel_types::redact_sensitive
 sw_kernel::remote_decision_row: fn remote_row(record: &Operation, registry: &crate::registry::Registry, authority: &str) -> Option<Value>
 sw_kernel::replica: mod

@@ -589,11 +589,30 @@ func dispatchDurableOffloadRun(
 	}
 
 	// A retained run output that lost `decision` inline is read back from its evidence;
-	// a read that fails leaves the brief Result, which the checks below judge as it is.
-	settled, _ = access.client.hydrateOperation(cmd.Context(), settled, "decision")
+	// fail closed if hydration or decoding fails so a reclaimed failure never reports exit 0.
+	settled, err = access.client.hydrateOperation(cmd.Context(), settled, "decision")
+	if err != nil {
+		return printRefusal(cmd, options.format, clierror.New(
+			"SW_RUN_OUTPUT_UNAVAILABLE",
+			fmt.Sprintf("could not read retained run output: %v", err),
+		).WithOperation(settled.ID).WithHint(fmt.Sprintf("Check `sw operation follow %s` or re-run with a fresh `--key`.", settled.ID)).WithCause(err))
+	}
+	if settled.Result != nil {
+		if ref, _ := (*settled.Result)["output_artifact"].(string); ref != "" {
+			return printRefusal(cmd, options.format, clierror.New(
+				"SW_RUN_OUTPUT_UNAVAILABLE",
+				fmt.Sprintf("retained run output %s is empty or unavailable", ref),
+			).WithOperation(settled.ID).WithHint(fmt.Sprintf("Check `sw operation follow %s` or re-run with a fresh `--key`.", settled.ID)))
+		}
+	}
 
 	var out offloadRunResult
-	_ = settledFlatResult(cmd.Context(), access.client, settled, &out)
+	if err := settledFlatResult(cmd.Context(), access.client, settled, &out); err != nil {
+		return printRefusal(cmd, options.format, clierror.New(
+			"SW_RUN_OUTPUT_UNAVAILABLE",
+			fmt.Sprintf("could not decode run output: %v", err),
+		).WithOperation(settled.ID).WithCause(err))
+	}
 
 	scope := "isolated (only declared artifacts returned)"
 	localInplace := false

@@ -94,6 +94,7 @@ var commandClasses = map[string]commandClass{
 	"context list":                        classLocal,
 	"context status":                      classLocal,
 	"context use":                         classLocal,
+	"daemon compact":                      classLocal,
 	"daemon enroll":                       classDaemon,
 	"daemon install":                      classLocal,
 	"daemon peers":                        classDaemon,

@@ -434,7 +434,7 @@ pub(crate) fn compact(
         .collect();
     let through = crate::kernel::cursor(core).seq;
     begun(core, tx, &record, now)?;
-    let (deleted, appended) = crate::compact::delete(
+    let (mut deleted, appended) = crate::compact::delete(
         tx,
         &mut core.writer,
         &plans,
@@ -447,6 +447,12 @@ pub(crate) fn compact(
     })?;
     core.taken(appended);
     core.deleted(&plans);
+    let pruned = if let Some(policy) = core.config.artifact_retention {
+        crate::compact::prune_settled_artifacts(core, tx, now, policy)?
+    } else {
+        crate::compact::PrunedArtifacts::default()
+    };
+    deleted.artifacts += pruned.count;
     let mut pruned_router = None;
     if core.router.as_ref().is_some_and(|r| r.has_expired(now))
         && let Some(mut cloned) = core.router.clone()
@@ -472,10 +478,21 @@ pub(crate) fn compact(
             "operations": deleted.operations,
             "entries": deleted.entries,
             "artifacts": deleted.artifacts,
+            "artifact_bytes": pruned.bytes,
         }),
     );
-    let summary = if deleted.entries == 0 {
+    let summary = if deleted.entries == 0 && deleted.artifacts > 0 {
+        format!(
+            "Pruned {} settled artifacts ({} bytes).",
+            deleted.artifacts, pruned.bytes
+        )
+    } else if deleted.entries == 0 {
         "Nothing to compact.".to_owned()
+    } else if pruned.count > 0 {
+        format!(
+            "Compacted {} Operations: deleted {} entries and {} artifacts ({} settled artifact bytes).",
+            deleted.operations, deleted.entries, deleted.artifacts, pruned.bytes
+        )
     } else {
         format!(
             "Compacted {} Operations: deleted {} entries and {} artifacts.",

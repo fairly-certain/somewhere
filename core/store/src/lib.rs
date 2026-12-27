@@ -70,6 +70,7 @@ pub use catalogue::{ARTIFACTS, Catalogue, RecordType};
 pub use error::StoreError;
 pub use headroom::{Gauge, Headroom, Volume};
 pub use history::{Addition, Breaking, History, Retired, check, schema};
+pub use maintenance::ReclaimReport;
 
 /// The `application_id` every Somewhere store carries, "SWDB", so a foreign SQLite file is
 /// refused before anything in it is read.
@@ -342,11 +343,35 @@ impl Store {
         writer_cache_kib: u32,
         reader_cache_kib: u32,
     ) -> Result<Self, StoreError> {
+        let flags = if creating {
+            OpenFlags::default()
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        };
+        Self::open_writer_with_flags(
+            path,
+            lock,
+            flags,
+            creating,
+            writer_cache_kib,
+            reader_cache_kib,
+        )
+    }
+
+    pub(crate) fn open_writer_with_flags(
+        path: &Path,
+        lock: StoreLock,
+        flags: OpenFlags,
+        creating: bool,
+        writer_cache_kib: u32,
+        reader_cache_kib: u32,
+    ) -> Result<Self, StoreError> {
         #[expect(
             clippy::disallowed_methods,
             reason = "home(files): the store opens its writer connection"
         )]
-        let writer = Connection::open(path).map_err(|e| StoreError::sqlite(path, e))?;
+        let writer =
+            Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
         writer
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| StoreError::sqlite(path, e))?;
@@ -867,5 +892,32 @@ mod lock_tests {
             .pragma_query_value(None, "cache_size", |r| r.get(0))
             .expect("rebuildable reader cache_size");
         assert_eq!(reb_reader_cache, -512);
+    }
+
+    #[test]
+    fn open_writer_with_flags_without_create_fails_cantopen_on_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("vanished.db");
+        let guard = lock(&missing).expect("lock");
+        let err = Store::open_writer_with_flags(
+            &missing,
+            guard,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            false,
+            DEFAULT_WRITER_CACHE_KIB,
+            DEFAULT_READER_CACHE_KIB,
+        )
+        .unwrap_err();
+        assert!(!missing.exists(), "must not create missing database file");
+        match err {
+            StoreError::Sqlite { source, .. } => {
+                assert_eq!(
+                    source.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::CannotOpen),
+                    "expected SQLITE_CANTOPEN, got {source:?}"
+                );
+            }
+            other => panic!("expected StoreError::Sqlite(CannotOpen), got {other:?}"),
+        }
     }
 }

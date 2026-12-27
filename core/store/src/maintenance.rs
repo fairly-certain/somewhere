@@ -1,11 +1,39 @@
 //! Catalogue creation, history recording, additive auxiliary indexes, and bounded
 //! incremental page reclamation on [`Store`].
 
+use std::io;
+use std::path::Path;
+
+use rusqlite::OpenFlags;
+
 use crate::{
-    APPLICATION_ID, Catalogue, Durability as _, Full, Store, StoreError, Txn, catalogue, history,
+    APPLICATION_ID, Catalogue, Contents, DEFAULT_READER_CACHE_KIB, DEFAULT_WRITER_CACHE_KIB,
+    Durability as _, Full, Store, StoreError, Txn, catalogue, history,
 };
 
+/// Outcome of migrating a store to `auto_vacuum = INCREMENTAL` or draining all free pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReclaimReport {
+    pub auto_vacuum_before: i64,
+    pub auto_vacuum_after: i64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub freed_pages: u64,
+}
+
+fn store_disk_bytes(path: &Path) -> u64 {
+    let wal = crate::sibling(path, "-wal");
+    let main_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let wal_bytes = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    main_bytes.saturating_add(wal_bytes)
+}
+
 impl Store {
+    /// Current on-disk footprint of the database file plus its `-wal` sidecar, in bytes.
+    pub fn disk_bytes(&self) -> u64 {
+        store_disk_bytes(&self.path)
+    }
+
     /// The rows of `record` a retired shape wrote: each retired digest with the last row ID
     /// of that shape. A reader converts a row whose ID is at most that boundary from that
     /// shape. Empty when no shape of `record` was retired.
@@ -28,6 +56,40 @@ impl Store {
                 Some((key.strip_prefix(&prefix)?.to_owned(), value.parse().ok()?))
             })
             .collect())
+    }
+
+    fn ensure_full_synchronous(&mut self) -> Result<(), StoreError> {
+        #[cfg(feature = "faults")]
+        let synchronous = crate::faults::synchronous(&self.path, Full::SYNCHRONOUS);
+        #[cfg(not(feature = "faults"))]
+        let synchronous = Full::SYNCHRONOUS;
+        if self.synchronous != synchronous {
+            self.writer
+                .pragma_update(None, "synchronous", synchronous)
+                .map_err(|e| StoreError::sqlite(&self.path, e))?;
+            self.synchronous = synchronous;
+        }
+        Ok(())
+    }
+
+    fn drain_incremental_vacuum(&mut self, max_pages: Option<u32>) -> Result<(), StoreError> {
+        let pragma = match max_pages {
+            Some(limit) => format!("PRAGMA incremental_vacuum({limit})"),
+            None => "PRAGMA incremental_vacuum".to_owned(),
+        };
+        let mut stmt = self
+            .writer
+            .prepare(&pragma)
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        while rows
+            .next()
+            .map_err(|e| StoreError::sqlite(&self.path, e))?
+            .is_some()
+        {}
+        Ok(())
     }
 
     /// Reclaims up to `max_pages` free pages when the store uses `auto_vacuum = INCREMENTAL`
@@ -53,30 +115,8 @@ impl Store {
         if free_before <= 0 {
             return Ok(0);
         }
-        #[cfg(feature = "faults")]
-        let synchronous = crate::faults::synchronous(&self.path, Full::SYNCHRONOUS);
-        #[cfg(not(feature = "faults"))]
-        let synchronous = Full::SYNCHRONOUS;
-        if self.synchronous != synchronous {
-            self.writer
-                .pragma_update(None, "synchronous", synchronous)
-                .map_err(|e| StoreError::sqlite(&self.path, e))?;
-            self.synchronous = synchronous;
-        }
-        {
-            let mut stmt = self
-                .writer
-                .prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))
-                .map_err(|e| StoreError::sqlite(&self.path, e))?;
-            let mut rows = stmt
-                .query([])
-                .map_err(|e| StoreError::sqlite(&self.path, e))?;
-            while rows
-                .next()
-                .map_err(|e| StoreError::sqlite(&self.path, e))?
-                .is_some()
-            {}
-        }
+        self.ensure_full_synchronous()?;
+        self.drain_incremental_vacuum(Some(max_pages))?;
         let free_after: i64 = self
             .writer
             .pragma_query_value(None, "freelist_count", |r| r.get(0))
@@ -88,6 +128,140 @@ impl Store {
                 .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         }
         Ok(reclaimed)
+    }
+
+    /// Opens an existing store at `path` under its exclusive advisory lock without ever
+    /// creating a new database file or renaming an unreadable one aside. Refuses missing,
+    /// empty, unreadable, foreign, newer, or locked stores. Does not rewrite `meta`.
+    pub fn open_existing(path: &Path, catalogue: &Catalogue) -> Result<Self, StoreError> {
+        let lock = crate::lock(path)?;
+        match std::fs::metadata(path) {
+            Err(e) => return Err(StoreError::io(path, e)),
+            Ok(meta) if meta.len() == 0 => {
+                return Err(StoreError::io(
+                    path,
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "store is empty; refusing to initialize during existing-only open",
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        }
+        crate::roll_back_hot_journal(path)?;
+        match crate::contents(path, catalogue)? {
+            Contents::Ours | Contents::Kept | Contents::Converted => {}
+            Contents::Empty => {
+                return Err(StoreError::io(
+                    path,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "store is empty; refusing to initialize during existing-only open",
+                    ),
+                ));
+            }
+            Contents::Unreadable => {
+                return Err(StoreError::io(
+                    path,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "store is unreadable; refusing to rename it aside during existing-only open",
+                    ),
+                ));
+            }
+            Contents::Newer => {
+                return Err(StoreError::Newer {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+        Self::open_writer_with_flags(
+            path,
+            lock,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            false,
+            DEFAULT_WRITER_CACHE_KIB,
+            DEFAULT_READER_CACHE_KIB,
+        )
+    }
+
+    fn checkpoint_truncate(&mut self, check_busy: bool) -> Result<(), StoreError> {
+        let busy: i64 = self
+            .writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        if check_busy && busy != 0 {
+            return Err(StoreError::sqlite(
+                &self.path,
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some(format!(
+                        "PRAGMA wal_checkpoint(TRUNCATE) blocked by an active reader (busy={busy})"
+                    )),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Migrates a legacy store (`auto_vacuum != 2`) to `auto_vacuum = INCREMENTAL` (`2`) via
+    /// checkpoint + `VACUUM` + checkpoint, or drains all freelist pages when already in
+    /// incremental mode. `freed_pages` reports `page_count_before.saturating_sub(page_count_after)`.
+    pub fn enable_incremental_vacuum(&mut self) -> Result<ReclaimReport, StoreError> {
+        // Release our own cached read-only handle so VACUUM never fails with SQLITE_BUSY/LOCKED.
+        *self.reader_conn.borrow_mut() = None;
+        let bytes_before = store_disk_bytes(&self.path);
+        let auto_vacuum_before: i64 = self
+            .writer
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        let page_count_before: i64 = self
+            .writer
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        self.ensure_full_synchronous()?;
+        if auto_vacuum_before != 2 {
+            self.checkpoint_truncate(false)?;
+            self.writer
+                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(|e| StoreError::sqlite(&self.path, e))?;
+            self.writer
+                .execute_batch("VACUUM;")
+                .map_err(|e| StoreError::sqlite(&self.path, e))?;
+            self.checkpoint_truncate(true)?;
+        } else {
+            self.drain_incremental_vacuum(None)?;
+            self.checkpoint_truncate(true)?;
+        }
+        let auto_vacuum_after: i64 = self
+            .writer
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        if auto_vacuum_after != 2 {
+            return Err(StoreError::sqlite(
+                &self.path,
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(format!(
+                        "expected auto_vacuum = INCREMENTAL (2) after reclaim, got {auto_vacuum_after}"
+                    )),
+                ),
+            ));
+        }
+        let page_count_after: i64 = self
+            .writer
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+        let bytes_after = store_disk_bytes(&self.path);
+        let freed_pages =
+            u64::try_from(page_count_before.saturating_sub(page_count_after)).unwrap_or(0);
+        Ok(ReclaimReport {
+            auto_vacuum_before,
+            auto_vacuum_after,
+            bytes_before,
+            bytes_after,
+            freed_pages,
+        })
     }
 
     /// Runs a non-blocking passive WAL checkpoint so committed frames flush back into the
