@@ -1734,7 +1734,9 @@ async fn h2_refused_reap_does_not_suppress_future_expiry() {
     );
     assert!(cloud.lock().resources.contains_key("slide-vm"));
 
-    // Advance past extended expiry T2 (13:45) and re-observe + sweep #2.
+    // Advance past extended expiry T2 (13:45) and re-observe. Because SWEEP is recurring and
+    // triggered_by inventory.observe.v1, inv2 triggers the SAME sweep1 parent again under the
+    // SAME Scope::Child(sweep1) — proving the refused T1 reap key does not suppress the T2 reap!
     clock.advance(SignedDuration::from_mins(45));
     let inv2 = submit_in(
         &daemon,
@@ -1749,22 +1751,11 @@ async fn h2_refused_reap_does_not_suppress_future_expiry() {
         OperationState::Settled(Terminal::Succeeded)
     );
 
-    let sweep2 = submit_as(
-        &daemon,
-        Principal::Daemon(daemon.info().id),
-        "sweep-slide-2",
-        SWEEP,
-        json!({"instance": "local"}),
-        ContextId::default(),
-    )
-    .await;
-    let (out2, _) = wait_sweep_result(&daemon, sweep2).await;
-    assert_eq!(out2["delete_requested"], 1, "{out2:?}");
-
+    let mut changes2 = daemon.feed().changes();
     let reap2 = loop {
         if let Some(op) = daemon
             .by_key(
-                sw_kernel::Scope::Child(sweep2),
+                sw_kernel::Scope::Child(sweep1),
                 IntentKey::new(reap_key("cloud/slide-vm", 1, t2.as_second())).expect("key"),
             )
             .await
@@ -1772,7 +1763,7 @@ async fn h2_refused_reap_does_not_suppress_future_expiry() {
         {
             break op;
         }
-        assert!(changes.changed().await.is_ok(), "feed closed");
+        assert!(changes2.changed().await.is_ok(), "feed closed");
     };
     assert_ne!(reap1, reap2);
     assert_eq!(

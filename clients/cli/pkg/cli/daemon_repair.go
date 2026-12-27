@@ -2157,7 +2157,7 @@ func (s daemonSetup) repairComponentReceipts(resolvedCurrent string, report *Dae
 	}
 
 	for _, comp := range []string{"somewhere", "swd"} {
-		linkTarget := ""
+		var linkTarget string
 		wantServiceUnit := serviceUnit
 		if comp == "somewhere" {
 			wantServiceUnit = ""

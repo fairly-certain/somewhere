@@ -350,6 +350,8 @@ mod tests {
             repair: false,
             metadata,
             lease_until: Some(lease),
+            ttl_seconds: None,
+            ttl_mode: None,
             reap_action: Some(ReapAction::Delete),
         };
 

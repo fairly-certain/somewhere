@@ -174,11 +174,11 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
-	machineRes, err := checkpointResult(cmd.Context(), access.client, settled, "machine")
+	hydrated, machineRes, err := checkpointCreateResult(cmd.Context(), access.client, settled)
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
-	capture := checkpointCapture(settled, machineRes)
+	capture := checkpointCapture(hydrated, machineRes)
 	if structured(options.format) {
 		payload := map[string]any{
 			"checkpoint": settled.ID,
@@ -188,25 +188,38 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 		if capture != "" {
 			payload["capture"] = capture
 		}
-		if settled.Result != nil {
-			if sealed, ok := (*settled.Result)["sealed"]; ok && sealed != nil {
-				payload["sealed"] = sealed
-			}
+		if sealed, ok := hydrated["sealed"]; ok && sealed != nil {
+			payload["sealed"] = sealed
 		}
 		return encodeOutput(out, options.format, payload)
 	}
 	return renderCheckpointCreateResult(out, fallbackMachine, settled.ID, capture, machineRes)
 }
 
-func checkpointCapture(settled contract.Operation, machineRes map[string]any) string {
+func checkpointCreateResult(ctx context.Context, client daemonClient, op contract.Operation) (map[string]any, map[string]any, error) {
+	if op.State != contract.OperationStateSucceeded {
+		_, err := checkpointResult(ctx, client, op, "machine")
+		return nil, nil, err
+	}
+	op, err := client.hydrateOperation(ctx, op, "machine", "sealed")
+	if err != nil {
+		return nil, nil, err
+	}
+	var result map[string]any
+	if op.Result != nil {
+		result = *op.Result
+	}
+	machineRes, _ := result["machine"].(map[string]any)
+	return result, machineRes, nil
+}
+
+func checkpointCapture(result, machineRes map[string]any) string {
 	if c, ok := machineRes["capture"].(string); ok && strings.TrimSpace(c) != "" {
 		return strings.TrimSpace(c)
 	}
-	if settled.Result != nil {
-		if sealed, ok := (*settled.Result)["sealed"].(map[string]any); ok {
-			if c, ok := sealed["capture"].(string); ok && strings.TrimSpace(c) != "" {
-				return strings.TrimSpace(c)
-			}
+	if sealed, ok := result["sealed"].(map[string]any); ok {
+		if c, ok := sealed["capture"].(string); ok && strings.TrimSpace(c) != "" {
+			return strings.TrimSpace(c)
 		}
 	}
 	return ""

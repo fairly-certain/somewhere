@@ -91,8 +91,7 @@ func TestMachineCheckpointCreateIncludesCaptureAndHint(t *testing.T) {
 		res := map[string]any{
 			"sealed": map[string]any{"capture": "snap_from_sealed"},
 		}
-		op := contract.Operation{ID: "op_cp2", State: contract.OperationStateSucceeded, Result: &res}
-		if got := checkpointCapture(op, map[string]any{}); got != "snap_from_sealed" {
+		if got := checkpointCapture(res, map[string]any{}); got != "snap_from_sealed" {
 			t.Fatalf("checkpointCapture = %q, want snap_from_sealed", got)
 		}
 	})
