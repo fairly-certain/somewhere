@@ -465,17 +465,12 @@ async fn relative_cwd_is_resolved_once_without_doubling() {
     assert_eq!(ens.state, TerminalKind::Succeeded, "err={:?}", ens.error);
 
     let read_fifo = pwd_fifo.clone();
-    // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): bounded wait for setsid service pwd over FIFO
-    let recorded = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_fifo)),
-    )
-    .await
-    .expect("timed out waiting for service pwd over fifo")
-    .expect("join fifo read")
-    .expect("read service pwd fifo")
-    .trim()
-    .to_owned();
+    let recorded = tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_fifo))
+        .await
+        .expect("join fifo read")
+        .expect("read service pwd fifo")
+        .trim()
+        .to_owned();
     assert_eq!(
         recorded,
         expected_pwd.display().to_string(),

@@ -2,7 +2,6 @@
 //! for `fs_patch`.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -233,7 +232,7 @@ pub(crate) fn write_atomic(
     path: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-    fsync: bool,
+    _fsync: bool,
 ) -> Result<(), String> {
     let parent = path
         .parent()
@@ -241,51 +240,30 @@ pub(crate) fn write_atomic(
     let mut tmp = None;
     for attempt in 0u32..16 {
         let candidate = parent.join(format!(".sw-hostdir-patch-{attempt}.tmp"));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): atomic patch stages a sibling temp file with create_new before rename"
-        )]
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(format!("write temp file: {e}"));
-                }
+        match sw_store::durable::create(&candidate, bytes) {
+            Ok(()) => {
                 if let Some(m) = mode
-                    && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(m))
+                    && let Err(e) =
+                        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(m))
                 {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
+                    let _ = sw_store::durable::remove(&candidate);
                     return Err(format!("set permissions: {e}"));
-                }
-                if fsync && let Err(e) = file.sync_all() {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(format!("sync temp file: {e}"));
                 }
                 tmp = Some(candidate);
                 break;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(sw_store::StoreError::Io { ref source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                continue;
+            }
             Err(e) => return Err(format!("create temp file: {e}")),
         }
     }
     let tmp = tmp.ok_or_else(|| "could not allocate unique temp file".to_owned())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): atomic patch renames synced sibling temp file into place"
-    )]
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = sw_store::durable::rename(&tmp, path) {
+        let _ = sw_store::durable::remove(&tmp);
         return Err(format!("rename temp file: {e}"));
-    }
-    if fsync {
-        let _ = sw_store::durable::sync_folder(parent);
     }
     Ok(())
 }

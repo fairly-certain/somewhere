@@ -207,42 +207,31 @@ fn stop_one_slot(
     Ok(())
 }
 
-fn stop_systemd_unit(unit: &str) -> Result<(), String> {
+fn run_systemctl(args: &[&str]) -> Result<std::process::Output, String> {
     #[expect(
         clippy::disallowed_methods,
-        reason = "home(process): stop managed systemd user unit during hostdir detach/reconcile"
+        reason = "home(process): manage systemd user units during hostdir detach/reconcile"
     )]
-    let stop_out = std::process::Command::new("systemctl")
-        .args(["--user", "stop", unit])
+    std::process::Command::new("systemctl")
+        .args(args)
         .output()
-        .map_err(|e| format!("run systemctl --user stop {unit}: {e}"))?;
+        .map_err(|e| format!("run systemctl {}: {e}", args.join(" ")))
+}
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(process): disable managed systemd user unit during hostdir detach/reconcile"
-    )]
-    let disable_out = std::process::Command::new("systemctl")
-        .args(["--user", "disable", unit])
-        .output()
-        .map_err(|e| format!("run systemctl --user disable {unit}: {e}"))?;
+fn stop_systemd_unit(unit: &str) -> Result<(), String> {
+    let stop_out = run_systemctl(&["--user", "stop", unit])?;
+    let disable_out = run_systemctl(&["--user", "disable", unit])?;
 
     if !stop_out.status.success() || !disable_out.status.success() {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(process): verify whether systemd user unit is absent or inactive"
-        )]
-        let show = std::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                "-p",
-                "LoadState",
-                "-p",
-                "ActiveState",
-                unit,
-            ])
-            .output()
-            .map_err(|e| format!("run systemctl --user show {unit}: {e}"))?;
+        let show = run_systemctl(&[
+            "--user",
+            "show",
+            "-p",
+            "LoadState",
+            "-p",
+            "ActiveState",
+            unit,
+        ])?;
         let text = String::from_utf8_lossy(&show.stdout);
         let load = field_value(&text, "LoadState=").unwrap_or("");
         let active = field_value(&text, "ActiveState=").unwrap_or("");
@@ -291,6 +280,25 @@ fn field_value<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+fn wait_for_owned_exit(
+    pid: u32,
+    start_time: &str,
+    iters: usize,
+    interval: std::time::Duration,
+) -> bool {
+    for _ in 0..iters {
+        if !is_owned_alive(pid, start_time) {
+            return true;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(time): bounded teardown poll for verified managed host service exit"
+        )]
+        std::thread::sleep(interval);
+    }
+    !is_owned_alive(pid, start_time)
+}
+
 fn stop_setsid_handle(
     handle: &ManagedServiceHandle,
     current_boot: Option<&str>,
@@ -316,43 +324,33 @@ fn stop_setsid_handle(
         rustix::process::Signal::TERM,
     );
 
-    for _ in 0..TERM_POLL_ITERS {
-        if !is_owned_alive(handle.pid, &handle.start_time) {
-            return Ok(());
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(process): bounded TERM-to-KILL wait during managed service teardown"
-        )]
-        std::thread::sleep(TERM_POLL_INTERVAL);
+    if wait_for_owned_exit(
+        handle.pid,
+        &handle.start_time,
+        TERM_POLL_ITERS,
+        TERM_POLL_INTERVAL,
+    ) {
+        return Ok(());
     }
 
-    if is_owned_alive(handle.pid, &handle.start_time) {
-        signal_owned(
-            handle.pid,
-            handle.pgid,
-            kill_group,
-            rustix::process::Signal::KILL,
-        );
-        for _ in 0..KILL_POLL_ITERS {
-            if !is_owned_alive(handle.pid, &handle.start_time) {
-                return Ok(());
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "home(process): bounded post-KILL wait during managed service teardown"
-            )]
-            std::thread::sleep(KILL_POLL_INTERVAL);
-        }
-    }
-
-    if is_owned_alive(handle.pid, &handle.start_time) {
+    signal_owned(
+        handle.pid,
+        handle.pgid,
+        kill_group,
+        rustix::process::Signal::KILL,
+    );
+    if wait_for_owned_exit(
+        handle.pid,
+        &handle.start_time,
+        KILL_POLL_ITERS,
+        KILL_POLL_INTERVAL,
+    ) {
+        Ok(())
+    } else {
         Err(format!(
             "verified process pid={} (start_time={}) remained alive after SIGTERM and SIGKILL",
             handle.pid, handle.start_time
         ))
-    } else {
-        Ok(())
     }
 }
 

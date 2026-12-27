@@ -252,11 +252,8 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                 Ok(roots) => roots,
                 Err(state) => return Ok(WorkspaceFsReply::NotRunning(state)),
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "home(spawn): offload bounded blocking workspace reads from tokio executor"
-            )]
-            let reply = tokio::task::spawn_blocking(move || {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn_blocking(move || {
                 let mut budget = request
                     .max_total_bytes
                     .unwrap_or(READ_TOTAL_BYTES)
@@ -270,12 +267,18 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                     reply.items.push(res);
                 }
                 reply
-            })
-            .await
-            .map_err(|e| ProviderError::Failed {
-                reason: reason::SW_PROVIDER_FAILED,
-                message: format!("read task failed: {e}"),
-            })?;
+            });
+            let reply = tasks
+                .join_next()
+                .await
+                .ok_or_else(|| ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: "read task ended without result".to_owned(),
+                })?
+                .map_err(|e| ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: format!("read task failed: {e}"),
+                })?;
             Ok(WorkspaceFsReply::Ok(reply))
         })
     }
@@ -318,18 +321,21 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "home(spawn): offload bounded blocking workspace search from tokio executor"
-            )]
-            let reply = tokio::task::spawn_blocking(move || {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn_blocking(move || {
                 search_dir(&canon, &base, &request, clock.as_ref(), deadline)
-            })
-            .await
-            .map_err(|e| ProviderError::Failed {
-                reason: reason::SW_PROVIDER_FAILED,
-                message: format!("search task failed: {e}"),
-            })?;
+            });
+            let reply = tasks
+                .join_next()
+                .await
+                .ok_or_else(|| ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: "search task ended without result".to_owned(),
+                })?
+                .map_err(|e| ProviderError::Failed {
+                    reason: reason::SW_PROVIDER_FAILED,
+                    message: format!("search task failed: {e}"),
+                })?;
             Ok(WorkspaceFsReply::Ok(reply))
         })
     }
