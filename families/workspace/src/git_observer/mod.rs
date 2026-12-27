@@ -118,6 +118,7 @@ pub(crate) struct GitTarget {
     pub id: InstanceId,
     pub kind: ProviderKind,
     pub executor: Arc<dyn Executor>,
+    pub enroll: bool,
 }
 
 #[derive(Clone)]
@@ -142,6 +143,7 @@ struct ProbeTask {
     resource_id: String,
     bare_name: String,
     executor: Arc<dyn Executor>,
+    enroll: bool,
 }
 
 struct ProbeOutcome {
@@ -244,6 +246,7 @@ impl GitObserverCore {
             }
         }
 
+        let explicit_roots = input.roots.as_ref().is_some_and(|r| !r.is_empty());
         let roots: Vec<String> = match input.roots {
             Some(explicit) if !explicit.is_empty() => explicit
                 .into_iter()
@@ -307,6 +310,7 @@ impl GitObserverCore {
                 resource_id: resource_id.to_owned(),
                 bare_name: bare_name.to_owned(),
                 executor: target.executor.clone(),
+                enroll: target.enroll,
             });
         }
 
@@ -314,7 +318,11 @@ impl GitObserverCore {
         let accepted = call.accepted;
         let mut outcomes: Vec<ProbeOutcome> = run_bounded(tasks, PROBE_CONCURRENCY, |task| {
             let op = op.clone();
-            let roots = roots.clone();
+            let task_roots = if explicit_roots || !task.enroll {
+                roots.clone()
+            } else {
+                vec![".".to_owned()]
+            };
             async move {
                 let mut argv = vec![
                     "sh".to_owned(),
@@ -322,7 +330,7 @@ impl GitObserverCore {
                     GIT_PROBE_SCRIPT.to_owned(),
                     "git-probe".to_owned(),
                 ];
-                argv.extend(roots);
+                argv.extend(task_roots);
                 let request = RunRequest::home(&task.bare_name, argv, OBSERVE_TIMEOUT);
                 match task.executor.run(&op, request).await {
                     Ok(RunReply::Ran(session)) => match session.output().await {
@@ -580,4 +588,256 @@ pub(crate) fn register_observer(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use sw_compute::{
+        Allocation, Constraints, ExecChunk, ExecSession, Factory, Instance, Isolation,
+        LookupContext, Persistence, ProviderError,
+    };
+    use sw_core::{DriverConfig, Open, driver};
+    use sw_kernel::policy::{Layer, Policy, Saved};
+    use sw_kernel::{
+        Disposition, EffectFuture, Intent, IntentKey, KernelConfig, Observation, OperationState,
+        Principal, ProviderClass, RngIds, SchemaDoc, TerminalKind,
+    };
+
+    #[derive(Debug, Default)]
+    struct CapturingExec {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Executor for CapturingExec {
+        fn run<'a>(
+            &'a self,
+            _: &'a OperationContext,
+            req: RunRequest,
+        ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+            self.calls.lock().expect("calls").push(req.argv);
+            Box::pin(async {
+                Ok(RunReply::Ran(ExecSession::replay([
+                    ExecChunk::Stdout(Vec::new()),
+                    ExecChunk::Exit(0),
+                ])))
+            })
+        }
+        fn reconcile<'a>(
+            &'a self,
+            _: &'a LookupContext,
+            _: &'a RunRequest,
+        ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+            Box::pin(async {
+                Ok(Disposition::Unknown {
+                    observation: Observation {
+                        provider: "cap".into(),
+                        native: json!({}),
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_target_probes_dot_while_vm_target_uses_configured_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let enroll_exec = Arc::new(CapturingExec::default());
+        let vm_exec = Arc::new(CapturingExec::default());
+
+        let make = |id: &str, kind: &str, alloc: Allocation, exec: Arc<CapturingExec>| {
+            let mut inst = Instance::new(
+                InstanceId::new(id).expect("id"),
+                &Factory {
+                    kind: ProviderKind::new(kind).expect("kind"),
+                    schema: SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema"),
+                    verbs: Default::default(),
+                    class: ProviderClass::EvidenceOnly,
+                    constraints: Constraints {
+                        architectures: vec!["amd64".into()],
+                        isolation: Isolation::Process,
+                        persistence: Persistence::Persistent,
+                        max_memory_mib: None,
+                        allocation: alloc,
+                        hosts: Vec::new(),
+                        channel: false,
+                    },
+                    build: Arc::new(|_, _, _| unreachable!()),
+                },
+            );
+            inst.executor = Some(exec);
+            inst
+        };
+
+        let mut composer = sw_core::Composer::new();
+        composer.instance(make(
+            "hostdir",
+            "hostdir",
+            Allocation::Enroll,
+            enroll_exec.clone(),
+        ));
+        composer.instance(make(
+            "local",
+            "firecracker",
+            Allocation::Allocate,
+            vm_exec.clone(),
+        ));
+
+        // Register a minimal machines View populated by a stub capability.
+        let seed_cap = CapabilityName::new("test.seed.v1").expect("cap");
+        composer.capability(sw_kernel::CapabilityDecl::new(
+            seed_cap.clone(),
+            SchemaDoc::parse(r#"{"type":"object"}"#).expect("in"),
+            SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+            sw_kernel::Effect::RepeatableRead(Arc::new(SeedMachines)),
+            "hostdir",
+        ));
+        composer.fold(sw_kernel::ViewDecl {
+            fold: sw_kernel::FoldSpec {
+                view: "machines".into(),
+                key: "/resource/id".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            capability: seed_cap.clone(),
+            rows: "/machines".into(),
+            updates: Vec::new(),
+            completeness: None,
+            source: None,
+            resources: None,
+            dynamic: None,
+            index: None,
+            partition: Default::default(),
+        });
+
+        struct SeedMachines;
+        impl sw_kernel::Execute for SeedMachines {
+            fn execute<'a>(
+                &'a self,
+                _: sw_kernel::EffectCall<'a>,
+            ) -> EffectFuture<'a, Result<sw_kernel::Receipt, sw_kernel::EffectError>> {
+                Box::pin(async {
+                    let mut output = serde_json::Map::new();
+                    output.insert(
+                        "machines".into(),
+                        json!([
+                            {
+                                "resource": {"id": "hostdir/app"},
+                                "machine": "hostdir/app",
+                                "provider_instance": "hostdir",
+                                "observed": "running"
+                            },
+                            {
+                                "resource": {"id": "firecracker/vm1"},
+                                "machine": "firecracker/vm1",
+                                "provider_instance": "local",
+                                "observed": "running"
+                            }
+                        ]),
+                    );
+                    Ok(sw_kernel::Receipt {
+                        provider: "hostdir".into(),
+                        native: json!({}),
+                        output,
+                        summary: "seeded".into(),
+                        resource_generation: None,
+                    })
+                })
+            }
+        }
+
+        crate::register(
+            &mut composer,
+            &crate::Settings {
+                workspace_root: Some("$HOME/workspace:$HOME/stack:$HOME/projects".into()),
+                ..crate::Settings::default()
+            },
+        )
+        .expect("register");
+        let comp = composer.compose(1).expect("compose");
+        let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n";
+        let policy = Policy {
+            layers: vec![Layer::parse("test", yaml).expect("policy")],
+            ceilings: Default::default(),
+            saved: Saved::new("test", Vec::new()).expect("saved"),
+            evaluator: sw_digest::digest(r#"{"evaluator":"test"}"#).expect("digest"),
+        };
+        let started = driver::open(
+            &comp,
+            Open {
+                path: &dir.path().join("git-roots.db"),
+                policy,
+                kernel: KernelConfig::default(),
+                ids: Box::new(RngIds::seeded(42)),
+                clock: Arc::new(sw_compute::ManualClock::new(
+                    "2026-12-26T23:00:00Z".parse().expect("ts"),
+                )),
+                runtime: tokio::runtime::Handle::current(),
+                driver: DriverConfig::default(),
+            },
+        )
+        .expect("open");
+        let daemon = started.daemon.clone();
+        let me = Principal::Daemon(daemon.info().id);
+
+        let run = |key: &str, cap: CapabilityName, args: Value| {
+            let daemon = daemon.clone();
+            let me = me.clone();
+            let key = key.to_owned();
+            async move {
+                let mut ch = daemon.feed().changes();
+                let sub = daemon
+                    .submit(Intent {
+                        principal: me,
+                        delegation: None,
+                        parent: None,
+                        key: IntentKey::new(&key).expect("key"),
+                        capability: cap,
+                        arguments: args,
+                        expires: None,
+                        preconditions: Vec::new(),
+                        context: sw_kernel::ContextId::default(),
+                    })
+                    .await
+                    .expect("submit");
+                loop {
+                    if let Some(r) = daemon.operation(sub.operation()).await.expect("op")
+                        && matches!(r.record.state, OperationState::Settled(_))
+                    {
+                        return r.record.result.expect("res");
+                    }
+                    ch.changed().await.expect("changed");
+                }
+            }
+        };
+
+        assert_eq!(
+            run("seed", seed_cap, json!({})).await.state,
+            TerminalKind::Succeeded
+        );
+        let obs = run(
+            "obs",
+            CapabilityName::new(GIT_OBSERVE).expect("cap"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(obs.state, TerminalKind::Succeeded, "err={:?}", obs.error);
+
+        let enroll_calls = enroll_exec.calls.lock().expect("enroll calls");
+        assert_eq!(enroll_calls.len(), 1);
+        assert_eq!(&enroll_calls[0][4..], &["."]);
+
+        let vm_calls = vm_exec.calls.lock().expect("vm calls");
+        assert_eq!(vm_calls.len(), 1);
+        assert_eq!(
+            &vm_calls[0][4..],
+            &["$HOME/workspace", "$HOME/stack", "$HOME/projects"]
+        );
+
+        daemon.stop();
+        let _ = started.thread.join();
+    }
 }

@@ -445,6 +445,7 @@ fn open(path: &std::path::Path, engine: &Engine, seed: u64) -> Kernel {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");

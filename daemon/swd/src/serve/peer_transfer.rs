@@ -39,6 +39,7 @@ pub(super) struct LocalInstance {
     pub(super) id: String,
     pub(super) inventory: Option<Arc<dyn Inventory>>,
     pub(super) file_transfer: Option<Arc<dyn FileTransfer>>,
+    pub(super) enroll: bool,
 }
 
 /// Bridges `sw-federation`'s `/v1/peers/transfers/*` endpoints to local compute instances and
@@ -75,6 +76,8 @@ pub(crate) fn attach(
                     id: inst.id.as_str().to_owned(),
                     inventory: inst.inventory.clone(),
                     file_transfer: inst.file_transfer(),
+                    enroll: inst.constraints.allocation == sw_compute::Allocation::Enroll
+                        && inst.constraints.isolation == sw_compute::Isolation::Process,
                 },
             )
         })
@@ -107,11 +110,28 @@ pub(super) fn map_provider_err(err: ProviderError) -> EffectError {
 }
 
 impl SwdPeerTransferBackend {
-    pub(super) fn resolve_instance(
+    async fn inv_has(inst: &LocalInstance, name: &str) -> bool {
+        let Some(inv) = inst.inventory.as_ref() else {
+            return false;
+        };
+        let q = InventoryQuery {
+            names: vec![name.to_owned()],
+            ..InventoryQuery::default()
+        };
+        inv.observe(q).await.is_ok_and(|p| p.find(name).is_some())
+    }
+
+    pub(super) async fn resolve_target(
         &self,
         qualified: &str,
     ) -> Result<(LocalInstance, String), EffectError> {
         let trimmed = qualified.trim();
+        let qualify_err = || {
+            effect_err(
+                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                format!("machine target {trimmed:?} must be qualified as <instance>/<machine>"),
+            )
+        };
         if let Some((inst_id, name)) = trimmed.split_once('/') {
             let inst = self.instances.get(inst_id).ok_or_else(|| {
                 effect_err(
@@ -126,10 +146,63 @@ impl SwdPeerTransferBackend {
         {
             return Ok((inst.clone(), trimmed.to_owned()));
         }
-        Err(effect_err(
-            transfer_reason::SW_TRANSFER_UNSUPPORTED,
-            format!("machine target {trimmed:?} must be qualified as <instance>/<machine>"),
-        ))
+        let non_enroll: Vec<&LocalInstance> =
+            self.instances.values().filter(|i| !i.enroll).collect();
+        let mut enroll_match: Option<LocalInstance> = None;
+        for inst in self.instances.values().filter(|i| i.enroll) {
+            if Self::inv_has(inst, trimmed).await {
+                if enroll_match.is_some() {
+                    return Err(qualify_err());
+                }
+                enroll_match = Some(inst.clone());
+            }
+        }
+        if let Some(inst) = enroll_match {
+            if non_enroll.len() == 1 && Self::inv_has(non_enroll[0], trimmed).await {
+                return Err(qualify_err());
+            }
+            return Ok((inst, trimmed.to_owned()));
+        }
+        if non_enroll.len() == 1 {
+            return Ok((non_enroll[0].clone(), trimmed.to_owned()));
+        }
+        Err(qualify_err())
+    }
+
+    async fn run_artifact_io<T: Send + 'static>(
+        &self,
+        label: &'static str,
+        work: impl FnOnce(Arc<dyn OffloadArtifactStore>) -> Result<T, EffectError> + Send + 'static,
+    ) -> Result<T, EffectError> {
+        let _permit = self
+            .artifact_io_budget
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                effect_err(
+                    transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                    "artifact I/O budget closed",
+                )
+            })?;
+        let store = self.offload_artifacts.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn_blocking(move || work(store));
+        tasks
+            .join_next()
+            .await
+            .ok_or_else(|| {
+                effect_err(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!("{label} worker exited without result"),
+                )
+            })?
+            .map_err(|e| {
+                effect_err(
+                    transfer_reason::SW_TRANSFER_INTEGRITY,
+                    format!("{label} worker failed: {e}"),
+                )
+            })?
     }
 
     pub(super) fn op_context(&self, session_id: &str) -> OperationContext {
@@ -231,44 +304,21 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                             "invalid offload artifact identifier",
                         ));
                     }
-                    let _permit = self
-                        .artifact_io_budget
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                                "artifact I/O budget closed",
-                            )
-                        })?;
-                    let store = self.offload_artifacts.clone();
                     let aid = artifact_id.clone();
                     let ctx_id = context.clone();
-                    let mut io_tasks = tokio::task::JoinSet::new();
-                    io_tasks.spawn_blocking(move || store.open_for_context(&aid, &ctx_id));
-                    let opened = io_tasks
-                        .join_next()
-                        .await
-                        .ok_or_else(|| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_INTEGRITY,
-                                "artifact open worker exited without result",
-                            )
-                        })?
-                        .map_err(|e| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_INTEGRITY,
-                                format!("artifact open worker failed: {e}"),
-                            )
-                        })?
-                        .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e))?
-                        .ok_or_else(|| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                                "offload artifact not found in requested context",
-                            )
-                        })?;
+                    let opened = self
+                        .run_artifact_io("artifact open", move |store| {
+                            store
+                                .open_for_context(&aid, &ctx_id)
+                                .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e))?
+                                .ok_or_else(|| {
+                                    effect_err(
+                                        transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                                        "offload artifact not found in requested context",
+                                    )
+                                })
+                        })
+                        .await?;
                     Ok(OpenedPeerTransfer {
                         total_size: Some(opened.size_bytes),
                         sha256: Some(
@@ -288,7 +338,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                     path,
                     expected_generation,
                 } => {
-                    let (inst, name) = self.resolve_instance(machine)?;
+                    let (inst, name) = self.resolve_target(machine).await?;
                     let clean_path =
                         validate_transfer_path(path, &name).map_err(map_provider_err)?;
                     let ft = self.require_ft(&inst)?;
@@ -362,22 +412,9 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                     artifact_id,
                     context,
                 } => {
-                    let _permit = self
-                        .artifact_io_budget
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                                "artifact I/O budget closed",
-                            )
-                        })?;
-                    let store = self.offload_artifacts.clone();
                     let aid = artifact_id.clone();
                     let ctx_id = context.clone();
-                    let mut io_tasks = tokio::task::JoinSet::new();
-                    io_tasks.spawn_blocking(move || {
+                    self.run_artifact_io("artifact read", move |store| {
                         let mut opened = store
                             .open_for_context(&aid, &ctx_id)
                             .map_err(|e| effect_err(transfer_reason::SW_TRANSFER_INTEGRITY, e))?
@@ -412,25 +449,11 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                             eof,
                             bytes: buf,
                         })
-                    });
-                    io_tasks
-                        .join_next()
-                        .await
-                        .ok_or_else(|| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_INTEGRITY,
-                                "artifact read worker exited without result",
-                            )
-                        })?
-                        .map_err(|e| {
-                            effect_err(
-                                transfer_reason::SW_TRANSFER_INTEGRITY,
-                                format!("artifact read worker failed: {e}"),
-                            )
-                        })?
+                    })
+                    .await
                 }
                 PeerTransferTarget::MachineFile { machine, path, .. } => {
-                    let (inst, name) = self.resolve_instance(machine)?;
+                    let (inst, name) = self.resolve_target(machine).await?;
                     let clean_path =
                         validate_transfer_path(path, &name).map_err(map_provider_err)?;
                     let ft = self.require_ft(&inst)?;
@@ -482,7 +505,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                     "push is supported only for MachineFile targets",
                 ));
             };
-            let (inst, name) = self.resolve_instance(machine)?;
+            let (inst, name) = self.resolve_target(machine).await?;
             let clean_path = validate_transfer_path(path, &name).map_err(map_provider_err)?;
             let ft = self.require_ft(&inst)?;
             let op = self.op_context(session_id);
@@ -526,7 +549,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
                     "commit is supported only for MachineFile targets",
                 ));
             };
-            let (inst, name) = self.resolve_instance(machine)?;
+            let (inst, name) = self.resolve_target(machine).await?;
             let clean_path = validate_transfer_path(path, &name).map_err(map_provider_err)?;
             let expected_sha =
                 normalize_sha256_hex(&commit.expected_sha256, &name).map_err(map_provider_err)?;
@@ -575,7 +598,7 @@ impl PeerTransferBackend for SwdPeerTransferBackend {
             let PeerTransferTarget::MachineFile { machine, path, .. } = target else {
                 return Ok(());
             };
-            let (inst, name) = self.resolve_instance(machine)?;
+            let (inst, name) = self.resolve_target(machine).await?;
             let clean_path = validate_transfer_path(path, &name).map_err(map_provider_err)?;
             let ft = self.require_ft(&inst)?;
             let op = self.op_context(session_id);
@@ -934,6 +957,7 @@ mod tests {
                 id: "docker".into(),
                 inventory: None,
                 file_transfer: Some(ft.clone()),
+                enroll: false,
             },
         );
         let backend = SwdPeerTransferBackend {
@@ -976,5 +1000,137 @@ mod tests {
             .await
             .expect("second abort succeeds");
         assert!(ft.staged.lock().expect("staged").is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_target_excludes_enroll_from_single_provider_fallback_and_allows_explicit_or_unique_enrolled()
+     {
+        use sw_compute::{
+            CoverageScope, InventoryPage, PageCoverage, Platform, Resource, ResourceGeneration,
+            ResourceId,
+        };
+        use sw_kernel::CoverageStatus;
+
+        #[derive(Debug)]
+        struct NamedInv(Vec<String>);
+        impl Inventory for NamedInv {
+            fn observe<'a>(
+                &'a self,
+                query: InventoryQuery,
+            ) -> EffectFuture<'a, Result<InventoryPage, ProviderError>> {
+                Box::pin(async move {
+                    let resources = self
+                        .0
+                        .iter()
+                        .filter(|n| query.names.is_empty() || query.names.contains(n))
+                        .map(|n| Resource {
+                            id: ResourceId(n.clone()),
+                            name: n.clone(),
+                            external_id: None,
+                            state: MachineState::Running,
+                            generation: ResourceGeneration(1),
+                            platform: Platform {
+                                os: "linux".into(),
+                                arch: "amd64".into(),
+                            },
+                            memory_mib: None,
+                            actions: Default::default(),
+                            idle_since: None,
+                            provenance: None,
+                            channel: None,
+                            address: None,
+                            metadata: BTreeMap::new(),
+                        })
+                        .collect();
+                    Ok(InventoryPage {
+                        resources,
+                        coverage: vec![PageCoverage {
+                            scope: CoverageScope::Inventory,
+                            status: CoverageStatus::Checked,
+                            complete: true,
+                            detail: None,
+                        }],
+                        etag: None,
+                        not_modified: false,
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let store: Arc<dyn OffloadArtifactStore> = Arc::new(
+            DiskOffloadArtifactStore::open(dir.path(), clock.clone()).expect("open store"),
+        );
+        let mut instances = BTreeMap::new();
+        instances.insert(
+            "local".into(),
+            LocalInstance {
+                id: "local".into(),
+                inventory: Some(Arc::new(NamedInv(vec!["vm-1".into(), "shared".into()]))),
+                file_transfer: None,
+                enroll: false,
+            },
+        );
+        instances.insert(
+            "hostdir".into(),
+            LocalInstance {
+                id: "hostdir".into(),
+                inventory: Some(Arc::new(NamedInv(vec!["my-app".into(), "shared".into()]))),
+                file_transfer: None,
+                enroll: true,
+            },
+        );
+        let backend = SwdPeerTransferBackend {
+            daemon: Composer::new().daemon(),
+            clock,
+            instances,
+            offload_artifacts: store,
+            artifact_io_budget: Arc::new(tokio::sync::Semaphore::new(4)),
+        };
+
+        // Bare VM name falls back to the single non-Enroll instance ("local").
+        let (inst, name) = backend.resolve_target("vm-1").await.expect("bare vm");
+        assert_eq!(inst.id, "local");
+        assert_eq!(name, "vm-1");
+
+        // Explicit hostdir/<name> always works.
+        let (inst, name) = backend
+            .resolve_target("hostdir/my-app")
+            .await
+            .expect("explicit hostdir");
+        assert_eq!(inst.id, "hostdir");
+        assert_eq!(name, "my-app");
+
+        // Bare name uniquely matching an enrolled machine resolves to hostdir.
+        let (inst, name) = backend
+            .resolve_target("my-app")
+            .await
+            .expect("unique enroll");
+        assert_eq!(inst.id, "hostdir");
+        assert_eq!(name, "my-app");
+
+        // Name present on both local and hostdir requires explicit qualification.
+        assert!(backend.resolve_target("shared").await.is_err());
+
+        // With two non-Enroll instances, bare non-enrolled name requires qualification.
+        let mut two = backend.instances.clone();
+        two.insert(
+            "apple".into(),
+            LocalInstance {
+                id: "apple".into(),
+                inventory: None,
+                file_transfer: None,
+                enroll: false,
+            },
+        );
+        let backend_two = SwdPeerTransferBackend {
+            daemon: backend.daemon.clone(),
+            clock: backend.clock.clone(),
+            instances: two,
+            offload_artifacts: backend.offload_artifacts.clone(),
+            artifact_io_budget: backend.artifact_io_budget.clone(),
+        };
+        assert!(backend_two.resolve_target("vm-1").await.is_err());
     }
 }

@@ -4,19 +4,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use serde::Serialize;
 use sw_compute::Clock;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use super::ingress_runtime::ActivePin;
+use super::known::{Known, ListingCache, build_status, find_listed, index_listing};
+pub(super) use super::known::{Slot, State};
+pub(crate) use super::known::{Status, UpstreamError};
 use super::machines::{Listed, Listing, Machines, ReadRoutes};
 pub(crate) use super::net::{DEFAULT_MUX_PORT, bind, guest_address};
-use super::routes::{self, HostRewrite, Route};
+use super::routes::{self, HostRewrite};
 use super::upstream::{CloudResolver, PeerDialer, WakeController, new_wake_secret};
 
 /// How long a per-request listing of the machines stands.
@@ -56,93 +58,6 @@ pub(crate) enum Change {
     OpenMux(u16, Vec<TcpListener>),
 }
 
-/// What the proxy last read of one machine.
-#[derive(Debug, Clone)]
-pub(super) struct Known {
-    pub(super) provider_instance: String,
-    pub(super) generation: Option<String>,
-    pub(super) running: bool,
-    pub(super) state: String,
-    pub(super) address: Option<IpAddr>,
-    /// None until a read of its routes file succeeds.
-    pub(super) routes: Option<Vec<Route>>,
-    pub(super) problems: Vec<String>,
-    pub(super) error: Option<String>,
-    pub(super) read_at: Option<Timestamp>,
-    pub(super) read_address: Option<IpAddr>,
-    /// The last request that could not reach the guest, until one does.
-    pub(super) upstream: Option<UpstreamError>,
-}
-
-/// Why the last request to a machine could not reach it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct UpstreamError {
-    pub(crate) port: u16,
-    pub(crate) error: String,
-    /// The guest's network was unreachable or it never answered: on macOS, what a Local
-    /// Network privacy denial looks like.
-    pub(crate) unreachable: bool,
-    pub(crate) at: Timestamp,
-}
-
-/// One port's standing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Slot {
-    Bound,
-    Conflict(String),
-}
-
-#[derive(Debug, Default)]
-pub(super) struct State {
-    pub(super) known: BTreeMap<String, Known>,
-    pub(super) slots: BTreeMap<u16, Slot>,
-    pub(super) mux_slot: Option<Slot>,
-    pub(super) pins: BTreeMap<u16, ActivePin>,
-    pub(super) duplicates: BTreeSet<String>,
-    pub(super) unlisted: Vec<String>,
-}
-
-/// A machine as the status names it.
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct MachineStatus {
-    pub(crate) name: String,
-    pub(crate) state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) address: Option<String>,
-    pub(crate) routes: Vec<Route>,
-    pub(crate) read: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) problems: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) upstream_error: Option<UpstreamError>,
-}
-
-/// A port the proxy could not bind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Conflict {
-    pub(crate) port: u16,
-    pub(crate) error: String,
-}
-
-/// What `machine.proxy.status.v1` reports.
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct Status {
-    pub(crate) serving: bool,
-    pub(crate) ports: Vec<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) mux_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) mux_conflict: Option<String>,
-    pub(crate) conflicts: Vec<Conflict>,
-    pub(crate) machines: Vec<MachineStatus>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) duplicates: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) unlisted: Vec<String>,
-}
-
 /// Why a request is not forwarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -153,16 +68,6 @@ pub(crate) enum Refusal {
     /// The machine's address is not one a guest has: loopback, unspecified, multicast or
     /// link-local.
     Unroutable(String),
-}
-
-/// Cached listing plus bounded retry cooldown when a listing call timed out.
-#[derive(Debug, Default)]
-struct ListingCache {
-    /// The last successful listing and the timestamp it was fetched (`orig_at`).
-    cached: Option<(Timestamp, Listing)>,
-    /// Cooldown deadline after a listing timeout to prevent retry convoys.
-    cooldown_until: Option<Timestamp>,
-    cooldown_error: Option<String>,
 }
 
 /// The proxy every local machine's web links go through.
@@ -180,6 +85,7 @@ pub struct WebProxy {
     loopback_guests: bool,
     state: Mutex<State>,
     listing: Mutex<ListingCache>,
+    listing_dirty: AtomicBool,
     /// Coalesces concurrent per-request inventory refreshes so a burst of browser module
     /// requests never stampedes the local providers.
     listing_flight: tokio::sync::Mutex<()>,
@@ -193,6 +99,7 @@ pub struct WebProxy {
     pub(super) shares: OnceLock<Arc<super::share::ShareManager>>,
     pub(super) grants: OnceLock<Arc<super::grant::GrantManager>>,
     pub(super) personas: OnceLock<Arc<super::persona::PersonaManager>>,
+    pub(super) observed: OnceLock<Arc<super::observed::ObservedStore>>,
     pub(super) wake_secret: [u8; 32],
 }
 
@@ -202,20 +109,6 @@ impl std::fmt::Debug for WebProxy {
             .field("serving", &self.serving)
             .finish_non_exhaustive()
     }
-}
-
-/// The first of each name, in instance order, and the names listed twice.
-fn first_of_each(listing: &Listing) -> (BTreeMap<String, Listed>, BTreeSet<String>) {
-    let mut first = BTreeMap::new();
-    let mut duplicates = BTreeSet::new();
-    for machine in &listing.machines {
-        if first.contains_key(&machine.name) {
-            duplicates.insert(machine.name.clone());
-        } else {
-            first.insert(machine.name.clone(), machine.clone());
-        }
-    }
-    (first, duplicates)
 }
 
 impl WebProxy {
@@ -239,6 +132,7 @@ impl WebProxy {
             loopback_guests: false,
             state: Mutex::new(State::default()),
             listing: Mutex::new(ListingCache::default()),
+            listing_dirty: AtomicBool::new(false),
             listing_flight: tokio::sync::Mutex::new(()),
             refreshing: tokio::sync::Mutex::new(()),
             changes,
@@ -249,8 +143,20 @@ impl WebProxy {
             shares: OnceLock::new(),
             grants: OnceLock::new(),
             personas: OnceLock::new(),
+            observed: OnceLock::new(),
             wake_secret,
         }
+    }
+
+    /// Clears the cached machine listing and marks it dirty so the very next `observe` or
+    /// request refreshes immediately even when background schedules are disabled.
+    pub fn invalidate_listing(&self) {
+        *self.listing() = ListingCache::default();
+        self.listing_dirty.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_listing_dirty(&self) -> bool {
+        self.listing_dirty.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_shares(&self, shares: Arc<super::share::ShareManager>) {
@@ -263,6 +169,10 @@ impl WebProxy {
 
     pub(crate) fn set_personas(&self, personas: Arc<super::persona::PersonaManager>) {
         let _ = self.personas.set(personas);
+    }
+
+    pub(crate) fn set_observed(&self, observed: Arc<super::observed::ObservedStore>) {
+        let _ = self.observed.set(observed);
     }
 
     /// Configures a dedicated conflict-free loopback mux port and reserves it from direct-port
@@ -309,6 +219,7 @@ impl WebProxy {
     /// file again. A port that will not bind is recorded, never fatal.
     pub(crate) async fn refresh(&self, read: &dyn ReadRoutes, reread: bool) -> Status {
         let _turn = self.refreshing.lock().await;
+        self.listing_dirty.store(false, Ordering::Release);
         let listed = tokio::time::timeout(LIST_TIMEOUT, self.machines.list()).await;
         let fetched_at = self.clock.now();
         let timed_out = listed.is_err();
@@ -320,31 +231,31 @@ impl WebProxy {
             )],
         });
         let now = fetched_at;
-        let (listed, _) = first_of_each(&listing);
+        let (listed, _) = index_listing(&listing);
         let due: Vec<Listed> = {
             let state = self.state();
             listed
-                .values()
-                .filter(|m| m.running && m.address.is_some())
-                .filter(|m| {
-                    let Some(known) = state.known.get(&m.name) else {
+                .iter()
+                .filter(|(_, m)| m.running && m.address.is_some())
+                .filter(|(key, m)| {
+                    let Some(known) = state.known.get(*key) else {
                         return true;
                     };
                     reread
                         || known.routes.is_none()
-                        || known.read_address != m.address
+                        || known.identity_changed(m)
                         || known
                             .read_at
                             .is_none_or(|at| now.duration_since(at) >= ROUTES_TTL)
                 })
-                .cloned()
+                .map(|(_, m)| m.clone())
                 .collect()
         };
         let reads = futures_util::future::join_all(due.iter().map(|m| read.read(m))).await;
         self.settle(now, &listing, &due, reads);
         // Only store this listing if a concurrent `listed()` call has not already written a
-        // newer snapshot while route reads were in flight.
-        if !timed_out {
+        // newer snapshot and no invalidation occurred while route reads were in flight.
+        if !timed_out && !self.is_listing_dirty() {
             let mut cache = self.listing();
             let newer_exists = cache
                 .cached
@@ -367,25 +278,15 @@ impl WebProxy {
         due: &[Listed],
         reads: Vec<Result<Vec<u8>, String>>,
     ) {
-        let (listed, duplicates) = first_of_each(listing);
+        let (listed, duplicates) = index_listing(listing);
         let mut state = self.state();
         for (machine, answer) in due.iter().zip(reads) {
+            let key = (machine.provider_instance.clone(), machine.name.clone());
             let known = state
                 .known
-                .entry(machine.name.clone())
-                .or_insert_with(|| Known {
-                    provider_instance: machine.provider_instance.clone(),
-                    generation: machine.generation.clone(),
-                    running: machine.running,
-                    state: machine.state.clone(),
-                    address: machine.address,
-                    routes: None,
-                    problems: Vec::new(),
-                    error: None,
-                    read_at: None,
-                    read_address: None,
-                    upstream: None,
-                });
+                .entry(key)
+                .or_insert_with(|| Known::from_listed(machine));
+            let identity_changed = known.identity_changed(machine);
             match answer {
                 Ok(bytes) => {
                     let (routes, problems) = routes::parse(&bytes);
@@ -393,24 +294,28 @@ impl WebProxy {
                     known.problems = problems;
                     known.error = None;
                     known.read_at = Some(now);
-                    known.read_address = machine.address;
+                    known.record_read_identity(machine);
                 }
-                // A failed read keeps the routes read before.
-                Err(error) => known.error = Some(error),
+                Err(error) => {
+                    known.error = Some(error);
+                    // Never carry a previous generation's routes forward across an identity change.
+                    if identity_changed {
+                        known.routes = None;
+                        known.problems.clear();
+                        known.read_at = None;
+                        known.record_read_identity(machine);
+                    }
+                }
             }
         }
-        for machine in listed.values() {
-            if let Some(known) = state.known.get_mut(&machine.name) {
-                known.provider_instance = machine.provider_instance.clone();
-                known.generation = machine.generation.clone();
-                known.running = machine.running;
-                known.state = machine.state.clone();
-                known.address = machine.address;
+        for (key, machine) in &listed {
+            if let Some(known) = state.known.get_mut(key) {
+                known.sync_from_listed(machine);
             }
         }
         // Only a listing every instance answered proves a machine gone.
         if listing.failed.is_empty() {
-            state.known.retain(|name, _| listed.contains_key(name));
+            state.known.retain(|key, _| listed.contains_key(key));
         }
         state.duplicates = duplicates;
         state.unlisted = listing.failed.clone();
@@ -477,7 +382,7 @@ impl WebProxy {
     /// reaches the guest again.
     pub(crate) fn record_upstream(&self, name: &str, port: u16, failure: Option<(String, bool)>) {
         let at = self.clock.now();
-        if let Some(known) = self.state().known.get_mut(name) {
+        if let Some(known) = self.state().find_known_mut(name) {
             known.upstream = failure.map(|(error, unreachable)| UpstreamError {
                 port,
                 error,
@@ -490,49 +395,7 @@ impl WebProxy {
     /// The proxy as it stands, changing nothing.
     pub(crate) fn status(&self) -> Status {
         let state = self.state();
-        let (mux_port, mux_conflict) = match (&self.mux_port, &state.mux_slot) {
-            (Some(port), Some(Slot::Bound)) => (Some(*port), None),
-            (Some(_), Some(Slot::Conflict(error))) => (None, Some(error.clone())),
-            _ => (None, None),
-        };
-        Status {
-            serving: self.serving,
-            ports: state
-                .slots
-                .iter()
-                .filter(|(_, s)| **s == Slot::Bound)
-                .map(|(p, _)| *p)
-                .collect(),
-            mux_port,
-            mux_conflict,
-            conflicts: state
-                .slots
-                .iter()
-                .filter_map(|(port, slot)| match slot {
-                    Slot::Conflict(error) => Some(Conflict {
-                        port: *port,
-                        error: error.clone(),
-                    }),
-                    Slot::Bound => None,
-                })
-                .collect(),
-            machines: state
-                .known
-                .iter()
-                .map(|(name, k)| MachineStatus {
-                    name: name.clone(),
-                    state: k.state.clone(),
-                    address: k.address.map(|a| a.to_string()),
-                    routes: k.routes.clone().unwrap_or_default(),
-                    read: k.routes.is_some(),
-                    problems: k.problems.clone(),
-                    error: k.error.clone(),
-                    upstream_error: k.upstream.clone(),
-                })
-                .collect(),
-            duplicates: state.duplicates.iter().cloned().collect(),
-            unlisted: state.unlisted.clone(),
-        }
+        build_status(self.serving, self.mux_port, &state)
     }
 
     fn listing(&self) -> std::sync::MutexGuard<'_, ListingCache> {
@@ -617,7 +480,7 @@ impl WebProxy {
                 }
             }
         };
-        let found = listing.machines.iter().find(|m| m.name == name).cloned();
+        let found = find_listed(&listing.machines, name)?;
         if found.is_none() && !listing.failed.is_empty() {
             return Err(Refusal::Unreadable(format!(
                 "cannot list the machines: {}",
@@ -690,7 +553,7 @@ impl WebProxy {
     ) -> Result<(SocketAddr, HostRewrite), Refusal> {
         let address = self.resolve_running_in_realm(name, realm).await?;
         let state = self.state();
-        let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
+        let routes = state.find_known(name)?.and_then(|k| k.routes.as_ref());
         let Some(routes) = routes else {
             return Err(Refusal::Unavailable(format!(
                 "the routes {name} declares are not read yet; reload in 30 seconds"

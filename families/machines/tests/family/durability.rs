@@ -424,6 +424,7 @@ fn base_settings(idle_timeout: Option<SignedDuration>) -> Settings {
         terminals: None,
         forwarder: None,
         resizer: None,
+        hostdir: None,
     }
 }
 

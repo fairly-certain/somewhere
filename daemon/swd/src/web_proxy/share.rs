@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -21,10 +22,13 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use super::endpoints::resolve_managed_endpoint;
 use super::machines::ReadRoutes;
 use super::proxy::WebProxy;
 pub(crate) use super::share_backend::{HostShareBackend, ShareBackend};
 use super::share_proxy::run_guarded_listener;
+
+const LISTENER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredShare {
@@ -59,7 +63,32 @@ struct StoredSharesFile {
 struct LiveShare {
     record: StoredShare,
     local_addr: Option<SocketAddr>,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: Option<oneshot::Sender<oneshot::Sender<()>>>,
+}
+
+async fn stop_listener(
+    share_id: &str,
+    shutdown: Option<oneshot::Sender<oneshot::Sender<()>>>,
+) -> Option<String> {
+    let tx = shutdown?;
+    let (done_tx, done_rx) = oneshot::channel();
+    if tx.send(done_tx).is_err() {
+        return None;
+    }
+    match tokio::time::timeout(LISTENER_SHUTDOWN_TIMEOUT, done_rx).await {
+        Ok(Ok(())) => None,
+        Ok(Err(_)) => {
+            tracing::warn!(share_id, "web-proxy.share-listener-stopped-without-ack");
+            Some("guarded share listener exited before confirming shutdown".into())
+        }
+        Err(_) => {
+            tracing::warn!(share_id, "web-proxy.share-listener-shutdown-timeout");
+            Some(format!(
+                "guarded share listener did not confirm shutdown within {}s",
+                LISTENER_SHUTDOWN_TIMEOUT.as_secs()
+            ))
+        }
+    }
 }
 
 /// Manages active time-bounded, Generation-fenced, path-filtered ingress shares and durable
@@ -124,22 +153,29 @@ impl ShareManager {
         self.shares.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn save(&self, map: &BTreeMap<String, LiveShare>) {
+    fn save(&self, map: &BTreeMap<String, LiveShare>) -> Result<(), IngressError> {
         if let Some(parent) = self.path.parent()
             && let Err(err) = std::fs::create_dir_all(parent)
         {
             tracing::warn!(path = %self.path.display(), error = %err, "web-proxy.shares-dir-failed");
-            return;
+            return Err(IngressError::Failed(format!(
+                "cannot create shares directory {}: {err}",
+                parent.display()
+            )));
         }
         let file = StoredSharesFile {
             shares: map.values().map(|s| s.record.clone()).collect(),
         };
-        if let Ok(mut bytes) = serde_json::to_vec_pretty(&file) {
-            bytes.push(b'\n');
-            if let Err(err) = sw_store::durable::replace(&self.path, &bytes) {
-                tracing::warn!(path = %self.path.display(), error = %err, "web-proxy.shares-save-failed");
-            }
-        }
+        let mut bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|err| IngressError::Failed(format!("cannot encode shares state: {err}")))?;
+        bytes.push(b'\n');
+        sw_store::durable::replace(&self.path, &bytes).map_err(|err| {
+            tracing::warn!(path = %self.path.display(), error = %err, "web-proxy.shares-save-failed");
+            IngressError::Failed(format!(
+                "cannot save shares state to {}: {err}",
+                self.path.display()
+            ))
+        })
     }
 
     fn next_share_id(&self, now: Timestamp) -> String {
@@ -149,7 +185,11 @@ impl ShareManager {
         format!("shr_{}_{n}", now.as_second())
     }
 
-    fn spawn_listener(&self, listener: TcpListener, record: StoredShare) -> oneshot::Sender<()> {
+    fn spawn_listener(
+        &self,
+        listener: TcpListener,
+        record: StoredShare,
+    ) -> oneshot::Sender<oneshot::Sender<()>> {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let mut listeners = self
             .listeners
@@ -216,41 +256,16 @@ impl ShareManager {
         reader: Option<&dyn ReadRoutes>,
         req: ShareRequest,
     ) -> Result<ShareOutcome, IngressError> {
-        let listed = self
-            .proxy
-            .listed(&req.machine)
-            .await
-            .map_err(|e| IngressError::Failed(format!("{e:?}")))?;
-        let Some(listed) = listed else {
-            return Err(IngressError::MachineNotFound(req.machine));
-        };
-        if !listed.running {
-            return Err(IngressError::MachineNotRunning {
-                machine: req.machine,
-                state: listed.state,
-            });
-        }
-        if let Some(r) = reader {
-            let _ = self.proxy.refresh(r, false).await;
-        }
-        let snap = self.proxy.ingress_snapshot(&self.authority);
-        let endpoint = snap
-            .endpoints
-            .iter()
-            .find(|ep| {
-                ep.machine == req.machine
-                    && match (&req.service, req.port) {
-                        (Some(svc), Some(p)) => ep.service == *svc && ep.port == p,
-                        (Some(svc), None) => ep.service == *svc,
-                        (None, Some(p)) => ep.port == p,
-                        (None, None) => true,
-                    }
-            })
-            .cloned()
-            .ok_or_else(|| IngressError::RouteUndeclared {
-                machine: req.machine.clone(),
-                port: req.port.unwrap_or(0),
-            })?;
+        let endpoint = resolve_managed_endpoint(
+            &self.proxy,
+            &self.authority,
+            reader,
+            &req.machine,
+            req.service.as_deref(),
+            req.port,
+            true,
+        )
+        .await?;
 
         let now = self.clock.now();
         let expires_at = now
@@ -309,18 +324,24 @@ impl ShareManager {
         };
 
         let shutdown_tx = self.spawn_listener(listener, record.clone());
-        let mut map = self.lock_shares();
-        map.insert(
-            share_id.clone(),
-            LiveShare {
-                record: record.clone(),
-                local_addr: Some(local_addr),
-                shutdown: Some(shutdown_tx),
-            },
-        );
-        self.save(&map);
-        let active = self.to_active(&record, now);
-        let rows = self.active_rows(&map, now);
+        let (active, rows, save_err) = {
+            let mut map = self.lock_shares();
+            map.insert(
+                share_id.clone(),
+                LiveShare {
+                    record: record.clone(),
+                    local_addr: Some(local_addr),
+                    shutdown: Some(shutdown_tx),
+                },
+            );
+            let save_err = self.save(&map).err();
+            let active = self.to_active(&record, now);
+            let rows = self.active_rows(&map, now);
+            (active, rows, save_err)
+        };
+        if let Some(err) = save_err {
+            tracing::error!(share_id = %share_id, %err, "web-proxy.share-persist-failed");
+        }
         Ok(ShareOutcome {
             share: active,
             rows,
@@ -330,26 +351,30 @@ impl ShareManager {
     /// Revokes an active share by ID, shutting down its guarded listener and tearing down the
     /// external provider route.
     pub(crate) async fn revoke(&self, share_id: &str) -> Result<RevokeOutcome, IngressError> {
-        let removed = {
+        let (removed, save_err) = {
             let mut map = self.lock_shares();
             let entry = map.remove(share_id);
-            if entry.is_some() {
-                self.save(&map);
-            }
-            entry
+            let save_err = if entry.is_some() {
+                self.save(&map).err()
+            } else {
+                None
+            };
+            (entry, save_err)
         };
         let Some(mut live) = removed else {
             return Err(IngressError::ShareNotFound(share_id.to_owned()));
         };
-        if let Some(tx) = live.shutdown.take() {
-            let _ = tx.send(());
-        }
+        let shutdown_err = stop_listener(&live.record.share_id, live.shutdown.take()).await;
         let revoke_req = IngressRevokeRequest {
             share_id: live.record.share_id.clone(),
             owner_attempt: live.record.owner_attempt.clone(),
             https_port: live.record.https_port,
         };
-        let external_revoke_error = match self
+        let mut errors = Vec::new();
+        if let Some(err) = shutdown_err {
+            errors.push(err);
+        }
+        if let Err(err) = self
             .backend
             .revoke(
                 &live.record.provider,
@@ -358,17 +383,25 @@ impl ShareManager {
             )
             .await
         {
-            Ok(()) => None,
-            Err(err) => {
-                tracing::warn!(
-                    share_id = %live.record.share_id,
-                    provider = %live.record.provider,
-                    %err,
-                    "web-proxy.share-external-revoke-failed"
-                );
-                Some(err.to_string())
-            }
-        };
+            tracing::warn!(
+                share_id = %live.record.share_id,
+                provider = %live.record.provider,
+                %err,
+                "web-proxy.share-external-revoke-failed"
+            );
+            errors.push(err.to_string());
+        }
+        if let Some(err) = save_err {
+            tracing::error!(
+                share_id = %live.record.share_id,
+                %err,
+                "web-proxy.share-revoke-persist-failed"
+            );
+            return Err(IngressError::Failed(format!(
+                "share {share_id} stopped locally but failed to persist revocation (restart may resurrect it): {err}"
+            )));
+        }
+        let external_revoke_error = (!errors.is_empty()).then(|| errors.join("; "));
         let now = self.clock.now();
         let rows = {
             let map = self.lock_shares();
@@ -459,11 +492,14 @@ impl ShareManager {
             };
             let shutdown_tx = self.spawn_listener(listener, record.clone());
             let mut map = self.lock_shares();
-            if let Some(entry) = map.get_mut(&record.share_id) {
+            let share_id = record.share_id.clone();
+            if let Some(entry) = map.get_mut(&share_id) {
                 entry.record = record;
                 entry.local_addr = Some(local_addr);
                 entry.shutdown = Some(shutdown_tx);
-                self.save(&map);
+                if let Err(err) = self.save(&map) {
+                    tracing::error!(share_id = %share_id, %err, "web-proxy.share-recover-persist-failed");
+                }
             }
         }
         failed_ids
@@ -474,7 +510,7 @@ impl ShareManager {
     pub(crate) async fn sweep_expired(&self) -> SweepOutcome {
         let now = self.clock.now();
         let failed_recoveries = self.recover_reloaded(now).await;
-        let to_revoke: Vec<LiveShare> = {
+        let (to_revoke, save_err): (Vec<LiveShare>, Option<IngressError>) = {
             let mut map = self.lock_shares();
             let mut expired_ids: Vec<String> = map
                 .values()
@@ -492,16 +528,26 @@ impl ShareManager {
                     removed.push(live);
                 }
             }
-            if !removed.is_empty() {
-                self.save(&map);
-            }
-            removed
+            let save_err = if !removed.is_empty() {
+                self.save(&map).err()
+            } else {
+                None
+            };
+            (removed, save_err)
         };
         let mut revoked_ids = Vec::with_capacity(to_revoke.len());
         let mut external_revoke_errors = BTreeMap::new();
+        if let Some(err) = save_err {
+            tracing::error!(%err, "web-proxy.share-sweep-persist-failed");
+            external_revoke_errors.insert(
+                "__persist__".into(),
+                format!("failed to persist swept share removals: {err}"),
+            );
+        }
         for mut live in to_revoke {
-            if let Some(tx) = live.shutdown.take() {
-                let _ = tx.send(());
+            let mut errors = Vec::new();
+            if let Some(err) = stop_listener(&live.record.share_id, live.shutdown.take()).await {
+                errors.push(err);
             }
             let revoke_req = IngressRevokeRequest {
                 share_id: live.record.share_id.clone(),
@@ -523,7 +569,10 @@ impl ShareManager {
                     %err,
                     "web-proxy.share-external-revoke-failed"
                 );
-                external_revoke_errors.insert(live.record.share_id.clone(), err.to_string());
+                errors.push(err.to_string());
+            }
+            if !errors.is_empty() {
+                external_revoke_errors.insert(live.record.share_id.clone(), errors.join("; "));
             }
             revoked_ids.push(live.record.share_id);
         }

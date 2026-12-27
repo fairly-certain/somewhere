@@ -475,6 +475,7 @@ mod suite {
                 id: "boat".into(),
                 inventory: None,
                 file_transfer: Some(Arc::new(MemFt(local_ft_state.clone()))),
+                enroll: false,
             },
         );
         let linux_peer_store = Arc::new(Mutex::new(MockPeerStore::default()));

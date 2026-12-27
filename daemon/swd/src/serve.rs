@@ -25,6 +25,7 @@ mod catalogue;
 mod devices;
 mod devices_agent;
 mod devices_screen;
+mod hostdir_registrar;
 mod offload_artifacts;
 pub mod peer_transfer;
 mod policy;
@@ -280,16 +281,8 @@ fn compose(
     let replaced = |kind: &str| added.iter().any(|a| a.kind.as_str() == kind);
     // Three kinds are compiled in. Every other kind is an installed provider bundle's, which
     // runs as a process (K2).
-    let shipped = [
-        crate::machine_host::firecracker_factory().map_err(composition_error)?,
-        sw_provider_apple::factory().map_err(composition_error)?,
-        sw_provider_hostdir::factory().map_err(composition_error)?,
-    ];
-    for f in shipped.into_iter().filter(|f| !replaced(f.kind.as_str())) {
-        registry
-            .register(extras.factory(f, None))
-            .map_err(composition_error)?;
-    }
+    let hostdir = hostdir_registrar::register_shipped(&mut registry, extras, &added, config, paths)
+        .map_err(composition_error)?;
     let firecracker = !replaced(sw_provider_firecracker::KIND);
     let apple = !replaced(sw_provider_apple::KIND);
     // The kinds whose machines host managed guests: the shipped Firecracker and Apple kinds,
@@ -405,6 +398,8 @@ fn compose(
         extras.configured(&instance, &mut composer);
         instances.push(instance);
     }
+    hostdir_registrar::ensure_default_instance(&mut registry, &deps, &mut instances)
+        .map_err(composition_error)?;
     // Brokered access (track D's D2): access.yaml beside forge.yaml names the destinations.
     // With none, the family registers and no machine is given a channel.
     let (access_file, destinations) = crate::access::load(config_path)?;
@@ -446,6 +441,7 @@ fn compose(
         terminals.clone(),
         forwards.clone(),
         runner.clone(),
+        hostdir.clone(),
     )?;
     let machine_ctx = crate::contexts::machine_context_options(config_path, config);
     let guest_upgrade =
@@ -559,6 +555,7 @@ fn compose(
         extras,
         bundle_setup.roles.clone(),
     )?;
+    hostdir.attach_web_proxy(web_proxy.clone());
     // Last of the families, so the reads the others follow at each start are submitted in
     // the order they were before it: the QA family's versions read takes its applications
     // from the status read's View, and their order within a step is the Operations' IDs'.

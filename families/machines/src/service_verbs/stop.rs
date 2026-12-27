@@ -109,7 +109,7 @@ impl Verb for ServiceStop {
             STOP,
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
-        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
 
@@ -205,7 +205,7 @@ impl Reconcile for ServiceStop {
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
 
-        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let inspected = match run_inspect_probe(
             &*executor,
             &op,

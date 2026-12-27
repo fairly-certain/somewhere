@@ -232,6 +232,7 @@ fn open_test_daemon(
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");

@@ -164,6 +164,7 @@ fn test_settings() -> Settings {
         terminals: None,
         forwarder: None,
         resizer: None,
+        hostdir: None,
     }
 }
 

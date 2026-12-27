@@ -359,6 +359,7 @@ fn rig_measuring(
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");
@@ -962,6 +963,7 @@ fn every_capability_describes_itself_with_an_example_its_schema_takes() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");
@@ -1038,6 +1040,7 @@ fn an_instance_not_named_as_hosting_managed_guests_is_offered_no_guest_capabilit
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");

@@ -429,6 +429,7 @@ fn composed((instance, program): (Instance, Option<Program>)) -> (Registry, Vec<
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");

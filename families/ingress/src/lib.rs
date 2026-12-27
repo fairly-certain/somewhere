@@ -9,6 +9,7 @@
     )
 )]
 
+mod attach_verbs;
 pub mod failure;
 pub mod fork_share;
 pub mod grant_verbs;
@@ -47,11 +48,12 @@ pub use share_verbs::{
     DEFAULT_SHARE_PROVIDER, DEFAULT_SHARE_TTL_SECONDS, MAX_SHARE_TTL_SECONDS, MIN_SHARE_TTL_SECONDS,
 };
 pub use types::{
-    ActiveGrant, ActivePersonaBinding, ActiveShare, Exposure, GrantOutcome, GrantRequest,
-    GrantRevokeOutcome, GrantSweepOutcome, HostRewrite, IngressRuntime, IngressSnapshot,
-    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonaSpec, PersonasSnapshot,
-    PinOutcome, PortConflict, PortPin, RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest,
-    ShareScope, SweepOutcome, UnpinOutcome,
+    ActiveGrant, ActivePersonaBinding, ActiveShare, AttachOutcome, AttachRequest, DetachOutcome,
+    DetachRequest, Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome,
+    HostRewrite, IngressRuntime, IngressSnapshot, PersonaClearOutcome, PersonaSetOutcome,
+    PersonaSetRequest, PersonaSpec, PersonasSnapshot, PinOutcome, PortConflict, PortPin,
+    RevokeOutcome, ServiceEndpoint, ShareOutcome, ShareRequest, ShareScope, SweepOutcome,
+    UnpinOutcome,
 };
 
 /// The adapter name every ingress capability registers under.
@@ -63,6 +65,8 @@ pub const OBSERVE: &str = verbs::Observe::NAME;
 pub const POLL: &str = verbs::Poll::NAME;
 pub const PIN: &str = verbs::Pin::NAME;
 pub const UNPIN: &str = verbs::Unpin::NAME;
+pub const ATTACH: &str = attach_verbs::Attach::NAME;
+pub const DETACH: &str = attach_verbs::Detach::NAME;
 pub const SHARE: &str = share_verbs::Share::NAME;
 pub const FORK_SHARE: &str = fork_share::ForkShare::NAME;
 pub const FORK_SHARE_UNDO: &str = fork_share::ForkShareUndo::NAME;
@@ -135,6 +139,32 @@ fn pin_write(o: &mut Options) {
             WRITE_TIMEOUT,
         )
         .naming("ingress:port:<port>")
+        .waiting(),
+    ];
+    o.publishes = vec![VIEW.into(), "operation".into()];
+}
+
+fn attach_resource(
+    arguments: &Value,
+    _machines: &dyn sw_kernel_types::MachineNames,
+) -> Option<String> {
+    let machine = arguments.get("machine").and_then(Value::as_str)?;
+    let service = arguments.get("service").and_then(Value::as_str)?;
+    Some(format!("ingress:observed:{machine}:{service}"))
+}
+
+fn attach_write(o: &mut Options) {
+    let derived = DeriveLease(Arc::new(attach_resource));
+    o.timeout = WRITE_TIMEOUT;
+    o.resource = Some(ResourceAt::Derived(derived.clone()));
+    o.leases = vec![
+        LeaseDecl::on(
+            ResourceKind::Workflow,
+            Mode::ExclusiveWrite,
+            LeaseOn::Derived(derived),
+            WRITE_TIMEOUT,
+        )
+        .naming("ingress:observed:<machine>:<service>")
         .waiting(),
     ];
     o.publishes = vec![VIEW.into(), "operation".into()];
@@ -250,7 +280,32 @@ fn register_inner(
         )
         .options(pin_write),
     )?);
-    let triggers = vec![name(PIN)?, name(UNPIN)?];
+    composer.capability(complete(
+        declare(
+            attach_verbs::Attach {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(attach_write),
+    )?);
+    composer.capability(complete(
+        declare(
+            attach_verbs::Detach {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(attach_write),
+    )?);
+    let triggers = vec![
+        name(PIN)?,
+        name(UNPIN)?,
+        name(ATTACH)?,
+        name(DETACH)?,
+        name(sw_names::MACHINE_ENROLL_V1)?,
+        name(sw_names::MACHINE_DETACH_V1)?,
+    ];
     // One-shot repeatable read safe for CLI (`sw ingress status`), MCP, and startup reads.
     composer.capability(complete(
         declare(
@@ -264,7 +319,10 @@ fn register_inner(
             o.publishes = vec![VIEW.into(), "operation".into()];
         }),
     )?);
-    let mut updates = Vec::new();
+    let mut updates = vec![
+        ViewUpdate::whole(name(ATTACH)?, "/endpoints"),
+        ViewUpdate::whole(name(DETACH)?, "/endpoints"),
+    ];
     if full {
         // Recurring background observer started once by the daemon via `composer.follow`.
         composer.capability(complete(
@@ -638,6 +696,7 @@ mod tests {
                         pinned_localhost: pinned,
                         incarnation: None,
                         exposure: Exposure::LocalOnly,
+                        observed: false,
                     });
                 }
             }
@@ -773,6 +832,8 @@ mod tests {
         assert_eq!(POLL, "ingress.poll.v1");
         assert_eq!(PIN, "ingress.pin.v1");
         assert_eq!(UNPIN, "ingress.unpin.v1");
+        assert_eq!(ATTACH, "ingress.attach.v1");
+        assert_eq!(DETACH, "ingress.detach.v1");
         assert_eq!(SHARE, "ingress.share.v1");
         assert_eq!(FORK_SHARE, "ingress.fork-share.v1");
         assert_eq!(FORK_SHARE_UNDO, "ingress.fork-share.undo.v1");
@@ -793,6 +854,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{cap} registered"))
         };
         assert!(find(OBSERVE).schedule.is_none());
+        assert!(find(ATTACH).schedule.is_none());
+        assert!(find(DETACH).schedule.is_none());
         assert!(find(SHARE).schedule.is_none());
         assert!(find(FORK_SHARE).schedule.is_none());
         assert!(find(FORK_SHARE).composite.is_some());
@@ -1013,5 +1076,107 @@ mod tests {
                 "expected path_prefix rejection for {bad:?}, got {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn attach_rejects_double_dash_service_and_sweep_surfaces_external_revoke_errors() {
+        assert!(!attach_verbs::is_valid_service_name("web--api"));
+        assert!(attach_verbs::is_valid_service_name("web-api"));
+
+        let registered = {
+            let mut composer = Composer::default();
+            register_with_personas(
+                &mut composer,
+                Settings { follow: true },
+                Arc::new(FakeRuntime::new()),
+            )
+            .unwrap();
+            composer.into_registered()
+        };
+        let poll = registered
+            .capabilities
+            .iter()
+            .find(|d| d.name.as_str() == POLL)
+            .unwrap();
+        let triggers: Vec<&str> = poll.triggered_by.iter().map(|c| c.as_str()).collect();
+        assert!(triggers.contains(&sw_names::MACHINE_ENROLL_V1));
+        assert!(triggers.contains(&sw_names::MACHINE_DETACH_V1));
+
+        let attach_decl = registered
+            .capabilities
+            .iter()
+            .find(|d| d.name.as_str() == ATTACH)
+            .unwrap();
+        assert_eq!(
+            attach_decl.describe.cli.as_ref().unwrap().positional,
+            vec!["machine", "service", "port"]
+        );
+        let detach_decl = registered
+            .capabilities
+            .iter()
+            .find(|d| d.name.as_str() == DETACH)
+            .unwrap();
+        assert_eq!(
+            detach_decl.describe.cli.as_ref().unwrap().positional,
+            vec!["machine", "service"]
+        );
+
+        struct ErrorSweepRuntime;
+        impl IngressRuntime for ErrorSweepRuntime {
+            fn observe(
+                &self,
+                _reread: bool,
+            ) -> EffectFuture<'_, Result<IngressSnapshot, IngressError>> {
+                Box::pin(async { Err(IngressError::Unavailable("stub".into())) })
+            }
+            fn pin(
+                &self,
+                _machine: &str,
+                _port: u16,
+                _force: bool,
+            ) -> EffectFuture<'_, Result<PinOutcome, IngressError>> {
+                Box::pin(async { Err(IngressError::Unavailable("stub".into())) })
+            }
+            fn unpin(&self, _port: u16) -> EffectFuture<'_, Result<UnpinOutcome, IngressError>> {
+                Box::pin(async { Err(IngressError::Unavailable("stub".into())) })
+            }
+            fn sweep_shares(&self) -> EffectFuture<'_, Result<SweepOutcome, IngressError>> {
+                Box::pin(async {
+                    Ok(SweepOutcome {
+                        revoked_ids: vec!["shr_1".into()],
+                        external_revoke_errors: BTreeMap::from([(
+                            "shr_1".into(),
+                            "tailscale serve off failed".into(),
+                        )]),
+                        rows: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let sweep = share_verbs::SharesSweep {
+            runtime: Arc::new(ErrorSweepRuntime),
+        };
+        let call = TestCall::new(SHARES_SWEEP);
+        let ran = sweep
+            .run(share_verbs::SweepArguments {}, call.call())
+            .await
+            .unwrap();
+        assert_eq!(
+            ran.output
+                .external_revoke_errors
+                .get("shr_1")
+                .map(String::as_str),
+            Some("tailscale serve off failed")
+        );
+        assert_eq!(
+            ran.native["external_revoke_errors"]["shr_1"],
+            json!("tailscale serve off failed")
+        );
+        assert!(
+            ran.summary.contains("1 external revoke error"),
+            "{}",
+            ran.summary
+        );
     }
 }

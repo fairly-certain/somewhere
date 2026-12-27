@@ -44,12 +44,14 @@ impl WebProxy {
         matches!(state.mux_slot, Some(Slot::Bound)).then_some(port)
     }
 
-    /// Collects every direct-bind loopback port wanted by local machines and running replicated
-    /// Tailnet peer endpoints.
+    /// Collects every direct-bind loopback port wanted by non-loopback local machines and running
+    /// replicated Tailnet peer endpoints. Host-loopback (`allow_loopback`) services already hold
+    /// their host port and are served through the mux listener instead.
     pub(super) fn wanted_ports(&self, state: &State) -> std::collections::BTreeSet<u16> {
         let mut wanted: std::collections::BTreeSet<u16> = state
             .known
             .values()
+            .filter(|k| !k.allow_loopback)
             .flat_map(|k| k.routes.iter().flatten().map(|r| r.port))
             .collect();
         if let Some(dialer) = self.peer_dialer.get() {

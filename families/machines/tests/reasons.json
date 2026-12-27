@@ -55,6 +55,10 @@
     "class": "Transient",
     "hint": "Start the machine with machine.start.v1, then retry the same call with the same key."
   },
+  "SW_MACHINE_PATH_INVALID": {
+    "class": "Permanent",
+    "hint": "Pass an existing local directory path to machine.enroll.v1."
+  },
   "SW_MACHINE_RESIZE_UNSUPPORTED": {
     "class": "Permanent",
     "hint": "Read the providers View; memory resizing with machine.resize.v1 is supported only on Apple container machines."

@@ -29,6 +29,7 @@ use sw_kernel::{
 #[derive(Debug)]
 struct SharedHostGuest {
     path_override: Option<String>,
+    current_dir: Option<std::path::PathBuf>,
     shared_home: tempfile::TempDir,
 }
 
@@ -36,6 +37,7 @@ impl Default for SharedHostGuest {
     fn default() -> Self {
         Self {
             path_override: None,
+            current_dir: None,
             shared_home: tempfile::tempdir().expect("shared home tempdir"),
         }
     }
@@ -105,6 +107,9 @@ impl Executor for SharedHostGuest {
             }
             if let Some(ref path) = self.path_override {
                 cmd.env("PATH", path);
+            }
+            if let Some(ref cwd) = self.current_dir {
+                cmd.current_dir(cwd);
             }
             let out = cmd.output().map_err(|e| ProviderError::Failed {
                 reason: sw_compute::reason::SW_PROVIDER_FAILED,
@@ -212,6 +217,7 @@ fn open_daemon(
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -287,33 +293,33 @@ fn scoped_slot_key_is_injective_across_context_machine_slot_and_isolation() {
 
     // Non-Process isolations preserve slot_key() identically.
     assert_eq!(
-        service_verbs::scoped_slot_key(&default, "fe-a", "web", Isolation::Container),
+        service_verbs::scoped_slot_key(&default, "fe-a", "web", Isolation::Container).expect("key"),
         "web"
     );
     assert_eq!(
-        service_verbs::scoped_slot_key(&default, "fe-a", "web", Isolation::Vm),
+        service_verbs::scoped_slot_key(&default, "fe-a", "web", Isolation::Vm).expect("key"),
         service_verbs::slot_key(&default, "web")
     );
     assert_eq!(
-        service_verbs::scoped_slot_key(&acme, "fe-a", "web", Isolation::Container),
+        service_verbs::scoped_slot_key(&acme, "fe-a", "web", Isolation::Container).expect("key"),
         "ctx:acme:web"
     );
     assert_eq!(
-        service_verbs::scoped_slot_key(&acme, "fe-a", "web", Isolation::Vm),
+        service_verbs::scoped_slot_key(&acme, "fe-a", "web", Isolation::Vm).expect("key"),
         service_verbs::slot_key(&acme, "web")
     );
 
     // Process isolation scopes by machine in both default and non-default contexts.
     assert_eq!(
-        service_verbs::scoped_slot_key(&default, "fe-a", "web", Isolation::Process),
+        service_verbs::scoped_slot_key(&default, "fe-a", "web", Isolation::Process).expect("key"),
         "host:fe-a:web"
     );
     assert_eq!(
-        service_verbs::scoped_slot_key(&default, "fe-b", "web", Isolation::Process),
+        service_verbs::scoped_slot_key(&default, "fe-b", "web", Isolation::Process).expect("key"),
         "host:fe-b:web"
     );
     assert_eq!(
-        service_verbs::scoped_slot_key(&acme, "fe-a", "web", Isolation::Process),
+        service_verbs::scoped_slot_key(&acme, "fe-a", "web", Isolation::Process).expect("key"),
         "ctx:acme:host:fe-a:web"
     );
 
@@ -321,14 +327,16 @@ fn scoped_slot_key_is_injective_across_context_machine_slot_and_isolation() {
     let mut seen = BTreeSet::new();
     for ctx in [&default, &acme, &personal] {
         for slot in ["web", "api", "host", "ctx"] {
-            let non_proc = service_verbs::scoped_slot_key(ctx, "fe-a", slot, Isolation::Container);
+            let non_proc = service_verbs::scoped_slot_key(ctx, "fe-a", slot, Isolation::Container)
+                .expect("non-proc key");
             assert!(
                 seen.insert(non_proc),
                 "collision for non-Process {ctx}/{slot}"
             );
             for machine in ["fe-a", "fe-b", "host", "ctx"] {
                 let proc_key =
-                    service_verbs::scoped_slot_key(ctx, machine, slot, Isolation::Process);
+                    service_verbs::scoped_slot_key(ctx, machine, slot, Isolation::Process)
+                        .expect("proc key");
                 assert!(
                     seen.insert(proc_key),
                     "collision for Process {ctx}/{machine}/{slot}"
@@ -339,10 +347,159 @@ fn scoped_slot_key_is_injective_across_context_machine_slot_and_isolation() {
 }
 
 #[test]
-#[should_panic(expected = "invalid machine name")]
-fn scoped_slot_key_rejects_machine_with_slash_or_colon() {
+fn scoped_slot_key_refuses_invalid_machine_and_slot_without_panicking() {
     let default = ContextId::default();
-    let _ = service_verbs::scoped_slot_key(&default, "local/fe-a", "web", Isolation::Process);
+    for bad in ["local/fe-a", "a:b", ".", "..", ""] {
+        let err = service_verbs::scoped_slot_key(&default, bad, "web", Isolation::Process)
+            .expect_err("invalid machine name must return Err");
+        assert_eq!(
+            err.reason,
+            sw_family_machines::reason::SW_MACHINE_NAME_INVALID
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_verbs_refuse_dot_and_dotdot_machine_names_without_panicking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guest = Arc::new(SharedHostGuest::default());
+    let (started, daemon, me) = open_daemon(dir.path(), "dot-refuse.db", 202, guest);
+    let default = ContextId::default();
+
+    for bad_machine in ["local/.", "local/.."] {
+        let ins = run_intent(
+            &daemon,
+            &me,
+            &format!("ins-{bad_machine}"),
+            service_verbs::INSPECT,
+            json!({"machine": bad_machine, "slot": "web"}),
+            default.clone(),
+        )
+        .await;
+        assert_eq!(ins.state, TerminalKind::Failed);
+        assert_eq!(
+            ins.error.as_ref().map(|e| e.reason.as_str()),
+            Some(sw_family_machines::reason::SW_MACHINE_NAME_INVALID.as_str()),
+            "inspect {bad_machine}: {:?}",
+            ins.error
+        );
+
+        let ens = run_intent(
+            &daemon,
+            &me,
+            &format!("ens-{bad_machine}"),
+            service_verbs::ENSURE,
+            json!({"machine": bad_machine, "slot": "web", "argv": ["true"]}),
+            default.clone(),
+        )
+        .await;
+        assert_eq!(ens.state, TerminalKind::Failed);
+        assert_eq!(
+            ens.error.as_ref().map(|e| e.reason.as_str()),
+            Some(sw_family_machines::reason::SW_MACHINE_NAME_INVALID.as_str()),
+            "ensure {bad_machine}: {:?}",
+            ens.error
+        );
+
+        let stp = run_intent(
+            &daemon,
+            &me,
+            &format!("stp-{bad_machine}"),
+            service_verbs::STOP,
+            json!({"machine": bad_machine, "slot": "web"}),
+            default.clone(),
+        )
+        .await;
+        assert_eq!(stp.state, TerminalKind::Failed);
+        assert_eq!(
+            stp.error.as_ref().map(|e| e.reason.as_str()),
+            Some(sw_family_machines::reason::SW_MACHINE_NAME_INVALID.as_str()),
+            "stop {bad_machine}: {:?}",
+            stp.error
+        );
+    }
+
+    daemon.stop();
+    let _ = started.thread.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_cwd_is_resolved_once_without_doubling() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let enrolled_root = dir.path().join("enrolled");
+    let subdir = enrolled_root.join("subdir");
+    std::fs::create_dir_all(&subdir).expect("create subdir");
+    let expected_pwd = std::fs::canonicalize(&subdir).expect("canon subdir");
+    let pwd_fifo = dir.path().join("service.pwd.fifo");
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .arg(&pwd_fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status}");
+    let state_dir = dir.path().join("rel-cwd-state");
+    let state_str = state_dir.display().to_string();
+
+    let guest = Arc::new(SharedHostGuest {
+        current_dir: Some(enrolled_root),
+        ..SharedHostGuest::default()
+    });
+    let (started, daemon, me) = open_daemon(dir.path(), "rel-cwd.db", 203, guest);
+    let default = ContextId::default();
+
+    let ens = run_intent(
+        &daemon,
+        &me,
+        "rel-cwd-ens",
+        service_verbs::ENSURE,
+        json!({
+            "machine": "local/fe-a",
+            "slot": "web",
+            "cwd": "subdir",
+            "argv": ["sh", "-c", format!("pwd -P > '{}' && exec sleep 30", pwd_fifo.display())],
+            "state_dir": state_str,
+            "force_backend": "setsid"
+        }),
+        default.clone(),
+    )
+    .await;
+    assert_eq!(ens.state, TerminalKind::Succeeded, "err={:?}", ens.error);
+
+    let read_fifo = pwd_fifo.clone();
+    // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): bounded wait for setsid service pwd over FIFO
+    let recorded = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || std::fs::read_to_string(&read_fifo)),
+    )
+    .await
+    .expect("timed out waiting for service pwd over fifo")
+    .expect("join fifo read")
+    .expect("read service pwd fifo")
+    .trim()
+    .to_owned();
+    assert_eq!(
+        recorded,
+        expected_pwd.display().to_string(),
+        "service cwd must be <root>/subdir, not doubled"
+    );
+
+    let run_sh = std::fs::read_to_string(state_dir.join("host:fe-a:web/run.sh")).expect("run.sh");
+    assert!(
+        run_sh.contains(&format!("cd '{}'", expected_pwd.display())),
+        "run.sh should cd to absolute resolved cwd: {run_sh}"
+    );
+
+    let _ = run_intent(
+        &daemon,
+        &me,
+        "rel-cwd-stop",
+        service_verbs::STOP,
+        json!({"machine": "local/fe-a", "slot": "web", "state_dir": state_str, "force_backend": "setsid"}),
+        default,
+    )
+    .await;
+
+    daemon.stop();
+    let _ = started.thread.join();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -745,6 +902,12 @@ esac
     assert_eq!(state_b["unit_name"], json!("sw-svc-host:fe-b:web.service"));
     assert!(unit_dir.join("sw-svc-host:fe-a:web.service").exists());
     assert!(unit_dir.join("sw-svc-host:fe-b:web.service").exists());
+    let unit_a = std::fs::read_to_string(unit_dir.join("sw-svc-host:fe-a:web.service"))
+        .expect("read unit a");
+    assert!(
+        unit_a.contains("WorkingDirectory=/"),
+        "systemd unit must specify absolute WorkingDirectory: {unit_a}"
+    );
 
     let calls = std::fs::read_to_string(&calls_log).expect("systemctl log");
     assert!(calls.contains("sw-svc-host:fe-a:web.service"));

@@ -287,7 +287,7 @@ impl TransferCopy for SwdTransferCopy {
             // Case 2: Remote peer source -> local destination!
             if let Some(sh) = &src_remote_host {
                 let src_tx = self.peer_resolver.resolve(sh).await?;
-                let (dst_inst, dst_name) = self.backend.resolve_instance(&req.dst_machine)?;
+                let (dst_inst, dst_name) = self.backend.resolve_target(&req.dst_machine).await?;
                 let dst_clean =
                     validate_transfer_path(&req.dst_path, &dst_name).map_err(map_provider_err)?;
                 return io::pull_peer_to_local(
@@ -311,7 +311,7 @@ impl TransferCopy for SwdTransferCopy {
 
             // Source lives on THIS daemon: stream bounded chunks into an anonymous private temp
             // file so large files never sit in daemon RAM.
-            let (src_inst, src_name) = self.backend.resolve_instance(&req.src_machine)?;
+            let (src_inst, src_name) = self.backend.resolve_target(&req.src_machine).await?;
             let src_clean =
                 validate_transfer_path(&req.src_path, &src_name).map_err(map_provider_err)?;
             let mut staged_src = io::stream_local_to_temp_file(
@@ -417,7 +417,8 @@ impl TransferCopy for SwdTransferCopy {
                             resumed_bytes: 0,
                         });
                     }
-                    let (dst_inst, dst_name) = self.backend.resolve_instance(&req.dst_machine)?;
+                    let (dst_inst, dst_name) =
+                        self.backend.resolve_target(&req.dst_machine).await?;
                     let dst_clean = validate_transfer_path(&req.dst_path, &dst_name)
                         .map_err(map_provider_err)?;
                     let dst_chunks = io::stream_file_to_local(
@@ -471,7 +472,7 @@ impl TransferCopy for SwdTransferCopy {
             }
 
             // Case 4: Both machines live on this daemon -> direct local FileTransfer streaming!
-            let (dst_inst, dst_name) = self.backend.resolve_instance(&req.dst_machine)?;
+            let (dst_inst, dst_name) = self.backend.resolve_target(&req.dst_machine).await?;
             let dst_clean =
                 validate_transfer_path(&req.dst_path, &dst_name).map_err(map_provider_err)?;
             let dst_chunks = io::stream_file_to_local(

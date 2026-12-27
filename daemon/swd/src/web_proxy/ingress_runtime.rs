@@ -12,18 +12,19 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sw_compute::OperationContext;
 use sw_family_ingress::{
-    Exposure, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome, IngressError,
-    IngressRuntime, IngressSnapshot, PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest,
-    PersonasSnapshot, PinOutcome, PortConflict, PortPin, RevokeOutcome, ServiceEndpoint,
-    ShareOutcome, ShareRequest, SweepOutcome, UnpinOutcome,
+    AttachOutcome, AttachRequest, DetachOutcome, DetachRequest, GrantOutcome, GrantRequest,
+    GrantRevokeOutcome, GrantSweepOutcome, IngressError, IngressRuntime, IngressSnapshot,
+    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome,
+    PortPin, RevokeOutcome, ShareOutcome, ShareRequest, SweepOutcome, UnpinOutcome,
 };
 use sw_kernel::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
     RestartCount,
 };
 
+use super::endpoints::{build_ingress_snapshot, has_observed_endpoint};
 use super::machines::{Instances, ReadRoutes};
-use super::proxy::{MuxTarget, Refusal, Slot, WebProxy};
+use super::proxy::{MuxTarget, Refusal, WebProxy};
 use super::routes::{self, HostRewrite};
 
 /// One active bare `localhost:<port>` pin bound to a machine's resource Generation.
@@ -162,8 +163,22 @@ impl WebProxy {
             .await
             .map_err(|e| IngressError::Failed(format!("{e:?}")))?;
         let Some(listed) = listed else {
+            if let Some(observed) = self.observed.get() {
+                let endpoints = observed.service_endpoints("_");
+                if has_observed_endpoint(&endpoints, machine, None, Some(port)) {
+                    return Err(IngressError::PinUnsupported(format!(
+                        "{machine} port {port} is an observed host-loopback listener; use its mux URL instead of bare localhost:{port}"
+                    )));
+                }
+            }
             return Err(IngressError::MachineNotFound(machine.to_owned()));
         };
+        if listed.allow_loopback {
+            return Err(IngressError::PinUnsupported(format!(
+                "{machine} runs on host loopback; use its mux URL (http://<service>--{}.sw.localhost:<mux>/) instead of bare localhost:{port}",
+                listed.name
+            )));
+        }
         if !listed.running {
             return Err(IngressError::MachineNotRunning {
                 machine: machine.to_owned(),
@@ -173,8 +188,9 @@ impl WebProxy {
         let needs_refresh = {
             let state = self.state();
             !state
-                .known
-                .get(machine)
+                .find_known(machine)
+                .ok()
+                .flatten()
                 .and_then(|k| k.routes.as_ref())
                 .is_some_and(|routes| routes.iter().any(|r| r.port == port))
         };
@@ -183,8 +199,9 @@ impl WebProxy {
         }
         let mut state = self.state();
         let has_route = state
-            .known
-            .get(machine)
+            .find_known(machine)
+            .ok()
+            .flatten()
             .and_then(|k| k.routes.as_ref())
             .is_some_and(|routes| routes.iter().any(|r| r.port == port));
         if !has_route {
@@ -193,24 +210,30 @@ impl WebProxy {
                 port,
             });
         }
+        let pin_machine = if !machine.contains('/') && state.duplicates.contains(&listed.name) {
+            format!("{}/{}", listed.provider_instance, listed.name)
+        } else {
+            machine.to_owned()
+        };
         let replaced = if let Some(existing) = state.pins.get(&port) {
             let existing_stale = state
-                .known
-                .get(&existing.machine)
+                .find_known(&existing.machine)
+                .ok()
+                .flatten()
                 .is_none_or(|k| !k.running || k.generation != existing.machine_generation);
-            if existing.machine != machine && !existing_stale && !force {
+            if existing.machine != pin_machine && !existing_stale && !force {
                 return Err(IngressError::PortPinned {
                     port,
                     holder: existing.machine.clone(),
                 });
             }
-            (existing.machine != machine).then(|| existing.machine.clone())
+            (existing.machine != pin_machine).then(|| existing.machine.clone())
         } else {
             None
         };
         let pinned_at = self.clock().now();
         let active = ActivePin {
-            machine: machine.to_owned(),
+            machine: pin_machine.clone(),
             machine_generation: listed.generation.clone(),
             pinned_at,
         };
@@ -223,7 +246,7 @@ impl WebProxy {
         Ok(PinOutcome {
             pin: PortPin {
                 port,
-                machine: machine.to_owned(),
+                machine: pin_machine,
                 machine_generation: listed.generation,
                 pinned_at,
                 stale: false,
@@ -288,45 +311,75 @@ impl WebProxy {
 
     /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
     /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
+    /// Machine-backed routes take priority over observed host listeners so an observed attach
+    /// cannot hijack a managed machine's name or declared route.
     pub(crate) async fn resolve_mux(
         &self,
         name: &str,
         target: &MuxTarget,
         realm: Option<&str>,
     ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
-        let address = self.resolve_running_in_realm(name, realm).await?;
-        let state = self.state();
-        let routes = state.known.get(name).and_then(|k| k.routes.as_ref());
-        let Some(routes) = routes else {
-            return Err(Refusal::Unavailable(format!(
-                "the routes {name} declares are not read yet; reload in 30 seconds"
-            )));
-        };
-        let route = match target {
-            MuxTarget::Port(port) => {
-                let Some(route) = routes.iter().find(|r| r.port == *port) else {
-                    return Err(Refusal::Undeclared(format!(
-                        "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
-                        routes::GUEST_PATH
+        let (machine_err, is_ambiguous) = match self.resolve_running_in_realm(name, realm).await {
+            Ok(address) => {
+                let state = self.state();
+                let known = match state.find_known(name) {
+                    Ok(Some(k)) => k,
+                    Ok(None) => {
+                        return Err(Refusal::Unavailable(format!(
+                            "the routes {name} declares are not read yet; reload in 30 seconds"
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let Some(routes) = known.routes.as_ref() else {
+                    return Err(Refusal::Unavailable(format!(
+                        "the routes {name} declares are not read yet; reload in 30 seconds"
                     )));
                 };
-                route
-            }
-            MuxTarget::Service(service) => {
-                let Some(route) = routes.iter().find(|r| r.name == *service) else {
-                    return Err(Refusal::Undeclared(format!(
-                        "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
-                        routes::GUEST_PATH
-                    )));
+                let found = match target {
+                    MuxTarget::Port(port) => {
+                        routes.iter().find(|r| r.port == *port).ok_or_else(|| {
+                            Refusal::Undeclared(format!(
+                                "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
+                                routes::GUEST_PATH
+                            ))
+                        })
+                    }
+                    MuxTarget::Service(service) => {
+                        routes.iter().find(|r| r.name == *service).ok_or_else(|| {
+                            Refusal::Undeclared(format!(
+                                "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
+                                routes::GUEST_PATH
+                            ))
+                        })
+                    }
                 };
-                route
+                match found {
+                    Ok(route) => {
+                        return Ok((
+                            SocketAddr::new(address, route.port),
+                            route.port,
+                            route.host_rewrite,
+                        ));
+                    }
+                    Err(err) => (err, false),
+                }
+            }
+            Err(err) => {
+                let ambiguous = !name.contains('/') && self.state().duplicates.contains(name);
+                (err, ambiguous)
             }
         };
-        Ok((
-            SocketAddr::new(address, route.port),
-            route.port,
-            route.host_rewrite,
-        ))
+        if !is_ambiguous
+            && matches!(machine_err, Refusal::NotFound(_) | Refusal::Undeclared(_))
+            && let Some(obs) = self
+                .observed
+                .get()
+                .and_then(|s| s.resolve_mux(name, realm, target))
+        {
+            return Ok((obs.addr, obs.port, obs.host_rewrite));
+        }
+        Err(machine_err)
     }
 
     /// Produces an abstract `IngressSnapshot` (zero hardcoded `.localhost` URL strings) for
@@ -334,82 +387,7 @@ impl WebProxy {
     pub(crate) fn ingress_snapshot(&self, authority: &str) -> IngressSnapshot {
         self.sync_peer_ports();
         let state = self.state();
-        let (mux_port, mux_conflict) = match (self.mux_port_configured(), &state.mux_slot) {
-            (Some(port), Some(Slot::Bound)) => (Some(port), None),
-            (Some(_), Some(Slot::Conflict(err))) => (None, Some(err.clone())),
-            _ => (None, None),
-        };
-        let pins: Vec<PortPin> = state
-            .pins
-            .iter()
-            .map(|(port, active)| {
-                let stale = state
-                    .known
-                    .get(&active.machine)
-                    .is_none_or(|k| !k.running || k.generation != active.machine_generation);
-                PortPin {
-                    port: *port,
-                    machine: active.machine.clone(),
-                    machine_generation: active.machine_generation.clone(),
-                    pinned_at: active.pinned_at,
-                    stale,
-                }
-            })
-            .collect();
-        let mut endpoints = Vec::new();
-        for (machine, known) in &state.known {
-            for route in known.routes.iter().flatten() {
-                let pinned_localhost = pins
-                    .iter()
-                    .any(|p| p.port == route.port && p.machine == *machine && !p.stale);
-                endpoints.push(ServiceEndpoint {
-                    key: format!(
-                        "{authority}/{}/{machine}/{}",
-                        known.provider_instance, route.name
-                    ),
-                    authority: authority.to_owned(),
-                    provider_instance: known.provider_instance.clone(),
-                    machine: machine.clone(),
-                    machine_generation: known.generation.clone(),
-                    realm: None,
-                    service: route.name.clone(),
-                    port: route.port,
-                    protocol: "http".into(),
-                    host_rewrite: route.host_rewrite,
-                    state: known.state.clone(),
-                    pinned_localhost,
-                    incarnation: None,
-                    exposure: Exposure::LocalOnly,
-                });
-            }
-        }
-        let ports = state
-            .slots
-            .iter()
-            .filter(|(_, s)| **s == Slot::Bound)
-            .map(|(p, _)| *p)
-            .collect();
-        let conflicts = state
-            .slots
-            .iter()
-            .filter_map(|(port, slot)| match slot {
-                Slot::Conflict(error) => Some(PortConflict {
-                    port: *port,
-                    error: error.clone(),
-                }),
-                Slot::Bound => None,
-            })
-            .collect();
-        IngressSnapshot {
-            serving: self.serving(),
-            mux_port,
-            mux_conflict,
-            ports,
-            endpoints,
-            pins,
-            conflicts,
-            unlisted: state.unlisted.clone(),
-        }
+        build_ingress_snapshot(self, &state, authority)
     }
 }
 
@@ -422,6 +400,7 @@ pub(crate) struct WebProxyIngress {
     shares: Option<Arc<super::share::ShareManager>>,
     grants: Option<Arc<super::grant::GrantManager>>,
     personas: Option<Arc<super::persona::PersonaManager>>,
+    observed: Option<Arc<super::observed::ObservedStore>>,
 }
 
 impl WebProxyIngress {
@@ -433,6 +412,7 @@ impl WebProxyIngress {
             shares: None,
             grants: None,
             personas: None,
+            observed: None,
         }
     }
 
@@ -455,16 +435,22 @@ impl WebProxyIngress {
         self.personas = Some(personas);
         self
     }
+
+    pub(crate) fn with_observed(mut self, observed: Arc<super::observed::ObservedStore>) -> Self {
+        self.observed = Some(observed);
+        self
+    }
 }
 
 impl IngressRuntime for WebProxyIngress {
     fn observe(&self, reread: bool) -> EffectFuture<'_, Result<IngressSnapshot, IngressError>> {
         Box::pin(async move {
+            let dirty = self.proxy.is_listing_dirty();
             let needs_cold_refresh = self.proxy.state().known.is_empty();
-            if (reread || needs_cold_refresh)
+            if (reread || dirty || needs_cold_refresh)
                 && let Some(reader) = self.reader.as_deref()
             {
-                let _ = self.proxy.refresh(reader, reread).await;
+                let _ = self.proxy.refresh(reader, reread || dirty).await;
             }
             Ok(self.proxy.ingress_snapshot(&self.authority))
         })
@@ -488,6 +474,42 @@ impl IngressRuntime for WebProxyIngress {
     fn unpin(&self, port: u16) -> EffectFuture<'_, Result<UnpinOutcome, IngressError>> {
         let outcome = self.proxy.unpin(port);
         Box::pin(async move { Ok(outcome) })
+    }
+
+    fn attach(
+        &self,
+        request: AttachRequest,
+    ) -> EffectFuture<'_, Result<AttachOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(observed) = self.observed.as_deref() else {
+                return Err(IngressError::Unavailable("observed attach disabled".into()));
+            };
+            let ep = observed.attach(&request, self.proxy.clock().now())?;
+            let mux_port = self.proxy.bound_mux_port();
+            Ok(AttachOutcome {
+                endpoint: ep.to_service_endpoint(&self.authority),
+                endpoints: self.proxy.ingress_snapshot(&self.authority).endpoints,
+                mux_port,
+            })
+        })
+    }
+
+    fn detach(
+        &self,
+        request: DetachRequest,
+    ) -> EffectFuture<'_, Result<DetachOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(observed) = self.observed.as_deref() else {
+                return Err(IngressError::Unavailable("observed attach disabled".into()));
+            };
+            let detached = observed.detach(&request.machine, &request.service)?;
+            Ok(DetachOutcome {
+                machine: request.machine,
+                service: request.service,
+                detached,
+                endpoints: self.proxy.ingress_snapshot(&self.authority).endpoints,
+            })
+        })
     }
 
     fn share(&self, request: ShareRequest) -> EffectFuture<'_, Result<ShareOutcome, IngressError>> {

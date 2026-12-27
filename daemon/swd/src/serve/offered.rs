@@ -193,6 +193,7 @@ const P8_SECRETS: &[&str] = &[
     "secrets.unbind.v1",
 ];
 const P8_TITLE_RESIZE: &[&str] = &["machine.resize.v1"];
+const C4_HOSTDIR_ENROLL: &[&str] = &["machine.detach.v1", "machine.enroll.v1"];
 const P7_MIRROR_ARTIFACTS: &[&str] = &[
     "artifacts.fetch.v1",
     "artifacts.serve.v1",
@@ -291,6 +292,8 @@ const W1_GWR1_SERVICES: &[&str] = &[
 const W4_PIPELINES: &[&str] = &["pipelines.observe.v1"];
 /// Unified Ingress Phase 1 + 3A/3B + 4A capabilities registered unconditionally on `swd`.
 const P1_INGRESS: &[&str] = &[
+    "ingress.attach.v1",
+    "ingress.detach.v1",
     "ingress.fork-share.undo.v1",
     "ingress.fork-share.v1",
     "ingress.grant.revoke.v1",
@@ -396,6 +399,7 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         then.extend(P4_TERMINAL_FORWARD.iter().map(|c| (*c).to_owned()));
         then.extend(P8_SECRETS.iter().map(|c| (*c).to_owned()));
         then.extend(P8_TITLE_RESIZE.iter().map(|c| (*c).to_owned()));
+        then.extend(C4_HOSTDIR_ENROLL.iter().map(|c| (*c).to_owned()));
         then.extend(P7_MIRROR_ARTIFACTS.iter().map(|c| (*c).to_owned()));
         then.extend(P7_GATEWAY_PROXY.iter().map(|c| (*c).to_owned()));
         then.extend(P7_BASES_SETUP.iter().map(|c| (*c).to_owned()));
@@ -507,6 +511,7 @@ const LISTED_BEFORE_K1_PHASE_5: &[(&str, &[&str])] = &[
             "machine.fork.v1",
         ],
     ),
+    ("hostdir", &["inventory.observe.v1"]),
 ];
 
 /// A kind lists no capability since K1 phase 5: the machines family says which it serves on

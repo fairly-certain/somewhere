@@ -71,7 +71,7 @@ impl Verb for ServiceReady {
             READY,
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
-        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
+        let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let op = OperationContext::of(&call, None);
 
         // Security gate: machine.service.ready.v1 is a RepeatableRead (auto-allowed without a

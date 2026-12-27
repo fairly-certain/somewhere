@@ -146,6 +146,7 @@ pub(super) fn machine_settings(
     terminals: Arc<crate::terminal::TerminalHub>,
     forwards: Arc<crate::forward::TcpForwarder>,
     runner: Arc<dyn sw_compute::ProcessRunner>,
+    hostdir: Arc<dyn sw_family_machines::HostdirRegistrar>,
 ) -> Result<sw_family_machines::Settings, sw_config::ConfigError> {
     Ok(sw_family_machines::Settings {
         host: config
@@ -167,5 +168,6 @@ pub(super) fn machine_settings(
             runner,
             std::collections::BTreeSet::from(["base".to_owned()]),
         ))),
+        hostdir: Some(hostdir),
     })
 }

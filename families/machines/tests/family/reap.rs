@@ -303,6 +303,7 @@ fn open_reap_daemon(
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
         &ContextOptions::default(),
         handles.clone(),

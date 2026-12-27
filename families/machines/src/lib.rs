@@ -73,6 +73,7 @@ mod describe;
 mod describe_request;
 pub mod diagnosis;
 mod emulators;
+pub mod enroll;
 pub mod exec;
 pub mod export;
 pub mod facts;
@@ -111,6 +112,7 @@ pub mod transfer_verbs;
 pub mod url;
 mod verb;
 
+pub use enroll::{DETACH, ENROLL, EnrollError, EnrolledSummary, HostdirRegistrar};
 pub use exec::TerminalSink;
 pub use forward::{ForwardReport, ForwardSpec, PeerForwardTarget, PortForwarder, UpstreamHttp};
 pub use freshness::{
@@ -179,6 +181,9 @@ pub mod reason {
         /// read.
         SW_MACHINE_NAME_INVALID: permanent =>
             "Read sw://views/registry?capability=<capability> for the arguments it takes and their values; a machine is named as provider/name, as the machines View shows it.",
+        /// A host directory path passed to `machine.enroll.v1` is empty or invalid.
+        SW_MACHINE_PATH_INVALID: permanent =>
+            "Pass an existing local directory path to machine.enroll.v1.",
         /// A create names a machine its instance already has: the create changes nothing.
         /// It has no class: the composition root never classed it, so the kernel reads it as
         /// transient.
@@ -287,6 +292,8 @@ pub fn view() -> Result<ViewDecl, RegisterError> {
             // the instance's rows, so the deleted machine leaves the View with the delete's
             // result.
             ViewUpdate::whole(name(lifecycle::DELETE)?, "/machines"),
+            ViewUpdate::whole(name(ENROLL)?, "/machines"),
+            ViewUpdate::whole(name(DETACH)?, "/machines"),
             ViewUpdate::whole(name(INVENTORY_POLL)?, "/machines"),
         ],
         completeness: None,
@@ -345,6 +352,8 @@ pub struct Settings {
     pub forwarder: Option<Arc<dyn PortForwarder>>,
     /// Host memory-cap resizer backing `machine.resize.v1`.
     pub resizer: Option<Arc<dyn MemoryResizer>>,
+    /// Host-directory registrar backing `machine.enroll.v1` and `machine.detach.v1`.
+    pub hostdir: Option<Arc<dyn HostdirRegistrar>>,
 }
 
 impl Settings {
@@ -576,12 +585,21 @@ fn register_all(
             )
         })
         .collect();
+    let non_enroll: BTreeSet<InstanceId> = composer
+        .instances()
+        .filter(|i| i.constraints.allocation != sw_compute::Allocation::Enroll)
+        .map(|i| i.id.clone())
+        .collect();
     let host = by_id
         .keys()
         .find(|id| id.as_str() == "local")
+        .or_else(|| by_id.keys().find(|id| non_enroll.contains(*id)))
         .or_else(|| by_id.keys().next())
         .cloned();
     let Some(host) = host else {
+        if let Some(registrar) = settings.hostdir.as_ref() {
+            enroll::register(composer, None, registrar.clone())?;
+        }
         return Ok(());
     };
     let reads: Vec<InstanceId> = by_id
@@ -645,6 +663,9 @@ fn register_all(
         url::register(composer, &instances, durability.preview_urls.as_ref())?;
         resize::register(composer, &instances, settings.resizer.clone())?;
         reap::register(composer, &instances)?;
+    }
+    if let Some(registrar) = settings.hostdir.as_ref() {
+        enroll::register(composer, Some(&instances), registrar.clone())?;
     }
     if writes && !reads.is_empty() {
         idle::register(
@@ -716,11 +737,14 @@ fn register_all(
         instances: instances.clone(),
     };
     let recurrence = verb::inventory_recurrence(&host, &reads);
-    let triggered_by = if creates {
+    let mut triggered_by = if creates {
         vec![name(lifecycle::CREATE)?]
     } else {
         Vec::new()
     };
+    if settings.hostdir.is_some() {
+        triggered_by.extend([name(ENROLL)?, name(DETACH)?]);
+    }
     composer.capability(sw_verb::complete(
         sw_verb::declare(observe, host.as_str()).options(|o| {
             o.publishes = vec![VIEW.into(), "operation".into()];
@@ -740,6 +764,7 @@ fn register_all(
         lifecycle::DELETE => creates,
         c if c == stages::Stage::Machine.capability() => creates,
         ADOPT | INVENTORY_POLL => true,
+        ENROLL | DETACH => settings.hostdir.is_some(),
         _ => writes,
     });
     composer.fold(decl);

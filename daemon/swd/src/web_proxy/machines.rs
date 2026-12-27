@@ -156,14 +156,19 @@ impl Machines for Instances {
                             };
                             listing.failed.push(format!("{id}: {detail}"));
                         }
-                        listing
-                            .machines
-                            .extend(page.resources.into_iter().map(|r| Listed {
+                        listing.machines.extend(page.resources.into_iter().map(|r| {
+                            Listed {
                                 running: r.state == MachineState::Running,
                                 state: r.state.word().to_owned(),
                                 address: r.address.as_deref().and_then(address),
                                 generation: Some(format!("{}:{}", r.id, r.generation)),
-                                realm: None,
+                                realm: r
+                                    .metadata
+                                    .get("realm")
+                                    .map(String::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| routes::machine_name(s))
+                                    .map(str::to_owned),
                                 provider_instance: id.as_str().to_owned(),
                                 name: r.name,
                                 instance: index,
@@ -173,7 +178,8 @@ impl Machines for Instances {
                                 } else {
                                     None
                                 },
-                            }));
+                            }
+                        }));
                     }
                     Err(error) => listing.failed.push(format!("{id}: {error}")),
                 }

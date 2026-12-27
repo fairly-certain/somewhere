@@ -355,6 +355,7 @@ async fn unified_daily_spend_enforces_both_orders_without_double_charging_and_su
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
         &ContextOptions::default(),
         &DurabilityOptions {

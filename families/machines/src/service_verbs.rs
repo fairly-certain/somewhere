@@ -98,6 +98,10 @@ pub fn slot_key(context: &ContextId, slot: &str) -> String {
     }
 }
 
+fn is_valid_context_ident(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.bytes().any(|b| matches!(b, b'/' | b':' | b'\0'))
+}
+
 /// Derives an injective slot key from `(context, machine, slot, isolation)`.
 /// Non-`Process` isolations reuse [`slot_key`]; `Isolation::Process` scopes by `machine`
 /// (`host:<machine>:<slot>` or `ctx:<context>:host:<machine>:<slot>`) so machines sharing a host
@@ -107,22 +111,29 @@ pub fn scoped_slot_key(
     machine: &str,
     slot: &str,
     isolation: sw_compute::Isolation,
-) -> String {
-    if isolation != sw_compute::Isolation::Process {
-        return slot_key(context, slot);
+) -> Result<String, EffectError> {
+    if !context.is_default() && !is_valid_context_ident(context.as_str()) {
+        return Err(refused(
+            reason::SW_MACHINE_NAME_INVALID,
+            format!("invalid context identifier {:?}", context.as_str()),
+        ));
     }
-    assert!(
-        is_valid_slot_ident(machine),
-        "invalid machine name for process-scoped slot key: {machine:?}"
-    );
-    assert!(
-        is_valid_slot_ident(slot),
-        "invalid service slot for process-scoped slot key: {slot:?}"
-    );
+    validate_slot(slot)?;
+    if isolation != sw_compute::Isolation::Process {
+        return Ok(slot_key(context, slot));
+    }
+    if !is_valid_slot_ident(machine) {
+        return Err(refused(
+            reason::SW_MACHINE_NAME_INVALID,
+            format!(
+                "invalid machine name {machine:?} for process-scoped slot key: must be 1..=64 ASCII bytes matching [a-zA-Z0-9._-] and not '.' or '..'"
+            ),
+        ));
+    }
     if context.is_default() {
-        format!("host:{machine}:{slot}")
+        Ok(format!("host:{machine}:{slot}"))
     } else {
-        format!("ctx:{}:host:{machine}:{slot}", context.as_str())
+        Ok(format!("ctx:{}:host:{machine}:{slot}", context.as_str()))
     }
 }
 
@@ -482,7 +493,7 @@ impl Verb for ServiceInspect {
         )?;
         let qualified = format!("{}/{}", served.kind, bare);
         let op = OperationContext::of(&call, None);
-        let key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation);
+        let key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let inspected = run_inspect_probe(
             &*executor,
             &op,

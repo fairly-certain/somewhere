@@ -6,12 +6,19 @@ use jiff::SignedDuration;
 use sw_bundle::ingress_role::{
     IngressExposeRequest, IngressExposure, IngressRevokeRequest, IngressScope,
 };
-use sw_family_ingress::{IngressError, ShareRequest, ShareScope};
+use sw_family_ingress::{
+    AttachRequest, DetachRequest, HostRewrite, IngressError, IngressRuntime, ShareRequest,
+    ShareScope,
+};
 use sw_kernel::EffectFuture;
 use tokio::net::TcpListener;
 
+use super::ingress_runtime::WebProxyIngress;
+use super::observed::{OBSERVED_PROVIDER, ObservedStore};
 use super::share::{ShareBackend, ShareManager};
-use super::tests::{LOCAL, files, get, guest, machine, machine_with_gen, through, world};
+use super::tests::{
+    LOCAL, files, free_port, get, guest, machine, machine_with_gen, through, through_mux, world,
+};
 
 #[tokio::test]
 async fn allow_loopback_routes_host_services_while_guests_stay_blocked() {
@@ -49,7 +56,7 @@ async fn allow_loopback_routes_host_services_while_guests_stay_blocked() {
 }
 
 #[derive(Default)]
-struct FailingRevokeBackend;
+pub(super) struct FailingRevokeBackend;
 
 impl ShareBackend for FailingRevokeBackend {
     fn expose<'a>(
@@ -163,5 +170,207 @@ async fn failing_external_revoke_still_shuts_down_local_share_and_surfaces_error
             .is_some_and(|e| e.contains("tailscale serve off failed")),
         "expected surfaced sweep revoke error, got: {:?}",
         swept.external_revoke_errors
+    );
+}
+
+#[tokio::test]
+async fn attach_routes_observed_host_listener_and_detach_leaves_process_alive() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    guest(listener, "OBS");
+
+    let dir = tempfile::tempdir().unwrap();
+    let observed_path = dir.path().join("ingress-observed.json");
+    let observed = Arc::new(ObservedStore::new(Some(observed_path.clone())));
+    let (base, _, _) = world(Vec::new(), false);
+    base.set_observed(observed.clone());
+    let proxy = Arc::new(base);
+    let runtime = WebProxyIngress::new(proxy.clone(), "dmn_local".into()).with_observed(observed);
+
+    let attached = runtime
+        .attach(AttachRequest {
+            machine: "tmux-app".into(),
+            service: "web".into(),
+            port,
+            host_rewrite: HostRewrite::Preserve,
+            incarnation: Some("inc-1".into()),
+            realm: None,
+        })
+        .await
+        .unwrap();
+    assert!(attached.endpoint.observed);
+    assert_eq!(
+        attached.endpoint.key,
+        format!("dmn_local/{OBSERVED_PROVIDER}/tmux-app/web")
+    );
+    assert_eq!(attached.endpoint.provider_instance, OBSERVED_PROVIDER);
+    assert_eq!(attached.endpoint.state, "observed");
+    assert_eq!(attached.endpoint.incarnation.as_deref(), Some("inc-1"));
+    assert_eq!(attached.mux_port, None);
+    assert!(observed_path.exists());
+
+    // Reloading from disk preserves the attached observed endpoint.
+    let reloaded = ObservedStore::new(Some(observed_path));
+    assert_eq!(reloaded.list().len(), 1);
+    assert_eq!(reloaded.list()[0].incarnation.as_deref(), Some("inc-1"));
+
+    // Snapshot reports observed == true and incarnation == Some("inc-1").
+    let snap = proxy.ingress_snapshot("dmn_local");
+    let ep = snap
+        .endpoints
+        .iter()
+        .find(|e| e.machine == "tmux-app" && e.service == "web")
+        .expect("observed endpoint in snapshot");
+    assert!(ep.observed);
+    assert_eq!(ep.incarnation.as_deref(), Some("inc-1"));
+
+    // Request through mux returns 200; after detach, mux returns 404 while listener stays alive.
+    let (before, detached, after) = through_mux(proxy.clone(), |at| async move {
+        let before = get(at, "web--tmux-app.sw.localhost:7480").await;
+        let detached = runtime
+            .detach(DetachRequest {
+                machine: "tmux-app".into(),
+                service: "web".into(),
+            })
+            .await
+            .unwrap();
+        let after = get(at, "web--tmux-app.sw.localhost:7480").await;
+        (before, detached, after)
+    })
+    .await;
+
+    assert_eq!(before.0, 200, "{}", before.1);
+    assert!(before.1.starts_with("OBS "), "{}", before.1);
+    assert!(detached.detached);
+    assert!(detached.endpoints.is_empty());
+    assert!(
+        matches!(after.0, 404 | 503),
+        "expected 404/503 after detach, got {}: {}",
+        after.0,
+        after.1
+    );
+    assert!(
+        proxy.ingress_snapshot("dmn_local").endpoints.is_empty(),
+        "detached endpoint must be removed from snapshot"
+    );
+
+    // Direct connection proves the observed listener was neither killed nor signaled.
+    let direct = get(
+        std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        &format!("127.0.0.1:{port}"),
+    )
+    .await;
+    assert_eq!(direct.0, 200, "{}", direct.1);
+    assert!(direct.1.starts_with("OBS "), "{}", direct.1);
+}
+
+#[tokio::test]
+async fn serving_proxy_never_binds_hostdir_ports_in_either_startup_order() {
+    // 1. Enrol before listen: proxy refreshes first; test must still be able to bind `port_a`.
+    let port_a = free_port();
+    let mux_a = free_port();
+    let (base_a, _, _) = world(
+        vec![machine("app-first", LOCAL, true).with_host_loopback(None)],
+        true,
+    );
+    let proxy_a = Arc::new(base_a.with_mux_port(Some(mux_a)));
+    let (status_a, resp_a) = proxy_a
+        .serve_while(async {
+            let status = proxy_a
+                .refresh(&files(&[("app-first", Ok(format!("web {port_a}")))]), false)
+                .await;
+            let listener = TcpListener::bind(("127.0.0.1", port_a))
+                .await
+                .expect("proxy must not bind hostdir port before service starts");
+            guest(listener, "ENROL_FIRST");
+            let mux_addr = std::net::SocketAddr::from(([127, 0, 0, 1], mux_a));
+            let resp = get(mux_addr, &format!("web--app-first.sw.localhost:{mux_a}")).await;
+            (status, resp)
+        })
+        .await;
+    assert!(
+        !status_a.ports.contains(&port_a),
+        "hostdir port must not be bound directly: {:?}",
+        status_a.ports
+    );
+    assert!(status_a.conflicts.is_empty(), "{:?}", status_a.conflicts);
+    assert_eq!(status_a.mux_port, Some(mux_a));
+    assert_eq!(resp_a.0, 200, "{}", resp_a.1);
+    assert!(resp_a.1.starts_with("ENROL_FIRST "), "{}", resp_a.1);
+
+    // 2. Listen before enrol: service binds `port_b` first; proxy refresh sees zero conflicts.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    guest(listener_b, "LISTEN_FIRST");
+    let mux_b = free_port();
+    let (base_b, _, _) = world(
+        vec![machine("app-second", LOCAL, true).with_host_loopback(None)],
+        true,
+    );
+    let proxy_b = Arc::new(base_b.with_mux_port(Some(mux_b)));
+    let (status_b, resp_b) = proxy_b
+        .serve_while(async {
+            let status = proxy_b
+                .refresh(
+                    &files(&[("app-second", Ok(format!("web {port_b}")))]),
+                    false,
+                )
+                .await;
+            let mux_addr = std::net::SocketAddr::from(([127, 0, 0, 1], mux_b));
+            let resp = get(mux_addr, &format!("web--app-second.sw.localhost:{mux_b}")).await;
+            (status, resp)
+        })
+        .await;
+    assert!(
+        !status_b.ports.contains(&port_b),
+        "hostdir port must not be bound directly: {:?}",
+        status_b.ports
+    );
+    assert!(status_b.conflicts.is_empty(), "{:?}", status_b.conflicts);
+    assert_eq!(status_b.mux_port, Some(mux_b));
+    assert_eq!(resp_b.0, 200, "{}", resp_b.1);
+    assert!(resp_b.1.starts_with("LISTEN_FIRST "), "{}", resp_b.1);
+}
+
+#[tokio::test]
+async fn pin_refuses_host_loopback_and_observed_endpoints() {
+    let observed = Arc::new(ObservedStore::new(None));
+    let (base, _, _) = world(
+        vec![machine("host-svc", LOCAL, true).with_host_loopback(None)],
+        false,
+    );
+    base.set_observed(observed.clone());
+    let proxy = Arc::new(base);
+    let reader = files(&[("host-svc", Ok("web 3000".into()))]);
+    proxy.refresh(&reader, false).await;
+
+    let err = proxy
+        .pin_with_reader(Some(&reader), "host-svc", 3000, false)
+        .await
+        .expect_err("pin must refuse allow_loopback machine");
+    assert!(
+        matches!(err, IngressError::PinUnsupported(_)),
+        "expected PinUnsupported, got {err:?}"
+    );
+
+    let runtime = WebProxyIngress::new(proxy.clone(), "dmn_local".into()).with_observed(observed);
+    runtime
+        .attach(AttachRequest {
+            machine: "obs-only".into(),
+            service: "web".into(),
+            port: 3001,
+            host_rewrite: HostRewrite::Preserve,
+            incarnation: None,
+            realm: None,
+        })
+        .await
+        .unwrap();
+    let err = proxy
+        .pin_with_reader(Some(&reader), "obs-only", 3001, false)
+        .await
+        .expect_err("pin must refuse observed endpoint");
+    assert!(
+        matches!(err, IngressError::PinUnsupported(_)),
+        "expected PinUnsupported, got {err:?}"
     );
 }

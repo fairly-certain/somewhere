@@ -772,8 +772,13 @@ case "$action" in
     fi
 
     if [ -n "$cwd" ]; then
-      cd "$cwd" || {
+      abs_cwd="$(cd "$cwd" && pwd -P)" || {
         printf '{"ok":false,"error":"invalid_cwd","detail":"cannot cd into %s"}\n' "$(json_escape "$cwd")"
+        exit 45
+      }
+    else
+      abs_cwd="$(pwd -P)" || {
+        printf '{"ok":false,"error":"invalid_cwd","detail":"cannot resolve working directory"}\n'
         exit 45
       }
     fi
@@ -789,7 +794,7 @@ case "$action" in
       printf '{"ok":false,"error":"env_write_failed","detail":"failed to write env.sh"}\n'
       exit 45
     }
-    write_run_sh "$cwd" "$@" || {
+    write_run_sh "$abs_cwd" "$@" || {
       printf '{"ok":false,"error":"run_write_failed","detail":"failed to write run.sh"}\n'
       exit 45
     }
@@ -805,8 +810,10 @@ case "$action" in
       unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
       mkdir -p "$unit_dir"
       esc_run="$(systemd_escape_path "$run_file")"
+      esc_cwd="$(printf '%s' "$abs_cwd" | sed 's/%/%%/g')"
       {
         printf '[Unit]\nDescription=Somewhere managed service slot %s\n\n[Service]\nType=simple\n' "$slot"
+        printf 'WorkingDirectory=%s\n' "$esc_cwd"
         printf 'ExecStart=/bin/sh "%s"\nRestart=on-failure\nKillMode=control-group\n' "$esc_run"
         [ -n "$mem_bytes" ] && printf 'MemoryMax=%s\n' "$mem_bytes"
         printf '\n[Install]\nWantedBy=default.target\n'

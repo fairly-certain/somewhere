@@ -59,7 +59,9 @@ $canon
     seen_repos="$seen_repos
 $canon"
     rel="${repo#"$root"/}"
-    [ "$rel" = "$repo" ] && rel="$(basename "$repo")"
+    if [ "$rel" = "$repo" ] || [ "$rel" = "." ]; then
+      rel="$(basename "$canon")"
+    fi
     printf 'CLONE\t%s\n' "$rel"
     wt_path=""
     wt_head=""

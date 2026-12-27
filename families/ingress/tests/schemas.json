@@ -1,6 +1,22 @@
 [
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"host_rewrite\":{\"default\":\"preserve\",\"oneOf\":[{\"const\":\"preserve\",\"type\":\"string\"},{\"const\":\"localhost\",\"type\":\"string\"}]},\"incarnation\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"realm\":{\"type\":[\"string\",\"null\"]},\"service\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"machine\",\"service\",\"port\"],\"type\":\"object\"}",
+    "input_digest": "sha256:10534c3428a1b0b6f8ae26c21a25e3e6af67062b3c41d136463f2ab852e90d4b",
+    "name": "ingress.attach.v1",
+    "output": "{\"properties\":{\"endpoint\":{\"type\":\"object\"},\"endpoints\":{\"type\":\"array\"},\"mux_port\":{\"type\":\"integer\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:20d2a256d1193dc32a4abd4552b6734c6d8f7a6e8a5e78e54566872f4b024992"
+  },
+  {
+    "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"machine\":{\"minLength\":1,\"type\":\"string\"},\"service\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"machine\",\"service\"],\"type\":\"object\"}",
+    "input_digest": "sha256:ceec31260314d9ff97e33c0313771f345d8b26db37b51db33aca502c566dce80",
+    "name": "ingress.detach.v1",
+    "output": "{\"properties\":{\"detached\":{\"type\":\"boolean\"},\"endpoints\":{\"type\":\"array\"},\"machine\":{\"type\":\"string\"},\"service\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:fec1859c090a516fe025c39de30c99633af01885c81884cf0892a724620dc1b7"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"compensates\":{\"minLength\":1,\"type\":\"string\"},\"copy\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"instance\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"share_id\":{\"default\":null,\"type\":[\"string\",\"null\"]}},\"required\":[\"compensates\"],\"type\":\"object\"}",
     "input_digest": "sha256:89f510873884270640a72823c6978c64b5e5108132e05a0c5ac00cf4bd06fbf0",
     "name": "ingress.fork-share.undo.v1",
@@ -108,8 +124,8 @@
     "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
     "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
     "name": "ingress.shares.sweep.v1",
-    "output": "{\"properties\":{\"revoked_ids\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
-    "output_digest": "sha256:7cb953f87a014c2bf0d95b4283432e7279ddf28584fd07af161e5c210b0b69cc"
+    "output": "{\"properties\":{\"external_revoke_errors\":{\"type\":\"object\"},\"revoked_ids\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"},\"source\":{\"type\":\"string\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:9e6613a5948bbc19c9bdc082aa344a3e37cf606ac1bad96bcc125054c0332f63"
   },
   {
     "class": "idempotent_write",

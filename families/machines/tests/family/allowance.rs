@@ -295,6 +295,7 @@ async fn machine_create_and_stage_enforce_compute_allowance_and_stamp_default_le
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -540,6 +541,7 @@ async fn machine_create_enforces_person_allowance_without_delegation_daily_lease
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
         &ContextOptions::default(),
         &DurabilityOptions {

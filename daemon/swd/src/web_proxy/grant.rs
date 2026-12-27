@@ -23,6 +23,7 @@ use sw_family_ingress::{
     ActiveGrant, GrantOutcome, GrantRequest, GrantRevokeOutcome, GrantSweepOutcome, IngressError,
 };
 
+use super::endpoints::resolve_managed_endpoint;
 use super::machines::ReadRoutes;
 use super::proxy::WebProxy;
 use super::share_proxy::normalize_path_for_filter;
@@ -363,41 +364,16 @@ impl GrantManager {
         } else {
             None
         };
-        let listed = self
-            .proxy
-            .listed(&req.machine)
-            .await
-            .map_err(|e| IngressError::Failed(format!("{e:?}")))?;
-        let Some(listed) = listed else {
-            return Err(IngressError::MachineNotFound(req.machine));
-        };
-        if !listed.running {
-            return Err(IngressError::MachineNotRunning {
-                machine: req.machine,
-                state: listed.state,
-            });
-        }
-        if let Some(r) = reader {
-            let _ = self.proxy.refresh(r, false).await;
-        }
-        let snap = self.proxy.ingress_snapshot(&self.authority);
-        let endpoint = snap
-            .endpoints
-            .iter()
-            .find(|ep| {
-                ep.machine == req.machine
-                    && match (&req.service, req.port) {
-                        (Some(svc), Some(p)) => ep.service == *svc && ep.port == p,
-                        (Some(svc), None) => ep.service == *svc,
-                        (None, Some(p)) => ep.port == p,
-                        (None, None) => true,
-                    }
-            })
-            .cloned()
-            .ok_or_else(|| IngressError::RouteUndeclared {
-                machine: req.machine.clone(),
-                port: req.port.unwrap_or(0),
-            })?;
+        let endpoint = resolve_managed_endpoint(
+            &self.proxy,
+            &self.authority,
+            reader,
+            &req.machine,
+            req.service.as_deref(),
+            req.port,
+            false,
+        )
+        .await?;
 
         let now = self.clock.now();
         let expires_at = now

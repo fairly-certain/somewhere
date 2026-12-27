@@ -307,6 +307,7 @@ async fn service_verbs_replay_replace_stale_stop_foreign_port_and_ready() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -798,6 +799,7 @@ async fn service_verbs_partition_contexts_escape_special_argv_and_handle_no_sets
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -1072,6 +1074,7 @@ async fn service_verbs_partition_contexts_escape_special_argv_and_handle_no_sets
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -1229,6 +1232,7 @@ esac
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -1355,6 +1359,7 @@ async fn service_verbs_isolate_same_kind_instances_fail_closed_on_missing_ensure
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");
@@ -1553,6 +1558,7 @@ esac
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");

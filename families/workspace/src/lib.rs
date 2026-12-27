@@ -364,6 +364,14 @@ pub fn register_with_fast_reads(
             let _ = reg.register_type(ty);
         }
     }
+    let non_enroll: BTreeSet<InstanceId> = composer
+        .instances()
+        .filter(|i| {
+            !(i.constraints.allocation == sw_compute::Allocation::Enroll
+                && i.constraints.isolation == sw_compute::Isolation::Process)
+        })
+        .map(|i| i.id.clone())
+        .collect();
     let git_targets: Vec<git_observer::GitTarget> = composer
         .instances()
         .filter_map(|i| {
@@ -372,6 +380,7 @@ pub fn register_with_fast_reads(
                 id: i.id.clone(),
                 kind: i.kind.clone(),
                 executor,
+                enroll: !non_enroll.contains(&i.id),
             })
         })
         .collect();
@@ -410,11 +419,12 @@ pub fn register_with_fast_reads(
         })
         .collect();
     let roots = git_observer::resolve_workspace_roots(settings.workspace_root.as_deref());
-    // The host's own instance, as it was before the file verbs: `local`, else the first that
-    // reaches checkouts; with none, the same over the instances with workspace calls.
+    // The host's own instance: `local`, else the first non-Enroll instance, falling back to
+    // Enroll only when no non-Enroll instance exists.
     let pick = |rs: Vec<&Reach>| {
         rs.iter()
             .find(|r| r.id.as_str() == "local")
+            .or_else(|| rs.iter().find(|r| non_enroll.contains(&r.id)))
             .or(rs.first())
             .map(|r| r.id.clone())
     };
@@ -423,7 +433,12 @@ pub fn register_with_fast_reads(
         .clone()
         .or_else(|| pick(all.iter().filter(|r| r.fs.is_some()).collect()))
     else {
-        if let Some(first_git) = git_targets.first() {
+        let default_git = git_targets
+            .iter()
+            .find(|t| t.id.as_str() == "local")
+            .or_else(|| git_targets.iter().find(|t| non_enroll.contains(&t.id)))
+            .or_else(|| git_targets.first());
+        if let Some(first_git) = default_git {
             let host = first_git.id.as_str().to_owned();
             git_observer::register_observer(
                 composer,
@@ -524,5 +539,99 @@ mod tests {
             !ok("elsewhere/int-1", Some("local")),
             "a qualifier no instance has"
         );
+    }
+
+    #[test]
+    fn implicit_default_host_excludes_enroll_instances_when_non_enroll_exists() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use sw_compute::{
+            Allocation, Constraints, Executor, Factory, Instance, InstanceId, Isolation,
+            LookupContext, OperationContext, Persistence, ProviderError, ProviderKind, RunReply,
+            RunRequest,
+        };
+        use sw_kernel_types::{Disposition, EffectFuture, Observation, ProviderClass, SchemaDoc};
+
+        #[derive(Debug)]
+        struct NoopExec;
+        impl Executor for NoopExec {
+            fn run<'a>(
+                &'a self,
+                _: &'a OperationContext,
+                _: RunRequest,
+            ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
+                Box::pin(async {
+                    Err(ProviderError::Failed {
+                        reason: sw_compute::reason::SW_PROVIDER_FAILED,
+                        message: "noop".into(),
+                    })
+                })
+            }
+            fn reconcile<'a>(
+                &'a self,
+                _: &'a LookupContext,
+                _: &'a RunRequest,
+            ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+                Box::pin(async {
+                    Ok(Disposition::Unknown {
+                        observation: Observation {
+                            provider: "noop".into(),
+                            native: serde_json::json!({}),
+                        },
+                    })
+                })
+            }
+        }
+
+        let make = |id: &str, kind: &str, alloc: Allocation| {
+            let mut inst = Instance::new(
+                InstanceId::new(id).expect("id"),
+                &Factory {
+                    kind: ProviderKind::new(kind).expect("kind"),
+                    schema: SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema"),
+                    verbs: BTreeSet::new(),
+                    class: ProviderClass::EvidenceOnly,
+                    constraints: Constraints {
+                        architectures: vec!["amd64".into()],
+                        isolation: Isolation::Process,
+                        persistence: Persistence::Persistent,
+                        max_memory_mib: None,
+                        allocation: alloc,
+                        hosts: Vec::new(),
+                        channel: false,
+                    },
+                    build: Arc::new(|_, _, _| unreachable!()),
+                },
+            );
+            inst.executor = Some(Arc::new(NoopExec));
+            inst
+        };
+
+        // Enroll instance sorts alphabetically before non-Enroll instance.
+        let mut composer = sw_core::Composer::new();
+        composer.instance(make("alpha-hostdir", "hostdir", Allocation::Enroll));
+        composer.instance(make("zeta-vm", "firecracker", Allocation::Allocate));
+        let settings = super::Settings {
+            managed_guests: BTreeSet::from([InstanceId::new("zeta-vm").expect("id")]),
+            ..super::Settings::default()
+        };
+        super::register(&mut composer, &settings).expect("register");
+        let comp = composer.compose(1).expect("compose");
+        let read_decl = comp
+            .registry
+            .get(&sw_kernel_types::CapabilityName::new(super::READ).expect("cap"))
+            .expect("workspace.read.v1 registered");
+        assert_eq!(read_decl.provider, "zeta-vm");
+
+        // When only Enroll exists, falls back to the Enroll instance.
+        let mut enroll_only = sw_core::Composer::new();
+        enroll_only.instance(make("alpha-hostdir", "hostdir", Allocation::Enroll));
+        super::register(&mut enroll_only, &super::Settings::default()).expect("register");
+        let comp_only = enroll_only.compose(1).expect("compose");
+        let read_only = comp_only
+            .registry
+            .get(&sw_kernel_types::CapabilityName::new(super::READ).expect("cap"))
+            .expect("workspace.read.v1 registered");
+        assert_eq!(read_only.provider, "alpha-hostdir");
     }
 }

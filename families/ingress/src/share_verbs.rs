@@ -5,6 +5,7 @@
 //! - `ingress.shares.sweep.v1` (daemon-internal recurring `RepeatableRead`, revokes expired or
 //!   stale-Generation shares and feeds the `shares` View)
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -285,6 +286,9 @@ pub(crate) struct Swept {
     pub(crate) source: &'static str,
     #[schemars(schema_with = "array")]
     pub(crate) revoked_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(schema_with = "object")]
+    pub(crate) external_revoke_errors: BTreeMap<String, String>,
     #[schemars(schema_with = "array")]
     pub(crate) rows: Vec<ActiveShare>,
 }
@@ -317,19 +321,32 @@ impl Verb for SharesSweep {
         _call: EffectCall<'_>,
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         let outcome = self.runtime.sweep_shares().await?;
-        let summary = format!(
-            "swept {} expired/stale share(s); {} active share(s)",
-            outcome.revoked_ids.len(),
-            outcome.rows.len()
-        );
-        let native = json!({
+        let summary = if outcome.external_revoke_errors.is_empty() {
+            format!(
+                "swept {} expired/stale share(s); {} active share(s)",
+                outcome.revoked_ids.len(),
+                outcome.rows.len()
+            )
+        } else {
+            format!(
+                "swept {} expired/stale share(s) ({} external revoke error(s)); {} active share(s)",
+                outcome.revoked_ids.len(),
+                outcome.external_revoke_errors.len(),
+                outcome.rows.len()
+            )
+        };
+        let mut native = json!({
             "revoked": outcome.revoked_ids.len(),
             "active": outcome.rows.len(),
         });
+        if !outcome.external_revoke_errors.is_empty() {
+            native["external_revoke_errors"] = json!(outcome.external_revoke_errors);
+        }
         Ok(Ran::new(
             Swept {
                 source: "ingress-shares",
                 revoked_ids: outcome.revoked_ids,
+                external_revoke_errors: outcome.external_revoke_errors,
                 rows: outcome.rows,
             },
             native,

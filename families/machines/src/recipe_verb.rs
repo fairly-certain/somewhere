@@ -501,6 +501,7 @@ mod tests {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         }
     }
 

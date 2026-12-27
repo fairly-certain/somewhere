@@ -144,13 +144,20 @@ pub(super) async fn run_guarded_listener(
     proxy: Arc<WebProxy>,
     clock: Arc<dyn Clock>,
     share: StoredShare,
-    mut shutdown: oneshot::Receiver<()>,
+    mut shutdown: oneshot::Receiver<oneshot::Sender<()>>,
 ) {
     let mut connections = JoinSet::new();
     let (pool_tx, mut pool_rx) = mpsc::unbounded_channel();
     loop {
         tokio::select! {
-            _ = &mut shutdown => break,
+            ack = &mut shutdown => {
+                drop(listener);
+                connections.abort_all();
+                if let Ok(done) = ack {
+                    let _ = done.send(());
+                }
+                return;
+            }
             Some(fut) = pool_rx.recv() => {
                 connections.spawn(fut);
             }

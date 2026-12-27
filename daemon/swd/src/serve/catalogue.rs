@@ -85,10 +85,20 @@ pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {
         },
         capability: CapabilityName::new(sw_family_ingress::OBSERVE).map_err(composition_error)?,
         rows: "/rows".into(),
-        updates: vec![ViewUpdate::whole(
-            CapabilityName::new(sw_family_ingress::POLL).map_err(composition_error)?,
-            "/rows",
-        )],
+        updates: vec![
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::POLL).map_err(composition_error)?,
+                "/rows",
+            ),
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::ATTACH).map_err(composition_error)?,
+                "/endpoints",
+            ),
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::DETACH).map_err(composition_error)?,
+                "/endpoints",
+            ),
+        ],
         resources: None,
         completeness: None,
         source: None,

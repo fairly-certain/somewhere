@@ -341,6 +341,7 @@ fn compose(worlds: &Worlds, record: &Arc<Record>) -> Composition {
             terminals: None,
             forwarder: None,
             resizer: Some(Arc::new(FakeResizer(record.clone()))),
+            hostdir: None,
         },
     )
     .expect("the family registers");

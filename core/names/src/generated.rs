@@ -73,6 +73,10 @@ pub const HOST_SETUP_APPLY_V1: &str = "host.setup.apply.v1";
 pub const HOST_SETUP_CHECK_V1: &str = "host.setup.check.v1";
 /// Stage, verify, and apply a host release upgrade onto the target host.
 pub const HOST_UPGRADE_V1: &str = "host.upgrade.v1";
+/// Attach an already-running loopback host listener to the local ingress mux proxy as an observed endpoint with zero kill authority.
+pub const INGRESS_ATTACH_V1: &str = "ingress.attach.v1";
+/// Detach an observed host listener route without killing or signaling its process.
+pub const INGRESS_DETACH_V1: &str = "ingress.detach.v1";
 /// Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.
 pub const INGRESS_FORK_SHARE_UNDO_V1: &str = "ingress.fork-share.undo.v1";
 /// Fork a running machine into an isolated copy, revoke listed internal access grants on the copy, and share the copy over a time-bounded HTTPS ingress share.
@@ -165,6 +169,10 @@ pub const MACHINE_CHECKPOINT_V1: &str = "machine.checkpoint.v1";
 pub const MACHINE_CREATE_V1: &str = "machine.create.v1";
 /// Delete a machine once nothing on it would be lost, or despite that with force.
 pub const MACHINE_DELETE_V1: &str = "machine.delete.v1";
+/// Detach an enrolled host directory and stop its tracked processes without deleting files.
+pub const MACHINE_DETACH_V1: &str = "machine.detach.v1";
+/// Enroll an existing local host directory as a hostdir machine without copying or isolating files.
+pub const MACHINE_ENROLL_V1: &str = "machine.enroll.v1";
 /// Run a command vector inside a running machine, optionally attached to a PTY.
 pub const MACHINE_EXEC_V1: &str = "machine.exec.v1";
 /// Delete the copies a fork made: the fork's undo.
@@ -426,6 +434,8 @@ pub const ALL: &[&str] = &[
     HOST_SETUP_APPLY_V1,
     HOST_SETUP_CHECK_V1,
     HOST_UPGRADE_V1,
+    INGRESS_ATTACH_V1,
+    INGRESS_DETACH_V1,
     INGRESS_FORK_SHARE_UNDO_V1,
     INGRESS_FORK_SHARE_V1,
     INGRESS_GRANT_REVOKE_V1,
@@ -472,6 +482,8 @@ pub const ALL: &[&str] = &[
     MACHINE_CHECKPOINT_V1,
     MACHINE_CREATE_V1,
     MACHINE_DELETE_V1,
+    MACHINE_DETACH_V1,
+    MACHINE_ENROLL_V1,
     MACHINE_EXEC_V1,
     MACHINE_FORK_UNDO_V1,
     MACHINE_FORK_V1,

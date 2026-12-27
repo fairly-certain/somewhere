@@ -1787,6 +1787,7 @@ async fn compute_allowance_lease_stamping_and_reap_lifecycle() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("register machines");

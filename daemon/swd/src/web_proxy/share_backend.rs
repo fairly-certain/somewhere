@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use jiff::SignedDuration;
 use sw_bundle::ingress_role::{
-    IngressExposeRequest, IngressExposure, IngressRevokeRequest, IngressScope,
+    IngressExposeRequest, IngressExposure, IngressRevokeRequest, IngressRevokeResult, IngressScope,
 };
 use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_extensions::Roles;
@@ -126,6 +126,22 @@ fn parse_used_tailscale_ports(serve_json: &str) -> BTreeSet<u16> {
     used
 }
 
+fn check_revoke_result(provider: &str, result: IngressRevokeResult) -> Result<(), IngressError> {
+    if !result.revoked {
+        let detail = result
+            .detail
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "provider {provider:?} did not confirm revoke for share {}",
+                    result.share_id
+                )
+            });
+        return Err(IngressError::ProviderUnavailable(detail));
+    }
+    Ok(())
+}
+
 impl ShareBackend for HostShareBackend {
     fn expose<'a>(
         &'a self,
@@ -199,19 +215,27 @@ impl ShareBackend for HostShareBackend {
     ) -> EffectFuture<'a, Result<(), IngressError>> {
         Box::pin(async move {
             if let Some(bundle_provider) = self.roles.ingress_provider(provider) {
-                let _ = bundle_provider
+                let result = bundle_provider
                     .revoke(attempt_key, request)
                     .await
                     .map_err(|e| IngressError::ProviderUnavailable(e.to_string()))?;
-                return Ok(());
+                return check_revoke_result(provider, result);
             }
-            if provider == "tailscale-serve"
-                && let Some(port) = request.https_port
-            {
+            if provider == "tailscale-serve" {
+                let Some(port) = request.https_port else {
+                    return Err(IngressError::ProviderUnavailable(format!(
+                        "cannot revoke tailscale-serve share {}: missing recorded https_port",
+                        request.share_id
+                    )));
+                };
                 let https_flag = format!("--https={port}");
                 self.run_tailscale(&["serve", &https_flag, "off"]).await?;
+                return Ok(());
             }
-            Ok(())
+            Err(IngressError::ProviderUnavailable(format!(
+                "no ingress_role bundle installed for provider {provider:?} to revoke share {}",
+                request.share_id
+            )))
         })
     }
 }
@@ -255,6 +279,59 @@ mod tests {
         assert!(
             matches!(err, IngressError::ProviderUnavailable(ref msg) if msg.contains("tailscale daemon unreachable")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_fails_when_provider_missing_https_port_absent_or_unconfirmed() {
+        let backend = HostShareBackend::new(Roles::default(), Arc::new(FailingTailscaleRunner));
+
+        let missing_port = IngressRevokeRequest {
+            share_id: "shr_no_port".into(),
+            owner_attempt: "op_1:0".into(),
+            https_port: None,
+        };
+        let err = backend
+            .revoke("tailscale-serve", "op_1:0", &missing_port)
+            .await
+            .expect_err("missing https_port must fail");
+        assert!(err.to_string().contains("https_port"), "{err}");
+
+        let missing_bundle = IngressRevokeRequest {
+            share_id: "shr_missing".into(),
+            owner_attempt: "op_2:0".into(),
+            https_port: None,
+        };
+        let err = backend
+            .revoke("cloudflare-tunnel", "op_2:0", &missing_bundle)
+            .await
+            .expect_err("missing external provider must fail");
+        assert!(err.to_string().contains("cloudflare-tunnel"), "{err}");
+
+        let err = check_revoke_result(
+            "cloudflare-tunnel",
+            IngressRevokeResult {
+                share_id: "shr_unconfirmed".into(),
+                revoked: false,
+                detail: Some("tunnel route still active".into()),
+            },
+        )
+        .expect_err("revoked: false must fail");
+        assert!(
+            err.to_string().contains("tunnel route still active"),
+            "{err}"
+        );
+
+        assert!(
+            check_revoke_result(
+                "cloudflare-tunnel",
+                IngressRevokeResult {
+                    share_id: "shr_ok".into(),
+                    revoked: true,
+                    detail: None,
+                },
+            )
+            .is_ok()
         );
     }
 }

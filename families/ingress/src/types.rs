@@ -14,7 +14,18 @@ use sw_kernel_types::EffectFuture;
 use crate::failure::IngressError;
 
 /// How the ingress proxy forwards `Host` (and matching `Origin` / `Location`) headers upstream.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    sw_verb::schemars::JsonSchema,
+)]
+#[schemars(crate = "sw_verb::schemars")]
 #[serde(rename_all = "lowercase")]
 pub enum HostRewrite {
     /// Forward the browser's `Host` header unchanged.
@@ -50,7 +61,7 @@ pub enum Exposure {
 /// URL string or secret credential—so viewers project the right URL locally (closing F201).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceEndpoint {
-    /// Stable fold key: `<authority>/<provider_instance>/<machine>/<service>`.
+    /// Stable fold key: `<authority>/<provider_instance>/<machine>[@<generation>]/<service>`.
     pub key: String,
     /// Owning daemon ID (or host label when standalone).
     pub authority: String,
@@ -84,6 +95,9 @@ pub struct ServiceEndpoint {
     /// Current exposure scope.
     #[serde(default)]
     pub exposure: Exposure,
+    /// True when attached as an observed host listener with zero kill authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observed: bool,
 }
 
 /// One active bare `localhost:<port>` pin held by the local ingress proxy.
@@ -138,6 +152,42 @@ pub struct UnpinOutcome {
     pub removed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_machine: Option<String>,
+}
+
+/// Request passed to [`IngressRuntime::attach`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachRequest {
+    pub machine: String,
+    pub service: String,
+    pub port: u16,
+    pub host_rewrite: HostRewrite,
+    pub incarnation: Option<String>,
+    pub realm: Option<String>,
+}
+
+/// Result of attaching an already-running observed host listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachOutcome {
+    pub endpoint: ServiceEndpoint,
+    pub endpoints: Vec<ServiceEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_port: Option<u16>,
+}
+
+/// Request passed to [`IngressRuntime::detach`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachRequest {
+    pub machine: String,
+    pub service: String,
+}
+
+/// Result of detaching an observed host listener without killing or signaling its process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachOutcome {
+    pub machine: String,
+    pub service: String,
+    pub detached: bool,
+    pub endpoints: Vec<ServiceEndpoint>,
 }
 
 /// Network audience scope for an explicit ingress share.
@@ -404,6 +454,30 @@ pub trait IngressRuntime: Send + Sync {
 
     /// Releases any bare `localhost:<port>` pin.
     fn unpin(&self, port: u16) -> EffectFuture<'_, Result<UnpinOutcome, IngressError>>;
+
+    /// Attaches an already-running observed host listener without assuming kill authority.
+    fn attach(
+        &self,
+        _request: AttachRequest,
+    ) -> EffectFuture<'_, Result<AttachOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "observed host listener attachment is not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Detaches an observed host listener without killing or signaling its process.
+    fn detach(
+        &self,
+        _request: DetachRequest,
+    ) -> EffectFuture<'_, Result<DetachOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "observed host listener attachment is not enabled on this daemon".into(),
+            ))
+        })
+    }
 
     /// Exposes a running local machine's service through a pluggable ingress provider under a
     /// time-bounded, Generation-fenced, path-filtered share.

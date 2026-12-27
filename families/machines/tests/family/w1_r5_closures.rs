@@ -404,6 +404,7 @@ fn build_r5_daemon(
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
         &ContextOptions::default(),
         &DurabilityOptions {
@@ -745,6 +746,7 @@ async fn program_absent_error_refunds_daily_payg_spend() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
         &ContextOptions::default(),
         &DurabilityOptions {

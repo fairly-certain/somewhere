@@ -619,6 +619,7 @@ fn composed(served: Instance) -> sw_core::Composition {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");
@@ -1631,6 +1632,7 @@ async fn a_failed_database_refresh_reverts_through_its_undo() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("the family registers");
@@ -1742,6 +1744,7 @@ fn with_no_instance_the_family_registers_nothing() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("registers");
@@ -1847,6 +1850,7 @@ fn machine_verbs_derive_consistent_canonical_resource_scope_across_instance_kind
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
     )
     .expect("registers");

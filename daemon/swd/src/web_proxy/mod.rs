@@ -8,12 +8,15 @@
 //! and `machine.proxy.uninstall.v1` remove the Apple LaunchAgent that served the old ports, and
 //! `forged --serve-apple-proxy` retires that agent when launchd still starts it.
 
+mod endpoints;
 pub(crate) mod grant;
 mod host;
 mod ingress_runtime;
+mod known;
 mod legacy;
 mod machines;
 mod net;
+pub(crate) mod observed;
 pub(crate) mod persona;
 mod persona_auth;
 mod proxy;
@@ -28,6 +31,8 @@ mod tests;
 mod tests_grant;
 #[cfg(test)]
 mod tests_hostdir;
+#[cfg(test)]
+mod tests_hostdir_hardening;
 #[cfg(test)]
 mod tests_ingress;
 #[cfg(test)]
@@ -58,6 +63,7 @@ pub(crate) use grant::GrantManager;
 pub use ingress_runtime::InstancesRouteReader;
 pub(crate) use ingress_runtime::WebProxyIngress;
 pub use legacy::retire;
+pub(crate) use observed::ObservedStore;
 pub(crate) use persona::{PERSONAS_CONFIG_FILE, PersonaManager};
 pub use proxy::WebProxy;
 pub(crate) use share::{HostShareBackend, ShareManager};

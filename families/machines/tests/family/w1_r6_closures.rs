@@ -338,6 +338,7 @@ pub(super) fn default_settings(host: &str) -> Settings {
         terminals: None,
         forwarder: None,
         resizer: None,
+        hostdir: None,
     }
 }
 

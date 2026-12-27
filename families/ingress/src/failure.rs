@@ -19,6 +19,12 @@ pub mod reason {
             SW_INGRESS_ROUTE_UNDECLARED: permanent => "Add \"<service> <port>\" to ~/.config/somewhere/routes inside the machine and run ingress.observe.v1 with reread=true.",
             /// A bare `localhost:<port>` pin targets an older machine resource Generation.
             SW_INGRESS_PIN_STALE: permanent => "The pinned machine was recreated with a new Generation; run ingress.pin.v1 again to bind bare localhost to the new machine.",
+            /// Bare `localhost:<port>` capture is unsupported for host-loopback or observed endpoints.
+            SW_INGRESS_PIN_UNSUPPORTED: permanent => "Host-loopback and observed listeners already hold their host port; open them via the mux URL (http://<service>--<machine>.sw.localhost:<mux_port>/) instead of pinning bare localhost.",
+            /// Sharing an observed external listener is not supported.
+            SW_INGRESS_SHARE_UNSUPPORTED: permanent => "Observed external listeners cannot be shared directly; enrol the directory with machine.enroll.v1 or declare the route inside a managed machine.",
+            /// Issuing a scoped grant for an observed external listener is not supported.
+            SW_INGRESS_GRANT_UNSUPPORTED: permanent => "Observed external listeners cannot receive scoped browser grants directly; enrol the directory with machine.enroll.v1 or declare the route inside a managed machine.",
             /// The local ingress proxy is not serving on this daemon.
             SW_INGRESS_UNAVAILABLE: transient => "Check sw readiness daemon for the web-proxy step and verify swd is serving the local ingress proxy.",
             /// The requested share TTL is outside the allowed 60s–86400s (24h) window.
@@ -38,10 +44,11 @@ pub mod reason {
 
     pub use table::{
         CLASSES, HINTS, SW_INGRESS_FAILED, SW_INGRESS_GRANT_NOT_FOUND,
-        SW_INGRESS_MACHINE_NOT_FOUND, SW_INGRESS_MACHINE_NOT_RUNNING,
-        SW_INGRESS_PERSONA_UNAVAILABLE, SW_INGRESS_PIN_STALE, SW_INGRESS_PORT_INVALID,
-        SW_INGRESS_PORT_PINNED, SW_INGRESS_PROVIDER_UNAVAILABLE, SW_INGRESS_ROUTE_UNDECLARED,
-        SW_INGRESS_SHARE_NOT_FOUND, SW_INGRESS_TTL_INVALID, SW_INGRESS_UNAVAILABLE,
+        SW_INGRESS_GRANT_UNSUPPORTED, SW_INGRESS_MACHINE_NOT_FOUND, SW_INGRESS_MACHINE_NOT_RUNNING,
+        SW_INGRESS_PERSONA_UNAVAILABLE, SW_INGRESS_PIN_STALE, SW_INGRESS_PIN_UNSUPPORTED,
+        SW_INGRESS_PORT_INVALID, SW_INGRESS_PORT_PINNED, SW_INGRESS_PROVIDER_UNAVAILABLE,
+        SW_INGRESS_ROUTE_UNDECLARED, SW_INGRESS_SHARE_NOT_FOUND, SW_INGRESS_SHARE_UNSUPPORTED,
+        SW_INGRESS_TTL_INVALID, SW_INGRESS_UNAVAILABLE,
     };
 }
 
@@ -65,6 +72,12 @@ pub enum IngressError {
         machine: String,
         service: Option<String>,
     },
+    #[error("bare localhost pinning is unsupported: {0}")]
+    PinUnsupported(String),
+    #[error("sharing is unsupported: {0}")]
+    ShareUnsupported(String),
+    #[error("browser grant is unsupported: {0}")]
+    GrantUnsupported(String),
     #[error("share TTL {0}s must be between 60 and 86400 seconds (1m to 24h)")]
     TtlInvalid(u64),
     #[error("no active share with id {0}")]
@@ -96,6 +109,9 @@ impl From<IngressError> for EffectError {
             IngressError::Unreadable(_) => (kernel::SW_INTENT_ARGUMENTS, false),
             IngressError::PortInvalid(_) => (reason::SW_INGRESS_PORT_INVALID, false),
             IngressError::PortPinned { .. } => (reason::SW_INGRESS_PORT_PINNED, false),
+            IngressError::PinUnsupported(_) => (reason::SW_INGRESS_PIN_UNSUPPORTED, false),
+            IngressError::ShareUnsupported(_) => (reason::SW_INGRESS_SHARE_UNSUPPORTED, false),
+            IngressError::GrantUnsupported(_) => (reason::SW_INGRESS_GRANT_UNSUPPORTED, false),
             IngressError::MachineNotFound(_) => (reason::SW_INGRESS_MACHINE_NOT_FOUND, false),
             IngressError::MachineNotRunning { .. } => {
                 (reason::SW_INGRESS_MACHINE_NOT_RUNNING, true)

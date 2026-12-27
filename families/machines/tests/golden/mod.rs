@@ -986,6 +986,7 @@ impl Worlds {
                 terminals: None,
                 forwarder: None,
                 resizer: None,
+                hostdir: None,
             },
         )
         .expect("the family registers");

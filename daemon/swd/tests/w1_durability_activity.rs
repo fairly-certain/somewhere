@@ -448,6 +448,7 @@ async fn forged_activity_tracker_drives_idle_delete_and_clock_jump_guard() {
             terminals: None,
             forwarder: None,
             resizer: None,
+            hostdir: None,
         },
         &ContextOptions::default(),
         &DurabilityOptions {

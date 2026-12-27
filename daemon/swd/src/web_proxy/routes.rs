@@ -29,11 +29,12 @@ pub(crate) struct Route {
     pub(crate) host_rewrite: HostRewrite,
 }
 
-/// Whether `name` is a service name: `[a-z][a-z0-9-]{0,30}`.
+/// Whether `name` is a service name: `[a-z][a-z0-9-]{0,30}` without `--`.
 pub(crate) fn service_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=31).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
+        && !name.contains("--")
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
@@ -75,7 +76,7 @@ pub(crate) fn parse(data: &[u8]) -> (Vec<Route>, Vec<String>) {
         let parsed = port.parse::<u16>().ok().filter(|p| *p >= 1024);
         if !service_name(name) {
             problems.push(format!(
-                "line {number}: service name {name:?} must match [a-z][a-z0-9-]{{0,30}}"
+                "line {number}: service name {name:?} must match [a-z][a-z0-9-]{{0,30}} without \"--\""
             ));
         } else if parsed.is_none() {
             problems.push(format!("line {number}: port {port:?} must be 1024-65535"));
