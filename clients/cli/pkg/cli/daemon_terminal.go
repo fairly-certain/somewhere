@@ -259,6 +259,8 @@ func terminalWindow(stdin io.Reader) (cols, rows int, isTTY bool) {
 
 // attachTerminal bridges local stdin/stdout/stderr (and raw TTY + SIGWINCH when tty is true)
 // to /v1/terminal/{operation} until the remote command exits or ctx is cancelled.
+//
+//nolint:unparam // wrapper over attachTerminalWithStatus preserving configurable attachTimeout for tests
 func (c daemonClient) attachTerminal(ctx context.Context, opID string, attachTimeout time.Duration, stdin io.Reader, stdout, stderr io.Writer, tty bool) (exitCode int, attached bool, err error) {
 	exitCode, attached, _, err = c.attachTerminalWithStatus(ctx, opID, attachTimeout, stdin, stdout, stderr, tty)
 	return exitCode, attached, err
