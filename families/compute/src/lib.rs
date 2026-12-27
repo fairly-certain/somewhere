@@ -242,6 +242,7 @@ pub fn register(composer: &mut FamilyRegistrar, settings: Settings) -> Result<()
         None,
         Arc::new(DailySpendTracker::open(None)),
         None,
+        std::collections::BTreeMap::new(),
     )
 }
 
@@ -259,6 +260,7 @@ pub fn register_with_policy(
         default_policy,
         Arc::new(DailySpendTracker::open(None)),
         None,
+        std::collections::BTreeMap::new(),
     )
 }
 
@@ -277,6 +279,7 @@ pub fn register_with_policy_and_spend(
         default_policy,
         daily_spend,
         None,
+        std::collections::BTreeMap::new(),
     )
 }
 
@@ -296,6 +299,28 @@ pub fn register_with_policy_spend_and_artifacts(
         default_policy,
         daily_spend,
         artifact_store,
+        std::collections::BTreeMap::new(),
+    )
+}
+
+/// Registers the family with allowance policy, shared daily spend tracker, durable offload
+/// artefact storage, and per-instance owning context metadata for `compute-brief`.
+pub fn register_with_policy_spend_artifacts_and_owners(
+    composer: &mut FamilyRegistrar,
+    settings: Settings,
+    default_policy: Option<PersonAllowancePolicy>,
+    daily_spend: Arc<DailySpendTracker>,
+    artifact_store: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
+    provider_owners: std::collections::BTreeMap<String, String>,
+) -> Result<(), RegisterError> {
+    register_inner(
+        composer,
+        settings,
+        Arc::new(providers::ProviderFreshnessTracker::new()),
+        default_policy,
+        daily_spend,
+        artifact_store,
+        provider_owners,
     )
 }
 
@@ -314,6 +339,7 @@ pub fn register_with_tracker(
         None,
         Arc::new(DailySpendTracker::open(None)),
         None,
+        std::collections::BTreeMap::new(),
     )
 }
 
@@ -324,6 +350,7 @@ fn register_inner(
     default_allowance: Option<PersonAllowancePolicy>,
     daily_spend: Arc<DailySpendTracker>,
     artifact_store: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
+    provider_owners: std::collections::BTreeMap<String, String>,
 ) -> Result<(), RegisterError> {
     let durable_capture = artifact_store.is_some();
     let family = Arc::new(Family {
@@ -410,7 +437,8 @@ fn register_inner(
         .iter()
         .find_map(|i| i.host_pressure.clone());
     let brief = compute_brief::ComputeBriefPacket::new(family.freshness.clone(), local_pressure)
-        .map_err(|e| RegisterError::Packet(e.to_string()))?;
+        .map_err(|e| RegisterError::Packet(e.to_string()))?
+        .with_provider_owners(provider_owners);
     composer.packet(PacketDecl(Arc::new(brief)));
 
     let advise = advise::AdviseRead {

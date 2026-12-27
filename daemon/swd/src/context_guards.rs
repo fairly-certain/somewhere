@@ -9,6 +9,10 @@
 
 mod observe;
 mod placement;
+mod transport;
+
+pub(crate) use transport::CapabilityContextGuard;
+use transport::CapabilityGuardKind;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -154,6 +158,10 @@ impl ProviderBoundaryPolicy {
         self.pool_instances.get(pool).map(String::as_str)
     }
 
+    pub(crate) fn provider_owner(&self, instance_id: &str) -> Option<ContextId> {
+        crate::contexts::context_for_provider(&self.config.contexts, instance_id)
+    }
+
     pub(crate) fn allowed_known_instances(
         &self,
         context: &ContextId,
@@ -181,10 +189,10 @@ impl ProviderBoundaryPolicy {
         {
             let allowed = *context == owner_ctx || (context.is_default() && !delegated);
             if !allowed {
+                let owner = owner_ctx.as_str();
                 return Err(boundary_error(format!(
-                    "context {:?} cannot access compute provider instance {instance_id:?} owned by context {:?}",
+                    "context {:?} cannot access compute provider instance {instance_id:?} owned by context {owner:?}; pass --context {owner} or switch with 'sw context use {owner}'",
                     context.as_str(),
-                    owner_ctx.as_str()
                 )));
             }
         }
@@ -304,8 +312,21 @@ impl ProviderBoundaryPolicy {
                     .iter()
                     .any(|id| self.allows_instance(context, delegated, id))
             {
+                let owners: Vec<ContextId> = candidates
+                    .iter()
+                    .filter_map(|id| self.provider_owner(id))
+                    .collect();
+                let hint = if let Some(first) = owners.first()
+                    && owners.len() == candidates.len()
+                    && owners.iter().all(|o| o == first)
+                {
+                    let owner = first.as_str();
+                    format!("; pass --context {owner} or switch with 'sw context use {owner}'")
+                } else {
+                    String::new()
+                };
                 return Err(boundary_error(format!(
-                    "context {:?} cannot access any compute provider instance of kind {qualifier:?}",
+                    "context {:?} cannot access any compute provider instance of kind {qualifier:?}{hint}",
                     context.as_str()
                 )));
             }
@@ -346,13 +367,16 @@ impl ProviderBoundaryPolicy {
 /// - Provider-instance, pool (`/pool`), and workspace `/machine` capabilities: when
 ///   `config.contexts` declares provider bindings, checks both exclusive owner isolation and the
 ///   calling context's `providers` allowlist before the inner effect handler runs.
+///
+/// Returns a [`CapabilityContextGuard`] for pre-submit enforcement at the HTTP/MCP transport edge.
 pub(crate) fn enforce_capability_context_boundaries(
     composer: &mut Composer,
     config: &Config,
     pools: &Pools,
-) {
+) -> CapabilityContextGuard {
     let policy = ProviderBoundaryPolicy::from_composer_and_pools(composer, config, pools);
     let has_provider_bindings = policy.has_provider_bindings();
+    let mut capabilities = BTreeMap::new();
 
     composer.wrap_capabilities(|decl| {
         if matches!(
@@ -363,14 +387,26 @@ pub(crate) fn enforce_capability_context_boundaries(
         }
         if has_provider_bindings {
             if decl.name.as_str() == sw_names::PROVIDERS_OBSERVE_V1 {
+                capabilities.insert(
+                    decl.name.as_str().to_owned(),
+                    CapabilityGuardKind::ProvidersObserve,
+                );
                 observe::wrap_providers_observe(decl, policy.clone());
                 return;
             }
             if decl.name.as_str() == sw_names::PLACEMENT_PLAN_V1 {
+                capabilities.insert(
+                    decl.name.as_str().to_owned(),
+                    CapabilityGuardKind::PlacementPlan,
+                );
                 placement::wrap_placement_plan(decl, policy.clone());
                 return;
             }
             if decl.name.as_str() == sw_names::COMPUTE_ADVISE_V1 {
+                capabilities.insert(
+                    decl.name.as_str().to_owned(),
+                    CapabilityGuardKind::ComputeAdvise,
+                );
                 placement::wrap_compute_advise(decl, policy.clone());
                 return;
             }
@@ -378,6 +414,12 @@ pub(crate) fn enforce_capability_context_boundaries(
                 decl.name.as_str(),
                 sw_names::MACHINE_ENROLL_V1 | sw_names::MACHINE_DETACH_V1
             ) {
+                capabilities.insert(
+                    decl.name.as_str().to_owned(),
+                    CapabilityGuardKind::HostdirEnroll {
+                        provider: decl.provider.clone(),
+                    },
+                );
                 wrap_decl(
                     decl,
                     Arc::new(HostdirEnrollGuard {
@@ -396,6 +438,17 @@ pub(crate) fn enforce_capability_context_boundaries(
                 || has_machine_arg
                 || has_pool_arg
             {
+                capabilities.insert(
+                    decl.name.as_str().to_owned(),
+                    CapabilityGuardKind::Provider {
+                        provider: decl.provider.clone(),
+                        instance_pointer: decl.instance.clone(),
+                        has_instance_arg,
+                        has_machine_arg,
+                        has_pool_arg,
+                        bulkhead: decl.bulkhead.clone(),
+                    },
+                );
                 let guard = Arc::new(ProviderBoundaryGuard {
                     policy: policy.clone(),
                     instance_pointer: decl.instance.clone(),
@@ -408,39 +461,67 @@ pub(crate) fn enforce_capability_context_boundaries(
             }
         }
     });
+
+    CapabilityContextGuard {
+        policy,
+        capabilities: Arc::new(capabilities),
+    }
 }
 
 trait CallGuard: Send + Sync + 'static {
     fn check(&self, call: EffectCall<'_>) -> Result<(), EffectError>;
 }
 
+pub(super) fn check_grant_principal(
+    context: &ContextId,
+    delegated: bool,
+    arguments: &Value,
+) -> Result<(), EffectError> {
+    let Some(principal) = arguments.pointer("/principal").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(principal_ctx) = crate::contexts::bundle_principal_context(principal) else {
+        return Ok(());
+    };
+    if context.is_default() {
+        if delegated && !principal_ctx.is_default() {
+            return Err(boundary_error(format!(
+                "delegated call in default context cannot mutate access grant for principal {principal:?} owned by context {:?}",
+                principal_ctx.as_str()
+            )));
+        }
+        return Ok(());
+    }
+    if *context != principal_ctx {
+        return Err(boundary_error(format!(
+            "context {:?} cannot mutate access grant for principal {principal:?} owned by context {:?}",
+            context.as_str(),
+            principal_ctx.as_str()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_hostdir_enroll(
+    policy: &ProviderBoundaryPolicy,
+    capability: &str,
+    provider: &str,
+    context: &ContextId,
+    delegated: bool,
+) -> Result<(), EffectError> {
+    if context.is_default() && delegated {
+        return Err(boundary_error(format!(
+            "delegated call in default context cannot invoke host-directory enrolment verb {capability}"
+        )));
+    }
+    policy.check_instance(context, delegated, provider)
+}
+
 struct GrantPrincipalGuard;
 
 impl CallGuard for GrantPrincipalGuard {
     fn check(&self, call: EffectCall<'_>) -> Result<(), EffectError> {
-        let Some(principal) = call.arguments.pointer("/principal").and_then(Value::as_str) else {
-            return Ok(());
-        };
-        let Some(principal_ctx) = crate::contexts::bundle_principal_context(principal) else {
-            return Ok(());
-        };
-        if call.context.is_default() {
-            if call.delegation.is_some() && !principal_ctx.is_default() {
-                return Err(boundary_error(format!(
-                    "delegated call in default context cannot mutate access grant for principal {principal:?} owned by context {:?}",
-                    principal_ctx.as_str()
-                )));
-            }
-            return Ok(());
-        }
-        if *call.context != principal_ctx {
-            return Err(boundary_error(format!(
-                "context {:?} cannot mutate access grant for principal {principal:?} owned by context {:?}",
-                call.context.as_str(),
-                principal_ctx.as_str()
-            )));
-        }
-        Ok(())
+        check_grant_principal(call.context, call.delegation.is_some(), call.arguments)
     }
 }
 
@@ -450,14 +531,13 @@ struct HostdirEnrollGuard {
 
 impl CallGuard for HostdirEnrollGuard {
     fn check(&self, call: EffectCall<'_>) -> Result<(), EffectError> {
-        if call.context.is_default() && call.delegation.is_some() {
-            return Err(boundary_error(format!(
-                "delegated call in default context cannot invoke host-directory enrolment verb {}",
-                call.capability.as_str()
-            )));
-        }
-        self.policy
-            .check_instance(call.context, call.delegation.is_some(), call.provider)
+        check_hostdir_enroll(
+            &self.policy,
+            call.capability.as_str(),
+            call.provider,
+            call.context,
+            call.delegation.is_some(),
+        )
     }
 }
 

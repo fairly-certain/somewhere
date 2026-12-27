@@ -160,6 +160,8 @@ impl Observe {
             &op,
             &read.machine,
             read.instance.as_deref(),
+            call.context,
+            call.delegation.is_some(),
         )
         .await?;
         let groups: BTreeSet<FactGroup> = read.fields.iter().copied().collect();

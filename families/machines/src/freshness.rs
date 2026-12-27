@@ -12,10 +12,11 @@ use jiff::Timestamp;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use sw_compose::{ActivityPhase, ActivitySink, OperationActivity};
-use sw_compute::{InventoryPage, MachineState, ProviderError};
+use sw_compute::MachineState;
 use sw_kernel_types::schedule::AdaptiveDelay;
 use sw_kernel_types::{OperationId, TerminalKind};
 
+pub use crate::freshness_poll::{InventoryFreshness, PollDecision, PollFence};
 use crate::row::MachineRow;
 pub use crate::singleflight::{InventoryFlightKey, Singleflight};
 use crate::tombstone::DeletionTombstones;
@@ -434,114 +435,11 @@ impl FreshnessHandles {
     }
 }
 
-#[derive(Debug, Default)]
-struct InstancePollState {
-    etag: Option<String>,
-    last_hash: Option<String>,
-    last_rows: Option<Vec<MachineRow>>,
-    last_alerting: bool,
-    moving_step: usize,
-}
-
-/// Outcome of recording one inventory poll cycle against [`InventoryFreshness`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PollDecision {
-    pub regime: PollRegime,
-    pub delay: AdaptiveDelay,
-    pub unchanged: bool,
-    pub hash: String,
-}
-
-/// Per-family freshness coordinator combining Tier 0 activity/write-through, Tier 1 adaptive +
-/// hash/ETag skip, Tier 3 singleflight coalescing, and deletion tombstones.
-#[derive(Debug)]
-pub struct InventoryFreshness {
-    pub activity: Arc<MachineActivityStore>,
-    pub tombstones: Arc<DeletionTombstones>,
-    pub singleflight: Singleflight<InventoryFlightKey, InventoryPage, ProviderError>,
-    instances: Mutex<BTreeMap<String, InstancePollState>>,
-}
-
-impl InventoryFreshness {
-    pub fn new(handles: FreshnessHandles) -> Self {
-        Self {
-            activity: handles.activity,
-            tombstones: handles.tombstones,
-            singleflight: Singleflight::new(),
-            instances: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub fn last_etag(&self, instance: &str) -> Option<String> {
-        lock(&self.instances)
-            .get(instance)
-            .and_then(|s| s.etag.clone())
-    }
-
-    pub fn last_rows(&self, instance: &str) -> Option<Vec<MachineRow>> {
-        lock(&self.instances)
-            .get(instance)
-            .and_then(|s| s.last_rows.clone())
-    }
-
-    pub fn record_poll(
-        &self,
-        instance: &str,
-        rows: &[MachineRow],
-        raw_has_moving: bool,
-        page: &InventoryPage,
-        provider_rows: usize,
-        alerting: bool,
-    ) -> PollDecision {
-        let has_moving = raw_has_moving
-            || self.activity.has_in_flight(instance)
-            || rows.iter().any(|r| is_moving_word(&r.observed));
-        let has_running = rows
-            .iter()
-            .any(|r| !crate::AT_REST.contains(&r.observed.as_str()));
-        let hash = canonical_inventory_hash(rows);
-        let mut map = lock(&self.instances);
-        let state = map.entry(instance.to_owned()).or_default();
-        if let Some(etag) = &page.etag {
-            state.etag = Some(etag.clone());
-        } else if !page.not_modified {
-            state.etag = None;
-        }
-        let alert_changed = alerting || state.last_alerting != alerting;
-        let unchanged = !alert_changed && state.last_hash.as_deref() == Some(hash.as_str());
-        state.last_alerting = alerting;
-        if !unchanged || state.last_hash.is_none() {
-            state.last_hash = Some(hash.clone());
-            // Hash the full view, but never replay a host-only simulator as a provider guest.
-            state.last_rows = Some(rows[..provider_rows].to_vec());
-        }
-        let regime = if has_moving {
-            let max_idx = MOVING_BACKOFF_STEPS_SECS.len() - 1;
-            let step = state.moving_step.min(max_idx);
-            state.moving_step = (state.moving_step + 1).min(max_idx);
-            PollRegime::Moving { step }
-        } else {
-            state.moving_step = 0;
-            if has_running {
-                PollRegime::Active
-            } else {
-                PollRegime::Quiescent
-            }
-        };
-        PollDecision {
-            regime,
-            delay: regime.delay(),
-            unchanged,
-            hash,
-        }
-    }
-}
-
 pub fn is_moving_state(state: &MachineState) -> bool {
     matches!(state, MachineState::Moving { .. }) || is_moving_word(state.word())
 }
 
-fn is_moving_word(word: &str) -> bool {
+pub(super) fn is_moving_word(word: &str) -> bool {
     matches!(
         word,
         "creating" | "starting" | "stopping" | "deleting" | "moving"

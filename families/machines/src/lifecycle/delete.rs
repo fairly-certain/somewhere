@@ -225,18 +225,26 @@ impl Delete {
         Some(reconciled.rows)
     }
 
-    fn target(&self, delete: DeleteArguments) -> Result<DeleteTarget, EffectError> {
+    fn target(
+        &self,
+        delete: DeleteArguments,
+        context: &sw_kernel_types::ContextId,
+        delegated: bool,
+    ) -> Result<DeleteTarget, EffectError> {
         let _ = delete.resource_generation;
         let (instance, served, name) = self
             .instances
             .target(&delete.machine, delete.instance.as_deref())?;
+        let qualified = format!("{}/{}", served.kind, name.name);
+        self.instances.check_machine_context_visibility(
+            &instance, &name.name, &qualified, context, delegated,
+        )?;
         if !served.provisioning.creates() {
             return Err(refused(
                 reason::SW_MACHINE_INSTANCE_UNKNOWN,
                 format!("the {instance} instance deletes no machines"),
             ));
         }
-        let qualified = format!("{}/{}", served.kind, name.name);
         Ok(DeleteTarget {
             instance,
             qualified,
@@ -377,7 +385,7 @@ impl Delete {
         call: EffectCall<'_>,
     ) -> Result<Receipt, EffectError> {
         let op = OperationContext::of(&call, None);
-        let target = self.target(delete);
+        let target = self.target(delete, call.context, call.delegation.is_some());
         let target = target?;
         let (deleted, aliases, deleted_ext, deleted_gen) = match &target.provisioning {
             Provisioning::Verbs(verbs) => {
@@ -544,7 +552,7 @@ impl Reconcile for Delete {
         call: EffectCall<'_>,
     ) -> Result<Reconciled<Out<Written>>, Failure> {
         let op = OperationContext::of(&call, None);
-        let target = self.target(delete);
+        let target = self.target(delete, call.context, call.delegation.is_some());
         let target = target?;
         let observation = |found: bool| Observation {
             provider: target.instance.to_string(),

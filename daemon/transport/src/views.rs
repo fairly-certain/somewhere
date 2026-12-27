@@ -14,14 +14,18 @@ use sw_core::Daemon;
 use sw_kernel::delegation::{Acting, Read};
 use sw_kernel::{
     Budget, Code, ContextId, DecisionId, Delegation, OperationId, Principal, Reason, Refusal,
-    ViewPage, ViewRequest,
+    ViewRequest,
 };
 
+pub use crate::context_policy::ContextBoundaryPolicy;
 use crate::errors;
-use crate::export::{self, Format};
 use crate::guard::Caller;
-use crate::views_args::parse_refresh_flag;
 pub use crate::views_args::validate_query_arguments;
+use crate::views_args::{export_page, parse_refresh_flag};
+pub use crate::views_context::ContextViewPolicy;
+pub(crate) use crate::views_context::{
+    apply_view_context_rules, filter_rows_for_context, filter_rows_for_context_with_policy,
+};
 
 /// Who reads: the socket's person, or the run whose grant the delegation header names.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,25 +155,6 @@ fn arguments_digest(query: &Query) -> Result<sw_digest::Digest<sw_digest::Payloa
         .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))
 }
 
-/// Hides inventory rows explicitly tagged with a Context other than `context` so
-/// cross-context machines/endpoints never leak across Context boundaries, while
-/// keeping legacy untagged (`context: null`) rows visible.
-pub(crate) fn filter_rows_for_context(rows: &mut Vec<Value>, context: &ContextId) {
-    let want = context.as_str();
-    rows.retain(|row| {
-        let row_ctx = row
-            .pointer("/current/context")
-            .or_else(|| row.get("context"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match row_ctx {
-            None => true,
-            Some(ctx) => ctx == want,
-        }
-    });
-}
-
 /// Identifies host-private upgrade receipt rows (`upgrade_receipt:*`, `upgrade_receipt:error`)
 /// that must not leak to non-default Contexts.
 fn is_upgrade_receipt_row(row: &Value) -> bool {
@@ -181,71 +166,6 @@ fn is_upgrade_receipt_row(row: &Value) -> bool {
             kind.and_then(Value::as_str),
             Some("upgrade_receipt" | "upgrade_receipt_error")
         )
-}
-
-/// The export View: one row, the tree's journal written in the format asked.
-async fn export_page(daemon: &Daemon, query: &Query) -> Result<ViewPage, Refusal> {
-    let operation = query.operation.ok_or_else(|| {
-        Refusal::new(
-            Code::Failed,
-            sw_kernel::reason::SW_OPERATION_UNKNOWN,
-            "the export View takes operation=<op_ID> and format=atif or otlp-json",
-        )
-    })?;
-    crate::context::require_operation_visible(daemon, operation, &query.context).await?;
-    let format = Format::parse(
-        query
-            .arguments
-            .get("format")
-            .map_or(sw_kernel::export::FORMAT_ATIF, String::as_str),
-    )?;
-    let tree = daemon
-        .export(operation)
-        .await
-        .map_err(|e| errors::refusal_of(&e))?;
-    let bytes = query.budget.bytes.unwrap_or(1 << 20).min(1 << 20);
-    let row = export::row(&tree, format, bytes)?;
-    let fold = sw_digest::digest::<sw_digest::Fold>(
-        &json!({"view": "export", "fold": "kernel.v1", "revision": format.revision()}).to_string(),
-    )
-    .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))?;
-    let cursor = tree
-        .entries
-        .iter()
-        .map(|e| e.seq)
-        .max()
-        .map(|seq| sw_kernel::Cursor {
-            authority: tree.daemon,
-            epoch: daemon.info().epoch,
-            seq,
-        })
-        .unwrap_or(crate::stream::now(daemon).await);
-    Ok(ViewPage {
-        view: "export".into(),
-        fold,
-        cursor,
-        budget: Budget {
-            rows: None,
-            bytes: Some(bytes),
-        },
-        rows: vec![row],
-        coverage: vec![sw_kernel::Coverage {
-            source: tree.daemon.to_string(),
-            status: sw_kernel::CoverageStatus::Checked,
-            freshness: sw_kernel::Freshness::Current,
-            complete: true,
-            observed_at: None,
-            received_at: None,
-            detail: None,
-        }],
-        omissions: sw_kernel::Omissions::default(),
-        skipped: Vec::new(),
-        scope: None,
-        current: None,
-        contradictions: Vec::new(),
-        evidence: Vec::new(),
-        arguments: Some(json!({"operation": operation.to_string(), "format": format.name()})),
-    })
 }
 
 /// What the `readiness` View says at the moment it is read, beside what its checks last
@@ -276,7 +196,18 @@ pub async fn read(
     query: Query,
     live: Option<&dyn crate::server::Readiness>,
 ) -> Result<Value, Refusal> {
-    serde_json::to_value(read_wire(daemon, reader, query, live).await?).map_err(view_error)
+    read_with_policy(daemon, reader, query, live, None).await
+}
+
+pub(crate) async fn read_with_policy(
+    daemon: &Daemon,
+    reader: &Reader,
+    query: Query,
+    live: Option<&dyn crate::server::Readiness>,
+    view_policy: Option<&dyn ContextViewPolicy>,
+) -> Result<Value, Refusal> {
+    serde_json::to_value(read_wire_with_policy(daemon, reader, query, live, view_policy).await?)
+        .map_err(view_error)
 }
 
 fn view_error(error: serde_json::Error) -> Refusal {
@@ -288,11 +219,22 @@ fn view_error(error: serde_json::Error) -> Refusal {
 }
 
 /// HTTP can return the typed response directly. Only MCP needs a JSON value.
+#[allow(dead_code, reason = "kept for direct unit tests without swd policy")]
 pub(crate) async fn read_wire(
     daemon: &Daemon,
     reader: &Reader,
     query: Query,
     live: Option<&dyn crate::server::Readiness>,
+) -> Result<sw_contract::View, Refusal> {
+    read_wire_with_policy(daemon, reader, query, live, None).await
+}
+
+pub(crate) async fn read_wire_with_policy(
+    daemon: &Daemon,
+    reader: &Reader,
+    query: Query,
+    live: Option<&dyn crate::server::Readiness>,
+    view_policy: Option<&dyn ContextViewPolicy>,
 ) -> Result<sw_contract::View, Refusal> {
     validate_query_arguments(daemon, &query.name, &query.arguments).await?;
     let all_contexts = query
@@ -318,7 +260,15 @@ pub(crate) async fn read_wire(
     let page = if query.name == "export" {
         export_page(daemon, &query).await?
     } else if query.name == crate::issues::VIEW {
-        crate::issues::issues_page(daemon, reader, &query, live, all_contexts).await?
+        crate::issues::issues_page_with_policy(
+            daemon,
+            reader,
+            &query,
+            live,
+            view_policy,
+            all_contexts,
+        )
+        .await?
     } else {
         let mut arguments = query.arguments.clone();
         arguments.remove("all_contexts");
@@ -385,7 +335,12 @@ pub(crate) async fn read_wire(
                 || !all_contexts);
         let filtering_updates =
             query.name == "updates" && !all_contexts && !query.context.is_default();
-        if merging_conditions || merging_readiness || filtering_updates {
+        let filtering_context_view = !all_contexts
+            && matches!(
+                query.name.as_str(),
+                "machines" | "machine-summary" | "endpoints"
+            );
+        if merging_conditions || merging_readiness || filtering_updates || filtering_context_view {
             request.offset = 0;
             request.budget.rows = None;
             request.budget.bytes = None;
@@ -478,13 +433,16 @@ pub(crate) async fn read_wire(
             page.rows.retain(|row| !is_upgrade_receipt_row(row));
             paginate_merged_page(&mut page, requested_offset, requested_rows, requested_bytes);
         }
-        if !all_contexts
-            && matches!(
-                query.name.as_str(),
-                "machines" | "machine-summary" | "endpoints"
-            )
-        {
-            filter_rows_for_context(&mut page.rows, &query.context);
+        apply_view_context_rules(
+            &query.name,
+            &mut page.rows,
+            &query.context,
+            reader.delegation.is_some(),
+            all_contexts,
+            view_policy,
+        );
+        if filtering_context_view {
+            paginate_merged_page(&mut page, requested_offset, requested_rows, requested_bytes);
         }
         page
     };
@@ -608,47 +566,49 @@ fn condition_row_matches_args(row: &Value, args: &BTreeMap<String, String>) -> b
     true
 }
 
+fn row_has_contradictions(row: &Value) -> bool {
+    row.get("contradictions")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty())
+}
+
+fn is_pinned_row(view_name: &str, row: &Value) -> bool {
+    if row_has_contradictions(row) {
+        return true;
+    }
+    if view_name == "machine-summary" {
+        return false;
+    }
+    if matches!(view_name, "readiness" | "conditions")
+        || (row.get("current").is_none() && row.get("contradictions").is_some())
+    {
+        return row.get("freshness").and_then(Value::as_str) == Some("unknown");
+    }
+    sw_kernel::row_is_unknown(row)
+}
+
 fn paginate_merged_page(
     page: &mut sw_kernel::ViewPage,
     requested_offset: usize,
     requested_rows: Option<usize>,
     requested_bytes: Option<usize>,
 ) {
-    let total = page.rows.len();
-    let start = requested_offset.min(total);
-    let max_rows = requested_rows.unwrap_or(usize::MAX);
-    let max_bytes = requested_bytes.unwrap_or(usize::MAX);
-    let mut kept = Vec::new();
-    let mut used_bytes = 0usize;
-    for row in page.rows.iter().skip(start).take(max_rows) {
-        let size = serde_json::to_vec(row).map_or(0, |b| b.len());
-        if !kept.is_empty() && used_bytes.saturating_add(size) > max_bytes {
-            break;
-        }
-        used_bytes = used_bytes.saturating_add(size);
-        kept.push(row.clone());
-    }
-    let end = start + kept.len();
-    let omitted_rows = total.saturating_sub(end);
-    let omitted_bytes = if omitted_rows > 0 {
-        page.rows
-            .iter()
-            .skip(end)
-            .map(|r| serde_json::to_vec(r).map_or(0, |b| b.len()))
-            .sum::<usize>()
-            .max(1)
-    } else {
-        0
+    let view_name = page.view.clone();
+    let budget = sw_kernel::Budget {
+        rows: requested_rows,
+        bytes: requested_bytes,
     };
-    page.rows = kept;
-    page.budget.rows = requested_rows;
-    page.budget.bytes = requested_bytes;
-    page.omissions.rows = omitted_rows;
-    page.omissions.bytes = omitted_bytes;
-    page.omissions.continuation = (omitted_rows > 0).then_some(sw_kernel::Continuation {
-        at: page.cursor,
-        offset: end,
-    });
+    let cut = sw_kernel::cut(
+        &page.rows,
+        sw_kernel::canonical_value_len,
+        |row| is_pinned_row(&view_name, row),
+        budget,
+        page.cursor,
+        requested_offset,
+    );
+    page.rows = cut.kept.into_iter().map(|i| page.rows[i].clone()).collect();
+    page.budget = budget;
+    page.omissions = cut.omissions;
 }
 
 #[cfg(test)]
@@ -857,6 +817,45 @@ mod tests {
                 .all(|r| !is_upgrade_receipt_row(&serde_json::to_value(r).unwrap())),
             "leaked: {:?}",
             other_view.rows
+        );
+    }
+
+    #[test]
+    fn paginate_merged_page_pins_contradictory_machine_summary_row_first() {
+        let cursor = sw_kernel::Cursor {
+            authority: sw_kernel::DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+            epoch: sw_kernel::Epoch::new(1),
+            seq: sw_kernel::Seq::new(5),
+        };
+        let mut page = sw_kernel::ViewPage {
+            view: "machine-summary".into(),
+            fold: sw_digest::digest(r#"{"view":"machine-summary"}"#).expect("fold"),
+            cursor,
+            budget: sw_kernel::Budget::default(),
+            rows: vec![
+                serde_json::json!({"walk": "machine-summary", "root": {"subject": "m1"}, "contradictions": []}),
+                serde_json::json!({"walk": "machine-summary", "root": {"subject": "m2"}, "contradictions": []}),
+                serde_json::json!({"walk": "machine-summary", "root": {"subject": "m3"}, "contradictions": [{"kind": "conflict"}]}),
+            ],
+            coverage: Vec::new(),
+            omissions: sw_kernel::Omissions::default(),
+            skipped: Vec::new(),
+            scope: None,
+            current: None,
+            contradictions: Vec::new(),
+            evidence: Vec::new(),
+            arguments: None,
+        };
+        paginate_merged_page(&mut page, 0, Some(1), None);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["root"]["subject"], serde_json::json!("m3"));
+        assert_eq!(page.omissions.rows, 2);
+        assert_eq!(
+            page.omissions.continuation,
+            Some(sw_kernel::Continuation {
+                at: cursor,
+                offset: 1,
+            })
         );
     }
 }

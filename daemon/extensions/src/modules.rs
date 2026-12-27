@@ -24,7 +24,7 @@ use crate::manifest::Manifest;
 use crate::modules_decl::declarations;
 use crate::modules_invoke::invalid;
 pub(crate) use crate::modules_submit::{
-    submit_in_context, submit_settled_in_context, submit_settled_within_context,
+    submit_settled_in_context, submit_settled_ready_in_context, submit_settled_within_context,
 };
 use crate::{ExtensionError, Settings};
 
@@ -141,6 +141,8 @@ impl std::fmt::Debug for HeldBox {
 pub struct Modules {
     pub(crate) me: Weak<Modules>,
     pub(crate) settings: Settings,
+    pub(crate) lifecycle_hook:
+        std::sync::OnceLock<Arc<dyn crate::modules_hooks::ModuleLifecycleHook>>,
     pub(crate) offered: RwLock<BTreeMap<Digest<BundleKind>, Offer>>,
     pub(crate) offered_by_bundle: RwLock<BTreeMap<String, BTreeSet<Digest<BundleKind>>>>,
     /// Active `.current` Generation per bundle ID across roots, updated on boot, reload, and
@@ -171,12 +173,12 @@ pub struct Modules {
     pub(crate) wake_seq: std::sync::atomic::AtomicU64,
     pub(crate) in_flight_wakes: Mutex<BTreeMap<(String, ContextId), String>>,
     pub(crate) lazy_starts: Mutex<BTreeMap<ProcessKey, Arc<tokio::sync::Mutex<()>>>>,
-    restarts: Mutex<BTreeMap<ProcessKey, u32>>,
+    pub(crate) restarts: Mutex<BTreeMap<ProcessKey, u32>>,
     /// Whether the working directories an earlier daemon process left were removed, which
     /// this process does before it spawns its first.
     cleared: std::sync::Once,
     pub(crate) slot: DaemonSlot,
-    tasks: Mutex<tokio::task::JoinSet<()>>,
+    pub(crate) tasks: Mutex<tokio::task::JoinSet<()>>,
     pub(crate) startup_limit: Arc<tokio::sync::Semaphore>,
     pub(crate) grant_limit: Arc<tokio::sync::Semaphore>,
 }
@@ -258,6 +260,7 @@ impl Modules {
         let modules = Arc::new_cyclic(|me| Modules {
             me: me.clone(),
             settings,
+            lifecycle_hook: std::sync::OnceLock::new(),
             offered: RwLock::new(offered),
             offered_by_bundle: RwLock::new(offered_by_bundle),
             active_generations: RwLock::new(active_generations),
@@ -285,22 +288,6 @@ impl Modules {
         modules.bind_role_wakes();
         modules.rehydrate_persisted_failures();
         Ok(modules)
-    }
-
-    pub(crate) fn spawn_task(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(task);
-    }
-
-    pub(crate) fn spawn_task_on(
-        &self,
-        handle: &tokio::runtime::Handle,
-        task: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn_on(task, handle);
     }
 
     pub(crate) fn work(&self) -> std::path::PathBuf {
@@ -828,9 +815,13 @@ impl Execute for Lifecycle {
             row.insert("bundle".into(), json!(arguments.bundle));
             let state = match self.change {
                 Change::Start => {
-                    modules
+                    let state = modules
                         .run_start_lifecycle(&arguments, start, &context, authority, &mut row)
-                        .await?
+                        .await?;
+                    if state == "ready" {
+                        modules.notify_module_restarted(&arguments.bundle, &context, start);
+                    }
+                    state
                 }
                 Change::Drain => "draining",
                 Change::Stop => {
@@ -949,55 +940,53 @@ pub(crate) async fn supervise(
     process.transition(|s| s.ended(restarts, RESTART_LIMIT));
     let supervision = process.supervision();
     tracing::warn!(bundle = %bundle, %reason, %detail, ?supervision, "module.exited");
+    let start = process.start;
+    let ctx = key.context.clone().unwrap_or_default();
+    modules.notify_module_exit_invalidate(&bundle, &ctx);
+    let mut guard = crate::modules_hooks::RecoveryGuard::new(&modules, &bundle, &ctx);
     let Some(daemon) = modules.slot.get() else {
         return;
     };
-    let start = process.start;
-    let ctx = key.context.clone().unwrap_or_default();
-    // Only mark the bundle's kernel module row `failed` when no other Context/authority
-    // process of this Generation remains healthy; otherwise keep sibling Contexts serving
-    // while restarting only the exited ProcessKey below.
     if !modules.has_any_running(&key.digest) {
         let failure = json!({"bundle": bundle, "failure": {"start": start.to_string(), "reason": reason.to_string(), "detail": detail}});
-        if let Err(error) = submit_in_context(
-            daemon,
-            &format!("exited-{start}"),
-            bundle::STOP,
-            failure,
-            ctx.clone(),
-        )
-        .await
-        {
-            tracing::warn!(bundle = %bundle, %error, "the stop for an exit was refused");
+        let stop_key = format!("exited-{start}");
+        let settled =
+            submit_settled_in_context(daemon, &stop_key, bundle::STOP, failure, ctx.clone()).await;
+        if settled.as_deref() != Ok("succeeded") {
+            tracing::warn!(bundle = %bundle, ?settled, "the stop for an exit was refused");
             return;
         }
     }
     if matches!(supervision, Supervision::GivenUp) {
         let digest = Some(key.digest.to_string());
         modules.record_start_failure(&bundle, &ctx, digest, reason.clone(), detail.clone(), None);
+        if key.authority.is_none() {
+            guard.disarm();
+            modules.notify_module_given_up(&bundle, &ctx, start);
+        }
     }
     if let Supervision::Restarted(_) = supervision {
-        // Never auto-respawn a delegated / caller-authority process as `Principal::Daemon`
-        // without its delegation: leave it stopped so the next authorized invocation spawns
-        // a fresh process with its true Principal and Delegation.
         if key.authority.is_some() {
-            tracing::info!(
-                bundle = %bundle,
-                authority = ?key.authority,
-                "leaving exited delegated bundle process stopped for authorized restart"
-            );
+            tracing::info!(bundle = %bundle, authority = ?key.authority, "leaving exited delegated bundle process stopped for authorized restart");
         } else {
             let again = json!({"bundle": bundle, "digest": key.digest.to_string()});
-            if let Err(error) = submit_in_context(
+            let restart_key = format!("restart-{start}");
+            match submit_settled_ready_in_context(
                 daemon,
-                &format!("restart-{start}"),
+                &restart_key,
                 bundle::START,
                 again,
-                ctx,
+                ctx.clone(),
             )
             .await
             {
-                tracing::warn!(bundle = %bundle, %error, "the restart after an exit was refused");
+                Ok(true) => guard.disarm(),
+                Ok(false) => {
+                    tracing::warn!(bundle = %bundle, "the restart after an exit did not reach ready")
+                }
+                Err(error) => {
+                    tracing::warn!(bundle = %bundle, %error, "the restart after an exit was refused")
+                }
             }
         }
     }

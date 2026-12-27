@@ -37,8 +37,8 @@ mod workspace;
 pub use bootstrap::Paths;
 use bootstrap::{
     Tailnet, build_runtime, composition_error, compute_allowance_policy, install_logging,
-    join_driver, machine_durability_options, out, owner_principal, place_export, protocol,
-    rebuild_catalogue, spawn_memory_monitor,
+    join_driver, out, owner_principal, place_export, protocol, rebuild_catalogue,
+    spawn_memory_monitor,
 };
 
 /// What a binary adds to the composition: the harness adds the fake kind, its clock and its
@@ -253,6 +253,7 @@ pub struct Composed {
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     pub(crate) startup_intents: Option<startup_intents::StartupIntents>,
     pub allowed_contexts: sw_transport::AllowedContexts,
+    pub context_policies: bundles::ContextPolicies,
     /// The convergence hooks, whose deferred targets the lifetime replays on reconnect.
     pub convergence: crate::updates::ConvergenceHooks,
     /// Restores the VPN and sharing a person left on, run by the lifetime.
@@ -471,21 +472,13 @@ fn compose(
         );
         composer.instance(instance);
     }
-    let daily_spend = Arc::new(sw_compute::DailySpendTracker::open_durable(
-        Some(paths.state.join("daily-spend.json")),
-        |path, bytes| {
-            let _ = sw_store::durable::replace(path, bytes);
-        },
-    ));
-    let preview_slot = Arc::new(sw_family_machines::PreviewUrlSlot::new());
-    let (durability, startup_intents_slot) =
-        machine_durability_options(paths, config, clock, &preview_slot, &daily_spend)?;
+    let md = bundles::compose_machine_durability(&composer, paths, config, clock)?;
     sw_family_machines::register_with_guest_upgrade(
         &mut composer,
         &settings,
         &machine_ctx,
         &guest_upgrade,
-        &durability,
+        &md.durability,
     )
     .map_err(composition_error)?;
     let accounts = crate::accounts::family(
@@ -576,7 +569,7 @@ fn compose(
         clock.clone(),
         config,
         compute_allowance_policy(config.placement.allowance.as_ref()),
-        daily_spend,
+        md.daily_spend,
     )
     .map_err(composition_error)?;
     sw_family_claims::register(&mut composer, claim_types.clone(), ticket_snapshots)
@@ -597,19 +590,14 @@ fn compose(
         catalogue::views()?,
     ));
     crate::convergence::peer_release::attach(&convergence, &federation, paths, config, &pressure);
-    forwards.attach_peer_dialer(federation.clone());
-    web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
-        federation.clone(),
-    )));
-    web_proxy.attach_cloud_resolver(Arc::new(crate::web_proxy::PreviewCloudResolver {
-        slot: preview_slot.clone(),
-        daemon: composer.daemon(),
-        clock: clock.clone(),
-    }));
-    web_proxy.attach_wake_controller(Arc::new(crate::web_proxy::DaemonWakeController {
-        daemon: composer.daemon(),
-    }));
-    let preview_urls = preview::adapter(preview_slot, federation.clone(), web_proxy.clone());
+    let preview_urls = bundles::attach_federation_hooks(
+        &forwards,
+        &web_proxy,
+        &federation,
+        md.preview_slot,
+        composer.daemon(),
+        clock,
+    );
     let device_seats = devices::adapter(federation.clone(), &paths.state, clock.clone());
     peer_transfer::attach(&federation, &composer, &offload_artifacts, clock);
     sw_federation::register(&mut composer, &federation).map_err(composition_error)?;
@@ -640,6 +628,7 @@ fn compose(
         },
     )?;
     if let Some(extensions) = &extensions {
+        bundles::attach_exit_observer(extensions, config, md.freshness_slot, composer.daemon());
         extras.extensions(extensions);
     }
     crate::notify::register(&mut composer)?;
@@ -654,7 +643,7 @@ fn compose(
     composer.classes(sw_family_ingress::CLASSES);
     composer.classes(sw_family_pools::CLASSES);
     extras.register(&mut composer)?;
-    crate::context_guards::enforce_capability_context_boundaries(&mut composer, config, &pools);
+    let context_policies = bundles::enforce_context_policies(&mut composer, config, &pools);
     composer.approvals(Arc::new(crate::approvals::FileApprovals::new(
         crate::approvals::path(config_path),
     )));
@@ -674,8 +663,9 @@ fn compose(
         web_proxy,
         fast,
         pressure,
-        startup_intents: startup_intents::snapshot(startup_intents_slot.get().cloned())?,
+        startup_intents: startup_intents::snapshot(md.startup_intents_slot.get().cloned())?,
         allowed_contexts,
+        context_policies,
         convergence,
         vpn_keeper,
     })
@@ -767,6 +757,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         pressure,
         startup_intents,
         allowed_contexts,
+        context_policies,
         convergence,
         vpn_keeper,
     } = compose(extras, &clock, &config, &paths, running, tailnet)?;
@@ -854,6 +845,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             pressure,
             startup_intents,
             allowed_contexts,
+            context_policies,
             convergence,
             vpn_keeper,
         },
@@ -910,6 +902,7 @@ struct Serving {
     pressure: Arc<crate::host_pressure::HostPressureTracker>,
     startup_intents: Option<startup_intents::StartupIntents>,
     allowed_contexts: sw_transport::AllowedContexts,
+    context_policies: bundles::ContextPolicies,
     convergence: crate::updates::ConvergenceHooks,
     vpn_keeper: Option<crate::vpn_keeper::Keeper>,
 }
@@ -987,7 +980,9 @@ async fn lifetime(
         .with_device_seats(serving.device_seats)
         .with_offload_artifacts(serving.offload_artifacts)
         .with_client_devices(serving.client_devices.clone())
-        .with_shared_allowed_contexts(serving.allowed_contexts);
+        .with_shared_allowed_contexts(serving.allowed_contexts)
+        .with_context_view_policy(serving.context_policies.view)
+        .with_context_boundary_policy(serving.context_policies.boundary);
     let ws = workspace::serving(transport.clone(), serving.fast, &peers.federation);
     let mob = bootstrap::mobile_router(&serving.mobile_sessions, &serving.owner);
     let app = sw_transport::app(ws, serving.owner.clone()).merge(mob);

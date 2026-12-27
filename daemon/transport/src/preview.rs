@@ -75,6 +75,7 @@ impl Transport {
 struct Routes {
     daemon: Daemon,
     preview_urls: Arc<dyn PreviewUrls>,
+    view_policy: Option<Arc<dyn views::ContextViewPolicy>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +96,7 @@ async fn selected_peer(
     daemon: &Daemon,
     reader: &views::Reader,
     context: &ContextId,
+    view_policy: Option<&dyn views::ContextViewPolicy>,
     req: &PreviewRequest,
 ) -> Result<Option<DaemonId>, Refusal> {
     let Some(owner) = req.owner else {
@@ -116,7 +118,12 @@ async fn selected_peer(
         })
         .await
         .map_err(|e| errors::refusal_of(&e))?;
-    views::filter_rows_for_context(&mut page.rows, context);
+    views::filter_rows_for_context_with_policy(
+        &mut page.rows,
+        context,
+        reader.delegation.is_some(),
+        view_policy,
+    );
     let local = daemon.info().id;
     let owner_id = owner.to_string();
     let matches = page.rows.iter().filter(|row| {
@@ -222,7 +229,15 @@ async fn post_preview_url(
         }
     }
 
-    let peer = match selected_peer(&routes.daemon, &reader, &caller.context, &req).await {
+    let peer = match selected_peer(
+        &routes.daemon,
+        &reader,
+        &caller.context,
+        routes.view_policy.as_deref(),
+        &req,
+    )
+    .await
+    {
         Ok(peer) => peer,
         Err(refusal) => return errors::raw(StatusCode::UNPROCESSABLE_ENTITY, &refusal),
     };
@@ -254,13 +269,18 @@ async fn post_preview_url(
     }
 }
 
-pub(crate) fn router(daemon: Daemon, preview_urls: Option<Arc<dyn PreviewUrls>>) -> Router {
+pub(crate) fn router(
+    daemon: Daemon,
+    preview_urls: Option<Arc<dyn PreviewUrls>>,
+    view_policy: Option<Arc<dyn views::ContextViewPolicy>>,
+) -> Router {
     let Some(preview_urls) = preview_urls else {
         return Router::new();
     };
     let state = Arc::new(Routes {
         daemon,
         preview_urls,
+        view_policy,
     });
     Router::new()
         .route("/v1/preview/url", post(post_preview_url))

@@ -344,6 +344,290 @@ pub(super) fn spawn_control_server(
     Ok(())
 }
 
+/// Transport-edge context policy pair produced by composition.
+#[derive(Debug)]
+pub struct ContextPolicies {
+    pub view: Arc<dyn sw_transport::ContextViewPolicy>,
+    pub boundary: Arc<dyn sw_transport::ContextBoundaryPolicy>,
+}
+
+/// Wires capability context-boundary guards on `composer` and returns the transport policy pair.
+pub(super) fn enforce_context_policies(
+    composer: &mut Composer,
+    config: &Config,
+    pools: &sw_family_pools::Pools,
+) -> ContextPolicies {
+    let guard = Arc::new(
+        crate::context_guards::enforce_capability_context_boundaries(composer, config, pools),
+    );
+    ContextPolicies {
+        view: Arc::new(guard.policy().clone()),
+        boundary: guard,
+    }
+}
+
+/// Machine durability wiring produced by [`compose_machine_durability`].
+pub(super) struct MachineDurability {
+    pub(super) daily_spend: Arc<sw_compute::DailySpendTracker>,
+    pub(super) preview_slot: Arc<sw_family_machines::PreviewUrlSlot>,
+    pub(super) durability: sw_family_machines::DurabilityOptions,
+    pub(super) startup_intents_slot: sw_family_machines::StartupIntentReconcilerSlot,
+    pub(super) freshness_slot: sw_family_machines::InventoryFreshnessSlot,
+}
+
+/// Opens machine durability options wired with a fresh inventory-freshness slot and boundary policy.
+pub(super) fn compose_machine_durability(
+    composer: &Composer,
+    paths: &Paths,
+    config: &Config,
+    clock: &Arc<dyn Clock>,
+) -> Result<MachineDurability, SwdError> {
+    let daily_spend = Arc::new(sw_compute::DailySpendTracker::open_durable(
+        Some(paths.state.join("daily-spend.json")),
+        |path, bytes| {
+            let _ = sw_store::durable::replace(path, bytes);
+        },
+    ));
+    let preview_slot = Arc::new(sw_family_machines::PreviewUrlSlot::new());
+    let freshness_slot: sw_family_machines::InventoryFreshnessSlot =
+        Arc::new(std::sync::OnceLock::new());
+    let policy =
+        Arc::new(crate::context_guards::ProviderBoundaryPolicy::from_composer(composer, config));
+    let (durability, startup_intents_slot) = super::bootstrap::machine_durability_options(
+        paths,
+        config,
+        clock,
+        &preview_slot,
+        &daily_spend,
+        freshness_slot.clone(),
+        policy,
+    )?;
+    Ok(MachineDurability {
+        daily_spend,
+        preview_slot,
+        durability,
+        startup_intents_slot,
+        freshness_slot,
+    })
+}
+
+/// Attaches peer-dialer, cloud preview resolver, and wake controller hooks around `federation`.
+pub(super) fn attach_federation_hooks(
+    forwards: &Arc<crate::forward::TcpForwarder>,
+    web_proxy: &Arc<crate::web_proxy::WebProxy>,
+    federation: &Arc<sw_federation::Federation>,
+    preview_slot: Arc<sw_family_machines::PreviewUrlSlot>,
+    daemon: sw_core::DaemonSlot,
+    clock: &Arc<dyn Clock>,
+) -> Arc<dyn sw_transport::PreviewUrls> {
+    forwards.attach_peer_dialer(federation.clone());
+    web_proxy.attach_peer_dialer(Arc::new(crate::web_proxy::FederationPeerDialer(
+        federation.clone(),
+    )));
+    web_proxy.attach_cloud_resolver(Arc::new(crate::web_proxy::PreviewCloudResolver {
+        slot: preview_slot.clone(),
+        daemon: daemon.clone(),
+        clock: clock.clone(),
+    }));
+    web_proxy.attach_wake_controller(Arc::new(crate::web_proxy::DaemonWakeController { daemon }));
+    super::preview::adapter(preview_slot, federation.clone(), web_proxy.clone())
+}
+
+/// Installs [`ProviderExitObserver`] on `extensions` when present.
+pub(super) fn attach_exit_observer(
+    extensions: &sw_extensions::Extensions,
+    config: &Config,
+    freshness: sw_family_machines::InventoryFreshnessSlot,
+    daemon: sw_core::DaemonSlot,
+) {
+    extensions
+        .modules()
+        .set_lifecycle_hook(Arc::new(ProviderExitObserver::from_config(
+            extensions, config, freshness, daemon,
+        )));
+}
+
+/// Immediately invalidates cached inventory ETags/hashes and submits a fresh
+/// `inventory.observe.v1` whenever a provider bundle process exits unexpectedly or restarts.
+#[derive(Debug)]
+pub(super) struct ProviderExitObserver {
+    bundle_kinds: BTreeMap<String, String>,
+    instances_by_kind: BTreeMap<String, Vec<(String, ContextId)>>,
+    freshness: sw_family_machines::InventoryFreshnessSlot,
+    daemon: sw_core::DaemonSlot,
+    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+
+impl Drop for ProviderExitObserver {
+    fn drop(&mut self) {
+        self.tasks
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_all();
+    }
+}
+
+impl ProviderExitObserver {
+    pub(super) fn from_config(
+        extensions: &sw_extensions::Extensions,
+        config: &Config,
+        freshness: sw_family_machines::InventoryFreshnessSlot,
+        daemon: sw_core::DaemonSlot,
+    ) -> Self {
+        let bundle_kinds = extensions.modules().provider_bundle_kinds();
+        let mut instances_by_kind: BTreeMap<String, Vec<(String, ContextId)>> = BTreeMap::new();
+        for spec in &config.instances {
+            let owner_ctx = crate::contexts::context_for_provider(&config.contexts, &spec.id)
+                .unwrap_or_default();
+            instances_by_kind
+                .entry(spec.kind.clone())
+                .or_default()
+                .push((spec.id.clone(), owner_ctx));
+        }
+        Self {
+            bundle_kinds,
+            instances_by_kind,
+            freshness,
+            daemon,
+            tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+        }
+    }
+
+    fn for_context_instances(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        op: fn(&sw_family_machines::InventoryFreshness, &str),
+    ) {
+        let Some(kind) = self.bundle_kinds.get(bundle) else {
+            return;
+        };
+        let Some(instances) = self.instances_by_kind.get(kind) else {
+            return;
+        };
+        let Some(freshness) = self.freshness.get() else {
+            return;
+        };
+        for (inst, owner) in instances {
+            if owner == context {
+                op(freshness, inst);
+            }
+        }
+    }
+
+    fn invalidate_and_observe(
+        &self,
+        tag: &'static str,
+        bundle: &str,
+        context: &ContextId,
+        start: sw_kernel::OperationId,
+    ) {
+        let Some(kind) = self.bundle_kinds.get(bundle) else {
+            return;
+        };
+        let Some(instances) = self.instances_by_kind.get(kind) else {
+            return;
+        };
+        let matching: Vec<String> = instances
+            .iter()
+            .filter(|(_, owner)| owner == context)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
+        if let Some(freshness) = self.freshness.get() {
+            for inst in &matching {
+                freshness.end_recovery(inst);
+                freshness.invalidate_instance(inst);
+            }
+        }
+        let Some(daemon) = self.daemon.get().cloned() else {
+            return;
+        };
+        let ctx = context.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while tasks.try_join_next().is_some() {}
+        drop(tasks.spawn_on(
+            async move {
+                let principal = sw_kernel::Principal::Daemon(daemon.info().id);
+                let Ok(capability) = sw_kernel::CapabilityName::new(sw_names::INVENTORY_OBSERVE_V1)
+                else {
+                    return;
+                };
+                for inst in matching {
+                    let raw_key = format!("{tag}-invalidate-{start}-{inst}");
+                    let key = match sw_kernel::IntentKey::new(raw_key) {
+                        Ok(k) => k,
+                        Err(_) => continue,
+                    };
+                    let intent = sw_kernel::Intent {
+                        principal: principal.clone(),
+                        delegation: None,
+                        parent: None,
+                        key,
+                        capability: capability.clone(),
+                        arguments: serde_json::json!({"instance": inst}),
+                        expires: None,
+                        preconditions: Vec::new(),
+                        context: ctx.clone(),
+                    };
+                    if let Err(err) = daemon.submit(intent).await {
+                        let msg = err.to_string();
+                        if msg.contains("SW_DAEMON_GIVING_WAY") || msg.contains("SW_DAEMON_STOPPED")
+                        {
+                            return;
+                        }
+                        tracing::warn!(
+                            instance = %inst,
+                            %err,
+                            "provider {tag}: fresh inventory.observe.v1 was refused"
+                        );
+                    }
+                }
+            },
+            &handle,
+        ));
+    }
+}
+
+impl sw_extensions::ModuleLifecycleHook for ProviderExitObserver {
+    fn on_module_exit_invalidate(&self, bundle: &str, context: &ContextId) {
+        self.for_context_instances(
+            bundle,
+            context,
+            sw_family_machines::InventoryFreshness::begin_recovery,
+        );
+    }
+
+    fn on_module_recovery_settled(&self, bundle: &str, context: &ContextId) {
+        self.for_context_instances(
+            bundle,
+            context,
+            sw_family_machines::InventoryFreshness::end_recovery,
+        );
+    }
+
+    fn on_module_given_up(&self, bundle: &str, context: &ContextId, start: sw_kernel::OperationId) {
+        self.invalidate_and_observe("given-up", bundle, context, start);
+    }
+
+    fn on_module_restarted(
+        &self,
+        bundle: &str,
+        context: &ContextId,
+        start: sw_kernel::OperationId,
+    ) {
+        self.invalidate_and_observe("restart", bundle, context, start);
+    }
+}
+
 /// Restores held modules and starts configured provider bundles excluding restored pairs.
 pub(super) async fn restore_and_start(
     daemon: &sw_core::Daemon,

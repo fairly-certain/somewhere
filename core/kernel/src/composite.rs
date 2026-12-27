@@ -255,16 +255,31 @@ pub(crate) fn apply_steers(
     Ok(any)
 }
 
+const CONTEXT_BOUNDARY_REASON: &str = "SW_CONTEXT_BOUNDARY_VIOLATION";
+
 /// The failure of a composite whose child `key` ended `state`, carrying the child's own
 /// reason and message, as Go's `childFailed` does, so the composite's result names why and
 /// what to do instead. A child whose outcome is `unknown` gives its unknown to the
 /// composite: the code `outcome-unknown`, so the composite keeps what it holds (F192).
+/// A child refused with `SW_CONTEXT_BOUNDARY_VIOLATION` propagates that reason and message
+/// directly so callers see the boundary violation rather than a generic `SW_CHILD_FAILED`.
 pub(crate) fn child_failed(
     key: &IntentKey,
     state: TerminalKind,
     error: Option<&crate::entry::ResultError>,
     unknown: bool,
 ) -> Conclusion {
+    if !unknown
+        && let Some(e) = error
+        && e.reason.as_str() == CONTEXT_BOUNDARY_REASON
+    {
+        return Conclusion::failed(
+            TerminalKind::Failed,
+            Code::Failed,
+            e.reason.clone(),
+            e.message.clone(),
+        );
+    }
     let ended = format!("its {key} child ended {}", state.as_str());
     let message = match error {
         Some(e) if e.message.starts_with(e.reason.as_str()) => format!("{ended}: {}", e.message),
@@ -572,5 +587,27 @@ mod tests {
             bare.error.expect("an error").message,
             "its machine child ended cancelled"
         );
+    }
+
+    #[test]
+    fn a_context_boundary_child_failure_propagates_its_reason_and_message() {
+        let key = IntentKey::new("machine").expect("a key");
+        let error = crate::entry::ResultError {
+            code: Code::Failed,
+            reason: crate::Reason::new(CONTEXT_BOUNDARY_REASON),
+            message: "context \"other\" cannot access compute provider instance \"boat\" owned by context \"default\"".into(),
+            chain: Vec::new(),
+            persistence: crate::reason::Persistence::Permanent,
+        };
+        let failed = child_failed(&key, TerminalKind::Failed, Some(&error), false);
+        let err = failed.error.expect("an error");
+        assert_eq!(err.reason.as_str(), CONTEXT_BOUNDARY_REASON);
+        assert_eq!(err.message, error.message);
+
+        // F192: unknown outcome still keeps Code::OutcomeUnknown.
+        let unknown = child_failed(&key, TerminalKind::Failed, Some(&error), true);
+        let err = unknown.error.expect("an error");
+        assert_eq!(err.code, Code::OutcomeUnknown);
+        assert_eq!(err.reason, reason::SW_CHILD_FAILED);
     }
 }

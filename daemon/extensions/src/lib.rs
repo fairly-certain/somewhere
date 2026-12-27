@@ -52,6 +52,7 @@ pub mod manifest_ext;
 mod manifest_notify;
 mod modules;
 mod modules_decl;
+mod modules_hooks;
 mod modules_invoke;
 mod modules_submit;
 pub mod network;
@@ -73,6 +74,7 @@ pub use hints::HINTS;
 
 pub use compiled::{Answer, Call, Compiled, CompiledHandler, Held, StartHook};
 pub use modules::{Modules, ProcessKey, broker_principal, broker_principal_for_key};
+pub use modules_hooks::ModuleLifecycleHook;
 pub use provider::Providers;
 pub use roles::{REGISTERED_ROLE_KINDS, RoleKind, Roles};
 

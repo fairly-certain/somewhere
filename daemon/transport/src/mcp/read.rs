@@ -253,13 +253,16 @@ impl Mcp {
                 .daemon_view(local, &r.reader, query)
                 .await
                 .map_err(|e| view_error(e.message, e.data)),
-            None => views::read(
+            None => views::read_with_policy(
                 &self.daemon,
                 &r.reader,
                 query,
                 self.local
                     .as_ref()
                     .and_then(crate::server::Transport::readiness),
+                self.local
+                    .as_ref()
+                    .and_then(crate::server::Transport::context_view_policy),
             )
             .await
             .map_err(|refusal| refused(&refusal)),

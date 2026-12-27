@@ -28,6 +28,7 @@
 pub mod acp;
 pub mod client_devices;
 pub mod context;
+mod context_policy;
 mod devices;
 mod devices_auth;
 mod devices_pifs;
@@ -64,6 +65,7 @@ mod transfer_copy;
 pub mod ui;
 pub mod views;
 mod views_args;
+mod views_context;
 
 pub use client_devices::{ClientDevices, EnrollClientDeviceRequest, EnrolledClientDevice};
 pub use context::{AllowedContexts, CONTEXT_HEADER, ExplicitContext};
@@ -90,3 +92,4 @@ pub use stream_metrics::{LoadMetrics, MAX_LAG_BYTES, StreamMetrics};
 pub use terminal::{TerminalHost, TerminalStream};
 pub use transfer_copy::{TransferCopy, TransferCopyRequest, TransferCopyResponse};
 pub use ui::{UI_TOKEN_HEADER, ui_app};
+pub use views::{ContextBoundaryPolicy, ContextViewPolicy};

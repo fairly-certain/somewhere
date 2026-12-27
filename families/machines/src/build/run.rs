@@ -520,6 +520,8 @@ impl Runs {
             &op,
             &asked.machine,
             asked.instance.as_deref(),
+            call.context,
+            call.delegation.is_some(),
         )
         .await?;
         let strip_ansi = asked.strip_ansi;

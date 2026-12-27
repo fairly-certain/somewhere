@@ -1438,3 +1438,150 @@ async fn a_body_over_the_limit_says_so_and_names_the_file_commands() {
     );
     assert!(err.to_string().contains("sw machine cp"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machines_view_filters_context_before_pagination() {
+    #[derive(Debug)]
+    struct PublishExec;
+    impl Execute for PublishExec {
+        fn execute<'a>(
+            &'a self,
+            call: EffectCall<'a>,
+        ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+            let output = call.arguments.as_object().cloned().unwrap_or_default();
+            Box::pin(async move {
+                Ok(Receipt {
+                    provider: "pub".into(),
+                    native: json!({"ok": true}),
+                    output,
+                    summary: "published".into(),
+                    resource_generation: None,
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let uid = std::fs::metadata(dir.path()).expect("meta").uid();
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-27T01:00:00Z".parse().expect("ts"),
+    ));
+    let mut composer = Composer::new();
+    composer.adapter("pub");
+    let decl = CapabilityDecl::new(
+        CapabilityName::new("pub.machine.v1").expect("cap"),
+        SchemaDoc::parse(
+            r#"{"type":"object","required":["rows"],"properties":{"rows":{"type":"array"}}}"#,
+        )
+        .expect("in"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+        Effect::RepeatableRead(Arc::new(PublishExec)),
+        "pub",
+    );
+    composer.capability(decl);
+    composer.fold(sw_kernel::ViewDecl::new(
+        sw_kernel::FoldSpec {
+            view: "machines".into(),
+            key: "/machine".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        CapabilityName::new("pub.machine.v1").expect("cap"),
+        "/rows",
+    ));
+
+    let comp = composer.compose(1).expect("compose");
+    let started = driver::open(
+        &comp,
+        Open {
+            path: &dir.path().join("store.db"),
+            policy: allow_all(),
+            kernel: KernelConfig {
+                served_beside: sw_transport::VIEWS.iter().map(|v| (*v).into()).collect(),
+                ..KernelConfig::default()
+            },
+            ids: Box::new(RngIds::seeded(123)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+
+    // Seed 2 hidden cross-context (`work`) rows followed by 2 visible (`ops`) rows in one fold page.
+    let args = json!({
+        "rows": [
+            {"machine": "local/a-hidden-1", "provider_instance": "local", "context": "work"},
+            {"machine": "local/b-hidden-2", "provider_instance": "local", "context": "work"},
+            {"machine": "local/c-visible-1", "provider_instance": "local", "context": "ops"},
+            {"machine": "local/d-visible-2", "provider_instance": "local", "context": "ops"},
+        ]
+    });
+    let submitted = started
+        .daemon
+        .submit(sw_kernel::Intent {
+            principal: Principal::Person("example@mac".into()),
+            delegation: None,
+            parent: None,
+            key: sw_kernel::IntentKey::new("seed-machines").expect("key"),
+            capability: CapabilityName::new("pub.machine.v1").expect("cap"),
+            arguments: args,
+            expires: None,
+            preconditions: Vec::new(),
+            context: "default".parse().expect("ctx"),
+        })
+        .await
+        .expect("submit");
+    let op = match submitted {
+        sw_kernel::Submitted::Accepted { operation, .. } => operation,
+        other => panic!("unexpected submit: {other:?}"),
+    };
+    let mut changes = started.daemon.feed().changes();
+    loop {
+        changes.borrow_and_update();
+        if let Some(read) = started.daemon.operation(op).await.expect("op")
+            && read.record.settled()
+        {
+            assert_eq!(read.record.state.as_str(), "succeeded");
+            break;
+        }
+        assert!(changes.changed().await.is_ok());
+    }
+
+    let socket = dir.path().join("forge-page.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let router = app(
+        Transport::new(started.daemon.clone()),
+        Owner {
+            uid,
+            principal: Principal::Person("example@mac".into()),
+        },
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(sw_transport::serve(listener, router, async move {
+        let _ = stopped.await;
+    }));
+
+    let (status, page) = http(
+        &socket,
+        "GET",
+        "/v1/views/machines?rows=2",
+        &[(CONTEXT_HEADER, "ops")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    let names: Vec<&str> = page["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["current"]["machine"].as_str().expect("machine"))
+        .collect();
+    assert_eq!(names, vec!["local/c-visible-1", "local/d-visible-2"]);
+    assert_eq!(page["omissions"]["rows"], json!(0));
+    assert!(page["omissions"]["continuation"].is_null());
+
+    let _ = stop.send(());
+    started.daemon.stop();
+}

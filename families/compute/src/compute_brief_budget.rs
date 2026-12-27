@@ -62,6 +62,8 @@ pub(crate) struct BriefPool {
     pub(crate) account_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_context: Option<String>,
     pub(crate) kind: String,
     pub(crate) billing_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]

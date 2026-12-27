@@ -1,11 +1,28 @@
 //! Context, durability, and broker-channel options for registering the machines family.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use sw_compute::InstanceId;
+use sw_kernel_types::ContextId;
 
-use crate::{PersonAllowancePolicy, PreviewUrlSlot, alerts, clock_guard, idle, intent};
+use crate::{
+    InventoryFreshness, PersonAllowancePolicy, PreviewUrlSlot, alerts, clock_guard, idle, intent,
+};
+
+/// Slot populated during machines-family registration with the shared [`InventoryFreshness`]
+/// coordinator so composition roots can invalidate cached ETags/hashes on provider plugin exit.
+pub type InventoryFreshnessSlot = Arc<OnceLock<Arc<InventoryFreshness>>>;
+
+/// Provider context-access policy supplied by the composition root so target lookup
+/// (`exec`, `start`, `stop`, `delete`, `Target::resolve`) enforces the exact same
+/// orphan-reclaim visibility rules as the `machines` View.
+pub trait ProviderAccessPolicy: Send + Sync + std::fmt::Debug {
+    /// Returns whether `(context, delegated)` may access provider `instance`.
+    fn allows_instance(&self, context: &ContextId, delegated: bool, instance: &str) -> bool;
+    /// Returns the uniquely owning context for provider `instance`, if any.
+    fn provider_owner(&self, instance: &str) -> Option<ContextId>;
+}
 
 /// Per-context options applied when registering or listing offered capabilities for a
 /// workspace context, kept separate from [`crate::Settings`] so existing composition roots remain
@@ -46,6 +63,10 @@ pub struct DurabilityOptions {
     pub now: Option<Arc<dyn Fn() -> Option<jiff::Timestamp> + Send + Sync>>,
     /// Optional slot populated during registration with the startup unsettled-intent reconciler.
     pub startup_reconciler: Option<crate::StartupIntentReconcilerSlot>,
+    /// Optional slot populated during registration with the shared [`InventoryFreshness`] handle.
+    pub inventory_freshness: Option<InventoryFreshnessSlot>,
+    /// Optional provider context-access policy matching the `machines` View orphan-reclaim rules.
+    pub provider_access: Option<Arc<dyn ProviderAccessPolicy>>,
 }
 
 impl std::fmt::Debug for DurabilityOptions {
@@ -62,6 +83,8 @@ impl std::fmt::Debug for DurabilityOptions {
             .field("machine_contexts_path", &self.machine_contexts_path)
             .field("now", &self.now.as_ref().map(|_| "<fn>"))
             .field("startup_reconciler", &self.startup_reconciler.is_some())
+            .field("inventory_freshness", &self.inventory_freshness.is_some())
+            .field("provider_access", &self.provider_access.is_some())
             .finish()
     }
 }
@@ -77,6 +100,34 @@ impl DurabilityOptions {
                 },
             ))
         })
+    }
+
+    /// Publishes `freshness` to `inventory_freshness` (if supplied) and constructs the shared
+    /// [`crate::handlers::Instances`] table wired with `provider_access`.
+    pub(crate) fn build_instances(
+        &self,
+        host: InstanceId,
+        host_name: String,
+        by_id: std::collections::BTreeMap<InstanceId, crate::handlers::Served>,
+        daemon: sw_compose::FamilyDaemonSlot,
+        freshness: Arc<InventoryFreshness>,
+        guest: &crate::GuestUpgradeOptions,
+    ) -> Arc<crate::handlers::Instances> {
+        if let Some(slot) = &self.inventory_freshness {
+            let _ = slot.set(freshness.clone());
+        }
+        Arc::new(
+            crate::handlers::Instances::new(
+                host,
+                host_name,
+                by_id,
+                daemon,
+                freshness,
+                guest,
+                self.machine_contexts_path.clone(),
+            )
+            .with_provider_access(self.provider_access.clone()),
+        )
     }
 }
 

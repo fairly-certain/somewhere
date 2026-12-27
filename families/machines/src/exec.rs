@@ -169,6 +169,14 @@ impl Verb for Exec {
         let (id, served, name) = self
             .instances
             .target(&input.machine, input.instance.as_deref())?;
+        let qualified = format!("{}/{}", served.kind, name.name);
+        self.instances.check_machine_context_visibility(
+            &id,
+            &name.name,
+            &qualified,
+            call.context,
+            call.delegation.is_some(),
+        )?;
         let executor = served.executor.clone().ok_or_else(|| {
             refused(
                 reason::SW_MACHINE_GUEST_UNREACHABLE,

@@ -16,7 +16,7 @@ use sw_compute::{
 };
 use sw_kernel_types::{Code, EffectError, ProviderClass};
 
-use crate::freshness::{InventoryFlightKey, InventoryFreshness, PollDecision, is_moving_state};
+use crate::freshness::{InventoryFlightKey, InventoryFreshness, PollDecision};
 use crate::reason;
 use crate::row::{MachineName, MachineRow};
 use crate::tombstone::ResurrectionAlert;
@@ -114,9 +114,12 @@ pub(crate) struct Instances {
     pub(crate) machine_contexts: Mutex<crate::handlers::contexts::MachineContextsState>,
     /// Durable persistence path for `machine_contexts` (loaded synchronously on open).
     pub(crate) machine_contexts_path: Option<PathBuf>,
+    /// Optional provider context-access policy matching the `machines` View orphan-reclaim rules.
+    pub(crate) provider_access: Option<Arc<dyn crate::ProviderAccessPolicy>>,
 }
 
 /// One reconciled inventory observation for `inventory.observe.v1`.
+#[derive(Debug)]
 pub(crate) struct ObservedInventory {
     pub(crate) rows: Vec<MachineRow>,
     pub(crate) coverage: Value,
@@ -229,7 +232,16 @@ impl Instances {
             lazy_wake_convergence: guest.lazy_wake_convergence,
             machine_contexts,
             machine_contexts_path,
+            provider_access: None,
         }
+    }
+
+    pub(crate) fn with_provider_access(
+        mut self,
+        provider_access: Option<Arc<dyn crate::ProviderAccessPolicy>>,
+    ) -> Self {
+        self.provider_access = provider_access;
+        self
     }
 
     /// The instance an `instance` argument names, or the host's own.
@@ -452,125 +464,44 @@ impl Instances {
         }
     }
 
-    fn now(&self) -> Timestamp {
+    pub(super) fn now(&self) -> Timestamp {
         self.daemon
             .get()
             .map_or(Timestamp::UNIX_EPOCH, sw_compose::FamilyDaemon::now)
     }
 
-    async fn observe_coalesced(
+    pub(super) async fn observe_coalesced(
         &self,
         op: &OperationContext,
         id: &InstanceId,
         served: &Served,
         inventory: &Arc<dyn Inventory>,
+        generation: u64,
         query: InventoryQuery,
     ) -> Result<InventoryPage, ProviderError> {
-        let key = InventoryFlightKey::of(id.as_str(), &query);
+        self.observe_coalesced_with_flight(op, id, served, inventory, generation, query)
+            .await
+            .map(|(_, page)| page)
+    }
+
+    pub(super) async fn observe_coalesced_with_flight(
+        &self,
+        op: &OperationContext,
+        id: &InstanceId,
+        served: &Served,
+        inventory: &Arc<dyn Inventory>,
+        generation: u64,
+        query: InventoryQuery,
+    ) -> Result<(u64, InventoryPage), ProviderError> {
+        let key = InventoryFlightKey::of_generation(id.as_str(), generation, &query);
         self.freshness
             .singleflight
-            .run(key, || {
+            .run_identified(key, || {
                 let query = query.clone();
                 let inventory = inventory.clone();
                 async move { served.observe(op, &inventory, query).await }
             })
             .await
-    }
-
-    /// Reconciled inventory read for `inventory.observe.v1`: sends `If-None-Match` when an
-    /// ETag was cached, coalesces concurrent reads via singleflight, applies deletion
-    /// tombstones and in-flight local write-through projections, and computes the adaptive next
-    /// interval + zero-churn unchanged decision.
-    pub(crate) async fn observe_inventory(
-        &self,
-        op: &OperationContext,
-        id: &InstanceId,
-    ) -> Result<ObservedInventory, EffectError> {
-        let served = self.by_id.get(id).ok_or_else(|| {
-            refused(
-                reason::SW_MACHINE_INSTANCE_UNKNOWN,
-                format!("this daemon has no provider instance {id}"),
-            )
-        })?;
-        let inventory = served.inventory.clone().ok_or_else(|| {
-            refused(
-                reason::SW_MACHINE_INSTANCE_UNKNOWN,
-                format!("the {id} instance keeps no inventory"),
-            )
-        })?;
-        let query = InventoryQuery {
-            names: Vec::new(),
-            if_none_match: self.freshness.last_etag(id.as_str()),
-        };
-        let page = self
-            .observe_coalesced(op, id, served, &inventory, query)
-            .await?;
-        if !page.not_modified && !page.complete() {
-            let detail = page
-                .coverage
-                .iter()
-                .filter_map(|c| c.detail.clone())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(EffectError {
-                retryable: true,
-                ..refused(
-                    sw_compute::reason::SW_PROVIDER_READ_FAILED,
-                    format!("the {id} instance's inventory is incomplete: {detail}"),
-                )
-            });
-        }
-        let now = self.now();
-        let (raw_has_moving, raw_rows) = if page.not_modified {
-            (
-                false,
-                self.freshness.last_rows(id.as_str()).unwrap_or_default(),
-            )
-        } else {
-            let moving = page.resources.iter().any(|r| is_moving_state(&r.state));
-            let rows = page
-                .resources
-                .iter()
-                .map(|r| {
-                    MachineRow::of(&self.host_name, served.kind.as_str(), id, r)
-                        .with_preview_capable(served.preview.is_some())
-                })
-                .collect();
-            (moving, rows)
-        };
-        let mut reconciled = self
-            .freshness
-            .tombstones
-            .reconcile_rows(id.as_str(), raw_rows, now);
-        self.freshness.activity.project_rows(
-            id.as_str(),
-            &self.host_name,
-            served.kind.as_str(),
-            &mut reconciled.rows,
-        );
-        for row in &mut reconciled.rows {
-            self.enrich_guestd_version(row);
-            self.enrich_machine_context(row);
-        }
-        // A provider ETag says nothing about files inside the machines or on the host.
-        let provider_rows = reconciled.rows.len();
-        served
-            .observe_emulators(op, id, &self.host_name, &mut reconciled.rows, true)
-            .await;
-        let decision = self.freshness.record_poll(
-            id.as_str(),
-            &reconciled.rows,
-            raw_has_moving,
-            &page,
-            provider_rows,
-            !reconciled.resurrected.is_empty(),
-        );
-        Ok(ObservedInventory {
-            rows: reconciled.rows,
-            coverage: json!(page.coverage),
-            decision,
-            resurrected: reconciled.resurrected,
-        })
     }
 
     /// Every machine of the instance `id` as the machines View's rows, from a complete read
@@ -612,8 +543,16 @@ impl Instances {
             )
         })?;
         let page = if probe_idleness {
-            self.observe_coalesced(op, id, served, &inventory, InventoryQuery::default())
-                .await?
+            let obs_gen = self.freshness.generation(id.as_str());
+            self.observe_coalesced(
+                op,
+                id,
+                served,
+                &inventory,
+                obs_gen,
+                InventoryQuery::default(),
+            )
+            .await?
         } else {
             inventory.observe(InventoryQuery::default()).await?
         };

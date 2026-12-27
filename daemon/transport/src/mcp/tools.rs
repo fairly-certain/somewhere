@@ -741,6 +741,11 @@ impl Mcp {
                 preconditions: Vec::new(),
                 context: context.clone(),
             };
+            if let Some(local) = &self.local
+                && let Err(refusal) = local.check_context_boundary(&intent)
+            {
+                return Ok(self.refusal(&refusal, &key));
+            }
             self.daemon.submit_read(intent).await
         };
         let operation = match submitted {

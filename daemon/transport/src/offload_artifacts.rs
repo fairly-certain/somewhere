@@ -58,6 +58,7 @@ pub(crate) fn aux_routers(transport: &Transport) -> Router {
         .merge(crate::preview::router(
             transport.daemon.clone(),
             transport.preview_urls.clone(),
+            transport.context_view_policy.clone(),
         ))
         .merge(crate::devices::router(
             transport.daemon.clone(),

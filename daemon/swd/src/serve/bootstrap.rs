@@ -660,6 +660,8 @@ pub(super) fn machine_durability_options(
     clock: &Arc<dyn sw_compute::Clock>,
     preview_slot: &Arc<sw_family_machines::PreviewUrlSlot>,
     daily_spend: &Arc<sw_compute::DailySpendTracker>,
+    inventory_freshness: sw_family_machines::InventoryFreshnessSlot,
+    provider_access: Arc<dyn sw_family_machines::ProviderAccessPolicy>,
 ) -> Result<
     (
         sw_family_machines::DurabilityOptions,
@@ -682,6 +684,8 @@ pub(super) fn machine_durability_options(
             machine_contexts_path: Some(paths.state.join("machine-contexts.json")),
             now: Some(Arc::new(move || Some(lifecycle_clock.now()))),
             startup_reconciler: Some(slot.clone()),
+            inventory_freshness: Some(inventory_freshness),
+            provider_access: Some(provider_access),
             ..sw_family_machines::DurabilityOptions::default()
         },
         slot,

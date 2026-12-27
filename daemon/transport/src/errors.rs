@@ -49,6 +49,9 @@ pub fn status_of(refusal: &Refusal) -> StatusCode {
         {
             StatusCode::CONFLICT
         }
+        Code::Failed if reason == "SW_CONTEXT_BOUNDARY_VIOLATION" => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         Code::Failed if reason.starts_with("SW_INTENT_") || reason.starts_with("SW_REQUEST_") => {
             StatusCode::BAD_REQUEST
         }

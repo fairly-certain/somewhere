@@ -3,8 +3,78 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::json;
 use sw_core::Daemon;
-use sw_kernel::{Code, Refusal};
+use sw_kernel::{Budget, Code, Reason, Refusal, ViewPage};
+
+use crate::errors;
+use crate::export::{self, Format};
+use crate::views::Query;
+
+/// The export View: one row, the tree's journal written in the format asked.
+pub(crate) async fn export_page(daemon: &Daemon, query: &Query) -> Result<ViewPage, Refusal> {
+    let operation = query.operation.ok_or_else(|| {
+        Refusal::new(
+            Code::Failed,
+            sw_kernel::reason::SW_OPERATION_UNKNOWN,
+            "the export View takes operation=<op_ID> and format=atif or otlp-json",
+        )
+    })?;
+    crate::context::require_operation_visible(daemon, operation, &query.context).await?;
+    let format = Format::parse(
+        query
+            .arguments
+            .get("format")
+            .map_or(sw_kernel::export::FORMAT_ATIF, String::as_str),
+    )?;
+    let tree = daemon
+        .export(operation)
+        .await
+        .map_err(|e| errors::refusal_of(&e))?;
+    let bytes = query.budget.bytes.unwrap_or(1 << 20).min(1 << 20);
+    let row = export::row(&tree, format, bytes)?;
+    let fold = sw_digest::digest::<sw_digest::Fold>(
+        &json!({"view": "export", "fold": "kernel.v1", "revision": format.revision()}).to_string(),
+    )
+    .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))?;
+    let cursor = tree
+        .entries
+        .iter()
+        .map(|e| e.seq)
+        .max()
+        .map(|seq| sw_kernel::Cursor {
+            authority: tree.daemon,
+            epoch: daemon.info().epoch,
+            seq,
+        })
+        .unwrap_or(crate::stream::now(daemon).await);
+    Ok(ViewPage {
+        view: "export".into(),
+        fold,
+        cursor,
+        budget: Budget {
+            rows: None,
+            bytes: Some(bytes),
+        },
+        rows: vec![row],
+        coverage: vec![sw_kernel::Coverage {
+            source: tree.daemon.to_string(),
+            status: sw_kernel::CoverageStatus::Checked,
+            freshness: sw_kernel::Freshness::Current,
+            complete: true,
+            observed_at: None,
+            received_at: None,
+            detail: None,
+        }],
+        omissions: sw_kernel::Omissions::default(),
+        skipped: Vec::new(),
+        scope: None,
+        current: None,
+        contradictions: Vec::new(),
+        evidence: Vec::new(),
+        arguments: Some(json!({"operation": operation.to_string(), "format": format.name()})),
+    })
+}
 
 /// Query arguments accepted by every View for pagination, budgeting, caching, and freshness.
 const COMMON_META_ARGS: &[&str] = &[

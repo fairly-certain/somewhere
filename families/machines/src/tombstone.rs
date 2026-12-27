@@ -54,6 +54,16 @@ pub struct ResurrectionAlert {
     pub message: String,
 }
 
+/// Deferred tombstone mutations produced by [`DeletionTombstones::preview_reconcile_rows`]
+/// and applied only after the caller's observation commits via
+/// [`DeletionTombstones::commit_reconcile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TombstoneCommit {
+    expired_keys: Vec<(String, u64)>,
+    cleared_keys: Vec<(String, u64)>,
+    alerts: Vec<(String, u64, ResurrectionAlert)>,
+}
+
 /// Result of reconciling a provider's listed rows against active deletion tombstones.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileOutcome {
@@ -69,6 +79,7 @@ pub struct ReconcileOutcome {
 
 #[derive(Debug, Clone)]
 struct TombstoneRecord {
+    revision: u64,
     deleted_at: Timestamp,
     grace_until: Timestamp,
     aliases: BTreeSet<String>,
@@ -126,6 +137,7 @@ impl TombstoneRecord {
 
 #[derive(Debug, Default)]
 struct TombstoneState {
+    next_revision: u64,
     entries: BTreeMap<(String, String), TombstoneRecord>,
     alerts: Vec<ResurrectionAlert>,
 }
@@ -233,9 +245,12 @@ impl DeletionTombstones {
         } else {
             (external_id, generation)
         };
+        state.next_revision = state.next_revision.wrapping_add(1);
+        let revision = state.next_revision;
         state.entries.insert(
             key,
             TombstoneRecord {
+                revision,
                 deleted_at,
                 grace_until,
                 aliases: alias_set,
@@ -298,44 +313,44 @@ impl DeletionTombstones {
             .collect()
     }
 
-    /// Reconciles one complete inventory listing of `instance` at `now` against active
-    /// tombstones:
-    /// - Rows matching an active tombstone with `now <= grace_until` are suppressed.
-    /// - Rows matching an expired tombstone (`now > grace_until`) clear suppression, remain in
-    ///   `outcome.rows` so the View shows truth, and emit a `SW_DELETE_RESURRECTED` alert.
-    /// - Tombstones whose resource no longer appears in `rows` are cleared cleanly.
-    pub fn reconcile_rows(
+    /// Computes the reconciled view rows and deferred tombstone mutations without mutating
+    /// active entries or recorded alerts. Call [`Self::commit_reconcile`] only after the
+    /// observation passes its publication fence.
+    pub fn preview_reconcile_rows(
         &self,
         instance: &str,
         rows: Vec<MachineRow>,
         now: Timestamp,
-    ) -> ReconcileOutcome {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let active_keys: Vec<String> = state
+    ) -> (ReconcileOutcome, TombstoneCommit) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let active_entries: Vec<(String, u64)> = state
             .entries
-            .keys()
-            .filter(|(inst, _)| inst == instance)
-            .map(|(_, key)| key.clone())
+            .iter()
+            .filter(|((inst, _), _)| inst == instance)
+            .map(|((_, key), rec)| (key.clone(), rec.revision))
             .collect();
-        if active_keys.is_empty() {
-            return ReconcileOutcome {
-                rows,
-                ..ReconcileOutcome::default()
-            };
+        if active_entries.is_empty() {
+            return (
+                ReconcileOutcome {
+                    rows,
+                    ..ReconcileOutcome::default()
+                },
+                TombstoneCommit::default(),
+            );
         }
 
         let mut outcome = ReconcileOutcome::default();
+        let mut commit = TombstoneCommit::default();
         let mut seen_keys: BTreeSet<String> = BTreeSet::new();
-        let mut expired_keys: Vec<String> = Vec::new();
 
         for row in rows {
-            let matched = active_keys.iter().find(|key| {
+            let matched = active_entries.iter().find(|(key, _)| {
                 state
                     .entries
-                    .get(&(instance.to_owned(), (*key).clone()))
+                    .get(&(instance.to_owned(), key.clone()))
                     .is_some_and(|rec| rec.matches_row(key, &row))
             });
-            let Some(key) = matched.cloned() else {
+            let Some((key, _)) = matched.cloned() else {
                 outcome.rows.push(row);
                 continue;
             };
@@ -359,28 +374,88 @@ impl DeletionTombstones {
                         row.machine, row.resource.id, record.deleted_at, record.grace_until
                     ),
                 };
-                state.alerts.push(alert.clone());
+                commit
+                    .alerts
+                    .push((key.clone(), record.revision, alert.clone()));
                 outcome.resurrected.push(alert);
                 outcome.rows.push(row);
-                expired_keys.push(key);
+                commit.expired_keys.push((key, record.revision));
             }
         }
 
-        for key in expired_keys {
-            state.entries.remove(&(instance.to_owned(), key));
+        for (key, rev) in active_entries {
+            if !seen_keys.contains(&key) {
+                outcome.cleared.push(key.clone());
+                commit.cleared_keys.push((key, rev));
+            }
         }
 
-        for key in active_keys {
-            if !seen_keys.contains(&key)
-                && state
-                    .entries
-                    .remove(&(instance.to_owned(), key.clone()))
-                    .is_some()
+        (outcome, commit)
+    }
+
+    /// Applies deferred tombstone removals and resurrection alerts produced by
+    /// [`Self::preview_reconcile_rows`], skipping entries superseded by a newer deletion revision.
+    /// Returns the subset of resurrection alerts whose tombstone revision still matched.
+    pub fn commit_reconcile(
+        &self,
+        instance: &str,
+        commit: TombstoneCommit,
+    ) -> Vec<ResurrectionAlert> {
+        if commit.expired_keys.is_empty()
+            && commit.cleared_keys.is_empty()
+            && commit.alerts.is_empty()
+        {
+            return Vec::new();
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut committed_alerts = Vec::new();
+        for (key, rev, alert) in commit.alerts {
+            if state
+                .entries
+                .get(&(instance.to_owned(), key))
+                .is_some_and(|rec| rec.revision == rev)
             {
-                outcome.cleared.push(key);
+                state.alerts.push(alert.clone());
+                committed_alerts.push(alert);
             }
         }
+        for (key, rev) in commit.expired_keys {
+            let entry_key = (instance.to_owned(), key);
+            if state
+                .entries
+                .get(&entry_key)
+                .is_some_and(|rec| rec.revision == rev)
+            {
+                state.entries.remove(&entry_key);
+            }
+        }
+        for (key, rev) in commit.cleared_keys {
+            let entry_key = (instance.to_owned(), key);
+            if state
+                .entries
+                .get(&entry_key)
+                .is_some_and(|rec| rec.revision == rev)
+            {
+                state.entries.remove(&entry_key);
+            }
+        }
+        committed_alerts
+    }
 
+    /// Reconciles one complete inventory listing of `instance` at `now` against active
+    /// tombstones:
+    /// - Rows matching an active tombstone with `now <= grace_until` are suppressed.
+    /// - Rows matching an expired tombstone (`now > grace_until`) clear suppression, remain in
+    ///   `outcome.rows` so the View shows truth, and emit a `SW_DELETE_RESURRECTED` alert.
+    /// - Tombstones whose resource no longer appears in `rows` are cleared cleanly.
+    pub fn reconcile_rows(
+        &self,
+        instance: &str,
+        rows: Vec<MachineRow>,
+        now: Timestamp,
+    ) -> ReconcileOutcome {
+        let (outcome, commit) = self.preview_reconcile_rows(instance, rows, now);
+        self.commit_reconcile(instance, commit);
         outcome
     }
 
@@ -628,5 +703,66 @@ mod tests {
         tombstones.record_deleted("cloud-1", "dev-3", t0 + SignedDuration::from_secs(30));
         assert!(tombstones.clear_resource("cloud-1", "cloud/dev-3"));
         assert!(!tombstones.is_suppressed("cloud-1", "dev-3", t0 + SignedDuration::from_secs(35)));
+    }
+
+    #[test]
+    fn commit_reconcile_preserves_newer_deletion_revision_and_drops_stale_alert() {
+        let tombstones = DeletionTombstones::new();
+        let t0: Timestamp = "2026-12-27T10:00:00Z".parse().expect("ts");
+
+        // Record rev 1 tombstones for dev-expired (will expire) and dev-cleared (will disappear).
+        tombstones.record_deleted("cloud-1", "dev-expired", t0);
+        tombstones.record_deleted("cloud-1", "dev-cleared", t0);
+
+        let (preview, stale_commit) = tombstones.preview_reconcile_rows(
+            "cloud-1",
+            vec![row("dev-expired")],
+            t0 + SignedDuration::from_secs(120),
+        );
+        assert_eq!(preview.resurrected.len(), 1);
+        assert_eq!(preview.cleared, vec!["dev-cleared"]);
+
+        // Before commit runs, newer deletions (rev 2) replace both entries.
+        let t_new = t0 + SignedDuration::from_secs(125);
+        tombstones.record_deleted("cloud-1", "dev-expired", t_new);
+        tombstones.record_deleted("cloud-1", "dev-cleared", t_new);
+
+        let committed = tombstones.commit_reconcile("cloud-1", stale_commit);
+        assert!(
+            committed.is_empty(),
+            "stale commit must return zero committed alerts for superseded revision"
+        );
+
+        assert!(
+            tombstones.is_suppressed(
+                "cloud-1",
+                "dev-expired",
+                t_new + SignedDuration::from_secs(5)
+            ),
+            "stale expired commit must not remove newer deletion revision"
+        );
+        assert!(
+            tombstones.is_suppressed(
+                "cloud-1",
+                "dev-cleared",
+                t_new + SignedDuration::from_secs(5)
+            ),
+            "stale cleared commit must not remove newer deletion revision"
+        );
+        assert!(
+            tombstones.alerts().is_empty(),
+            "stale commit must not emit alert for superseded tombstone revision"
+        );
+
+        // A fresh reconcile matching rev 2 past grace still alerts and removes cleanly.
+        let fresh = tombstones.reconcile_rows(
+            "cloud-1",
+            vec![row("dev-expired")],
+            t_new + SignedDuration::from_secs(120),
+        );
+        assert_eq!(fresh.resurrected.len(), 1);
+        assert_eq!(fresh.cleared, vec!["dev-cleared"]);
+        assert!(tombstones.active_for_instance("cloud-1").is_empty());
+        assert_eq!(tombstones.alerts().len(), 1);
     }
 }

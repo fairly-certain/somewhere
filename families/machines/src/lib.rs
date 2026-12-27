@@ -80,6 +80,7 @@ pub mod facts;
 pub mod fork;
 pub mod forward;
 pub mod freshness;
+mod freshness_poll;
 pub mod guest;
 pub mod guest_release;
 pub mod guest_upgrade;
@@ -120,15 +121,17 @@ pub use forward::{ForwardReport, ForwardSpec, PeerForwardTarget, PortForwarder, 
 pub use freshness::{
     ACTIVE_INTERVAL_SECS, ACTIVE_JITTER_SECS, FreshnessHandles, InFlightTransition,
     InventoryFlightKey, InventoryFreshness, MOVING_BACKOFF_STEPS_SECS, MachineActivityStore,
-    PollDecision, PollRegime, QUIESCENT_INTERVAL_SECS, QUIESCENT_JITTER_SECS, Singleflight,
-    TransitionKind, canonical_inventory_hash, is_machine_activity_capability,
+    PollDecision, PollFence, PollRegime, QUIESCENT_INTERVAL_SECS, QUIESCENT_JITTER_SECS,
+    Singleflight, TransitionKind, canonical_inventory_hash, is_machine_activity_capability,
 };
 pub use guest_release::GuestUpgradeOptions;
 pub use guest_versions::{GuestVersionRecord, GuestVersionsStore};
 pub use intent_startup::{StartupIntentReconciler, StartupIntentReconcilerSlot};
 pub use lifecycle::PersonAllowancePolicy;
 pub use offered::{offered, offered_with_context, offered_with_guest_upgrade};
-pub use options::{Channels, ContextOptions, DurabilityOptions};
+pub use options::{
+    Channels, ContextOptions, DurabilityOptions, InventoryFreshnessSlot, ProviderAccessPolicy,
+};
 pub use packet::SW_MACHINE_SUBJECT;
 pub use program::Program;
 pub use reap::{
@@ -143,7 +146,7 @@ pub use stages::{GuestProfile, ProvisionFlow};
 pub use target::{SW_MACHINE_GUEST_UNREACHABLE, SW_MACHINE_NOT_FOUND};
 pub use tombstone::{
     DELETE_RESURRECTED_POLL_RULE_ID, DELETE_RESURRECTED_RULE_ID, DeletionTombstones,
-    ReconcileOutcome, ResurrectionAlert, TOMBSTONE_GRACE_WINDOW, TombstoneEntry,
+    ReconcileOutcome, ResurrectionAlert, TOMBSTONE_GRACE_WINDOW, TombstoneCommit, TombstoneEntry,
     delete_resurrected_poll_rule, delete_resurrected_rule,
 };
 pub use url::{PreviewUrlSlot, ResolvedPreviewUrl, UrlArguments, UrlResult};
@@ -625,15 +628,14 @@ fn register_all(
         .configure_instances(host.as_str(), qualifiers);
     composer.activity_sink(handles.activity.clone());
     let freshness = Arc::new(InventoryFreshness::new(handles));
-    let instances = Arc::new(Instances::new(
+    let instances = durability.build_instances(
         host.clone(),
         settings.host.clone(),
         by_id,
         composer.daemon(),
         freshness,
         guest,
-        durability.machine_contexts_path.clone(),
-    ));
+    );
     let lifecycle_durability =
         intent_startup::wire_durability(durability, &instances, &idle_actions, clock);
     let creates = instances.by_id.values().any(|s| s.provisioning.creates());

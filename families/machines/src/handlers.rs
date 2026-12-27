@@ -27,8 +27,10 @@ use crate::reason;
 use crate::row::MachineRow;
 use crate::verb::{Failure, Out, described, of_receipt, passed, ran};
 
+mod context_visibility;
 mod contexts;
 mod instances;
+mod instances_observe;
 
 pub(crate) use instances::{
     Idleness, Instances, Served, machine_lease, machine_lease_on, machine_resource, refused,
@@ -188,8 +190,12 @@ impl Verb for Poll {
 fn written(
     instances: &Instances,
     write: WriteArguments,
+    context: &sw_kernel_types::ContextId,
+    delegated: bool,
 ) -> Result<(InstanceId, Served, String), EffectError> {
     let (id, served, name) = instances.target(&write.machine, write.instance.as_deref())?;
+    let qualified = format!("{}/{}", served.kind, name.name);
+    instances.check_machine_context_visibility(&id, &name.name, &qualified, context, delegated)?;
     // The caller's `resource_generation` is a precondition the kernel checks at Pin against
     // its own resource fold, where the caller read it. The provider is not asked again: a
     // runtime's own record can move without the machine changing, such as a journal note
@@ -265,6 +271,8 @@ impl<S> Transition<S> {
     fn request(
         &self,
         write: WriteArguments,
+        context: &sw_kernel_types::ContextId,
+        delegated: bool,
     ) -> Result<
         (
             Arc<dyn Lifecycle>,
@@ -274,7 +282,7 @@ impl<S> Transition<S> {
         ),
         EffectError,
     > {
-        let (id, served, name) = written(&self.instances, write)?;
+        let (id, served, name) = written(&self.instances, write, context, delegated)?;
         let lifecycle = served.lifecycle.clone().ok_or_else(|| {
             refused(
                 reason::SW_MACHINE_INSTANCE_UNKNOWN,
@@ -380,8 +388,10 @@ impl Checkpoint {
     fn request(
         &self,
         write: WriteArguments,
+        context: &sw_kernel_types::ContextId,
+        delegated: bool,
     ) -> Result<(Arc<dyn Captures>, CaptureRequest, InstanceId, ProviderKind), EffectError> {
-        let (id, served, name) = written(&self.instances, write)?;
+        let (id, served, name) = written(&self.instances, write, context, delegated)?;
         let Some(captures) = served.captures.clone() else {
             return Err(ProviderError::from(
                 ProviderRefusal::new(
@@ -441,7 +451,7 @@ impl Verb for Checkpoint {
         call: EffectCall<'_>,
     ) -> Result<Ran<Out<Written>>, Failure> {
         let op = OperationContext::of(&call, None);
-        let prepared = self.request(write);
+        let prepared = self.request(write, call.context, call.delegation.is_some());
         let (captures, request, id, kind) = prepared?;
         let done = captures.apply(&op, request).await?;
         of_receipt(self.receipt(&id, &kind, &done), Out::new)
@@ -455,7 +465,7 @@ impl Reconcile for Checkpoint {
         call: EffectCall<'_>,
     ) -> Result<Reconciled<Out<Written>>, Failure> {
         let at = sw_compute::LookupContext::of(&call);
-        let prepared = self.request(write);
+        let prepared = self.request(write, call.context, call.delegation.is_some());
         let (captures, request, id, kind) = prepared?;
         Ok(match captures.reconcile(&at, &request).await? {
             Disposition::Completed {
@@ -504,7 +514,7 @@ impl<S: Variant> Verb for Transition<S> {
         call: EffectCall<'_>,
     ) -> Result<Ran<Out<Written>>, Failure> {
         let op = OperationContext::of(&call, None);
-        let prepared = self.request(write);
+        let prepared = self.request(write, call.context, call.delegation.is_some());
         let (lifecycle, request, id, kind) = prepared?;
         let done = lifecycle.transition(&op, request).await?;
         let wake = if self.action == LifecycleAction::Start
@@ -616,7 +626,7 @@ impl<S: Variant<Class = ReconcilableWrite>> Reconcile for Transition<S> {
         call: EffectCall<'_>,
     ) -> Result<Reconciled<Out<Written>>, Failure> {
         let at = sw_compute::LookupContext::of(&call);
-        let prepared = self.request(write);
+        let prepared = self.request(write, call.context, call.delegation.is_some());
         let (lifecycle, request, id, kind) = prepared?;
         Ok(match lifecycle.reconcile(&at, &request).await? {
             Disposition::Completed {

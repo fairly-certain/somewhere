@@ -36,6 +36,7 @@ pub(crate) struct ComputeBriefPacket {
     fold: Digest<Fold>,
     freshness: Arc<ProviderFreshnessTracker>,
     local_pressure: Option<Arc<dyn HostPressureSource>>,
+    provider_owners: Arc<BTreeMap<String, String>>,
 }
 
 impl ComputeBriefPacket {
@@ -56,7 +57,13 @@ impl ComputeBriefPacket {
             fold,
             freshness,
             local_pressure,
+            provider_owners: Arc::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn with_provider_owners(mut self, owners: BTreeMap<String, String>) -> Self {
+        self.provider_owners = Arc::new(owners);
+        self
     }
 }
 
@@ -82,7 +89,13 @@ impl Packet for ComputeBriefPacket {
         let parsed_rows = parse_providers(providers_view);
         let alerts = collect_brief_alerts(&self.freshness, notifications_view, &parsed_rows);
         let host = resolve_host_pressure(&parsed_rows, &ledgers, self.local_pressure.as_deref());
-        let mut payload = build_payload(host, &parsed_rows, &ledgers, alerts);
+        let mut payload = build_payload_with_owners(
+            host,
+            &parsed_rows,
+            &ledgers,
+            alerts,
+            self.provider_owners.as_ref(),
+        );
         let limit = brief_byte_budget(non_catalog_provider_count(&parsed_rows));
         shrink_to_budget(&mut payload, limit);
 
@@ -326,11 +339,12 @@ fn is_unpriced_local_free(row: &ProviderRow) -> bool {
     is_local_residency && row.health == Health::Ok && !economics_degraded
 }
 
-fn build_payload(
+fn build_payload_with_owners(
     host: BriefHost,
     rows: &[(String, ProviderRow)],
     ledgers: &BTreeMap<String, Ledger>,
     mut alerts: Vec<String>,
+    provider_owners: &BTreeMap<String, String>,
 ) -> ComputeBriefPayload {
     sort_brief_alerts(&mut alerts);
     let mut pools_by_key: BTreeMap<String, BriefPool> = BTreeMap::new();
@@ -345,6 +359,7 @@ fn build_payload(
             catalog_omitted += 1;
             continue;
         }
+        let owner_context = provider_owners.get(&row.instance).cloned();
         let billing = row
             .economics
             .as_ref()
@@ -391,6 +406,7 @@ fn build_payload(
                         pool: row.instance.clone(),
                         account_scope: None,
                         owner: Some("local".into()),
+                        owner_context,
                         kind: row.kind.clone(),
                         billing_model: BillingModel::LocalFree.as_str().into(),
                         residency: residency_of(row),
@@ -419,6 +435,7 @@ fn build_payload(
                         pool: row.instance.clone(),
                         account_scope: None,
                         owner: Some("local".into()),
+                        owner_context,
                         kind: row.kind.clone(),
                         billing_model: "unknown".into(),
                         residency: residency_of(row),
@@ -451,7 +468,12 @@ fn build_payload(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| row.kind.clone(), str::to_owned);
-                let group_key = format!("1:{}:{}", row.kind, scope_key);
+                let group_key = format!(
+                    "1:{}:{}:{}",
+                    row.kind,
+                    scope_key,
+                    owner_context.as_deref().unwrap_or("")
+                );
                 let profile = BriefProfile {
                     id: row.instance.clone(),
                     mem_mib: profile_mem_mib(row),
@@ -462,6 +484,7 @@ fn build_payload(
                     pool: row.kind.clone(),
                     account_scope: econ.account_scope.clone(),
                     owner: Some("local".into()),
+                    owner_context,
                     kind: row.kind.clone(),
                     billing_model: BillingModel::IncludedPool.as_str().into(),
                     residency: residency_of(row),
@@ -622,6 +645,15 @@ mod tests {
         Allowance, Cost, DataJurisdiction, DataLocality, DataResidency, EconomicsSource, PriceTier,
         ProviderEconomics, QuotaWindow, Quotas,
     };
+
+    fn build_payload(
+        host: BriefHost,
+        rows: &[(String, ProviderRow)],
+        ledgers: &BTreeMap<String, Ledger>,
+        alerts: Vec<String>,
+    ) -> ComputeBriefPayload {
+        build_payload_with_owners(host, rows, ledgers, alerts, &BTreeMap::new())
+    }
 
     fn quiet_host() -> BriefHost {
         BriefHost {
@@ -1788,6 +1820,42 @@ mod tests {
                     serde_json::to_string(&rev_payload).expect("json")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pools_split_by_owner_context_and_preserve_owner_when_profiles_trim() {
+        let rows = vec![
+            boat_row("boat-default", "acct-a", &[]),
+            boat_row("boat-ops", "acct-b", &[]),
+            // Even when two instances share the same kind AND account_scope, distinct owners stay separate.
+            boat_row("boat-shared-scope-a", "same-scope", &[]),
+            boat_row("boat-shared-scope-b", "same-scope", &[]),
+        ];
+        let owners = BTreeMap::from([
+            ("boat-default".into(), "default".into()),
+            ("boat-ops".into(), "ops".into()),
+            ("boat-shared-scope-a".into(), "default".into()),
+            ("boat-shared-scope-b".into(), "ops".into()),
+        ]);
+        let mut payload =
+            build_payload_with_owners(quiet_host(), &rows, &BTreeMap::new(), Vec::new(), &owners);
+        assert_eq!(payload.active_pools.len(), 4);
+        assert_eq!(
+            payload.active_pools[0].owner_context.as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            payload.active_pools[1].owner_context.as_deref(),
+            Some("ops")
+        );
+        // Tight budget trims profiles to empty while keeping owner_context intact.
+        shrink_to_budget(&mut payload, 700);
+        for pool in &payload.active_pools {
+            assert!(
+                pool.owner_context.is_some(),
+                "owner_context must survive budget trimming: {pool:?}"
+            );
         }
     }
 }

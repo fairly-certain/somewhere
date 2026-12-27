@@ -42,6 +42,8 @@ pub struct Transport {
     pub(crate) device_seats: Option<Arc<dyn crate::devices::DeviceSeats>>,
     pub(crate) host_tailscale: Option<Arc<dyn crate::host_tailscale::HostTailscale>>,
     pub(crate) allowed_contexts: crate::context::AllowedContexts,
+    pub(crate) context_view_policy: Option<Arc<dyn views::ContextViewPolicy>>,
+    pub(crate) context_boundary_policy: Option<Arc<dyn views::ContextBoundaryPolicy>>,
     pub(crate) client_devices: Option<Arc<dyn crate::client_devices::ClientDevices>>,
     pub(crate) offload_artifacts: Option<Arc<dyn sw_compute::OffloadArtifactStore>>,
     pub(crate) transfer_copy: Option<Arc<dyn crate::transfer_copy::TransferCopy>>,
@@ -101,6 +103,8 @@ impl Transport {
             device_seats: None,
             host_tailscale: None,
             allowed_contexts: crate::context::AllowedContexts::default(),
+            context_view_policy: None,
+            context_boundary_policy: None,
             client_devices: None,
             offload_artifacts: None,
             transfer_copy: None,
@@ -350,6 +354,9 @@ impl Api for Transport {
             Ok(intent) => intent,
             Err(refusal) => return refuse!(SubmitIntentResponse, refusal),
         };
+        if let Err(refusal) = self.check_context_boundary(&intent) {
+            return refuse!(SubmitIntentResponse, refusal);
+        }
         // An Intent whose machine another daemon owns is carried there under a proxy, and
         // the client is answered with the Operation the owner admitted.
         if let Some(owner) = self.daemon.owner_of(&intent).await {
@@ -657,7 +664,15 @@ impl Api for Transport {
             offset,
             context: caller.context.clone(),
         };
-        match views::read_wire(&self.daemon, &reader, read, self.readiness()).await {
+        match views::read_wire_with_policy(
+            &self.daemon,
+            &reader,
+            read,
+            self.readiness(),
+            self.context_view_policy(),
+        )
+        .await
+        {
             Ok(view) => GetViewResponse::Status200(Box::new(view)),
             Err(refusal) => refuse!(GetViewResponse, refusal),
         }

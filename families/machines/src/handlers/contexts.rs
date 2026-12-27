@@ -187,7 +187,10 @@ impl Instances {
     /// Never merges stale previously-loaded `persisted` cache over a freshly repaired file;
     /// only merges genuinely pending `unsaved` mutations and persists them BEFORE clearing
     /// `unsaved` and `load_error`.
-    fn ensure_loaded_locked(&self, guard: &mut MachineContextsState) -> Result<(), EffectError> {
+    pub(super) fn ensure_loaded_locked(
+        &self,
+        guard: &mut MachineContextsState,
+    ) -> Result<(), EffectError> {
         if self.machine_contexts_path.is_none() {
             self.normalize_legacy_instance_keys(&mut guard.persisted);
             return Ok(());

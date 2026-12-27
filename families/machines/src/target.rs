@@ -31,8 +31,13 @@ impl Target {
         op: &OperationContext,
         machine: &str,
         instance: Option<&str>,
+        context: &sw_kernel_types::ContextId,
+        delegated: bool,
     ) -> Result<Self, EffectError> {
         let (id, served, name) = instances.target(machine, instance)?;
+        let qualified = format!("{}/{}", served.kind, name.name);
+        instances
+            .check_machine_context_visibility(&id, &name.name, &qualified, context, delegated)?;
         let executor = served.guest.clone().ok_or_else(|| {
             refused(
                 SW_MACHINE_GUEST_UNREACHABLE,

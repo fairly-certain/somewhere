@@ -1,5 +1,5 @@
 //! Real production `DaemonDispatch::lookup_start` test over an in-process `sw_core::Composer`
-//! + `Daemon`, proving that child-scope lookup matches the original `machine.start.v1`
+//! and `Daemon`, proving that child-scope lookup matches the original `machine.start.v1`
 //! submission once `WakeObligation::parent_operation` is restored.
 
 use std::collections::BTreeMap;

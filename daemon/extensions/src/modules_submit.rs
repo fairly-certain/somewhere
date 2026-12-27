@@ -146,6 +146,35 @@ pub(crate) async fn submit_settled_within_context(
     wait_for: Duration,
     context: ContextId,
 ) -> Result<String, String> {
+    submit_settled_detail_in_context(daemon, key, capability, arguments, wait_for, context)
+        .await
+        .map(|(state, _)| state)
+}
+
+/// Submits `capability` in `context`, awaits settlement up to [`GRANT_WAIT`], and returns
+/// `Ok(true)` only when it succeeded with `output["module"]["state"] == "ready"`.
+pub(crate) async fn submit_settled_ready_in_context(
+    daemon: &Daemon,
+    key: &str,
+    capability: &str,
+    arguments: Value,
+    context: ContextId,
+) -> Result<bool, String> {
+    submit_settled_detail_in_context(daemon, key, capability, arguments, GRANT_WAIT, context)
+        .await
+        .map(|(state, module_state)| {
+            state == "succeeded" && module_state.as_deref() == Some("ready")
+        })
+}
+
+async fn submit_settled_detail_in_context(
+    daemon: &Daemon,
+    key: &str,
+    capability: &str,
+    arguments: Value,
+    wait_for: Duration,
+    context: ContextId,
+) -> Result<(String, Option<String>), String> {
     let intent = Intent {
         principal: Principal::Daemon(daemon.info().id),
         delegation: None,
@@ -163,7 +192,7 @@ pub(crate) async fn submit_settled_within_context(
         | sw_kernel::Submitted::Existing { operation } => operation,
         other => return Err(format!("was not accepted: {other:?}")),
     };
-    let read_settled = async || -> Result<Option<String>, String> {
+    let read_settled = async || -> Result<Option<(String, Option<String>)>, String> {
         let Some(read) = daemon
             .operation(operation)
             .await
@@ -175,14 +204,21 @@ pub(crate) async fn submit_settled_within_context(
             return Ok(None);
         }
         let state = read.record.state.as_str().to_owned();
-        Ok(Some(
-            match read.record.result.as_ref().and_then(|r| r.error.as_ref()) {
-                Some(error) if state != "succeeded" => {
-                    format!("{state}: {} {}", error.reason, error.message)
-                }
-                _ => state,
-            },
-        ))
+        let module_state = read
+            .record
+            .result
+            .as_ref()
+            .and_then(|r| r.output.get("module"))
+            .and_then(|m| m.get("state"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let outcome = match read.record.result.as_ref().and_then(|r| r.error.as_ref()) {
+            Some(error) if state != "succeeded" => {
+                format!("{state}: {} {}", error.reason, error.message)
+            }
+            _ => state,
+        };
+        Ok(Some((outcome, module_state)))
     };
     let wait = async {
         loop {
@@ -202,32 +238,6 @@ pub(crate) async fn submit_settled_within_context(
         Ok(result) => result,
         Err(_) => Err(format!("{operation} did not settle within {wait_for:?}")),
     }
-}
-
-/// Submits a lifecycle Intent as the daemon's own in `context`.
-pub(crate) async fn submit_in_context(
-    daemon: &Daemon,
-    key: &str,
-    capability: &str,
-    arguments: Value,
-    context: ContextId,
-) -> Result<(), String> {
-    let intent = Intent {
-        principal: Principal::Daemon(daemon.info().id),
-        delegation: None,
-        parent: None,
-        key: IntentKey::new(key.to_owned()).map_err(|e| e.to_string())?,
-        capability: CapabilityName::new(capability).map_err(|e| e.to_string())?,
-        arguments,
-        expires: None,
-        preconditions: Vec::new(),
-        context,
-    };
-    daemon
-        .submit(intent)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 /// Merges global `[bundles.<id>].settings` with a Context override (shallow object merge;

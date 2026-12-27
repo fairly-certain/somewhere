@@ -431,6 +431,7 @@ mod tests {
             pressure,
             startup_intents,
             allowed_contexts,
+            context_policies,
             convergence,
             vpn_keeper,
         } = compose(
@@ -517,6 +518,7 @@ mod tests {
                         .expect("client devices"),
                     web_proxy,
                     fast,
+                    context_policies,
                     pressure,
                     startup_intents,
                     allowed_contexts,

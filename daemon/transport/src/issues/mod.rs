@@ -237,6 +237,17 @@ pub async fn issues_page(
     live: Option<&dyn crate::server::Readiness>,
     all_contexts: bool,
 ) -> Result<ViewPage, Refusal> {
+    issues_page_with_policy(daemon, reader, query, live, None, all_contexts).await
+}
+
+pub(crate) async fn issues_page_with_policy(
+    daemon: &Daemon,
+    reader: &Reader,
+    query: &Query,
+    live: Option<&dyn crate::server::Readiness>,
+    view_policy: Option<&dyn crate::views::ContextViewPolicy>,
+    all_contexts: bool,
+) -> Result<ViewPage, Refusal> {
     let (
         mut machines_page,
         hosts_page,
@@ -260,7 +271,12 @@ pub async fn issues_page(
     );
 
     if !all_contexts && let Some(page) = machines_page.as_mut() {
-        crate::views::filter_rows_for_context(&mut page.rows, &query.context);
+        crate::views::filter_rows_for_context_with_policy(
+            &mut page.rows,
+            &query.context,
+            reader.delegation.is_some(),
+            view_policy,
+        );
     }
     if !all_contexts && let Some(page) = modules_page.as_mut() {
         crate::views::filter_rows_for_context(&mut page.rows, &query.context);

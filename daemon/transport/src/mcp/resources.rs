@@ -261,13 +261,16 @@ impl Mcp {
         let read_daemon = read.name == "daemon";
         let view = match self.local.as_ref().filter(|_| read_daemon) {
             Some(local) => self.daemon_view(local, &r.reader, read).await?,
-            None => match views::read(
+            None => match views::read_with_policy(
                 &self.daemon,
                 &r.reader,
                 read,
                 self.local
                     .as_ref()
                     .and_then(crate::server::Transport::readiness),
+                self.local
+                    .as_ref()
+                    .and_then(crate::server::Transport::context_view_policy),
             )
             .await
             {

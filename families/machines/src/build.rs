@@ -273,6 +273,8 @@ impl Reads {
             &op,
             &asked.machine,
             asked.instance.as_deref(),
+            call.context,
+            call.delegation.is_some(),
         )
         .await?;
         let (capability, argv, component) = match self.read {

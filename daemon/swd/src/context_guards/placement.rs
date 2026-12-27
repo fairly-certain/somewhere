@@ -46,7 +46,7 @@ fn check_instance_or_qualified(
     policy.check_instance(context, delegated, entry)
 }
 
-fn check_placement_plan_args(
+pub(super) fn check_placement_plan_args(
     policy: &ProviderBoundaryPolicy,
     context: &ContextId,
     delegated: bool,

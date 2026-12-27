@@ -625,12 +625,21 @@ pub(crate) fn open_and_register_compute(
         contract_version: sw_contract::CONTRACT_VERSION,
         follow: true,
     };
-    sw_family_compute::register_with_policy_spend_and_artifacts(
+    let provider_owners = config
+        .instances
+        .iter()
+        .filter_map(|spec| {
+            crate::contexts::context_for_provider(&config.contexts, &spec.id)
+                .map(|ctx| (spec.id.clone(), ctx.as_str().to_owned()))
+        })
+        .collect();
+    sw_family_compute::register_with_policy_spend_artifacts_and_owners(
         composer,
         compute,
         allowance,
         daily_spend,
         Some(store.clone()),
+        provider_owners,
     )
     .map_err(|e| e.to_string())?;
     Ok(store)

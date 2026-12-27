@@ -973,6 +973,37 @@ mod tests {
                 tasks: Mutex::new(JoinSet::new()),
             })
         }
+
+        pub(crate) fn test_stub_exited(
+            start: OperationId,
+            dir: PathBuf,
+            detail: &str,
+        ) -> Arc<Self> {
+            let (r, _w) = tokio::io::duplex(64);
+            let (_r2, w2) = tokio::io::duplex(64);
+            let (conn, _inbox) = Conn::open(BufReader::new(r), w2);
+            let (exit_tx, exit) = watch::channel(Some(detail.to_owned()));
+            drop(exit_tx);
+            Arc::new(Self {
+                conn,
+                child: Mutex::new(None),
+                group: None,
+                dir,
+                start,
+                supervision: Mutex::new(Supervision::Serving),
+                limit: Arc::new(Limit::new(1)),
+                asking: Mutex::default(),
+                parked: Mutex::default(),
+                active_calls: Mutex::default(),
+                bound_authority: Mutex::default(),
+                principal: None,
+                stopping: AtomicBool::new(false),
+                exit,
+                stderr: Arc::new(Mutex::new(String::new())),
+                boxed: false,
+                tasks: Mutex::new(JoinSet::new()),
+            })
+        }
     }
 
     #[test]
