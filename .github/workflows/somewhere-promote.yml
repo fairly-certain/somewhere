@@ -39,7 +39,7 @@ jobs:
       TARGET_CHANNEL: ${{ inputs.target_channel }}
       TARGET_VERSION: ${{ inputs.target_version }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -447,13 +447,13 @@ jobs:
             exit 0
           fi
           printf 'enabled=true\n' >>"${GITHUB_OUTPUT}"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.token-check.outputs.enabled == 'true'
         with:
           path: somewhere
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.token-check.outputs.enabled == 'true'
         with:
           repository: fairly-certain/homebrew-tap
