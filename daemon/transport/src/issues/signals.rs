@@ -5,16 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use super::alerts::extract_alerts;
+use super::humanize::{
+    humanize_provider, humanize_readiness, humanize_schedule, is_provider_availability_step,
+};
 use super::{
     CATEGORY_ALERT, CATEGORY_DIAGNOSTIC, CATEGORY_MODULE, CATEGORY_PROVIDER, CATEGORY_RESOURCE,
     IssueRow, IssuesInput, SEVERITY_CRITICAL, SEVERITY_INFO, SEVERITY_WARN, str_field,
 };
-
-const FLEET_ALERT_CODES: [&str; 3] = [
-    "SW_UNTRACKED_CLOUD_RESOURCES",
-    "SW_BILLING_UNMANAGEABLE",
-    "SW_DELETE_RESURRECTED",
-];
 
 pub(super) fn severity_rank(sev: &str) -> u8 {
     match sev {
@@ -111,12 +109,78 @@ pub(super) fn collect_alert_issues(
             title,
             detail: a.message,
             hint: non_empty(Some(&a.hint)),
-            stale: false,
+            ..IssueRow::default()
         });
     }
 }
 
-pub(super) fn collect_readiness_issues(readiness_rows: &[Value], raw: &mut Vec<IssueRow>) {
+fn readiness_subject(current: &Value) -> &str {
+    match str_field(current, "subject") {
+        "" => str_field(current, "key")
+            .split_once('#')
+            .map(|(a, _)| a)
+            .unwrap_or("daemon"),
+        s => s,
+    }
+}
+
+fn enrich_provider_from_readiness(
+    raw: &mut [IssueRow],
+    inst: &str,
+    detail: &str,
+    fix_hint: Option<&str>,
+) {
+    let provider_id = format!("provider:local:{inst}:health");
+    let Some(existing) = raw.iter_mut().find(|r| r.id == provider_id) else {
+        return;
+    };
+    let current_is_generic = existing
+        .technical_detail
+        .as_deref()
+        .is_none_or(|d| d.trim().is_empty() || d.starts_with("provider health is "));
+    if current_is_generic && !detail.trim().is_empty() {
+        let h = humanize_provider(inst, "", "unavailable", detail, None);
+        existing.title = h.title;
+        existing.detail = h.detail;
+        existing.remediation = h.remediation.or_else(|| existing.remediation.take());
+        existing.technical_detail = h.technical_detail;
+        if let Some(hint) = fix_hint {
+            existing.hint = Some(hint.to_owned());
+        } else if h.hint.is_some() {
+            existing.hint = h.hint;
+        }
+    } else if existing.hint.is_none()
+        && let Some(hint) = fix_hint
+    {
+        existing.hint = Some(hint.to_owned());
+    }
+}
+
+fn mentions_instance(text: &str, inst: &str) -> bool {
+    let inst_lc = inst.trim().to_ascii_lowercase();
+    if inst_lc.is_empty() {
+        return false;
+    }
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .any(|tok| tok == inst_lc)
+}
+
+pub(super) fn collect_readiness_issues(
+    readiness_rows: &[Value],
+    local_provider_instances: &mut BTreeSet<String>,
+    schedule_covered_instances: &mut BTreeSet<String>,
+    raw: &mut Vec<IssueRow>,
+) {
+    let provider_issue_instances: BTreeSet<String> = raw
+        .iter()
+        .filter_map(|r| {
+            r.id.strip_prefix("provider:local:")
+                .and_then(|rest| rest.strip_suffix(":health"))
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut deferred_schedules: Vec<&Value> = Vec::new();
     for row in readiness_rows {
         let current = row.get("current").unwrap_or(row);
         if current.get("holds").and_then(Value::as_bool) != Some(false) {
@@ -124,53 +188,147 @@ pub(super) fn collect_readiness_issues(readiness_rows: &[Value], raw: &mut Vec<I
         }
         let step = str_field(current, "step");
         let detail = str_field(current, "detail");
-        if step.is_empty() || (step == "tailnet" && detail.contains("without --tailnet")) {
+        if step.is_empty()
+            || (step == "tailnet" && detail.contains("without --tailnet"))
+            || (step == "schedules" && detail.contains("recurring schedule(s) failed"))
+        {
             continue;
         }
-        let subject = match str_field(current, "subject") {
-            "" => str_field(current, "key")
-                .split_once('#')
-                .map(|(a, _)| a)
-                .unwrap_or("daemon"),
-            s => s,
-        };
+        if step.starts_with("schedule:") {
+            deferred_schedules.push(current);
+            continue;
+        }
+        let subject = readiness_subject(current);
+        let fix_hint = extract_fix_hint(current.get("fix"));
+        let row_instance = non_empty(current.get("instance").and_then(Value::as_str));
+        let is_availability = is_provider_availability_step(step);
+        if let Some(subj_inst) = subject.strip_prefix("machine:") {
+            let inst = row_instance.as_deref().unwrap_or(subj_inst).trim();
+            if is_availability && !inst.is_empty() && provider_issue_instances.contains(inst) {
+                enrich_provider_from_readiness(raw, inst, detail, fix_hint.as_deref());
+                continue;
+            }
+        }
         let (category, severity) = if step == "disk headroom" || step == "memory pressure" {
             (CATEGORY_RESOURCE, SEVERITY_CRITICAL)
         } else {
             (CATEGORY_DIAGNOSTIC, SEVERITY_WARN)
         };
-        let title = if subject == "daemon" {
-            format!("host: {step}")
-        } else {
-            format!("{subject}: {step}")
-        };
+        let (instance, h) =
+            humanize_readiness(subject, step, detail, fix_hint, row_instance.as_deref());
+        if subject.starts_with("machine:")
+            && is_availability
+            && let Some(inst) = &instance
+        {
+            local_provider_instances.insert(inst.clone());
+            schedule_covered_instances.insert(inst.clone());
+        }
+        let machine = subject.starts_with("machine:").then(|| subject.to_owned());
         raw.push(IssueRow {
             id: format!("readiness:{subject}:{step}"),
             category: category.into(),
             severity: severity.into(),
             host: None,
-            machine: (subject != "daemon" && subject != "vpn" && subject != "machine")
-                .then(|| subject.to_owned()),
+            machine,
             context: None,
-            title,
-            detail: detail.to_owned(),
-            hint: extract_fix_hint(current.get("fix")),
+            title: h.title,
+            detail: h.detail,
+            hint: h.hint,
+            instance,
+            remediation: h.remediation,
+            technical_detail: h.technical_detail,
+            stale: str_field(current, "freshness") == "stale",
+        });
+    }
+
+    let known_local: BTreeSet<&String> = local_provider_instances
+        .union(schedule_covered_instances)
+        .collect();
+    for current in deferred_schedules {
+        let step = str_field(current, "step");
+        let detail = str_field(current, "detail");
+        let subject = readiness_subject(current);
+        let last_reason = non_empty(current.get("last_reason").and_then(Value::as_str));
+        let last_message = non_empty(current.get("last_message").and_then(Value::as_str));
+        let row_ctx =
+            non_empty(current.get("context").and_then(Value::as_str)).filter(|c| c != "default");
+        let step_no_ctx = step.split_once('@').map_or(step, |(s, _)| s);
+        let row_instance =
+            non_empty(current.get("instance").and_then(Value::as_str)).or_else(|| {
+                step_no_ctx
+                    .strip_prefix("schedule:")
+                    .and_then(|s| s.split_once(':'))
+                    .and_then(|(_, i)| non_empty(Some(i)))
+            });
+        let inv_prefix = format!("schedule:{}", sw_names::INVENTORY_POLL_V1);
+        if row_ctx.is_none()
+            && (step_no_ctx == inv_prefix
+                || step_no_ctx
+                    .strip_prefix(&inv_prefix)
+                    .is_some_and(|rest| rest.starts_with(':')))
+        {
+            let suppressed = match row_instance.as_deref() {
+                Some(inst) => schedule_covered_instances.contains(inst),
+                None => {
+                    if last_reason.as_deref() != Some("SW_PROVIDER_READ_FAILED") {
+                        false
+                    } else if known_local.len() == 1 && schedule_covered_instances.len() == 1 {
+                        true
+                    } else {
+                        let matched: Vec<&str> = known_local
+                            .iter()
+                            .copied()
+                            .map(String::as_str)
+                            .filter(|inst| {
+                                last_message
+                                    .as_deref()
+                                    .is_some_and(|m| mentions_instance(m, inst))
+                                    || mentions_instance(detail, inst)
+                            })
+                            .collect();
+                        matched.len() == 1 && schedule_covered_instances.contains(matched[0])
+                    }
+                }
+            };
+            if suppressed {
+                continue;
+            }
+        }
+        let h = humanize_schedule(
+            step,
+            row_instance.as_deref(),
+            last_message.as_deref(),
+            last_reason.as_deref(),
+            detail,
+        );
+        raw.push(IssueRow {
+            id: format!("readiness:{subject}:{step}"),
+            category: CATEGORY_DIAGNOSTIC.into(),
+            severity: SEVERITY_WARN.into(),
+            host: None,
+            machine: None,
+            context: row_ctx,
+            title: h.title,
+            detail: h.detail,
+            hint: h.hint,
+            instance: row_instance,
+            remediation: h.remediation,
+            technical_detail: h.technical_detail,
             stale: str_field(current, "freshness") == "stale",
         });
     }
 }
 
-pub(super) fn collect_provider_issues(input: &IssuesInput, raw: &mut Vec<IssueRow>) {
+pub(super) fn collect_provider_issues(
+    input: &IssuesInput,
+    covered_providers: &mut BTreeSet<(Option<String>, String)>,
+    local_provider_instances: &mut BTreeSet<String>,
+    local_provider_issues: &mut BTreeSet<String>,
+    raw: &mut Vec<IssueRow>,
+) {
     for row in &input.providers_rows {
         let current = row.get("current").unwrap_or(row);
         if bool_field(current, "catalog_only") {
-            continue;
-        }
-        let health = str_field(current, "health");
-        if health.is_empty()
-            || health.eq_ignore_ascii_case("healthy")
-            || health.eq_ignore_ascii_case("ok")
-        {
             continue;
         }
         let instance = match str_field(current, "instance") {
@@ -180,29 +338,57 @@ pub(super) fn collect_provider_issues(input: &IssuesInput, raw: &mut Vec<IssueRo
         if instance.is_empty() {
             continue;
         }
-        let detail = match (str_field(current, "detail"), str_field(current, "error")) {
+        let owner = str_field(row, "owner");
+        let is_local = owner.is_empty() || owner == input.local_daemon_id;
+        if is_local {
+            local_provider_instances.insert(instance.to_owned());
+        }
+        let health = str_field(current, "health");
+        if health.is_empty()
+            || health.eq_ignore_ascii_case("healthy")
+            || health.eq_ignore_ascii_case("ok")
+        {
+            continue;
+        }
+        let kind = match str_field(current, "kind") {
+            "" => str_field(current, "backend"),
+            k => k,
+        };
+        let raw_detail = match (str_field(current, "detail"), str_field(current, "error")) {
             (d, _) if !d.is_empty() => d.to_owned(),
             (_, e) if !e.is_empty() => e.to_owned(),
             _ => format!("provider health is {health}"),
         };
-        let owner = str_field(row, "owner");
-        let host = (!owner.is_empty() && owner != input.local_daemon_id).then(|| {
-            input
+        let (id, host, owner_key) = if is_local {
+            local_provider_issues.insert(instance.to_owned());
+            (format!("provider:local:{instance}:health"), None, None)
+        } else {
+            let peer = input
                 .peer_names
                 .get(owner)
                 .cloned()
-                .unwrap_or_else(|| owner.to_owned())
-        });
+                .unwrap_or_else(|| owner.to_owned());
+            (
+                format!("provider:{owner}:{instance}:health"),
+                Some(peer),
+                Some(owner.to_owned()),
+            )
+        };
+        covered_providers.insert((owner_key, instance.to_owned()));
+        let h = humanize_provider(instance, kind, health, &raw_detail, host.as_deref());
         raw.push(IssueRow {
-            id: format!("provider:{instance}:health"),
+            id,
             category: CATEGORY_PROVIDER.into(),
             severity: SEVERITY_WARN.into(),
             host,
             machine: None,
             context: None,
-            title: format!("provider {instance}: {health}"),
-            detail,
-            hint: Some("sw provider list --refresh".into()),
+            title: h.title,
+            detail: h.detail,
+            hint: h.hint,
+            instance: Some(instance.to_owned()),
+            remediation: h.remediation,
+            technical_detail: h.technical_detail,
             stale: !row
                 .get("reachable")
                 .and_then(Value::as_bool)
@@ -269,7 +455,7 @@ pub(super) fn collect_module_issues(modules_rows: &[Value], raw: &mut Vec<IssueR
             title,
             detail,
             hint: Some(module_remediation_hint(bundle, reason)),
-            stale: false,
+            ..IssueRow::default()
         });
     }
 }
@@ -320,129 +506,6 @@ pub fn merge_issues(items: Vec<IssueRow>) -> Vec<IssueRow> {
             .then_with(|| a.id.cmp(&b.id))
     });
     out
-}
-
-struct ExtractedAlert {
-    code: String,
-    severity: String,
-    subject: String,
-    message: String,
-    hint: String,
-}
-
-fn extract_alerts(rows: &[Value]) -> Vec<ExtractedAlert> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for row in rows {
-        if row.get("alert").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        let Some(code) = classify_fleet_alert(row) else {
-            continue;
-        };
-        let subject = str_field(row, "subject").to_owned();
-        let message = alert_message(&code, row);
-        let hint = alert_hint(&code, row);
-        if !seen.insert(format!("{code}\0{subject}\0{message}")) {
-            continue;
-        }
-        out.push(ExtractedAlert {
-            code,
-            severity: SEVERITY_CRITICAL.into(),
-            subject,
-            message,
-            hint,
-        });
-    }
-    out
-}
-
-fn classify_fleet_alert(row: &Value) -> Option<String> {
-    let mut candidates: Vec<&str> = Vec::new();
-    if let Some(current) = row.get("current") {
-        for key in [
-            "reason",
-            "code",
-            "reason_code",
-            "alert_code",
-            "error_reason",
-        ] {
-            let s = str_field(current, key);
-            if !s.is_empty() {
-                candidates.push(s);
-            }
-        }
-        if let Some(err) = current.get("error") {
-            for key in ["reason", "code"] {
-                let s = str_field(err, key);
-                if !s.is_empty() {
-                    candidates.push(s);
-                }
-            }
-        }
-    }
-    for key in ["rule", "reason", "subject", "message"] {
-        let s = str_field(row, key);
-        if !s.is_empty() {
-            candidates.push(s);
-        }
-    }
-    for candidate in candidates {
-        for code in FLEET_ALERT_CODES {
-            if candidate.contains(code) {
-                return Some(code.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn alert_message(code: &str, row: &Value) -> String {
-    let msg = str_field(row, "message");
-    if !msg.is_empty() {
-        return msg.to_owned();
-    }
-    if let Some(current) = row.get("current") {
-        for key in ["message", "detail", "summary"] {
-            let s = str_field(current, key);
-            if !s.is_empty() {
-                return s.to_owned();
-            }
-        }
-    }
-    match code {
-        "SW_UNTRACKED_CLOUD_RESOURCES" => {
-            "provider reports live cloud resources outside daemon ownership".into()
-        }
-        "SW_BILLING_UNMANAGEABLE" => {
-            "provider billing state cannot be reconciled automatically".into()
-        }
-        "SW_DELETE_RESURRECTED" => "a deleted cloud resource reappeared on the provider".into(),
-        _ => code.to_owned(),
-    }
-}
-
-fn alert_hint(code: &str, row: &Value) -> String {
-    if let Some(current) = row.get("current") {
-        let h = str_field(current, "hint");
-        if !h.is_empty() {
-            return h.to_owned();
-        }
-    }
-    match code {
-        "SW_UNTRACKED_CLOUD_RESOURCES" => {
-            "Run `sw provider list --refresh` to refresh counts and `sw ownership` to inspect unmatched resources."
-                .into()
-        }
-        "SW_BILLING_UNMANAGEABLE" => {
-            "Inspect the provider dashboard and run `sw provider list --refresh`.".into()
-        }
-        "SW_DELETE_RESURRECTED" => {
-            "Run `sw machine destroy --yes --force` or delete the instance in the provider console."
-                .into()
-        }
-        _ => String::new(),
-    }
 }
 
 fn extract_fix_hint(fix: Option<&Value>) -> Option<String> {

@@ -1766,6 +1766,7 @@ fn persistently_failing_schedule_stays_above_threshold_and_bounded_until_success
         read(store, op)
     };
 
+    let expected_keep = crate::schedule::backoff_retain_results(&schedule);
     let open = vec![
         NewEntry::new(
             op,
@@ -1821,23 +1822,19 @@ fn persistently_failing_schedule_stays_above_threshold_and_bounded_until_success
         "compacted 3-failure schedule must stay at or above FAILING_SCHEDULE_THRESHOLD"
     );
 
-    // 2 more identical transient failures (5 total) -> compact -> O(1) bounded at 3 Results.
-    for i in 4..=5i64 {
+    // 7 more identical transient failures (10 total) -> compact -> bounded at backoff cap (6).
+    for i in 4..=10i64 {
         append_run(&mut store, &mut writer, i * 5, transient_fail());
     }
-    let after_5 = compact_now(&mut store, &mut writer, 30);
-    let rec_5 = fold(&after_5).unwrap();
-    let result_count_5 = after_5
+    let after_10 = compact_now(&mut store, &mut writer, 60);
+    let rec_10 = fold(&after_10).unwrap();
+    let count_10 = after_10
         .iter()
         .filter(|e| matches!(e.body, Body::Result(_)))
         .count();
-    assert_eq!(result_count_5, FAILING_SCHEDULE_THRESHOLD as usize);
-    assert!(rec_5.schedule.as_ref().unwrap().consecutive_failures >= FAILING_SCHEDULE_THRESHOLD);
-    assert!(
-        after_5.len() <= 8,
-        "journal must stay O(1) bounded, got {}",
-        after_5.len()
-    );
+    assert_eq!((expected_keep, count_10), (6, 6));
+    assert!(rec_10.schedule.as_ref().unwrap().consecutive_failures >= expected_keep as u32);
+    assert!(after_10.len() <= 12, "got {}", after_10.len());
 
     // Subsequent Succeeded read -> compact -> drops all old failed Results (at most 1 previous kept).
     append_run(

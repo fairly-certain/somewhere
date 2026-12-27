@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -847,5 +848,67 @@ func TestBundleInstallRefusesAllowDestinationsForUntrustedBundles(t *testing.T) 
 	var cliErr *clierror.Error
 	if !errors.As(err, &cliErr) || cliErr.Code != "SW_ARGUMENTS_INVALID" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTypeScriptBuildModalBridgeBaseResolution(t *testing.T) {
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "config")
+	bundlesRoot := filepath.Join(dir, "bundles")
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	genDir := filepath.Join(bundlesRoot, "sw-kind-modal", "abc123")
+	if err := os.MkdirAll(genDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundlesRoot, "sw-kind-modal", ".current"), []byte("abc123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"destinations":[{"name":"modal","base":"https://ws--forge-modal-bridge-api.modal.run/"}]}`
+	if err := os.WriteFile(filepath.Join(genDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-modal bundles never inline MODAL_BRIDGE_BASE.
+	t.Setenv("MODAL_BRIDGE_BASE", "https://env.modal.run")
+	if args, env := typeScriptBuildArgsAndEnv("sw-kind-boat", cfgPath, bundlesRoot); args != nil || env != nil {
+		t.Fatalf("non-modal got args=%v env=%v, want nil", args, env)
+	}
+
+	// 1. Env var wins and trims trailing slash; only MODAL_BRIDGE_BASE* is inlined.
+	args, env := typeScriptBuildArgsAndEnv("sw-kind-modal", cfgPath, bundlesRoot)
+	if !slices.Equal(args, []string{"--env=MODAL_BRIDGE_BASE*"}) || env["MODAL_BRIDGE_BASE"] != "https://env.modal.run" || len(env) != 1 {
+		t.Fatalf("env override got args=%v env=%v", args, env)
+	}
+
+	// 2. Without env var, secrets.env wins over installed manifest (ignoring tokens and comments).
+	t.Setenv("MODAL_BRIDGE_BASE", "")
+	secretsEnv := "# comment\nMODAL_BRIDGE_TOKEN=super-secret\nexport MODAL_BRIDGE_BASE=\"https://secrets.modal.run/\"\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "secrets.env"), []byte(secretsEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, env = typeScriptBuildArgsAndEnv("sw-kind-modal", cfgPath, bundlesRoot)
+	if !slices.Equal(args, []string{"--env=MODAL_BRIDGE_BASE*"}) || env["MODAL_BRIDGE_BASE"] != "https://secrets.modal.run" || len(env) != 1 {
+		t.Fatalf("secrets.env fallback got args=%v env=%v", args, env)
+	}
+
+	// 3. Without env or secrets.env, falls back to active installed manifest.
+	if err := os.Remove(filepath.Join(cfgDir, "secrets.env")); err != nil {
+		t.Fatal(err)
+	}
+	args, env = typeScriptBuildArgsAndEnv("sw-kind-modal", cfgPath, bundlesRoot)
+	if !slices.Equal(args, []string{"--env=MODAL_BRIDGE_BASE*"}) || env["MODAL_BRIDGE_BASE"] != "https://ws--forge-modal-bridge-api.modal.run" {
+		t.Fatalf("installed manifest fallback got args=%v env=%v", args, env)
+	}
+
+	// 4. Placeholder default in installed manifest is ignored.
+	placeholder := `{"destinations":[{"name":"modal","base":"https://forge-modal-bridge.modal.run"}]}`
+	if err := os.WriteFile(filepath.Join(genDir, "manifest.json"), []byte(placeholder), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if args, env := typeScriptBuildArgsAndEnv("sw-kind-modal", cfgPath, bundlesRoot); args != nil || env != nil {
+		t.Fatalf("placeholder manifest should not be inlined, got args=%v env=%v", args, env)
 	}
 }

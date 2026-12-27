@@ -93,7 +93,23 @@ function resolveDefaultModalBridgeBase(): string {
   const candidates = [join(dirname(process.execPath), "manifest.json")];
   try {
     const h = userInfo().homedir;
-    if (h) candidates.push(join(h, ".config", "somewhere", "bundles", "sw-kind-modal", "manifest.json"));
+    if (h) {
+      for (const root of [
+        join(h, ".local", "state", "somewhere", "bundles", "sw-kind-modal"),
+        join(h, "Library", "Application Support", "somewhere", "bundles", "sw-kind-modal"),
+      ]) {
+        try {
+          const cur = readFileSync(join(root, ".current"), "utf8").trim();
+          if (cur && !cur.includes("/") && !cur.includes("\\") && cur !== "." && cur !== "..") {
+            candidates.push(join(root, cur, "manifest.json"));
+          }
+        } catch {
+          // Ignore missing .current pointer.
+        }
+        candidates.push(join(root, "manifest.json"));
+      }
+      candidates.push(join(h, ".config", "somewhere", "bundles", "sw-kind-modal", "manifest.json"));
+    }
   } catch {
     // Ignore passwd lookup failures in minimal environments.
   }

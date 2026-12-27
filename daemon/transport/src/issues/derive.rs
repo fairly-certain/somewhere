@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use sw_kernel::{CoverageStatus, Freshness};
 
+use super::humanize::humanize_provider;
 use super::signals::{
     bool_field, collect_alert_issues, collect_module_issues, collect_provider_issues,
     collect_readiness_issues, merge_issues, non_empty,
@@ -110,6 +111,14 @@ fn build_peer_owned_keys(input: &IssuesInput) -> BTreeSet<String> {
     keys
 }
 
+struct DeriveState {
+    covered_providers: BTreeSet<(Option<String>, String)>,
+    local_provider_instances: BTreeSet<String>,
+    local_provider_issues: BTreeSet<String>,
+    failed_authorities: BTreeSet<String>,
+    failed_sources: BTreeSet<String>,
+}
+
 /// Derives deduplicated, deterministically sorted [`IssueRow`]s from [`IssuesInput`].
 pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
     let mut raw: Vec<IssueRow> = Vec::new();
@@ -125,37 +134,47 @@ pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
         &mut alert_untracked,
     );
 
-    let mut failed_authorities = BTreeSet::new();
-    let mut failed_sources = BTreeSet::new();
+    let mut state = DeriveState {
+        covered_providers: BTreeSet::new(),
+        local_provider_instances: BTreeSet::new(),
+        local_provider_issues: BTreeSet::new(),
+        failed_authorities: BTreeSet::new(),
+        failed_sources: BTreeSet::new(),
+    };
     let source_host_name = index_source_host_names(input);
 
-    collect_coverage_issues(
+    collect_provider_issues(
         input,
-        &source_host_name,
-        &mut failed_authorities,
-        &mut failed_sources,
+        &mut state.covered_providers,
+        &mut state.local_provider_instances,
+        &mut state.local_provider_issues,
         &mut raw,
     );
+    collect_coverage_issues(input, &source_host_name, &mut state, &mut raw);
 
     let stuck_sources = index_stuck_sources(&input.machines_rows);
     collect_host_issues(
         input,
-        &failed_authorities,
-        &mut failed_sources,
+        &state.failed_authorities,
+        &mut state.failed_sources,
         &seen_messages,
         &stuck_sources,
         &mut raw,
     );
     collect_machine_issues(
         input,
-        &failed_authorities,
-        &failed_sources,
+        &state.failed_authorities,
+        &state.failed_sources,
         &alert_untracked,
         &peer_owned_keys,
         &mut raw,
     );
-    collect_readiness_issues(&input.readiness_rows, &mut raw);
-    collect_provider_issues(input, &mut raw);
+    collect_readiness_issues(
+        &input.readiness_rows,
+        &mut state.local_provider_instances,
+        &mut state.local_provider_issues,
+        &mut raw,
+    );
     collect_module_issues(&input.modules_rows, &mut raw);
 
     merge_issues(raw)
@@ -196,14 +215,13 @@ fn index_stuck_sources(machines_rows: &[Value]) -> BTreeSet<String> {
 fn collect_coverage_issues(
     input: &IssuesInput,
     source_host_name: &BTreeMap<String, String>,
-    failed_authorities: &mut BTreeSet<String>,
-    failed_sources: &mut BTreeSet<String>,
+    state: &mut DeriveState,
     raw: &mut Vec<IssueRow>,
 ) {
     for cov in &input.machines_coverage {
         if is_authority_source(&cov.source) {
             if cov.status != CoverageStatus::Checked {
-                failed_authorities.insert(cov.source.clone());
+                state.failed_authorities.insert(cov.source.clone());
                 let label = input
                     .peer_names
                     .get(&cov.source)
@@ -240,34 +258,63 @@ fn collect_coverage_issues(
                     detail,
                     hint: Some(hint.into()),
                     stale: true,
+                    ..IssueRow::default()
                 });
             }
             continue;
         }
         if cov.status != CoverageStatus::Checked {
-            if let Some((origin, _)) = cov.source.split_once('/')
-                && failed_authorities.contains(origin)
+            let (owner_opt, inst) = match cov.source.split_once('/') {
+                Some((origin, rest)) => (Some(origin.to_owned()), rest),
+                None => (None, cov.source.as_str()),
+            };
+            if let Some(origin) = owner_opt.as_deref()
+                && state.failed_authorities.contains(origin)
             {
                 continue;
             }
-            failed_sources.insert(cov.source.clone());
+            state.failed_sources.insert(cov.source.clone());
+            if state
+                .covered_providers
+                .contains(&(owner_opt.clone(), inst.to_owned()))
+            {
+                continue;
+            }
             let host_name = source_host_name
                 .get(&cov.source)
                 .cloned()
                 .unwrap_or_else(|| host_label_for_source(&cov.source, &input.peer_names));
-            let display = host_display_label(&host_name, &cov.source);
-            let detail = non_empty(cov.detail.as_deref())
+            let peer_name = owner_opt.as_deref().map(|origin| {
+                input
+                    .peer_names
+                    .get(origin)
+                    .map(String::as_str)
+                    .unwrap_or(origin)
+            });
+            let raw_detail = non_empty(cov.detail.as_deref())
                 .unwrap_or_else(|| "provider coverage unavailable".into());
+            let h = humanize_provider(inst, "", "unavailable", &raw_detail, peer_name);
+            if owner_opt.is_none() {
+                state.local_provider_instances.insert(inst.to_owned());
+                state.local_provider_issues.insert(inst.to_owned());
+            }
             raw.push(IssueRow {
                 id: format!("host:{}@{}:error", host_name, cov.source),
                 category: CATEGORY_HOST.into(),
                 severity: SEVERITY_WARN.into(),
-                host: non_empty(Some(&host_name)),
+                host: if owner_opt.is_none() {
+                    None
+                } else {
+                    non_empty(Some(&host_name))
+                },
                 machine: None,
                 context: None,
-                title: format!("{display}: provider unavailable"),
-                detail,
-                hint: None,
+                title: h.title,
+                detail: h.detail,
+                hint: h.hint,
+                instance: non_empty(Some(inst)),
+                remediation: h.remediation,
+                technical_detail: h.technical_detail,
                 stale: cov.freshness != Freshness::Current,
             });
         }
@@ -312,7 +359,7 @@ fn collect_host_issues(
                 title: format!("{display}: error"),
                 detail: err.to_owned(),
                 hint: non_empty(current.get("hint").and_then(Value::as_str)),
-                stale: false,
+                ..IssueRow::default()
             });
             continue;
         }
@@ -334,7 +381,7 @@ fn collect_host_issues(
                     title: format!("{display}: host warning"),
                     detail: warn.to_owned(),
                     hint: non_empty(current.get("hint").and_then(Value::as_str)),
-                    stale: false,
+                    ..IssueRow::default()
                 });
             }
         }
@@ -351,8 +398,7 @@ fn collect_host_issues(
                     context: None,
                     title: format!("{display}: resource pressure"),
                     detail: r_warn.to_owned(),
-                    hint: None,
-                    stale: false,
+                    ..IssueRow::default()
                 });
             }
             let rt_err = str_field(res, "runtime_error");
@@ -366,8 +412,7 @@ fn collect_host_issues(
                     context: None,
                     title: format!("{display}: runtime metrics unavailable"),
                     detail: rt_err.to_owned(),
-                    hint: None,
-                    stale: false,
+                    ..IssueRow::default()
                 });
             }
         }
@@ -484,7 +529,7 @@ fn collect_machine_issues(
                 title: format!("{target}: stuck"),
                 detail,
                 hint: Some(format!("Restart the machine provider on {host_name}")),
-                stale: false,
+                ..IssueRow::default()
             });
         }
         if unaccounted
@@ -501,7 +546,7 @@ fn collect_machine_issues(
                 title: format!("{target}: unaccounted"),
                 detail: "running outside daemon ownership".into(),
                 hint: Some(format!("sw fleet adopt {target}")),
-                stale: false,
+                ..IssueRow::default()
             });
         }
         if !health_err.is_empty() {
@@ -514,8 +559,7 @@ fn collect_machine_issues(
                 context: row_ctx.clone(),
                 title: format!("{target}: stack health unavailable"),
                 detail: health_err.to_owned(),
-                hint: None,
-                stale: false,
+                ..IssueRow::default()
             });
         }
         let drift_sev = if state.eq_ignore_ascii_case("running") {
@@ -539,7 +583,7 @@ fn collect_machine_issues(
                 title: format!("{target}: guest daemon update available"),
                 detail,
                 hint: Some("sw fleet converge".into()),
-                stale: false,
+                ..IssueRow::default()
             });
         }
         if cli_drift {
@@ -558,7 +602,7 @@ fn collect_machine_issues(
                 title: format!("{target}: version drift"),
                 detail,
                 hint: Some(format!("sw machine sync-cli {target}")),
-                stale: false,
+                ..IssueRow::default()
             });
         }
     }

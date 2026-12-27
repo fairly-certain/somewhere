@@ -437,16 +437,9 @@ pub(crate) fn fold_views(
     artifact: &Artifacts<'_>,
     mut changed: Option<&mut Vec<String>>,
 ) {
-    // A read's source is the provider instance its receipt names, so one capability reading
-    // several instances keeps each instance's rows and coverage apart; a result with no
-    // receipt is the declared instance's.
-    let source = record
-        .receipts
-        .last()
-        .map(|r| r.provider.clone())
-        .filter(|p| !p.is_empty())
-        .or_else(|| registry.get(&record.capability).map(|d| d.provider.clone()))
-        .unwrap_or_default();
+    // A read's source is the provider instance its receipt names, else `arguments.instance`
+    // (surviving failed polls before any success and after compaction), else the declared instance.
+    let source = crate::views::read_source(record, registry);
     let mut reconcile_resources = false;
     for (name, folded) in views.iter_mut() {
         // A View restored from a compaction's snapshot already holds this entry.
@@ -477,14 +470,41 @@ pub(crate) fn fold_views(
             .and_then(|pointer| record.arguments.pointer(pointer))
             .and_then(Value::as_str)
             .map_or_else(|| source.clone(), str::to_owned);
-        if let Some(update) = decl
+        let matched_update = decl
             .updates
             .iter()
-            .find(|u| u.capability == record.capability)
-        {
-            if result.state != TerminalKind::Succeeded {
-                continue;
+            .find(|u| u.capability == record.capability);
+        if matched_update.is_none() && decl.capability != record.capability {
+            continue;
+        }
+        if result.state != TerminalKind::Succeeded {
+            if matched_update.is_none_or(|u| {
+                u.whole
+                    && record.effect == crate::state::EffectClass::RepeatableRead
+                    && record.schedule.is_some()
+                    && record.context.is_default()
+                    && matches!(
+                        result.state,
+                        TerminalKind::Failed | TerminalKind::Faulted | TerminalKind::OutcomeUnknown
+                    )
+            }) {
+                latest.apply(crate::fold::SourceRead {
+                    source: source.clone(),
+                    observed_at: at,
+                    received_at: at,
+                    status: CoverageStatus::Unavailable,
+                    complete: false,
+                    rows: Vec::new(),
+                    detail: result.error.as_ref().map(|e| e.message.clone()),
+                    evidence: None,
+                });
+                if let Some(out) = changed.as_deref_mut() {
+                    out.push(name.clone());
+                }
             }
+            continue;
+        }
+        if let Some(update) = matched_update {
             let Some(rows) = rows_named(result, &update.rows, artifact) else {
                 continue;
             };
@@ -501,25 +521,6 @@ pub(crate) fn fold_views(
                 if let Some(out) = changed.as_deref_mut() {
                     out.push(name.clone());
                 }
-            }
-            continue;
-        }
-        if decl.capability != record.capability {
-            continue;
-        }
-        if result.state != TerminalKind::Succeeded {
-            latest.apply(crate::fold::SourceRead {
-                source: source.clone(),
-                observed_at: at,
-                received_at: at,
-                status: CoverageStatus::Unavailable,
-                complete: false,
-                rows: Vec::new(),
-                detail: result.error.as_ref().map(|e| e.message.clone()),
-                evidence: None,
-            });
-            if let Some(out) = changed.as_deref_mut() {
-                out.push(name.clone());
             }
             continue;
         }

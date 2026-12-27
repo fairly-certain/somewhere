@@ -511,8 +511,9 @@ fn recurring_schedule_tracks_consecutive_failures_and_clears_on_recovery() {
                 now,
             )
             .unwrap();
-        if attempt_idx < FAILING_SCHEDULE_THRESHOLD {
+        let next_wait = if attempt_idx < FAILING_SCHEDULE_THRESHOLD {
             assert!(kernel.failing_schedules().is_empty());
+            SignedDuration::from_secs(61)
         } else {
             let failing = kernel.failing_schedules();
             assert_eq!(failing.len(), 1);
@@ -521,8 +522,9 @@ fn recurring_schedule_tracks_consecutive_failures_and_clears_on_recovery() {
             assert_eq!(failing[0].last_reason, Some(reason::SW_EFFECT_FAILED));
             assert_eq!(failing[0].last_failure_at, Some(now));
             assert!(failing[0].next_at.is_some());
-        }
-        now += SignedDuration::from_secs(61);
+            failing[0].next_at.unwrap().duration_since(now)
+        };
+        now += next_wait;
     }
 
     // Recovery read clears consecutive failures.

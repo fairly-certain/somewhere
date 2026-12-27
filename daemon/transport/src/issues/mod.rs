@@ -4,7 +4,13 @@
 //! attention items so the CLI (`sw status`, `sw fleet`), `sw dashboard`, `clients/web`,
 //! `somewhere-desktop`, and MCP agents all consume the exact same rollup.
 
+mod alerts;
 mod derive;
+mod humanize;
+#[cfg(test)]
+mod quality_edge_tests;
+#[cfg(test)]
+mod quality_tests;
 mod signals;
 #[cfg(test)]
 mod tests;
@@ -41,7 +47,7 @@ pub const SEVERITY_WARN: &str = "warn";
 pub const SEVERITY_INFO: &str = "info";
 
 /// One deduplicated attention item emitted by the `issues` View.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct IssueRow {
     pub id: String,
     pub category: String,
@@ -56,6 +62,12 @@ pub struct IssueRow {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical_detail: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub stale: bool,
 }
@@ -250,7 +262,18 @@ pub async fn issues_page(
         crate::views::filter_rows_for_context(&mut page.rows, &query.context);
     }
     if let Some(page) = readiness_page.as_mut() {
+        let extra_schedules = crate::schedule_readiness::non_default_context_schedule_rows(
+            daemon,
+            &query.context,
+            all_contexts,
+            daemon.now(),
+        )
+        .await;
+        crate::schedule_readiness::merge_unique_rows(&mut page.rows, extra_schedules);
         crate::mapping::readiness(page, None, live, daemon.now());
+        if !all_contexts {
+            crate::views::filter_rows_for_context(&mut page.rows, &query.context);
+        }
     }
     if let Some(page) = peers_page.as_mut() {
         crate::mapping::peers(page);
@@ -395,7 +418,7 @@ pub async fn issues_page(
     })
 }
 
-fn apply_query_filters(issues: &mut Vec<IssueRow>, args: &BTreeMap<String, String>) {
+pub(super) fn apply_query_filters(issues: &mut Vec<IssueRow>, args: &BTreeMap<String, String>) {
     if let Some(sev) = args.get("severity").map(String::as_str) {
         issues.retain(|i| i.severity.eq_ignore_ascii_case(sev.trim()));
     }
@@ -409,11 +432,15 @@ fn apply_query_filters(issues: &mut Vec<IssueRow>, args: &BTreeMap<String, Strin
                 .is_some_and(|h| h.eq_ignore_ascii_case(host.trim()))
         });
     }
-    if let Some(machine) = args.get("machine").map(String::as_str) {
+    if let Some(machine) = args.get("machine").map(|s| s.trim()) {
         issues.retain(|i| {
             i.machine
                 .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case(machine.trim()))
+                .is_some_and(|m| m.eq_ignore_ascii_case(machine))
+                || i.instance.as_deref().is_some_and(|inst| {
+                    inst.eq_ignore_ascii_case(machine)
+                        || format!("machine:{inst}").eq_ignore_ascii_case(machine)
+                })
         });
     }
 }

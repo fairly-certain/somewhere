@@ -75,8 +75,17 @@ impl ReadCycle {
     }
 }
 
+mod backoff;
+
+use backoff::next_interval;
+pub(crate) use backoff::{backoff_retain_results, failing};
+
 /// Consecutive transient failures at which a recurring schedule is surfaced as failing.
 pub const FAILING_SCHEDULE_THRESHOLD: u32 = 3;
+
+/// Maximum interval (seconds) reached by exponential backoff on persistently failed reads,
+/// unless the schedule's own normal interval already exceeds it.
+pub const MAX_FAILING_BACKOFF_SECS: u32 = 900;
 
 /// A recurring Operation whose reads have failed consecutively at or above
 /// [`FAILING_SCHEDULE_THRESHOLD`].
@@ -84,44 +93,19 @@ pub const FAILING_SCHEDULE_THRESHOLD: u32 = 3;
 pub struct FailingSchedule {
     pub operation: OperationId,
     pub capability: CapabilityName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default)]
+    pub context: crate::ContextId,
     pub consecutive_failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reason: Option<crate::Reason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<Timestamp>,
-}
-
-/// Every live recurring Operation at or above [`FAILING_SCHEDULE_THRESHOLD`] consecutive
-/// failures, sorted by capability name then Operation ID.
-pub(crate) fn failing(core: &Core) -> Vec<FailingSchedule> {
-    let mut out: Vec<FailingSchedule> = core
-        .records
-        .values()
-        .filter(|r| !r.settled())
-        .filter_map(|record| {
-            let schedule = record.schedule.as_ref()?;
-            if schedule.consecutive_failures < FAILING_SCHEDULE_THRESHOLD {
-                return None;
-            }
-            Some(FailingSchedule {
-                operation: record.id,
-                capability: record.capability.clone(),
-                consecutive_failures: schedule.consecutive_failures,
-                last_reason: schedule.last_failure_reason.clone(),
-                last_failure_at: schedule.last_failure_at,
-                next_at: schedule.next_at,
-            })
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        a.capability
-            .as_str()
-            .cmp(b.capability.as_str())
-            .then_with(|| a.operation.cmp(&b.operation))
-    });
-    out
 }
 
 /// A recurring Operation's schedule as its record folds it: the recorded schedule, and
@@ -482,36 +466,6 @@ pub(crate) fn begin(
     }
 }
 
-/// The interval the next read waits, and why: an adaptive override when the read held and
-/// supplied one, else the shorter interval while failing, else the recorded schedule.
-fn next_interval(
-    record: &Operation,
-    holds: bool,
-    adaptive: Option<AdaptiveDelay>,
-) -> (u32, u32, ReadCause) {
-    let Some(schedule) = &record.schedule else {
-        return (60, 0, ReadCause::Scheduled);
-    };
-    let s = &schedule.recorded;
-    if holds && let Some(delay) = adaptive {
-        let jitter = delay.jitter_seconds.unwrap_or_else(|| {
-            let scaled = u64::from(s.jitter_seconds)
-                .saturating_mul(u64::from(delay.interval_seconds))
-                / u64::from(s.interval_seconds.max(1));
-            u32::try_from(scaled.min(u64::from(delay.interval_seconds / 4))).unwrap_or(0)
-        });
-        return (delay.interval_seconds, jitter, ReadCause::Scheduled);
-    }
-    match s.while_failing_seconds {
-        Some(failing) if !holds && failing < s.interval_seconds => (
-            failing,
-            s.jitter_seconds.saturating_mul(failing) / s.interval_seconds.max(1),
-            ReadCause::WhileFailing,
-        ),
-        _ => (s.interval_seconds, s.jitter_seconds, ReadCause::Scheduled),
-    }
-}
-
 /// `Concluded` or a read's end: waits for the next read at the interval plus a jitter
 /// drawn from the kernel's seeded random source.
 pub(crate) fn schedule_next(
@@ -521,7 +475,11 @@ pub(crate) fn schedule_next(
     holds: bool,
     now: Timestamp,
 ) -> Result<(), Abort> {
-    schedule_next_with_delay(core, tx, record, holds, None, now)
+    let failures = record
+        .schedule
+        .as_ref()
+        .map_or(0, |s| s.consecutive_failures);
+    schedule_next_with_delay(core, tx, record, holds, None, failures, now)
 }
 
 pub(crate) fn schedule_next_with_delay(
@@ -530,9 +488,10 @@ pub(crate) fn schedule_next_with_delay(
     record: &Operation,
     holds: bool,
     adaptive: Option<AdaptiveDelay>,
+    new_failures: u32,
     now: Timestamp,
 ) -> Result<(), Abort> {
-    let (interval, jitter, cause) = next_interval(record, holds, adaptive);
+    let (interval, jitter, cause) = next_interval(record, holds, adaptive, new_failures);
     let drawn = if jitter == 0 {
         0
     } else {
@@ -629,7 +588,15 @@ pub(crate) fn conclude_read(
             now,
         );
     }
-    schedule_next_with_delay(core, tx, record, holds, adaptive, now)?;
+    let new_failures = if succeeded {
+        0
+    } else {
+        record
+            .schedule
+            .as_ref()
+            .map_or(1, |s| s.consecutive_failures.saturating_add(1))
+    };
+    schedule_next_with_delay(core, tx, record, holds, adaptive, new_failures, now)?;
     if again {
         // The record shows the wait only once the transaction commits, so the trigger is
         // appended after it here rather than through `trigger`, which reads the record.
@@ -733,6 +700,14 @@ pub(crate) fn fixed_by(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "schedule_backoff_tests.rs"]
+mod backoff_tests;
+
+#[cfg(test)]
+#[path = "schedule_whole_poll_tests.rs"]
+mod whole_poll_tests;
 
 #[cfg(test)]
 mod tests {

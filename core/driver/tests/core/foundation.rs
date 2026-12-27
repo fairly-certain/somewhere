@@ -392,9 +392,9 @@ async fn activity_sink_and_refresh_and_clock_gap_work_end_to_end() {
     assert!(!triggered_fresh);
     assert_eq!(inventory.reads(), 1);
 
-    // max_age=0 forces an immediate refresh and waits for the read to complete.
+    let person = Principal::Person("example@mac".into());
     let triggered_force = daemon
-        .refresh_view_if_stale("machines", 0, 2, person)
+        .refresh_view_if_stale("machines", 0, 2, person.clone())
         .await
         .expect("refresh force");
     assert!(triggered_force);
@@ -419,5 +419,36 @@ async fn activity_sink_and_refresh_and_clock_gap_work_end_to_end() {
         ClockGap::Slept(SignedDuration::from_secs(120))
     );
 
+    let first_epoch = daemon.info().epoch;
     daemon.stop();
+    let _ = started.thread.join();
+
+    // 4. Reopen on the same SQLite store (epoch increments, per-daemon refresh_seq resets to 1):
+    // refresh_view_if_stale must still trigger a fresh read instead of colliding with epoch 1's key.
+    let reopened = driver::open(
+        &composition,
+        Open {
+            path: &dir.path().join("swd.db"),
+            policy: policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(42)),
+            clock: clock.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("reopen");
+    assert!(
+        reopened.daemon.info().epoch > first_epoch,
+        "reopen must advance daemon epoch"
+    );
+    let triggered_after_restart = reopened
+        .daemon
+        .refresh_view_if_stale("machines", 0, 2, person)
+        .await
+        .expect("refresh after restart");
+    assert!(triggered_after_restart);
+    wait_view_read_no(&reopened.daemon, 3).await;
+    reopened.daemon.stop();
+    let _ = reopened.thread.join();
 }

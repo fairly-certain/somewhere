@@ -553,7 +553,7 @@ pub(crate) async fn start_operation(
         }
         Err(error) => return Err(errors::refusal_of(&error)),
     };
-    if !matches!(read.record.principal, Principal::Daemon(_)) && &read.record.context != context {
+    if !crate::context::operation_visible(&read.record, context) {
         return Err(Refusal::new(
             Code::Failed,
             kernel_reason::SW_OPERATION_UNKNOWN,

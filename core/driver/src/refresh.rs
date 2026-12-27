@@ -1,7 +1,7 @@
 //! On-demand View freshness triggers for `max_age` and `freshness=current` reads.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use jiff::SignedDuration;
 use sw_kernel::{
@@ -11,8 +11,6 @@ use sw_kernel::{
 use crate::Daemon;
 use crate::error::CoreError;
 use crate::feed::Follow;
-
-static REFRESH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl Daemon {
     /// Triggers recurring reads feeding `view` when `max_age_secs == 0` or the View's
@@ -38,10 +36,11 @@ impl Daemon {
         }
         let mut cursor = self.feed().newest().map_or(Seq::ZERO, |c| c.seq);
         let mut changes = self.feed().changes();
+        let epoch = self.info().epoch.get();
         let mut pending: BTreeSet<OperationId> = BTreeSet::new();
         for op in targets {
-            let n = REFRESH_SEQ.fetch_add(1, Ordering::Relaxed);
-            let Ok(key) = IntentKey::new(format!("view-refresh-{n}")) else {
+            let n = self.shared.refresh_seq.fetch_add(1, Ordering::Relaxed);
+            let Ok(key) = IntentKey::new(format!("view-refresh-{epoch}-{n}")) else {
                 continue;
             };
             if self

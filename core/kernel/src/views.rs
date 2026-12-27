@@ -512,6 +512,30 @@ pub(crate) fn operation_state_and_waiting(
 
 /// Builds the paged built-in `operations` View in `request.context`, filtered by optional
 /// `after_seq`, `states`, and `limit`, excluding internal lifetime/compaction/owner Operations,
+/// Resolves the coverage source for a folded result: last non-empty receipt provider,
+/// else non-empty `arguments.instance`, else the registry's declared provider.
+pub(crate) fn read_source(
+    record: &crate::operation::Operation,
+    registry: &crate::registry::Registry,
+) -> String {
+    record
+        .receipts
+        .last()
+        .map(|r| r.provider.clone())
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            record
+                .arguments
+                .get("instance")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| registry.get(&record.capability).map(|d| d.provider.clone()))
+        .unwrap_or_default()
+}
+
 /// sorted by `(last_seq, operation_id)` ascending, or descending with `order=newest`, with `scan_seq`/`scan_cursor`/`has_more`.
 pub(crate) fn operations_page(
     core: &Core,

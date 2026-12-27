@@ -1,6 +1,6 @@
 //! Failing-schedule and memory-pressure readiness row builders (Phase 1 & Phase 2).
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sw_kernel::FailingSchedule;
 
 use crate::memory::{MemoryMonitor, MemorySnapshot};
@@ -58,8 +58,19 @@ pub(crate) fn held(step: &mut Value, now: jiff::Timestamp) {
     step.insert("freshness".into(), json!("stale"));
 }
 
+/// Restricts failing schedules to the default Context so non-default Context diagnostics
+/// never enter the daemon's default-Context readiness receipt.
+pub(super) fn default_context_only(failing: Vec<FailingSchedule>) -> Vec<FailingSchedule> {
+    failing
+        .into_iter()
+        .filter(|s| s.context.is_default())
+        .collect()
+}
+
 /// Computes the summary `"schedules"` step reading `(holds, detail)` given whether schedules
-/// are enabled and any live schedules past the consecutive-failure threshold.
+/// are enabled and any live host/default-context schedules past the consecutive-failure threshold.
+/// Non-default Context failures are omitted from this host-level summary so private Context
+/// names and messages never leak across Context boundaries.
 pub(crate) fn schedules_reading(enabled: bool, failing: &[FailingSchedule]) -> (bool, String) {
     if !enabled {
         return (
@@ -67,19 +78,27 @@ pub(crate) fn schedules_reading(enabled: bool, failing: &[FailingSchedule]) -> (
             "forged runs with --no-schedules: no heartbeat, compaction or observation runs.".into(),
         );
     }
-    if failing.is_empty() {
+    let host_failing: Vec<&FailingSchedule> =
+        failing.iter().filter(|s| s.context.is_default()).collect();
+    if host_failing.is_empty() {
         return (
             true,
             "The heartbeat, the log's compaction and the observations run on their schedules."
                 .into(),
         );
     }
-    let names: Vec<&str> = failing.iter().map(|s| s.capability.as_str()).collect();
+    let names: Vec<String> = host_failing
+        .iter()
+        .map(|s| match s.instance.as_deref() {
+            Some(inst) => format!("{} ({inst})", s.capability),
+            None => s.capability.as_str().to_owned(),
+        })
+        .collect();
     (
         false,
         format!(
             "{} recurring schedule(s) failed {}+ times consecutively: {}.",
-            failing.len(),
+            host_failing.len(),
             sw_kernel::FAILING_SCHEDULE_THRESHOLD,
             names.join(", ")
         ),
@@ -87,47 +106,14 @@ pub(crate) fn schedules_reading(enabled: bool, failing: &[FailingSchedule]) -> (
 }
 
 /// Emits one structured readiness row per failing schedule (`key: daemon#schedule:<capability>`).
+/// Non-default Context schedules are scoped with `@<context>` so identical `(capability, instance)`
+/// failures in different Contexts never overwrite each other.
 pub(crate) fn failing_schedule_rows(failing: &[FailingSchedule], base_order: usize) -> Vec<Value> {
     failing
         .iter()
         .enumerate()
         .map(|(offset, sched)| {
-            let step = format!("schedule:{}", sched.capability);
-            let reason_str = sched
-                .last_reason
-                .as_ref()
-                .map(|r| r.as_str())
-                .unwrap_or("unknown");
-            let mut row = Map::new();
-            row.insert("key".into(), json!(format!("{SUBJECT}#{step}")));
-            row.insert("subject".into(), json!(SUBJECT));
-            row.insert("step".into(), json!(step));
-            row.insert("order".into(), json!(base_order + offset));
-            row.insert("holds".into(), json!(false));
-            row.insert(
-                "detail".into(),
-                json!(format!(
-                    "{} failed {} times consecutively (last reason: {reason_str}).",
-                    sched.capability, sched.consecutive_failures
-                )),
-            );
-            row.insert("fix".into(), Value::Null);
-            row.insert("operation".into(), json!(sched.operation.to_string()));
-            row.insert("capability".into(), json!(sched.capability.as_str()));
-            row.insert(
-                "consecutive_failures".into(),
-                json!(sched.consecutive_failures),
-            );
-            if let Some(reason) = &sched.last_reason {
-                row.insert("last_reason".into(), json!(reason.as_str()));
-            }
-            if let Some(at) = sched.last_failure_at {
-                row.insert("last_failure_at".into(), json!(at));
-            }
-            if let Some(next_at) = sched.next_at {
-                row.insert("next_at".into(), json!(next_at));
-            }
-            Value::Object(row)
+            sw_transport::schedule_readiness::failing_schedule_row(sched, base_order + offset)
         })
         .collect()
 }
@@ -220,8 +206,11 @@ mod tests {
         let failing = vec![FailingSchedule {
             operation: op,
             capability: CapabilityName::new("gitlab.pipelines.observe.v1").unwrap(),
+            instance: None,
+            context: sw_kernel::ContextId::default(),
             consecutive_failures: 3,
             last_reason: Some(reason::SW_EFFECT_FAILED),
+            last_message: Some("upstream timeout".into()),
             last_failure_at: Some(Timestamp::UNIX_EPOCH),
             next_at: Some(Timestamp::from_second(60).unwrap()),
         }];
@@ -238,7 +227,38 @@ mod tests {
         assert_eq!(rows[0]["holds"], json!(false));
         assert_eq!(rows[0]["consecutive_failures"], json!(3));
         assert_eq!(rows[0]["last_reason"], json!("SW_EFFECT_FAILED"));
+        assert_eq!(rows[0]["last_message"], json!("upstream timeout"));
+        assert!(rows[0].get("instance").is_none());
         assert!(rows[0].get("next_at").is_some());
+
+        // Per-instance failing schedule rows get instance-scoped keys and labels.
+        let modal = vec![FailingSchedule {
+            operation: op,
+            capability: CapabilityName::new("inventory.poll.v1").unwrap(),
+            instance: Some("modal".into()),
+            context: sw_kernel::ContextId::default(),
+            consecutive_failures: 4,
+            last_reason: Some(sw_kernel::Reason::new("SW_PROVIDER_READ_FAILED")),
+            last_message: Some("HTTP 404".into()),
+            last_failure_at: Some(Timestamp::UNIX_EPOCH),
+            next_at: Some(Timestamp::from_second(120).unwrap()),
+        }];
+        let (_, modal_detail) = schedules_reading(true, &modal);
+        assert!(
+            modal_detail.contains("inventory.poll.v1 (modal)"),
+            "expected instance label in schedules_reading detail: {modal_detail}"
+        );
+        let modal_rows = failing_schedule_rows(&modal, 20);
+        assert_eq!(
+            modal_rows[0]["key"],
+            json!("daemon#schedule:inventory.poll.v1:modal")
+        );
+        assert_eq!(
+            modal_rows[0]["step"],
+            json!("schedule:inventory.poll.v1:modal")
+        );
+        assert_eq!(modal_rows[0]["instance"], json!("modal"));
+        assert_eq!(modal_rows[0]["last_message"], json!("HTTP 404"));
 
         // Recovery clears failing schedules.
         let (holds_ok, _) = schedules_reading(true, &[]);
@@ -279,8 +299,11 @@ mod tests {
         let failing = vec![FailingSchedule {
             operation: op,
             capability: CapabilityName::new("inventory.poll.v1").unwrap(),
+            instance: None,
+            context: sw_kernel::ContextId::default(),
             consecutive_failures: 7,
             last_reason: Some(sw_kernel::Reason::new("SW_EXTENSION_NOT_RUNNING")),
+            last_message: None,
             last_failure_at: Some(t0),
             next_at: Some(t1),
         }];
@@ -329,4 +352,59 @@ mod tests {
             "machine readiness rows from other sources must remain intact"
         );
     }
+
+    #[test]
+    fn context_scoped_failing_schedules_do_not_collide_or_leak_into_host_summary() {
+        let op_a: OperationId = "op_01JBQ8M7A4C6E8G0J274N6Q8S1".parse().unwrap();
+        let op_b: OperationId = "op_01JBQ8M7A4C6E8G0J274N6Q8S2".parse().unwrap();
+        let ctx_a: sw_kernel::ContextId = "ctx-a".parse().unwrap();
+        let ctx_b: sw_kernel::ContextId = "ctx-b".parse().unwrap();
+        let failing = vec![
+            FailingSchedule {
+                operation: op_a,
+                capability: CapabilityName::new("tickets.poll.v1").unwrap(),
+                instance: Some("modal".into()),
+                context: ctx_a,
+                consecutive_failures: 3,
+                last_reason: Some(reason::SW_EFFECT_FAILED),
+                last_message: Some("secret-ctx-a-token".into()),
+                last_failure_at: Some(Timestamp::UNIX_EPOCH),
+                next_at: Some(Timestamp::from_second(60).unwrap()),
+            },
+            FailingSchedule {
+                operation: op_b,
+                capability: CapabilityName::new("tickets.poll.v1").unwrap(),
+                instance: Some("modal".into()),
+                context: ctx_b,
+                consecutive_failures: 4,
+                last_reason: Some(reason::SW_EFFECT_FAILED),
+                last_message: Some("secret-ctx-b-token".into()),
+                last_failure_at: Some(Timestamp::UNIX_EPOCH),
+                next_at: Some(Timestamp::from_second(60).unwrap()),
+            },
+        ];
+        // Host summary must not include non-default Context failures or messages.
+        let (holds, detail) = schedules_reading(true, &failing);
+        assert!(holds);
+        assert!(!detail.contains("tickets.poll.v1"));
+        assert!(!detail.contains("secret-ctx-a-token"));
+        assert!(!detail.contains("secret-ctx-b-token"));
+
+        let rows = failing_schedule_rows(&failing, 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0]["key"],
+            json!("daemon#schedule:tickets.poll.v1:modal@ctx-a")
+        );
+        assert_eq!(rows[0]["context"], json!("ctx-a"));
+        assert_eq!(
+            rows[1]["key"],
+            json!("daemon#schedule:tickets.poll.v1:modal@ctx-b")
+        );
+        assert_eq!(rows[1]["context"], json!("ctx-b"));
+    }
 }
+
+#[cfg(test)]
+#[path = "isolation_tests.rs"]
+mod isolation_tests;

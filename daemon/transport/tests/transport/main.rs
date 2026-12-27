@@ -12,5 +12,6 @@ mod fast;
 mod hydrate;
 mod mcp_fixes;
 mod preview;
+mod readiness_context;
 mod socket;
 mod streams;
