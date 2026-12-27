@@ -9,7 +9,7 @@ use std::sync::Arc;
 use jiff::SignedDuration;
 use serde_json::json;
 use sw_compute::{
-    Action, Clock, Executor, InstanceId, LookupContext, MachineState, OperationContext,
+    Action, Clock, ExecIo, Executor, InstanceId, LookupContext, MachineState, OperationContext,
     ProviderError, ProviderRefusal, RunOutput, RunReply, RunRequest, reason,
 };
 use sw_kernel_types::{Disposition, EffectFuture, Observation};
@@ -31,15 +31,29 @@ struct PgidGuard {
 }
 
 impl PgidGuard {
-    fn start(registry: HostdirRegistry, machine: String, pgid: Option<u32>) -> Self {
-        if let Some(pid) = pgid {
-            registry.register_pgid(&machine, pid);
+    fn try_start(
+        registry: HostdirRegistry,
+        machine: String,
+        generation: u64,
+        pgid: Option<u32>,
+    ) -> Result<Self, ProviderError> {
+        if let Some(pid) = pgid
+            && !registry.register_pgid(&machine, generation, pid)
+        {
+            kill_pgid(pid);
+            return Err(ProviderRefusal::new(
+                reason::SW_PROVIDER_TARGET_ABSENT,
+                format!("hostdir {machine} was detached or re-enrolled during spawn"),
+            )
+            .action(Action::EXEC)
+            .resource(&machine)
+            .into());
         }
-        Self {
+        Ok(Self {
             registry,
             machine,
             pgid,
-        }
+        })
     }
 
     fn finished(mut self) {
@@ -112,6 +126,7 @@ pub(crate) async fn run_argv(
     registry: &HostdirRegistry,
     clock: &Arc<dyn Clock>,
     machine: &str,
+    generation: u64,
     cwd: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
@@ -128,6 +143,15 @@ pub(crate) async fn run_argv(
         .resource(machine)
         .into());
     };
+    if !registry.is_reservation_live(machine, generation) {
+        return Err(ProviderRefusal::new(
+            reason::SW_PROVIDER_TARGET_ABSENT,
+            format!("hostdir {machine} was detached or re-enrolled before spawn"),
+        )
+        .action(Action::EXEC)
+        .resource(machine)
+        .into());
+    }
     let start = clock.now();
     #[expect(
         clippy::disallowed_methods,
@@ -150,7 +174,14 @@ pub(crate) async fn run_argv(
         reason: reason::SW_PROVIDER_FAILED,
         message: format!("spawn {program:?} in {}: {e}", cwd.display()),
     })?;
-    let guard = PgidGuard::start(registry.clone(), machine.to_owned(), child.id());
+    let guard =
+        match PgidGuard::try_start(registry.clone(), machine.to_owned(), generation, child.id()) {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
 
     let mut stdin_handle = child.stdin.take();
     let stdout_handle = child.stdout.take();
@@ -189,9 +220,8 @@ pub(crate) async fn run_argv(
                     reason: reason::SW_PROVIDER_FAILED,
                     message: format!("wait for {program:?}: {e}"),
                 })?;
-                let code = exit_code(status);
                 Ok(RawExecOutcome {
-                    status: code,
+                    status: exit_code(status),
                     stdout,
                     stderr,
                     stdout_truncated,
@@ -266,16 +296,15 @@ impl Executor for HostdirExecutor {
         request: RunRequest,
     ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
         Box::pin(async move {
-            let Some(entry) = self.registry.get(&request.machine) else {
-                return Err(ProviderRefusal::new(
+            let reservation = self.registry.begin_exec(&request.machine).map_err(|_| {
+                ProviderRefusal::new(
                     reason::SW_PROVIDER_TARGET_ABSENT,
                     format!("{} lists no enrolled hostdir {}", self.id, request.machine),
                 )
                 .action(request.action())
                 .resource(&request.machine)
-                .into());
-            };
-            if !entry.canonical_root.is_dir() {
+            })?;
+            if !reservation.canonical_root().is_dir() {
                 return Ok(RunReply::NotRunning {
                     state: MachineState::Stopped,
                 });
@@ -290,15 +319,27 @@ impl Executor for HostdirExecutor {
                 .constraint("exec: no terminal")
                 .into());
             }
-            let cwd = resolve_dir_confined(&entry.canonical_root, &request.dir).map_err(|p| {
-                ProviderRefusal::new(reason::SW_PROVIDER_CONFIGURATION, p.message)
-                    .action(request.action())
-                    .resource(&request.machine)
-            })?;
+            if matches!(request.io, ExecIo::Stream) {
+                return Err(ProviderRefusal::new(
+                    reason::SW_PROVIDER_ACTION_UNSUPPORTED,
+                    "hostdir does not support streaming stdin/interactive sessions yet; pass bounded stdin or run a direct command",
+                )
+                .action(request.action())
+                .resource(&request.machine)
+                .constraint("exec: no streaming io")
+                .into());
+            }
+            let cwd =
+                resolve_dir_confined(reservation.canonical_root(), &request.dir).map_err(|p| {
+                    ProviderRefusal::new(reason::SW_PROVIDER_CONFIGURATION, p.message)
+                        .action(request.action())
+                        .resource(&request.machine)
+                })?;
             let outcome = run_argv(
                 &self.registry,
                 &self.clock,
                 &request.machine,
+                reservation.generation(),
                 &cwd,
                 &request.argv,
                 &request.env,

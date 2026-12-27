@@ -1,29 +1,23 @@
 //! Two-phase atomic `patch` implementation confined to an enrolled `hostdir` root.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use sw_compute::workspace_fs::{
-    AfterDigest, BeforeSnapshot, ContextLine, EditOp, PatchEdit, PatchProblem, PatchReply,
-    PatchRequest, SNAPSHOT_LIMIT,
+    AfterDigest, ContextLine, EditOp, PatchEdit, PatchProblem, PatchReply, PatchRequest,
+    SNAPSHOT_LIMIT,
 };
 
 use crate::fs::{is_binary, line_starts, resolve_path_confined, sha256_tagged};
+use crate::fs_patch_tx::{
+    Original, build_before_snapshots, check_existing_parents, check_no_symlink_chain,
+    check_path_conflicts, create_dirs_tracked, format_with_rollback, problem, rollback_changes,
+    write_atomic,
+};
 
 const NEAREST: usize = 3;
 const MAX_REPORTED_LINES: usize = 50;
-
-fn problem(code: &str, path: &str, index: usize, message: impl Into<String>) -> Box<PatchProblem> {
-    Box::new(PatchProblem {
-        code: code.to_owned(),
-        message: message.into(),
-        edit_index: Some(index as u64),
-        path: Some(path.to_owned()),
-        ..PatchProblem::default()
-    })
-}
 
 fn refuse(err: PatchProblem) -> PatchReply {
     PatchReply {
@@ -40,16 +34,30 @@ fn same_digest(expected: &str, actual: &str) -> bool {
     bare(expected) == bare(actual)
 }
 
-struct Original {
-    data: Option<Vec<u8>>,
-    mode: Option<u32>,
-}
-
 /// Applies a validated patch batch atomically inside `base_root`, confined to `canonical_root`.
 pub(crate) fn apply_patch(
     canonical_root: &Path,
     base_root: &Path,
     request: &PatchRequest,
+) -> PatchReply {
+    apply_patch_inner(canonical_root, base_root, request, None)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_patch_failing_on(
+    canonical_root: &Path,
+    base_root: &Path,
+    request: &PatchRequest,
+    fail_on_path: &Path,
+) -> PatchReply {
+    apply_patch_inner(canonical_root, base_root, request, Some(fail_on_path))
+}
+
+fn apply_patch_inner(
+    canonical_root: &Path,
+    base_root: &Path,
+    request: &PatchRequest,
+    fail_on_path: Option<&Path>,
 ) -> PatchReply {
     let mut originals: BTreeMap<PathBuf, Original> = BTreeMap::new();
     let mut staged: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
@@ -65,19 +73,31 @@ pub(crate) fn apply_patch(
         if let Err(err) = check_no_symlink_chain(canonical_root, &resolved, &edit.path, index) {
             return refuse(*err);
         }
-        if !originals.contains_key(&resolved) {
-            let orig = match load_original(&resolved, &edit.path, index) {
-                Ok(o) => o,
-                Err(err) => return refuse(*err),
-            };
-            staged.insert(resolved.clone(), orig.data.clone());
-            originals.insert(resolved.clone(), orig);
+        if let Err(err) = check_existing_parents(canonical_root, &resolved, &edit.path, index) {
+            return refuse(*err);
         }
-        if seen_paths.insert(resolved.clone()) {
-            resolved_order.push((edit.path.clone(), resolved.clone()));
+        if !seen_paths.insert(resolved.clone()) {
+            return refuse(*problem(
+                "invalid_edit",
+                &edit.path,
+                index,
+                format!("duplicate target path {}", edit.path),
+            ));
         }
+        resolved_order.push((edit.path.clone(), resolved));
+    }
 
-        let current = staged.get(&resolved).cloned().flatten();
+    if let Err(err) = check_path_conflicts(&resolved_order) {
+        return refuse(*err);
+    }
+
+    for (index, edit) in request.edits.iter().enumerate() {
+        let resolved = &resolved_order[index].1;
+        let orig = match load_original(resolved, &edit.path, index) {
+            Ok(o) => o,
+            Err(err) => return refuse(*err),
+        };
+        let current = orig.data.clone();
         if let Some(expected) = &edit.expected_sha256 {
             let actual = current.as_deref().map(sha256_tagged);
             match actual {
@@ -100,109 +120,98 @@ pub(crate) fn apply_patch(
                 }
             }
         }
-
-        let next = match apply_edit(edit, current, &resolved, index, &mut create_dirs) {
+        let next = match apply_edit(edit, current, resolved, index, &mut create_dirs) {
             Ok(n) => n,
             Err(err) => return refuse(*err),
         };
-        staged.insert(resolved, next);
+        originals.insert(resolved.clone(), orig);
+        staged.insert(resolved.clone(), next);
     }
 
     let snap_limit = request.return_before_bytes_limit.unwrap_or(SNAPSHOT_LIMIT);
-    let mut snap_used = 0u64;
-    let mut before_snapshots = Vec::with_capacity(resolved_order.len());
-    for (rel, abs) in &resolved_order {
+    let before_snapshots = build_before_snapshots(&resolved_order, &originals, snap_limit);
+
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    for dir in &create_dirs {
+        if let Err(e) = create_dirs_tracked(canonical_root, dir, &mut created_dirs) {
+            let rb_errors = rollback_changes(&[], &created_dirs, request.fsync);
+            let msg = format_with_rollback(format!("create parent directory: {e}"), &rb_errors);
+            return PatchReply {
+                applied: false,
+                touched: Vec::new(),
+                before_snapshots,
+                after_digests: Vec::new(),
+                error: Some(*problem("io", &dir.display().to_string(), 0, msg)),
+            };
+        }
+    }
+
+    let mut committed: Vec<&PathBuf> = Vec::new();
+    let mut touched = Vec::with_capacity(resolved_order.len());
+    let mut after_digests = Vec::with_capacity(resolved_order.len());
+    for (index, (rel, abs)) in resolved_order.iter().enumerate() {
         let orig = &originals[abs];
-        let sha256 = orig.data.as_deref().map(sha256_tagged);
-        let (content, omitted) = match &orig.data {
-            None => (None, false),
-            Some(bytes) => {
-                let len = bytes.len() as u64;
-                if snap_used.saturating_add(len) <= snap_limit {
-                    snap_used = snap_used.saturating_add(len);
-                    (Some(bytes.clone()), false)
-                } else {
-                    (None, true)
+        let next = &staged[abs];
+        let step_err: Option<PatchProblem> = if fail_on_path.is_some_and(|p| p == abs.as_path()) {
+            Some(*problem("io", rel, index, "injected failure"))
+        } else if let Err(e) = check_no_symlink_chain(canonical_root, abs, rel, index) {
+            Some(*e)
+        } else {
+            match next {
+                Some(bytes) => match write_atomic(abs, bytes, orig.mode, request.fsync) {
+                    Ok(()) => {
+                        committed.push(abs);
+                        touched.push(rel.clone());
+                        after_digests.push(AfterDigest {
+                            path: rel.clone(),
+                            exists: true,
+                            sha256: Some(sha256_tagged(bytes)),
+                        });
+                        None
+                    }
+                    Err(e) => Some(*problem("io", rel, index, e)),
+                },
+                None if orig.data.is_some() => match std::fs::remove_file(abs) {
+                    Ok(()) => {
+                        committed.push(abs);
+                        if request.fsync
+                            && let Some(parent) = abs.parent()
+                        {
+                            let _ = sw_store::durable::sync_folder(parent);
+                        }
+                        touched.push(rel.clone());
+                        after_digests.push(AfterDigest {
+                            path: rel.clone(),
+                            exists: false,
+                            sha256: None,
+                        });
+                        None
+                    }
+                    Err(e) => Some(*problem("io", rel, index, format!("delete file: {e}"))),
+                },
+                None => {
+                    after_digests.push(AfterDigest {
+                        path: rel.clone(),
+                        exists: false,
+                        sha256: None,
+                    });
+                    None
                 }
             }
         };
-        before_snapshots.push(BeforeSnapshot {
-            path: rel.clone(),
-            existed: orig.data.is_some(),
-            sha256,
-            mode: orig.mode,
-            content,
-            omitted,
-        });
-    }
 
-    for dir in &create_dirs {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return refuse(*problem(
-                "io",
-                &dir.display().to_string(),
-                0,
-                format!("create parent directory: {e}"),
-            ));
-        }
-    }
-
-    let mut touched = Vec::new();
-    let mut after_digests = Vec::with_capacity(resolved_order.len());
-    for (rel, abs) in &resolved_order {
-        let orig = &originals[abs];
-        let next = &staged[abs];
-        if let Err(e) = check_no_symlink_chain(canonical_root, abs, rel, 0) {
+        if let Some(mut err) = step_err {
+            let restore_list: Vec<(&PathBuf, &Original)> =
+                committed.iter().map(|p| (*p, &originals[*p])).collect();
+            let rb_errors = rollback_changes(&restore_list, &created_dirs, request.fsync);
+            err.message = format_with_rollback(err.message, &rb_errors);
             return PatchReply {
                 applied: false,
-                touched,
+                touched: Vec::new(),
                 before_snapshots,
-                after_digests,
-                error: Some(*e),
+                after_digests: Vec::new(),
+                error: Some(err),
             };
-        }
-        match next {
-            Some(bytes) => {
-                if let Err(e) = write_atomic(abs, bytes, orig.mode, request.fsync) {
-                    return PatchReply {
-                        applied: false,
-                        touched,
-                        before_snapshots,
-                        after_digests,
-                        error: Some(*problem("io", rel, 0, e)),
-                    };
-                }
-                touched.push(rel.clone());
-                after_digests.push(AfterDigest {
-                    path: rel.clone(),
-                    exists: true,
-                    sha256: Some(sha256_tagged(bytes)),
-                });
-            }
-            None => {
-                if orig.data.is_some() {
-                    if let Err(e) = std::fs::remove_file(abs) {
-                        return PatchReply {
-                            applied: false,
-                            touched,
-                            before_snapshots,
-                            after_digests,
-                            error: Some(*problem("io", rel, 0, format!("delete file: {e}"))),
-                        };
-                    }
-                    if request.fsync
-                        && let Some(parent) = abs.parent()
-                    {
-                        let _ = sw_store::durable::sync_folder(parent);
-                    }
-                    touched.push(rel.clone());
-                }
-                after_digests.push(AfterDigest {
-                    path: rel.clone(),
-                    exists: false,
-                    sha256: None,
-                });
-            }
         }
     }
 
@@ -213,42 +222,6 @@ pub(crate) fn apply_patch(
         after_digests,
         error: None,
     }
-}
-
-fn check_no_symlink_chain(
-    canonical_root: &Path,
-    target: &Path,
-    display_path: &str,
-    index: usize,
-) -> Result<(), Box<PatchProblem>> {
-    let rel = target.strip_prefix(canonical_root).map_err(|_| {
-        problem(
-            "escape_refused",
-            display_path,
-            index,
-            "path escapes enrolled root",
-        )
-    })?;
-    let mut cur = canonical_root.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(problem(
-                    "escape_refused",
-                    display_path,
-                    index,
-                    format!("{display_path} traverses or names a symbolic link"),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(problem("io", display_path, index, e.to_string()));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn load_original(abs: &Path, display: &str, index: usize) -> Result<Original, Box<PatchProblem>> {
@@ -471,60 +444,4 @@ fn nearby_context(text: &str, target: &str) -> Vec<ContextLine> {
             text: line.to_owned(),
         })
         .collect()
-}
-
-fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>, fsync: bool) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    let mut tmp = None;
-    for attempt in 0u32..16 {
-        let candidate = parent.join(format!(".sw-hostdir-patch-{attempt}.tmp"));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): atomic patch stages a sibling temp file with create_new before rename"
-        )]
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(format!("write temp file: {e}"));
-                }
-                if let Some(m) = mode
-                    && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(m))
-                {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(format!("set permissions: {e}"));
-                }
-                if fsync && let Err(e) = file.sync_all() {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(format!("sync temp file: {e}"));
-                }
-                tmp = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("create temp file: {e}")),
-        }
-    }
-    let tmp = tmp.ok_or_else(|| "could not allocate unique temp file".to_owned())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): atomic patch renames synced sibling temp file into place"
-    )]
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("rename temp file: {e}"));
-    }
-    if fsync {
-        let _ = sw_store::durable::sync_folder(parent);
-    }
-    Ok(())
 }

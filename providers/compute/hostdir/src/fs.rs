@@ -3,12 +3,13 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use jiff::SignedDuration;
 use sha2::{Digest as _, Sha256};
 use sw_compute::workspace_fs::{
     FsFuture, FsMeta, FsProblem, ListReply, ListRequest, PatchReply, PatchRequest,
-    READ_HARD_CAP_BYTES, READ_ITEM_BYTES, READ_TOTAL_BYTES, ReadItem, ReadReply, ReadRequest,
-    ReadResult, SearchReply, SearchRequest, StatReply, StatRequest, StepResult, WarmExecReply,
-    WarmExecRequest, WorkspaceFs, WorkspaceFsReply,
+    READ_HARD_CAP_BYTES, READ_TOTAL_BYTES, ReadReply, ReadRequest, SearchReply, SearchRequest,
+    StatReply, StatRequest, StepResult, WarmExecReply, WarmExecRequest, WorkspaceFs,
+    WorkspaceFsReply,
 };
 use sw_compute::{
     Action, Clock, InstanceId, MachineState, OperationContext, ProviderError, ProviderRefusal,
@@ -17,10 +18,11 @@ use sw_compute::{
 
 use crate::exec::{DEFAULT_OUTPUT_CAP_BYTES, run_argv};
 use crate::fs_patch::apply_patch;
-use crate::fs_search::{list_dir, search_dir, stat_one};
+use crate::fs_read::read_one;
+use crate::fs_search::{DEFAULT_SEARCH_TIMEOUT, list_dir, search_dir, stat_one};
 use crate::registry::HostdirRegistry;
 
-const BINARY_PROBE: usize = 8000;
+pub(crate) const BINARY_PROBE: usize = 8000;
 const FORBIDDEN_SUBPATHS: &[&[&str]] = &[
     &[".config", "somewhere"],
     &[".local", "state", "somewhere"],
@@ -239,145 +241,6 @@ fn check_components(rel: &Path, raw: &str) -> Result<(), FsProblem> {
     Ok(())
 }
 
-fn read_one(
-    canonical_root: &Path,
-    base_root: &Path,
-    item: &ReadItem,
-    budget: u64,
-    line_numbers: bool,
-) -> (ReadResult, u64) {
-    let mut out = ReadResult {
-        path: item.path.clone(),
-        ..ReadResult::default()
-    };
-    let abs = match resolve_path_confined(canonical_root, base_root, &item.path, false) {
-        Ok(p) => p,
-        Err(p) => {
-            out.error = Some(p);
-            return (out, 0);
-        }
-    };
-    let meta = match std::fs::metadata(&abs) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            out.error = Some(FsProblem::new(
-                "not_found",
-                format!("{} does not exist", item.path),
-            ));
-            return (out, 0);
-        }
-        Err(e) => {
-            out.error = Some(FsProblem::new("io", e.to_string()));
-            return (out, 0);
-        }
-    };
-    out.exists = true;
-    if meta.is_dir() {
-        out.error = Some(FsProblem::new(
-            "is_directory",
-            format!("{} is a directory", item.path),
-        ));
-        return (out, 0);
-    }
-    if !meta.file_type().is_file() {
-        out.error = Some(FsProblem::new(
-            "not_regular",
-            format!("{} is not a regular file", item.path),
-        ));
-        return (out, 0);
-    }
-    let data = match std::fs::read(&abs) {
-        Ok(d) => d,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            out.error = Some(FsProblem::new("permission_denied", e.to_string()));
-            return (out, 0);
-        }
-        Err(e) => {
-            out.error = Some(FsProblem::new("io", e.to_string()));
-            return (out, 0);
-        }
-    };
-    out.size = Some(data.len() as u64);
-    out.sha256 = Some(sha256_tagged(&data));
-    let Ok(text) = std::str::from_utf8(&data) else {
-        out.error = Some(FsProblem::new(
-            "binary_file",
-            format!("{} is not UTF-8", item.path),
-        ));
-        return (out, 0);
-    };
-    if is_binary(&data) {
-        out.error = Some(FsProblem::new(
-            "binary_file",
-            format!("{} is binary", item.path),
-        ));
-        return (out, 0);
-    }
-    let starts = line_starts(&data);
-    let total = starts.len() as u64;
-    out.total_lines = Some(total);
-    let (start, end) = match item.byte_offset {
-        Some(off) => {
-            let mut at = usize::try_from(off).unwrap_or(usize::MAX).min(text.len());
-            while at < text.len() && !text.is_char_boundary(at) {
-                at += 1;
-            }
-            (at, text.len())
-        }
-        None => {
-            let first = item.start_line.unwrap_or(1).max(1);
-            let last = item.end_line.unwrap_or(total).min(total);
-            if total == 0 {
-                (0, 0)
-            } else if first > total || last < first {
-                out.error = Some(FsProblem::new(
-                    "range_out_of_bounds",
-                    format!("lines {first}..={last} are outside 1..={total}"),
-                ));
-                return (out, 0);
-            } else {
-                (
-                    starts.get((first - 1) as usize).copied().unwrap_or(0),
-                    starts.get(last as usize).copied().unwrap_or(text.len()),
-                )
-            }
-        }
-    };
-    let limit = item
-        .max_bytes
-        .unwrap_or(READ_ITEM_BYTES)
-        .min(READ_HARD_CAP_BYTES)
-        .min(budget) as usize;
-    let mut cut = end;
-    if end - start > limit {
-        let mut hard = start + limit;
-        while !text.is_char_boundary(hard) {
-            hard -= 1;
-        }
-        cut = text[start..hard]
-            .rfind('\n')
-            .map_or(hard, |at| start + at + 1);
-        out.truncated = true;
-        out.next_byte_offset = Some(cut as u64);
-    }
-    let slice = &text[start..cut];
-    if !slice.is_empty() {
-        let first = starts.partition_point(|s| *s <= start).max(1) as u64;
-        out.start_line = Some(first);
-        out.end_line = Some(starts.partition_point(|s| *s < cut).max(1) as u64);
-        out.content = if line_numbers {
-            slice
-                .split_inclusive('\n')
-                .enumerate()
-                .map(|(i, line)| format!("{:>6}\t{line}", first + i as u64))
-                .collect()
-        } else {
-            slice.to_owned()
-        };
-    }
-    (out, (cut - start) as u64)
-}
-
 impl WorkspaceFs for HostdirWorkspaceFs {
     fn read<'a>(
         &'a self,
@@ -389,18 +252,30 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                 Ok(roots) => roots,
                 Err(state) => return Ok(WorkspaceFsReply::NotRunning(state)),
             };
-            let mut budget = request
-                .max_total_bytes
-                .unwrap_or(READ_TOTAL_BYTES)
-                .min(READ_HARD_CAP_BYTES);
-            let mut reply = ReadReply::default();
-            for item in &request.items {
-                let (res, used) =
-                    read_one(&canon, &base, item, budget, request.include_line_numbers);
-                budget = budget.saturating_sub(used);
-                reply.total_bytes += used;
-                reply.items.push(res);
-            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(spawn): offload bounded blocking workspace reads from tokio executor"
+            )]
+            let reply = tokio::task::spawn_blocking(move || {
+                let mut budget = request
+                    .max_total_bytes
+                    .unwrap_or(READ_TOTAL_BYTES)
+                    .min(READ_HARD_CAP_BYTES);
+                let mut reply = ReadReply::default();
+                for item in &request.items {
+                    let (res, used) =
+                        read_one(&canon, &base, item, budget, request.include_line_numbers);
+                    budget = budget.saturating_sub(used);
+                    reply.total_bytes += used;
+                    reply.items.push(res);
+                }
+                reply
+            })
+            .await
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("read task failed: {e}"),
+            })?;
             Ok(WorkspaceFsReply::Ok(reply))
         })
     }
@@ -421,15 +296,41 @@ impl WorkspaceFs for HostdirWorkspaceFs {
 
     fn search<'a>(
         &'a self,
-        _op: &'a OperationContext,
+        op: &'a OperationContext,
         request: SearchRequest,
     ) -> FsFuture<'a, SearchReply> {
+        let op_deadline = op.deadline;
         Box::pin(async move {
             let (canon, base) = match self.lookup_roots(&request.machine, &request.root)? {
                 Ok(roots) => roots,
                 Err(state) => return Ok(WorkspaceFsReply::NotRunning(state)),
             };
-            Ok(WorkspaceFsReply::Ok(search_dir(&canon, &base, &request)))
+            let clock = self.clock.clone();
+            let req_timeout = if request.timeout > SignedDuration::ZERO {
+                request.timeout.min(DEFAULT_SEARCH_TIMEOUT)
+            } else {
+                DEFAULT_SEARCH_TIMEOUT
+            };
+            let capped = clock.now().checked_add(req_timeout).ok();
+            let deadline = match (op_deadline, capped) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(spawn): offload bounded blocking workspace search from tokio executor"
+            )]
+            let reply = tokio::task::spawn_blocking(move || {
+                search_dir(&canon, &base, &request, clock.as_ref(), deadline)
+            })
+            .await
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("search task failed: {e}"),
+            })?;
+            Ok(WorkspaceFsReply::Ok(reply))
         })
     }
 
@@ -479,10 +380,26 @@ impl WorkspaceFs for HostdirWorkspaceFs {
         request: WarmExecRequest,
     ) -> FsFuture<'a, WarmExecReply> {
         Box::pin(async move {
-            let (canon, base) = match self.lookup_roots(&request.machine, &request.root)? {
-                Ok(roots) => roots,
-                Err(state) => return Ok(WorkspaceFsReply::NotRunning(state)),
-            };
+            let initial_res = self.registry.begin_exec(&request.machine).map_err(|_| {
+                ProviderRefusal::new(
+                    reason::SW_PROVIDER_TARGET_ABSENT,
+                    format!("{} lists no enrolled hostdir {}", self.id, request.machine),
+                )
+                .action(Action::EXEC)
+                .resource(&request.machine)
+            })?;
+            let initial_gen = initial_res.generation();
+            if !initial_res.canonical_root().is_dir() {
+                return Ok(WorkspaceFsReply::NotRunning(MachineState::Stopped));
+            }
+            let base =
+                resolve_dir_confined(initial_res.canonical_root(), &request.root).map_err(|p| {
+                    ProviderRefusal::new(reason::SW_PROVIDER_CONFIGURATION, p.message)
+                        .action(Action::EXEC)
+                        .resource(&request.machine)
+                })?;
+            drop(initial_res);
+
             let stop_on_error = request.stop_on_error.unwrap_or(true);
             let default_timeout = request.step_timeout.unwrap_or(request.timeout);
             let cap = request
@@ -490,9 +407,58 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                 .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(DEFAULT_OUTPUT_CAP_BYTES);
             let start = self.clock.now();
+            let batch_deadline = start.checked_add(request.timeout).ok();
+            let mut remaining_budget = request.timeout;
             let mut results = Vec::with_capacity(request.steps.len());
             let mut all_ok = true;
+
             for step in &request.steps {
+                let reservation = self.registry.begin_exec(&request.machine).map_err(|_| {
+                    ProviderRefusal::new(
+                        reason::SW_PROVIDER_TARGET_ABSENT,
+                        format!(
+                            "hostdir {} was detached during warm_exec batch",
+                            request.machine
+                        ),
+                    )
+                    .action(Action::EXEC)
+                    .resource(&request.machine)
+                })?;
+                if reservation.generation() != initial_gen {
+                    return Err(ProviderRefusal::new(
+                        reason::SW_PROVIDER_TARGET_ABSENT,
+                        format!(
+                            "hostdir {} was re-enrolled during warm_exec batch",
+                            request.machine
+                        ),
+                    )
+                    .action(Action::EXEC)
+                    .resource(&request.machine)
+                    .into());
+                }
+                let canon = reservation.canonical_root().to_path_buf();
+
+                let clock_remaining = batch_deadline
+                    .map(|d| d.duration_since(self.clock.now()))
+                    .unwrap_or(remaining_budget);
+                let remaining = remaining_budget.min(clock_remaining);
+                if remaining <= SignedDuration::ZERO {
+                    all_ok = false;
+                    if results.is_empty() {
+                        results.push(StepResult {
+                            argv: step.argv.clone(),
+                            exit_code: -1,
+                            timed_out: true,
+                            error: Some(FsProblem::new(
+                                "timeout",
+                                format!("batch timeout ({}) exceeded", request.timeout),
+                            )),
+                            ..StepResult::default()
+                        });
+                    }
+                    break;
+                }
+
                 let cwd = match &step.directory {
                     Some(sub) => match resolve_path_confined(&canon, &base, sub.as_str(), false) {
                         Ok(p) if p.is_dir() => p,
@@ -530,28 +496,38 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                 };
                 let mut env = request.env.clone();
                 env.extend(step.env.clone());
-                let timeout = step.timeout.unwrap_or(default_timeout);
+                let step_limit = step.timeout.unwrap_or(default_timeout).min(remaining);
                 match run_argv(
                     &self.registry,
                     &self.clock,
                     &request.machine,
+                    reservation.generation(),
                     &cwd,
                     &step.argv,
                     &env,
                     None,
-                    timeout,
+                    step_limit,
                     cap,
                 )
                 .await
                 {
                     Ok(out) => {
+                        if out.timed_out {
+                            remaining_budget = SignedDuration::ZERO;
+                        } else {
+                            let spent = SignedDuration::from_millis(
+                                i64::try_from(out.duration_ms).unwrap_or(i64::MAX),
+                            );
+                            remaining_budget = remaining_budget.saturating_sub(spent);
+                        }
                         if out.status != 0 || out.timed_out {
                             all_ok = false;
                         }
+                        let timed_out = out.timed_out;
                         results.push(StepResult {
                             argv: step.argv.clone(),
                             exit_code: i64::from(out.status),
-                            timed_out: out.timed_out,
+                            timed_out,
                             duration_ms: out.duration_ms,
                             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -559,9 +535,14 @@ impl WorkspaceFs for HostdirWorkspaceFs {
                             stderr_truncated: out.stderr_truncated,
                             error: None,
                         });
-                        if !all_ok && stop_on_error {
+                        if timed_out || (!all_ok && stop_on_error) {
                             break;
                         }
+                    }
+                    Err(ProviderError::Refused(r))
+                        if r.reason == reason::SW_PROVIDER_TARGET_ABSENT =>
+                    {
+                        return Err(ProviderError::Refused(r));
                     }
                     Err(e) => {
                         all_ok = false;

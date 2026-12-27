@@ -22,7 +22,7 @@ fn test_clock() -> Arc<dyn Clock> {
     Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH))
 }
 
-fn test_op() -> OperationContext {
+pub(super) fn test_op() -> OperationContext {
     OperationContext::unleased(
         OperationId::from_parts(Timestamp::UNIX_EPOCH, 1),
         DaemonIdentity::alone(DaemonId::from_parts(Timestamp::UNIX_EPOCH, 1)),
@@ -109,7 +109,7 @@ async fn enroll_single_and_multi_repo_inventory_and_persistence() {
         .enroll("app-a", &repo_a, Some("work".into()), &[])
         .expect("enroll a");
     let b = reg
-        .enroll("app-b", &repo_b, None, &["POST /items".into()])
+        .enroll("app-b", &repo_b, None, &["api 3000".into()])
         .expect("enroll b");
     assert_eq!(a.generation, 1);
     assert_eq!(b.generation, 2);
@@ -456,8 +456,10 @@ async fn exec_absent_stopped_warm_exec_and_detach_preserves_files() {
     std::fs::write(repo.join("keep.txt"), b"precious").expect("keep");
 
     let reg = HostdirRegistry::open(state.clone()).expect("reg");
-    reg.enroll("work", &repo, None, &["GET /ok".into()])
+    let work = reg
+        .enroll("work", &repo, None, &["web 8080".into()])
         .expect("enroll");
+    let work_routes = work.routes_file.clone().expect("routes file");
     let inst = build_instance(reg.clone(), json!({}));
     let exec = inst.executor.as_ref().expect("exec");
     let fs = inst.workspace_fs.as_ref().expect("fs");
@@ -536,7 +538,7 @@ async fn exec_absent_stopped_warm_exec_and_detach_preserves_files() {
         .spawn()
         .expect("spawn sleeper");
     let pid = sleeper.id();
-    reg.register_pgid("work", pid);
+    assert!(reg.register_pgid("work", work.generation, pid));
     assert_eq!(reg.active_pgid_count("work"), 1);
 
     let detached = reg.detach("work").expect("detach");
@@ -550,7 +552,7 @@ async fn exec_absent_stopped_warm_exec_and_detach_preserves_files() {
         "precious"
     );
     assert!(reg.routes_file("work").is_none());
-    assert!(!state.join("routes/work").exists());
+    assert!(!work_routes.exists());
 }
 
 #[tokio::test(start_paused = true)]

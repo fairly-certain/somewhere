@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use sw_compute::{Action, ProviderError, ProviderRefusal, reason};
 
+use crate::managed_services;
+use crate::routes_validate;
+
 const ENROLMENTS_FILE: &str = "enrolments.json";
 const ROUTES_DIR: &str = "routes";
 const REPO_ROUTES_REL: &str = ".somewhere/routes";
@@ -38,6 +41,46 @@ struct RegistryState {
     persisted: PersistedRegistry,
     /// Active process-group IDs spawned for each enrolled machine name.
     active_pgids: BTreeMap<String, BTreeSet<u32>>,
+    /// Machine names currently undergoing `detach` (blocks new spawns and re-enrols).
+    closing: BTreeSet<String>,
+    /// Generation-scoped active execution reservations for clean detach coordination.
+    active_execs: BTreeMap<(String, u64), usize>,
+}
+
+/// RAII reservation tying one in-flight execution or step to a specific enrolment generation.
+#[derive(Debug)]
+pub(crate) struct ExecReservation {
+    registry: HostdirRegistry,
+    name: String,
+    generation: u64,
+    canonical_root: PathBuf,
+}
+
+impl ExecReservation {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+}
+
+impl Drop for ExecReservation {
+    fn drop(&mut self) {
+        let mut guard = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (self.name.clone(), self.generation);
+        if let Some(count) = guard.active_execs.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.active_execs.remove(&key);
+            }
+        }
+    }
 }
 
 /// Thread-safe, cloneable registry of enrolled host directories with optional durable JSON
@@ -45,6 +88,7 @@ struct RegistryState {
 #[derive(Debug, Clone)]
 pub struct HostdirRegistry {
     state_dir: Option<PathBuf>,
+    service_state_dir: Option<PathBuf>,
     state: Arc<Mutex<RegistryState>>,
 }
 
@@ -53,12 +97,37 @@ impl HostdirRegistry {
     pub fn in_memory() -> Self {
         Self {
             state_dir: None,
+            service_state_dir: None,
             state: Arc::new(Mutex::new(RegistryState::default())),
         }
     }
 
-    /// Opens or initializes a durable registry under `state_dir`.
+    /// Overrides the managed service state directory used during `detach` and reconciliation.
+    #[must_use]
+    pub fn with_service_state_dir(mut self, dir: PathBuf) -> Self {
+        self.service_state_dir = Some(dir);
+        self
+    }
+
+    /// Opens or initializes a durable registry under `state_dir` and reconciles any orphaned
+    /// host-scoped managed services whose machine is not enrolled.
     pub fn open(state_dir: PathBuf) -> Result<Self, ProviderError> {
+        Self::open_inner(state_dir, None)
+    }
+
+    /// Opens a durable registry with an explicit managed service state directory for
+    /// orphan reconciliation and `detach` teardown.
+    pub fn open_with_service_state_dir(
+        state_dir: PathBuf,
+        service_state_dir: PathBuf,
+    ) -> Result<Self, ProviderError> {
+        Self::open_inner(state_dir, Some(service_state_dir))
+    }
+
+    fn open_inner(
+        state_dir: PathBuf,
+        service_state_dir: Option<PathBuf>,
+    ) -> Result<Self, ProviderError> {
         let enrolments_path = state_dir.join(ENROLMENTS_FILE);
         let persisted = match std::fs::read(&enrolments_path) {
             Ok(bytes) => serde_json::from_slice::<PersistedRegistry>(&bytes).map_err(|e| {
@@ -75,11 +144,24 @@ impl HostdirRegistry {
                 });
             }
         };
+
+        if let Some(svc_dir) =
+            managed_services::resolve_service_state_dir(service_state_dir.as_deref())
+        {
+            let enrolled: BTreeSet<String> = persisted.entries.keys().cloned().collect();
+            for warning in managed_services::reconcile_orphaned_services(&svc_dir, &enrolled) {
+                eprintln!("sw-provider-hostdir: orphan service cleanup warning: {warning}");
+            }
+        }
+
         Ok(Self {
             state_dir: Some(state_dir),
+            service_state_dir,
             state: Arc::new(Mutex::new(RegistryState {
                 persisted,
                 active_pgids: BTreeMap::new(),
+                closing: BTreeSet::new(),
+                active_execs: BTreeMap::new(),
             })),
         })
     }
@@ -89,8 +171,33 @@ impl HostdirRegistry {
         self.state_dir.as_deref()
     }
 
-    /// Enrolls a host directory under `name`, validating the name and refusing sensitive roots.
-    /// Re-enrolling an existing `name` bumps its monotonic `generation`.
+    /// Ensures a static seed enrolment matches the validated incoming spec without bumping
+    /// `generation` or rewriting files when `(canonical_root, realm, routes)` are unchanged.
+    pub(crate) fn ensure_seed(
+        &self,
+        name: &str,
+        path: &Path,
+        realm: Option<String>,
+        routes: &[String],
+    ) -> Result<EnrolledEntry, ProviderError> {
+        let (canonical_root, normalized_realm) = validate_enroll_inputs(name, path, realm, routes)?;
+        let incoming_routes = routes_validate::format_routes(routes);
+        {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.persisted.entries.get(name)
+                && !guard.closing.contains(name)
+                && existing.canonical_root == canonical_root
+                && existing.realm == normalized_realm
+                && self.read_owned_route_content(existing.routes_file.as_deref()) == incoming_routes
+            {
+                return Ok(existing.clone());
+            }
+        }
+        self.enroll(name, path, normalized_realm, routes)
+    }
+
+    /// Enrolls a host directory under `name`, validating the name, sensitive roots, and the
+    /// complete route declaration slice before mutating state. Re-enrolling bumps `generation`.
     pub fn enroll(
         &self,
         name: &str,
@@ -98,85 +205,77 @@ impl HostdirRegistry {
         realm: Option<String>,
         routes: &[String],
     ) -> Result<EnrolledEntry, ProviderError> {
-        validate_name(name)?;
-        let canonical_root = std::fs::canonicalize(path).map_err(|e| {
-            ProviderRefusal::new(
-                reason::SW_PROVIDER_CONFIGURATION,
-                format!("cannot resolve enrolled path {}: {e}", path.display()),
-            )
-            .action(Action::CREATE)
-            .resource(name)
-        })?;
-        let meta = std::fs::metadata(&canonical_root).map_err(|e| {
-            ProviderRefusal::new(
-                reason::SW_PROVIDER_CONFIGURATION,
-                format!(
-                    "cannot inspect enrolled path {}: {e}",
-                    canonical_root.display()
-                ),
-            )
-            .action(Action::CREATE)
-            .resource(name)
-        })?;
-        if !meta.is_dir() {
-            return Err(ProviderRefusal::new(
-                reason::SW_PROVIDER_CONFIGURATION,
-                format!(
-                    "enrolled path {} is not a directory",
-                    canonical_root.display()
-                ),
-            )
-            .action(Action::CREATE)
-            .resource(name)
-            .into());
-        }
-        refuse_sensitive_root(name, &canonical_root)?;
+        let (canonical_root, normalized_realm) = validate_enroll_inputs(name, path, realm, routes)?;
+        let formatted_routes = routes_validate::format_routes(routes);
 
-        let normalized_realm = realm.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let generation = guard.persisted.next_generation.saturating_add(1);
-        let routes_file = if !routes.is_empty() {
-            let state_dir = self.state_dir.as_deref().ok_or_else(|| {
-                ProviderRefusal::new(
-                    reason::SW_PROVIDER_CONFIGURATION,
-                    "explicit routes require hostdir state_dir to be configured",
+        let (entry, old_routes_file) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.closing.contains(name) {
+                return Err(ProviderRefusal::new(
+                    reason::SW_PROVIDER_TARGET_CHANGED,
+                    format!("hostdir {name} is currently detaching"),
                 )
                 .action(Action::CREATE)
                 .resource(name)
-            })?;
-            let path = state_dir.join(ROUTES_DIR).join(name);
-            let mut body = routes.join("\n");
-            if !body.ends_with('\n') {
-                body.push('\n');
+                .into());
             }
-            write_private_durable(&path, body.as_bytes())?;
-            Some(path)
-        } else {
-            self.state_dir
-                .as_deref()
-                .map(|dir| dir.join(ROUTES_DIR).join(name))
-                .filter(|p| is_regular_file(p))
+            let generation = guard.persisted.next_generation.saturating_add(1);
+            let new_routes_file = if let Some(body) = formatted_routes.as_deref() {
+                let state_dir = self.state_dir.as_deref().ok_or_else(|| {
+                    ProviderRefusal::new(
+                        reason::SW_PROVIDER_CONFIGURATION,
+                        "explicit routes require hostdir state_dir to be configured",
+                    )
+                    .action(Action::CREATE)
+                    .resource(name)
+                })?;
+                let route_path = state_dir
+                    .join(ROUTES_DIR)
+                    .join(format!("{name}.g{generation}"));
+                write_private_durable(&route_path, body.as_bytes())?;
+                Some(route_path)
+            } else {
+                None
+            };
+
+            let entry = EnrolledEntry {
+                name: name.to_owned(),
+                canonical_root,
+                realm: normalized_realm,
+                generation,
+                routes_file: new_routes_file.clone(),
+            };
+            let mut next = guard.persisted.clone();
+            next.next_generation = generation;
+            next.entries.insert(name.to_owned(), entry.clone());
+            if let Err(err) = self.persist_locked(&next) {
+                if let Some(created) = &new_routes_file {
+                    self.remove_owned_route_file(created);
+                }
+                return Err(err);
+            }
+            let old_routes_file = guard
+                .persisted
+                .entries
+                .get(name)
+                .and_then(|prev| prev.routes_file.clone());
+            guard.persisted = next;
+            (entry, old_routes_file)
         };
 
-        let entry = EnrolledEntry {
-            name: name.to_owned(),
-            canonical_root,
-            realm: normalized_realm,
-            generation,
-            routes_file,
-        };
-        let mut next = guard.persisted.clone();
-        next.next_generation = generation;
-        next.entries.insert(name.to_owned(), entry.clone());
-        self.persist_locked(&next)?;
-        guard.persisted = next;
+        if let Some(old_path) = old_routes_file
+            && entry.routes_file.as_deref() != Some(old_path.as_path())
+        {
+            self.remove_owned_route_file(&old_path);
+        }
         Ok(entry)
     }
 
-    /// Detaches `name`: kills tracked process groups, removes its enrolment record and its
-    /// `<state_dir>/routes/<name>` file, and never deletes any file inside the enrolled folder.
+    /// Detaches `name`: blocks new spawns, kills tracked process groups, stops verified managed
+    /// host services, persists removal durably, and only then clears tracking and the retired
+    /// generation's route file. Never deletes any file inside the enrolled folder.
     pub fn detach(&self, name: &str) -> Result<EnrolledEntry, ProviderError> {
-        let (removed, pgids) = {
+        let (existing, pgids) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(existing) = guard.persisted.entries.get(name).cloned() else {
                 return Err(ProviderRefusal::new(
@@ -187,22 +286,54 @@ impl HostdirRegistry {
                 .resource(name)
                 .into());
             };
-            let pgids = guard.active_pgids.remove(name).unwrap_or_default();
-            let mut next = guard.persisted.clone();
-            next.entries.remove(name);
-            self.persist_locked(&next)?;
-            guard.persisted = next;
+            if guard.closing.contains(name) {
+                return Err(ProviderRefusal::new(
+                    reason::SW_PROVIDER_TARGET_ABSENT,
+                    format!("hostdir {name} is already detaching"),
+                )
+                .action(Action::DELETE)
+                .resource(name)
+                .into());
+            }
+            guard.closing.insert(name.to_owned());
+            let pgids = guard.active_pgids.get(name).cloned().unwrap_or_default();
             (existing, pgids)
         };
 
         for pgid in pgids {
             kill_pgid(pgid);
         }
-        if let Some(state_dir) = &self.state_dir {
-            let route_path = state_dir.join(ROUTES_DIR).join(name);
-            let _ = sw_store::durable::remove(&route_path);
+
+        if let Some(svc_dir) =
+            managed_services::resolve_service_state_dir(self.service_state_dir.as_deref())
+            && let Err(err) = managed_services::stop_managed_services_for(&svc_dir, name)
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closing.remove(name);
+            return Err(ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: err,
+            });
         }
-        Ok(removed)
+
+        let removed_routes_file = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut next = guard.persisted.clone();
+            next.entries.remove(name);
+            if let Err(err) = self.persist_locked(&next) {
+                guard.closing.remove(name);
+                return Err(err);
+            }
+            guard.persisted = next;
+            guard.closing.remove(name);
+            guard.active_pgids.remove(name);
+            existing.routes_file.clone()
+        };
+
+        if let Some(route_path) = removed_routes_file {
+            self.remove_owned_route_file(&route_path);
+        }
+        Ok(existing)
     }
 
     /// Returns all currently enrolled entries in deterministic name order.
@@ -217,16 +348,16 @@ impl HostdirRegistry {
         guard.persisted.entries.get(name).cloned()
     }
 
-    /// Returns `<state_dir>/routes/<name>` if it exists as a regular file, else
-    /// `<canonical_root>/.somewhere/routes` if it exists as a regular file inside `canonical_root`.
+    /// Returns the enrolled entry's explicit generation-scoped route file if it exists as a
+    /// regular file, else `<canonical_root>/.somewhere/routes` if it exists as a regular file
+    /// inside `canonical_root`.
     pub fn routes_file(&self, name: &str) -> Option<PathBuf> {
-        if let Some(state_dir) = &self.state_dir {
-            let explicit = state_dir.join(ROUTES_DIR).join(name);
-            if is_regular_file(&explicit) {
-                return Some(explicit);
-            }
-        }
         let entry = self.get(name)?;
+        if let Some(explicit) = entry.routes_file
+            && is_regular_file(&explicit)
+        {
+            return Some(explicit);
+        }
         let dot_dir = entry.canonical_root.join(".somewhere");
         let dot_meta = std::fs::symlink_metadata(&dot_dir).ok()?;
         if !dot_meta.file_type().is_dir() {
@@ -241,18 +372,74 @@ impl HostdirRegistry {
         canon.starts_with(&entry.canonical_root).then_some(canon)
     }
 
-    /// Records an active process group spawned for `name`.
-    pub fn register_pgid(&self, name: &str, pgid: u32) {
+    /// Reserves an execution slot for the current generation of `name`, refusing if absent
+    /// or currently detaching.
+    pub(crate) fn begin_exec(&self, name: &str) -> Result<ExecReservation, ProviderError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closing.contains(name) {
+            return Err(ProviderRefusal::new(
+                reason::SW_PROVIDER_TARGET_ABSENT,
+                format!("hostdir {name} is detaching"),
+            )
+            .action(Action::EXEC)
+            .resource(name)
+            .into());
+        }
+        let Some(entry) = guard.persisted.entries.get(name).cloned() else {
+            return Err(ProviderRefusal::new(
+                reason::SW_PROVIDER_TARGET_ABSENT,
+                format!("no enrolled hostdir named {name}"),
+            )
+            .action(Action::EXEC)
+            .resource(name)
+            .into());
+        };
+        *guard
+            .active_execs
+            .entry((name.to_owned(), entry.generation))
+            .or_insert(0) += 1;
+        Ok(ExecReservation {
+            registry: self.clone(),
+            name: name.to_owned(),
+            generation: entry.generation,
+            canonical_root: entry.canonical_root,
+        })
+    }
+
+    /// Returns whether `name` is still enrolled at `generation` and not detaching.
+    pub(crate) fn is_reservation_live(&self, name: &str, generation: u64) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        !guard.closing.contains(name)
+            && guard
+                .persisted
+                .entries
+                .get(name)
+                .is_some_and(|e| e.generation == generation)
+    }
+
+    /// Records an active process group spawned for `(name, generation)`.
+    /// Returns `false` if `detach` or re-enrolment raced in; caller must kill `-pgid` immediately.
+    pub(crate) fn register_pgid(&self, name: &str, generation: u64, pgid: u32) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closing.contains(name)
+            || !guard
+                .persisted
+                .entries
+                .get(name)
+                .is_some_and(|e| e.generation == generation)
+        {
+            return false;
+        }
         guard
             .active_pgids
             .entry(name.to_owned())
             .or_default()
             .insert(pgid);
+        true
     }
 
     /// Removes a finished process group from tracking for `name`.
-    pub fn unregister_pgid(&self, name: &str, pgid: u32) {
+    pub(crate) fn unregister_pgid(&self, name: &str, pgid: u32) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(set) = guard.active_pgids.get_mut(name) {
             set.remove(&pgid);
@@ -267,6 +454,33 @@ impl HostdirRegistry {
     pub(crate) fn active_pgid_count(&self, name: &str) -> usize {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.active_pgids.get(name).map_or(0, BTreeSet::len)
+    }
+
+    /// Returns whether `name` is currently marked as closing during `detach`.
+    #[cfg(test)]
+    pub(crate) fn is_closing(&self, name: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closing.contains(name)
+    }
+
+    fn read_owned_route_content(&self, route_path: Option<&Path>) -> Option<String> {
+        let path = route_path?;
+        let state_dir = self.state_dir.as_deref()?;
+        let routes_dir = state_dir.join(ROUTES_DIR);
+        if path.parent() != Some(routes_dir.as_path()) || !is_regular_file(path) {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn remove_owned_route_file(&self, path: &Path) {
+        let Some(state_dir) = &self.state_dir else {
+            return;
+        };
+        let routes_dir = state_dir.join(ROUTES_DIR);
+        if path.parent() == Some(routes_dir.as_path()) {
+            let _ = sw_store::durable::remove(path);
+        }
     }
 
     fn persist_locked(&self, persisted: &PersistedRegistry) -> Result<(), ProviderError> {
@@ -287,6 +501,50 @@ impl HostdirRegistry {
             message: format!("persist {}: {e}", path.display()),
         })
     }
+}
+
+fn validate_enroll_inputs(
+    name: &str,
+    path: &Path,
+    realm: Option<String>,
+    routes: &[String],
+) -> Result<(PathBuf, Option<String>), ProviderError> {
+    validate_name(name)?;
+    let canonical_root = std::fs::canonicalize(path).map_err(|e| {
+        ProviderRefusal::new(
+            reason::SW_PROVIDER_CONFIGURATION,
+            format!("cannot resolve enrolled path {}: {e}", path.display()),
+        )
+        .action(Action::CREATE)
+        .resource(name)
+    })?;
+    let meta = std::fs::metadata(&canonical_root).map_err(|e| {
+        ProviderRefusal::new(
+            reason::SW_PROVIDER_CONFIGURATION,
+            format!(
+                "cannot inspect enrolled path {}: {e}",
+                canonical_root.display()
+            ),
+        )
+        .action(Action::CREATE)
+        .resource(name)
+    })?;
+    if !meta.is_dir() {
+        return Err(ProviderRefusal::new(
+            reason::SW_PROVIDER_CONFIGURATION,
+            format!(
+                "enrolled path {} is not a directory",
+                canonical_root.display()
+            ),
+        )
+        .action(Action::CREATE)
+        .resource(name)
+        .into());
+    }
+    refuse_sensitive_root(name, &canonical_root)?;
+    routes_validate::validate_routes(name, routes)?;
+    let normalized_realm = realm.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    Ok((canonical_root, normalized_realm))
 }
 
 /// Validates an enrolment name matches `[a-z0-9][a-z0-9-]{0,62}`.

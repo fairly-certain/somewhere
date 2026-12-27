@@ -19,10 +19,18 @@
 mod exec;
 mod fs;
 mod fs_patch;
+mod fs_patch_tx;
+mod fs_read;
 mod fs_search;
+mod managed_services;
 mod registry;
+mod routes_validate;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hardening;
+#[cfg(test)]
+mod tests_hardening_io;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -199,16 +207,7 @@ fn seed_enrolments(
     enrolments: &BTreeMap<String, EnrolledSpec>,
 ) -> Result<(), ProviderError> {
     for (name, spec) in enrolments {
-        if let Some(existing) = registry.get(name) {
-            let matches_path = std::fs::canonicalize(&spec.path)
-                .ok()
-                .is_some_and(|p| p == existing.canonical_root);
-            let matches_realm = spec.realm == existing.realm;
-            if matches_path && matches_realm && spec.routes.is_empty() {
-                continue;
-            }
-        }
-        registry.enroll(name, &spec.path, spec.realm.clone(), &spec.routes)?;
+        registry.ensure_seed(name, &spec.path, spec.realm.clone(), &spec.routes)?;
     }
     Ok(())
 }
