@@ -43,6 +43,8 @@ pub struct Observed {
     /// Component rows scanned from `~/.local/state/somewhere/components/*.json`,
     /// enriched with `PATH` shadow and stale running binary checks.
     pub components: Vec<ComponentRow>,
+    /// Count of sleeping VMs whose persisted guest version lags the host's target release.
+    pub sleeping_guests_pending: u64,
 }
 
 /// Where the check reads the host updater's state and the channel's manifest.
@@ -247,6 +249,7 @@ impl UpdateSource for LocalSource {
                 state: Self::file(&self.dir.join("update-state.json")),
                 dev_override,
                 components: scanned,
+                sleeping_guests_pending: 0,
             }
         })
     }
@@ -539,6 +542,16 @@ pub(super) fn host_row(
     if !catalog.is_empty() {
         row.insert("clients".into(), json!(catalog));
     }
+    if observed.sleeping_guests_pending > 0 {
+        let count = observed.sleeping_guests_pending;
+        let summary = if count == 1 {
+            "1 sleeping VM will upgrade on next start".to_owned()
+        } else {
+            format!("{count} sleeping VMs will upgrade on next start")
+        };
+        row.insert("sleeping_guests_pending".into(), json!(count));
+        row.insert("sleeping_guests_summary".into(), json!(summary));
+    }
     if let Some(error) = errors.first().cloned().or(host.error) {
         row.insert("error".into(), json!(error));
     }
@@ -555,7 +568,13 @@ pub(super) struct Check {
     pub(super) clock: Arc<dyn Clock>,
     pub(super) channel: Channel,
     pub(super) current_version: String,
+    pub(super) daemon: Option<sw_core::DaemonSlot>,
 }
+
+#[path = "sleeping.rs"]
+mod sleeping;
+
+use sleeping::count_sleeping_pending_from_view;
 
 impl Check {
     pub(super) async fn run(&self, arguments: &Value) -> Result<Receipt, EffectError> {
@@ -565,6 +584,10 @@ impl Check {
             .and_then(Channel::parse)
             .unwrap_or(self.channel);
         let mut observed = self.source.read(channel).await;
+        if observed.sleeping_guests_pending == 0 {
+            observed.sleeping_guests_pending =
+                count_sleeping_pending_from_view(self.daemon.as_ref()).await;
+        }
         let components = std::mem::take(&mut observed.components);
         let now = self.clock.now();
         let (host, catalog) = host_row(channel, &self.current_version, observed, now);
@@ -651,6 +674,7 @@ mod tests {
             state: Ok(None),
             dev_override: Ok(None),
             components: Vec::new(),
+            sleeping_guests_pending: 0,
         }
     }
 
@@ -794,6 +818,7 @@ mod tests {
             clock,
             channel: Channel::Stable,
             current_version: "v0.42.0".into(),
+            daemon: None,
         };
         let receipt = check.run(&json!({})).await.expect("the check");
         let rows = receipt.output["rows"].as_array().expect("rows");
@@ -1013,6 +1038,7 @@ mod tests {
             clock,
             channel: Channel::Stable,
             current_version: "v0.42.0".into(),
+            daemon: None,
         };
         let receipt = check.run(&json!({})).await.expect("check");
         let rows = receipt.output["rows"].as_array().expect("rows");
@@ -1196,6 +1222,7 @@ mod tests {
             clock: Arc::new(ManualClock::new(now())),
             channel: Channel::Stable,
             current_version: "v0.42.0".into(),
+            daemon: None,
         };
         let receipt = check.run(&json!({})).await.expect("check");
         let rows = receipt.output["rows"].as_array().expect("rows");
@@ -1221,5 +1248,69 @@ mod tests {
                 .as_str()
                 .is_some_and(|d| d.contains("dev-override.json"))
         );
+    }
+
+    #[tokio::test]
+    async fn sleeping_guests_pending_emits_calm_summary_and_zero_issues() {
+        let mut obs = observed(Some(MANIFEST));
+        obs.sleeping_guests_pending = 6;
+        let (row, _) = host_row(Channel::Stable, "v0.43.0", obs.clone(), now());
+        assert_eq!(row["sleeping_guests_pending"], 6);
+        assert_eq!(
+            row["sleeping_guests_summary"],
+            "6 sleeping VMs will upgrade on next start"
+        );
+
+        let mut single_obs = observed(Some(MANIFEST));
+        single_obs.sleeping_guests_pending = 1;
+        let (single_row, _) = host_row(Channel::Stable, "v0.43.0", single_obs, now());
+        assert_eq!(
+            single_row["sleeping_guests_summary"],
+            "1 sleeping VM will upgrade on next start"
+        );
+
+        let (zero_row, _) = host_row(Channel::Stable, "v0.43.0", observed(Some(MANIFEST)), now());
+        assert!(zero_row.get("sleeping_guests_pending").is_none());
+        assert!(zero_row.get("sleeping_guests_summary").is_none());
+
+        let check = Check {
+            source: Arc::new(Fixed(obs)),
+            store: Arc::new(ClientPresenceStore::new(8)),
+            clock: Arc::new(ManualClock::new(now())),
+            channel: Channel::Stable,
+            current_version: "v0.43.0".into(),
+            daemon: None,
+        };
+        let receipt = check.run(&json!({})).await.expect("check");
+        let updates_rows = receipt.output["rows"].as_array().expect("rows").clone();
+        assert_eq!(updates_rows[0]["sleeping_guests_pending"], 6);
+        assert_eq!(
+            updates_rows[0]["sleeping_guests_summary"],
+            "6 sleeping VMs will upgrade on next start"
+        );
+
+        // Sleeping machines with guest_update_pending: true + calm updates row MUST produce 0 issues.
+        let machine_rows = (0..6)
+            .map(|i| {
+                json!({
+                    "key": format!("res_fc_sleep_{i}"),
+                    "current": {
+                        "machine": format!("firecracker/sleep-{i}"),
+                        "resource": {"id": format!("res_fc_sleep_{i}"), "generation": 1},
+                        "observed": "stopped",
+                        "guestd_version": "0.1.0",
+                        "guest_update_pending": true,
+                        "fleet": {"name": format!("sleep-{i}"), "provider": "firecracker", "state": "stopped"}
+                    }
+                })
+            })
+            .collect();
+        let issues = sw_transport::issues::derive_issues(&sw_transport::issues::IssuesInput {
+            local_daemon_id: "dmn_local".into(),
+            updates_rows,
+            machines_rows: machine_rows,
+            ..Default::default()
+        });
+        assert!(issues.is_empty(), "expected 0 issues, got {issues:?}");
     }
 }

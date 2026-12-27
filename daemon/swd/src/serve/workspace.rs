@@ -171,3 +171,54 @@ pub(super) fn machine_settings(
         hostdir: Some(hostdir),
     })
 }
+
+/// Resolves machine-family [`sw_family_machines::GuestUpgradeOptions`] for this daemon build.
+pub(super) fn machine_guest_upgrade_options(
+    paths: &super::Paths,
+) -> sw_family_machines::GuestUpgradeOptions {
+    sw_family_machines::GuestUpgradeOptions {
+        guest_upgrade: true,
+        target_guestd_version: option_env!("SOMEWHERE_VERSION")
+            .filter(|v| !v.is_empty() && *v != "dev")
+            .map(str::to_owned),
+        evidence_path: None,
+        host_release_dir: Some(paths.home.join(".local/share/somewhere/current")),
+        guest_versions_path: Some(
+            paths
+                .state
+                .join(sw_family_machines::guest_versions::GUEST_VERSIONS_FILENAME),
+        ),
+        lazy_wake_convergence: true,
+        trust_roots: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_guest_upgrade_options_enables_guest_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = super::super::Paths {
+            home: dir.path().to_path_buf(),
+            config: dir.path().join("config.toml"),
+            state: dir.path().join("state"),
+            store: dir.path().join("state/swd.db"),
+            socket: dir.path().join("state/swd.sock"),
+            control: None,
+        };
+        let opts = machine_guest_upgrade_options(&paths);
+        assert!(opts.guest_upgrade);
+        assert!(opts.lazy_wake_convergence);
+        assert_eq!(opts.evidence_path, None);
+        assert_eq!(
+            opts.host_release_dir,
+            Some(dir.path().join(".local/share/somewhere/current"))
+        );
+        assert_eq!(
+            opts.guest_versions_path,
+            Some(dir.path().join("state/guest-versions.json"))
+        );
+    }
+}

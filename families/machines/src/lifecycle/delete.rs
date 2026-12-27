@@ -486,6 +486,8 @@ impl Delete {
                 &aliases,
             )
             .await?;
+        self.instances
+            .remove_guest_version(&target.instance, &target.qualified);
         let listed = self.listed(&op, &target).await;
         let now = self.now.as_ref().and_then(|f| f()).unwrap_or(call.accepted);
         let mut refs: Vec<&str> = vec![target.qualified.as_str()];
@@ -552,6 +554,8 @@ impl Reconcile for Delete {
             self.instances
                 .purge_machine_contexts(&target.instance, &target.machine, &target.qualified, &[])
                 .await?;
+            self.instances
+                .remove_guest_version(&target.instance, &target.qualified);
             let deleted = target.gone();
             let outcome = target.receipt(&deleted, self.listed(&op, &target).await);
             Ok(Reconciled::Completed {

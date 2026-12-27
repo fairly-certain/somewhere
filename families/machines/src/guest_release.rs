@@ -17,16 +17,29 @@ pub struct GuestUpgradeOptions {
     /// Whether `guest.upgrade.v1` is registered and offered for instances with an executor.
     pub guest_upgrade: bool,
     /// Target `sw-guestd` version compared against observed guest versions to compute
-    /// `MachineRow::guest_update_available`.
+    /// `MachineRow::guest_update_available` and `MachineRow::guest_update_pending`.
     pub target_guestd_version: Option<String>,
     /// Optional path to append `guest.upgrade.rolled_back` NDJSON evidence packets.
     pub evidence_path: Option<PathBuf>,
+    /// Host release directory containing `release-manifest.json` and `linux-<arch>/sw-guestd`
+    /// (plus optional `linux-<arch>/sw`), e.g. `~/.local/share/somewhere/current`.
+    pub host_release_dir: Option<PathBuf>,
+    /// Persistent guest version tracking store path (e.g. `<state_dir>/guest-versions.json`).
+    pub guest_versions_path: Option<PathBuf>,
+    /// Whether `machine.start.v1` runs inline lazy wake-time guest convergence before settling
+    /// ready. Defaults to `false` so unrelated start tests keep existing behaviour.
+    pub lazy_wake_convergence: bool,
+    /// Optional trust roots override for signed host release manifest verification.
+    /// Defaults to `None`, which uses the embedded `official_trust_roots.json`.
+    pub trust_roots: Option<Value>,
 }
 
 pub(crate) struct PreparedArtifact {
     pub(crate) bytes: Option<Vec<u8>>,
     pub(crate) to_version: String,
     pub(crate) manifest_digest: String,
+    pub(crate) manifest: Option<ReleaseManifest>,
+    pub(crate) platform: Option<&'static str>,
 }
 
 fn clean_abs_path(path: &str) -> Result<&str, String> {
@@ -73,14 +86,16 @@ pub(crate) fn prepare_artifact(
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| verified.manifest.version.clone());
+        let mut platform: Option<&'static str> = None;
         if let Some(data) = &bytes {
-            let platform = verify_guestd_elf(data)?;
+            let detected = verify_guestd_elf(data)?;
+            platform = Some(detected);
             let comp = verified
                 .manifest
                 .platforms
-                .get(platform)
+                .get(detected)
                 .and_then(|p| p.components.get("sw-guestd"))
-                .ok_or_else(|| format!("release manifest has no {platform}/sw-guestd component"))?;
+                .ok_or_else(|| format!("release manifest has no {detected}/sw-guestd component"))?;
             let actual_sha = sha256_hex(data);
             if actual_sha != comp.binary_sha256 {
                 return Err(format!(
@@ -112,10 +127,12 @@ pub(crate) fn prepare_artifact(
             bytes,
             to_version,
             manifest_digest: verified.manifest_digest,
+            manifest: Some(verified.manifest),
+            platform,
         });
     }
     let data = bytes.expect("binary checked above");
-    verify_guestd_elf(&data)?;
+    let platform = verify_guestd_elf(&data)?;
     let digest = format!("sha256:{}", sha256_hex(&data));
     let to_version = target_version
         .filter(|v| !v.is_empty())
@@ -125,6 +142,8 @@ pub(crate) fn prepare_artifact(
         bytes: Some(data),
         to_version,
         manifest_digest: digest,
+        manifest: None,
+        platform: Some(platform),
     })
 }
 
@@ -142,6 +161,8 @@ use trust_roots::{EvaluatedSigner, load_signers};
 pub(crate) struct ReleaseManifest {
     pub(crate) schema_version: u32,
     pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) commit: Option<String>,
     pub(crate) channel: String,
     pub(crate) platforms: BTreeMap<String, PlatformRelease>,
 }
@@ -207,25 +228,72 @@ pub(crate) fn host_arch_name() -> &'static str {
 }
 
 pub(crate) fn append_evidence(path: &Path, packet: &UpgradeEvidence) -> Result<(), String> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let existing = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let pre_meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(format!("{}: refuses symlink", path.display()));
+            }
+            if !m.file_type().is_file() {
+                return Err(format!("{}: not a regular file", path.display()));
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
-    let mut buf = Vec::with_capacity(existing.len() + line.len() + 2);
-    buf.extend_from_slice(&existing);
-    if !buf.is_empty() && buf.last() != Some(&b'\n') {
-        buf.push(b'\n');
+    let mut line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    buf.extend_from_slice(&line);
-    buf.push(b'\n');
-    sw_store::durable::replace(path, &buf).map_err(|e| format!("{}: {e}", path.display()))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "atomic O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW (0600) single-write NDJSON append"
+    )]
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    #[cfg(unix)]
+    if let Some(before) = pre_meta {
+        use std::os::unix::fs::MetadataExt as _;
+        if before.dev() != fmeta.dev() || before.ino() != fmeta.ino() {
+            return Err(format!("{}: file changed during open", path.display()));
+        }
+    }
+    file.write_all(&line)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.sync_data()
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Public wrapper verifying a signed release manifest against `trust_roots` (or the embedded
+/// official trust roots when `None`), returning its canonical `sha256:...` digest.
+pub fn verify_manifest_signature(
+    manifest_json: &str,
+    manifest_sig: &str,
+    trust_roots: Option<&Value>,
+    now: Timestamp,
+) -> Result<String, String> {
+    verify_signed_manifest(manifest_json, manifest_sig, trust_roots, now)
+        .map(|verified| verified.manifest_digest)
 }
 
 pub(crate) fn verify_signed_manifest(
@@ -427,3 +495,84 @@ fn is_sha256_hex(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+
+    #[test]
+    fn append_evidence_is_atomic_under_concurrency_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("upgrade-evidence.jsonl");
+        let threads = 12usize;
+        let per_thread = 20usize;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let path = path.clone();
+                scope.spawn(move || {
+                    for i in 0..per_thread {
+                        let pkt = UpgradeEvidence {
+                            schema_version: EVIDENCE_SCHEMA_VERSION,
+                            kind: EVIDENCE_KIND_GUEST_ROLLED_BACK.to_owned(),
+                            timestamp: "2026-12-27T12:00:00Z".to_owned(),
+                            host_os: "linux".to_owned(),
+                            host_arch: "amd64".to_owned(),
+                            from_version: "0.1.0".to_owned(),
+                            to_version: "0.2.0".to_owned(),
+                            manifest_digest: "sha256:00".to_owned(),
+                            reason_code: "SW_MACHINE_GUEST_UNREACHABLE".to_owned(),
+                            summary: format!("t={t} i={i}"),
+                            detail: "concurrent append".to_owned(),
+                            rollback_target: "/usr/local/libexec/sw-guestd.prev.tx".to_owned(),
+                            rollback_ok: true,
+                            target: Some(format!("firecracker/vm-{t}-{i}")),
+                            boot_id: Some("boot-1".to_owned()),
+                        };
+                        append_evidence(&path, &pkt).expect("append succeeds");
+                    }
+                });
+            }
+        });
+
+        let raw = std::fs::read_to_string(&path).expect("read evidence");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), threads * per_thread, "no lost packets");
+        let mut seen = std::collections::BTreeSet::new();
+        for line in lines {
+            let parsed: UpgradeEvidence = serde_json::from_str(line).expect("valid NDJSON line");
+            assert!(seen.insert(parsed.target.expect("target")));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let link = dir.path().join("link-evidence.jsonl");
+            std::os::unix::fs::symlink(&path, &link).expect("symlink");
+            let pkt = UpgradeEvidence {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                kind: EVIDENCE_KIND_GUEST_ROLLED_BACK.to_owned(),
+                timestamp: "2026-12-27T12:00:00Z".to_owned(),
+                host_os: "linux".to_owned(),
+                host_arch: "amd64".to_owned(),
+                from_version: "0.1.0".to_owned(),
+                to_version: "0.2.0".to_owned(),
+                manifest_digest: "sha256:00".to_owned(),
+                reason_code: "SW_MACHINE_GUEST_UNREACHABLE".to_owned(),
+                summary: "symlink".to_owned(),
+                detail: "should refuse".to_owned(),
+                rollback_target: "/usr/local/libexec/sw-guestd.prev.tx".to_owned(),
+                rollback_ok: false,
+                target: Some("firecracker/link".to_owned()),
+                boot_id: None,
+            };
+            assert!(append_evidence(&link, &pkt).is_err());
+        }
+    }
+}

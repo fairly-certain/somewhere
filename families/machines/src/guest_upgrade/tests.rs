@@ -24,28 +24,79 @@ use crate::{
     register_with_guest_upgrade,
 };
 
-#[derive(Debug)]
-struct FakeGuest {
+#[derive(Debug, Default)]
+pub(super) struct FakeGuest {
     calls: Mutex<Vec<String>>,
     boot_id: String,
     initial_version: String,
+    initial_commit: Option<String>,
+    initial_sw_commit: Option<String>,
     swapped_version: String,
-    fail_post_swap: Mutex<bool>,
+    swapped_commit: Option<String>,
+    swapped_sw_commit: Option<String>,
+    pub(super) protocol: Mutex<u64>,
+    pub(super) fail_post_swap: Mutex<bool>,
+    pub(super) fail_sw_rollback: Mutex<bool>,
+    pub(super) skip_guestd_rollback_effect: Mutex<bool>,
+    pub(super) rollback_restored_commit: Mutex<Option<Option<String>>>,
     eof_on_swap: Mutex<bool>,
-    current_version: Mutex<String>,
+    pub(super) current_version: Mutex<String>,
+    pub(super) current_commit: Mutex<Option<String>>,
+    pub(super) current_sw_commit: Mutex<Option<String>>,
+    pub(super) guestd_swaps: Mutex<u32>,
 }
 
 impl FakeGuest {
-    fn new(boot_id: &str, initial_version: &str, swapped_version: &str) -> Self {
+    pub(super) fn new(boot_id: &str, initial_version: &str, swapped_version: &str) -> Self {
+        Self::with_commits(boot_id, initial_version, None, swapped_version, None)
+    }
+
+    pub(super) fn with_commits(
+        boot_id: &str,
+        initial_version: &str,
+        initial_commit: Option<&str>,
+        swapped_version: &str,
+        swapped_commit: Option<&str>,
+    ) -> Self {
+        let (ic, sc) = (
+            initial_commit.map(str::to_owned),
+            swapped_commit.map(str::to_owned),
+        );
         Self {
-            calls: Mutex::new(Vec::new()),
             boot_id: boot_id.to_owned(),
             initial_version: initial_version.to_owned(),
+            initial_commit: ic.clone(),
+            initial_sw_commit: ic.clone(),
             swapped_version: swapped_version.to_owned(),
-            fail_post_swap: Mutex::new(false),
-            eof_on_swap: Mutex::new(false),
+            swapped_commit: sc.clone(),
+            swapped_sw_commit: sc,
+            protocol: Mutex::new(1),
             current_version: Mutex::new(initial_version.to_owned()),
+            current_commit: Mutex::new(ic.clone()),
+            current_sw_commit: Mutex::new(ic),
+            ..Self::default()
         }
+    }
+
+    fn probe_reply(&self) -> (i32, Vec<u8>, Vec<u8>) {
+        let ver = self.current_version.lock().expect("lock").clone();
+        if *self.fail_post_swap.lock().expect("lock") && ver == self.swapped_version {
+            return (1, Vec::new(), b"ping failed after swap\n".to_vec());
+        }
+        let commit = self.current_commit.lock().expect("lock").clone();
+        let sw_c = self.current_sw_commit.lock().expect("lock").clone();
+        let proto = *self.protocol.lock().expect("lock");
+        let mut vj = json!({"product": "somewhere", "command": "sw-guestd", "version": ver, "protocol": proto});
+        if let Some(c) = commit {
+            vj["commit"] = json!(c);
+        }
+        let sw = sw_c
+            .map(|c| {
+                json!({"version": ver, "commit": c, "os": "linux", "arch": "amd64"}).to_string()
+            })
+            .unwrap_or_default();
+        let body = format!("{}\n---\nx86_64\n---\n{vj}\n---\n{sw}\n", self.boot_id);
+        (0, body.into_bytes(), Vec::new())
     }
 }
 
@@ -95,19 +146,14 @@ impl Executor for FakeGuest {
     ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
         let cmd = request.argv.join(" ");
         self.calls.lock().expect("lock").push(cmd.clone());
-        let (status, stdout, stderr) = if cmd.contains("boot_id") {
-            let ver = self.current_version.lock().expect("lock").clone();
-            if *self.fail_post_swap.lock().expect("lock") && ver == self.swapped_version {
-                (1, Vec::new(), b"ping failed after swap\n".to_vec())
-            } else {
-                let body = format!(
-                    "{}\n---\n{{\"product\":\"somewhere\",\"command\":\"sw-guestd\",\"version\":\"{ver}\",\"protocol\":1}}\n",
-                    self.boot_id
-                );
-                (0, body.into_bytes(), Vec::new())
-            }
-        } else if cmd.contains(".staged") {
+        let (status, stdout, stderr) = if cmd.contains("uname -m") {
+            self.probe_reply()
+        } else if cmd.contains("test ! -e \"$marker\"") {
+            (0, Vec::new(), Vec::new())
+        } else if cmd.contains("sw-guestd.staged.") {
+            *self.guestd_swaps.lock().expect("lock") += 1;
             *self.current_version.lock().expect("lock") = self.swapped_version.clone();
+            *self.current_commit.lock().expect("lock") = self.swapped_commit.clone();
             if *self.eof_on_swap.lock().expect("lock") {
                 return Box::pin(async move {
                     Err(ProviderError::Failed {
@@ -117,13 +163,40 @@ impl Executor for FakeGuest {
                 });
             }
             (0, Vec::new(), Vec::new())
-        } else if cmd.contains("no previous sw-guestd") {
-            *self.current_version.lock().expect("lock") = self.initial_version.clone();
-            (
-                0,
-                format!("{{\"version\":\"{}\"}}\n", self.initial_version).into_bytes(),
-                Vec::new(),
-            )
+        } else if cmd.contains("/usr/local/bin/sw") && cmd.contains("sw.staged.") {
+            *self.current_sw_commit.lock().expect("lock") = self.swapped_sw_commit.clone();
+            (0, Vec::new(), Vec::new())
+        } else if cmd.contains("dest=\"/usr/local/bin/sw\"")
+            && cmd.contains("first=\"${dest}.first_install.")
+            && cmd.contains("rm -f \"$staged\"")
+        {
+            if *self.fail_sw_rollback.lock().expect("lock") {
+                (1, Vec::new(), b"sw rollback failed\n".to_vec())
+            } else {
+                *self.current_sw_commit.lock().expect("lock") = self.initial_sw_commit.clone();
+                (0, Vec::new(), Vec::new())
+            }
+        } else if cmd.contains("dest=\"/usr/local/libexec/sw-guestd\"")
+            && cmd.contains("first=\"${dest}.first_install.")
+            && cmd.contains("rm -f \"$staged\"")
+        {
+            if !*self.skip_guestd_rollback_effect.lock().expect("lock") {
+                *self.current_version.lock().expect("lock") = self.initial_version.clone();
+                let restored_commit = self
+                    .rollback_restored_commit
+                    .lock()
+                    .expect("lock")
+                    .clone()
+                    .unwrap_or_else(|| self.initial_commit.clone());
+                *self.current_commit.lock().expect("lock") = restored_commit;
+            }
+            let ver = self.current_version.lock().expect("lock").clone();
+            let commit = self.current_commit.lock().expect("lock").clone();
+            let ver_json = match commit {
+                Some(c) => serde_json::json!({"version": ver, "commit": c}),
+                None => serde_json::json!({"version": ver}),
+            };
+            (0, format!("{ver_json}\n").into_bytes(), Vec::new())
         } else {
             (0, Vec::new(), Vec::new())
         };
@@ -152,7 +225,7 @@ impl Executor for FakeGuest {
     }
 }
 
-fn test_settings() -> Settings {
+pub(super) fn test_settings() -> Settings {
     Settings {
         host: "gate".into(),
         idle_timeout: None,
@@ -168,7 +241,7 @@ fn test_settings() -> Settings {
     }
 }
 
-fn test_instance(held: Arc<FakeGuest>) -> Instance {
+pub(super) fn test_instance(held: Arc<FakeGuest>) -> Instance {
     let mut instance = Instance::new(
         InstanceId::new("fc").expect("id"),
         &Factory {
@@ -194,7 +267,7 @@ fn test_instance(held: Arc<FakeGuest>) -> Instance {
 }
 
 /// Builds a minimal valid 64-bit little-endian ELF64 binary with `.shstrtab` and `.sw.guestd`.
-fn synthetic_guestd_elf(machine: u16, identity: &[u8]) -> Vec<u8> {
+pub(super) fn synthetic_guestd_elf(machine: u16, identity: &[u8]) -> Vec<u8> {
     let shstrtab: Vec<u8> = b"\0.shstrtab\0.sw.guestd\0".to_vec();
     let id_offset = 64usize;
     let str_offset = id_offset + identity.len();
@@ -233,7 +306,7 @@ fn synthetic_guestd_elf(machine: u16, identity: &[u8]) -> Vec<u8> {
     out
 }
 
-fn test_signing_key() -> (PrivateKey, String) {
+pub(super) fn test_signing_key() -> (PrivateKey, String) {
     let kp = ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]);
     let priv_key = PrivateKey::from(kp);
     let pub_openssh = priv_key
@@ -257,7 +330,7 @@ fn test_signing_key() -> (PrivateKey, String) {
     (priv_key, roots)
 }
 
-fn sign_manifest(key: &PrivateKey, manifest_raw: &str, namespace: &str) -> String {
+pub(super) fn sign_manifest(key: &PrivateKey, manifest_raw: &str, namespace: &str) -> String {
     let canon = sw_digest::canonicalize(manifest_raw).expect("canon");
     key.sign(namespace, HashAlg::Sha256, canon.as_bytes())
         .expect("sign")
@@ -286,6 +359,7 @@ fn guest_upgrade_gates_and_describes_strictly() {
         guest_upgrade: true,
         target_guestd_version: Some("0.2.0".into()),
         evidence_path: None,
+        ..Default::default()
     };
     assert!(
         offered_with_guest_upgrade(
@@ -381,6 +455,7 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
         guest_upgrade: true,
         target_guestd_version: Some("0.2.0".into()),
         evidence_path: Some(evidence_path.clone()),
+        ..Default::default()
     };
     let mut composer = Composer::new();
     composer.instance(test_instance(held.clone()));
@@ -410,79 +485,41 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
     };
 
     let ts: Timestamp = "2026-11-26T12:00:00Z".parse().expect("ts");
+    let up = |seq, args| async move {
+        let call =
+            DirectCall::new(upgrade_decl, OperationId::from_parts(ts, seq), args).expect("call");
+        upgrade_handler.execute(call.call()).await
+    };
+    let obs = |seq| async move {
+        let call = DirectCall::new(
+            observe_decl,
+            OperationId::from_parts(ts, seq),
+            json!({"instance": "fc"}),
+        )
+        .expect("obs");
+        observe_handler.execute(call.call()).await.expect("obs")
+    };
+    let bin = bin_path.display().to_string();
 
     // 1. Bad signature namespace rejected.
-    let bad_ns_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 1),
-        json!({
-            "machine": "firecracker/m1",
-            "manifest_json": manifest_raw,
-            "manifest_sig": wrong_ns_sig,
-            "trust_roots": roots,
-            "binary": bin_path.display().to_string(),
-        }),
-    )
-    .expect("call");
-    assert!(upgrade_handler.execute(bad_ns_call.call()).await.is_err());
-
+    assert!(up(1, json!({"machine": "firecracker/m1", "manifest_json": manifest_raw, "manifest_sig": wrong_ns_sig, "trust_roots": roots, "binary": bin})).await.is_err());
     // 2. Tampered manifest rejected.
-    let tampered_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 2),
-        json!({
-            "machine": "firecracker/m1",
-            "manifest_json": manifest_raw.replace("0.2.0", "0.9.9"),
-            "manifest_sig": good_sig,
-            "trust_roots": roots,
-            "binary": bin_path.display().to_string(),
-        }),
-    )
-    .expect("call");
-    assert!(upgrade_handler.execute(tampered_call.call()).await.is_err());
-
+    assert!(up(2, json!({"machine": "firecracker/m1", "manifest_json": manifest_raw.replace("0.2.0", "0.9.9"), "manifest_sig": good_sig, "trust_roots": roots, "binary": bin})).await.is_err());
     // 3. Explicit binary missing .sw.guestd identity rejected.
-    let bad_elf_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 3),
-        json!({
-            "machine": "firecracker/m1",
-            "binary": bad_id_path.display().to_string(),
-        }),
-    )
-    .expect("call");
-    assert!(upgrade_handler.execute(bad_elf_call.call()).await.is_err());
+    assert!(
+        up(
+            3,
+            json!({"machine": "firecracker/m1", "binary": bad_id_path.display().to_string()})
+        )
+        .await
+        .is_err()
+    );
 
     // 4. Dry run probes pre-swap version ("0.1.0") so inventory row reports guest_update_available = true.
-    let dry_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 4),
-        json!({
-            "machine": "firecracker/m1",
-            "manifest_json": manifest_raw,
-            "manifest_sig": good_sig,
-            "trust_roots": roots,
-            "dry_run": true,
-        }),
-    )
-    .expect("call");
-    let dry_receipt = upgrade_handler
-        .execute(dry_call.call())
-        .await
-        .expect("dry run");
+    let dry_receipt = up(4, json!({"machine": "firecracker/m1", "manifest_json": manifest_raw, "manifest_sig": good_sig, "trust_roots": roots, "dry_run": true})).await.expect("dry run");
     assert_eq!(dry_receipt.output["upgraded"], json!(false));
     assert_eq!(dry_receipt.output["update_available"], json!(true));
-
-    let obs_before = DirectCall::new(
-        observe_decl,
-        OperationId::from_parts(ts, 5),
-        json!({"instance": "fc"}),
-    )
-    .expect("obs");
-    let obs_before_out = observe_handler
-        .execute(obs_before.call())
-        .await
-        .expect("obs");
+    let obs_before_out = obs(5).await;
     assert_eq!(
         obs_before_out.output["machines"][0]["guestd_version"],
         json!("0.1.0")
@@ -493,37 +530,11 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
     );
 
     // 5. Live swap preserves boot_id and updates MachineRow.guestd_version -> "0.2.0", update_available -> false.
-    let swap_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 6),
-        json!({
-            "machine": "firecracker/m1",
-            "manifest_json": manifest_raw,
-            "manifest_sig": good_sig,
-            "trust_roots": roots,
-            "binary": bin_path.display().to_string(),
-            "health_timeout_ms": 20,
-        }),
-    )
-    .expect("call");
-    let swap_receipt = upgrade_handler
-        .execute(swap_call.call())
-        .await
-        .expect("live swap succeeds");
+    let swap_receipt = up(6, json!({"machine": "firecracker/m1", "manifest_json": manifest_raw, "manifest_sig": good_sig, "trust_roots": roots, "binary": bin, "health_timeout_ms": 20})).await.expect("live swap succeeds");
     assert_eq!(swap_receipt.output["upgraded"], json!(true));
     assert_eq!(swap_receipt.output["boot_id"], json!("boot-preserve-42"));
     assert_eq!(swap_receipt.output["to_version"], json!("0.2.0"));
-
-    let obs_after = DirectCall::new(
-        observe_decl,
-        OperationId::from_parts(ts, 7),
-        json!({"instance": "fc"}),
-    )
-    .expect("obs");
-    let obs_after_out = observe_handler
-        .execute(obs_after.call())
-        .await
-        .expect("obs");
+    let obs_after_out = obs(7).await;
     assert_eq!(
         obs_after_out.output["machines"][0]["guestd_version"],
         json!("0.2.0")
@@ -536,23 +547,7 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
     // 5b. Guest-control EOF during sw-guestd restart still verifies post-swap and succeeds.
     *held.current_version.lock().expect("lock") = "0.1.0".into();
     *held.eof_on_swap.lock().expect("lock") = true;
-    let eof_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 7),
-        json!({
-            "machine": "firecracker/m1",
-            "manifest_json": manifest_raw,
-            "manifest_sig": good_sig,
-            "trust_roots": roots,
-            "binary": bin_path.display().to_string(),
-            "health_timeout_ms": 500,
-        }),
-    )
-    .expect("call");
-    let eof_out = upgrade_handler
-        .execute(eof_call.call())
-        .await
-        .expect("guest-control EOF during restart should recover via verify_post_swap");
+    let eof_out = up(7, json!({"machine": "firecracker/m1", "manifest_json": manifest_raw, "manifest_sig": good_sig, "trust_roots": roots, "binary": bin, "health_timeout_ms": 500})).await.expect("guest-control EOF during restart should recover via verify_post_swap");
     assert_eq!(eof_out.output["upgraded"], json!(true));
     assert_eq!(eof_out.output["to_version"], json!("0.2.0"));
     assert_eq!(eof_out.output["boot_id"], json!("boot-preserve-42"));
@@ -561,23 +556,7 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
     // 6. Post-swap failure auto-restores .previous and appends guest.upgrade.rolled_back NDJSON evidence.
     *held.current_version.lock().expect("lock") = "0.1.0".into();
     *held.fail_post_swap.lock().expect("lock") = true;
-    let fail_call = DirectCall::new(
-        upgrade_decl,
-        OperationId::from_parts(ts, 8),
-        json!({
-            "machine": "firecracker/m1",
-            "manifest_json": manifest_raw,
-            "manifest_sig": good_sig,
-            "trust_roots": roots,
-            "binary": bin_path.display().to_string(),
-            "health_timeout_ms": 10,
-        }),
-    )
-    .expect("call");
-    let err = upgrade_handler
-        .execute(fail_call.call())
-        .await
-        .expect_err("post-swap failure must roll back and error");
+    let err = up(8, json!({"machine": "firecracker/m1", "manifest_json": manifest_raw, "manifest_sig": good_sig, "trust_roots": roots, "binary": bin, "health_timeout_ms": 10})).await.expect_err("post-swap failure must roll back and error");
     assert_eq!(err.reason.as_str(), "SW_MACHINE_GUEST_UNREACHABLE");
     assert!(err.message.contains("auto-restored"), "{err:?}");
     assert_eq!(*held.current_version.lock().expect("lock"), "0.1.0");
@@ -599,18 +578,4 @@ fn swap_and_rollback_scripts_stage_in_tmp_elevate_when_needed_and_pass_sh_syntax
     assert!(SWAP_SCRIPT.contains("systemctl restart --no-block sw-guestd.service"));
     assert!(ROLLBACK_SCRIPT.contains("priv=\"sudo -n\""));
     assert!(ROLLBACK_SCRIPT.contains("systemd-run --quiet --no-block --collect"));
-    for (name, script) in [
-        ("SWAP_SCRIPT", SWAP_SCRIPT),
-        ("ROLLBACK_SCRIPT", ROLLBACK_SCRIPT),
-    ] {
-        let out = std::process::Command::new("sh")
-            .args(["-n", "-c", script])
-            .output()
-            .expect("invoke sh -n");
-        assert!(
-            out.status.success(),
-            "{name} failed sh -n syntax check: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 }

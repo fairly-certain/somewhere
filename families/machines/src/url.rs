@@ -580,17 +580,15 @@ mod tests {
                 economics: None,
             },
         );
-        let instances = Arc::new(Instances {
-            host: id,
-            host_name: "mac".into(),
+        let instances = Arc::new(Instances::new(
+            id,
+            "mac".into(),
             by_id,
-            daemon: sw_compose::FamilyDaemonSlot::default(),
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-            machine_contexts: std::sync::Mutex::new(Default::default()),
-            machine_contexts_path: None,
-        });
+            sw_compose::FamilyDaemonSlot::default(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            None,
+        ));
         let slot = PreviewUrlSlot::new();
         slot.bind(instances);
         slot
@@ -805,17 +803,15 @@ mod tests {
                 economics: None,
             },
         );
-        let instances = Arc::new(Instances {
-            host: InstanceId::new("local").unwrap(),
-            host_name: "mac".into(),
+        let instances = Arc::new(Instances::new(
+            InstanceId::new("local").unwrap(),
+            "mac".into(),
             by_id,
-            daemon: sw_compose::FamilyDaemonSlot::default(),
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-            machine_contexts: std::sync::Mutex::new(Default::default()),
-            machine_contexts_path: None,
-        });
+            sw_compose::FamilyDaemonSlot::default(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            None,
+        ));
         let slot = PreviewUrlSlot::new();
         slot.bind(instances);
         let now = test_ts();

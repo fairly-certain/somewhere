@@ -223,9 +223,25 @@ pub struct MachineRow {
     /// Observed `sw-guestd` version running inside the guest, when tracked or observed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guestd_version: Option<String>,
+    /// Observed `sw-guestd` commit running inside the guest, when tracked or observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guestd_commit: Option<String>,
+    /// Observed `sw-guestd` control protocol version, when tracked or observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_control_protocol: Option<u64>,
+    /// Observed guest `sw` commit running inside the guest, when tracked or observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_sw_commit: Option<String>,
+    /// Observed guest architecture (`amd64` / `arm64`), when tracked or observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_arch: Option<String>,
     /// Whether `guestd_version` differs from the host's configured target `sw-guestd` version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_update_available: Option<bool>,
+    /// True when the guest's observed version/commit lags the host's target release (both running
+    /// and sleeping VMs, loaded from `guest-versions.json` when sleeping).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest_update_pending: bool,
     /// Clean non-secret HTTP(S) endpoints advertised for this running machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<MachineEndpoint>,
@@ -283,7 +299,12 @@ impl MachineRow {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            guestd_commit: None,
+            guest_control_protocol: None,
+            guest_sw_commit: None,
+            guest_arch: None,
             guest_update_available: None,
+            guest_update_pending: false,
             endpoints: derive_endpoints(resource, false),
             preview_capable: None,
             context: resource
@@ -341,7 +362,12 @@ impl MachineRow {
             metadata: BTreeMap::new(),
             emulators: Vec::new(),
             guestd_version: None,
+            guestd_commit: None,
+            guest_control_protocol: None,
+            guest_sw_commit: None,
+            guest_arch: None,
             guest_update_available: None,
+            guest_update_pending: false,
             endpoints: Vec::new(),
             preview_capable: None,
             context: None,

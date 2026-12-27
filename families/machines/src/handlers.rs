@@ -290,8 +290,14 @@ impl<S> Transition<S> {
         Ok((lifecycle, request, id, served.kind))
     }
 
-    fn receipt(&self, id: &InstanceId, kind: &ProviderKind, done: &TransitionReceipt) -> Receipt {
-        machine_receipt(
+    fn receipt(
+        &self,
+        id: &InstanceId,
+        kind: &ProviderKind,
+        done: &TransitionReceipt,
+        wake: Option<&crate::guest_wake::WakeConvergenceResult>,
+    ) -> Receipt {
+        let mut receipt = machine_receipt(
             &self.instances,
             id,
             kind,
@@ -306,7 +312,39 @@ impl<S> Transition<S> {
                     &done.resource.state,
                 )
             },
-        )
+        );
+        if let Some(wake) = wake {
+            if let Some(Value::Object(machine)) = receipt.output.get_mut("machine") {
+                machine.insert("guest_converged".into(), json!(wake.guest_converged));
+                machine.insert(
+                    "guest_upgrade_status".into(),
+                    json!(wake.guest_upgrade_status),
+                );
+                if let Some(detail) = &wake.detail {
+                    machine.insert("guest_upgrade_detail".into(), json!(detail));
+                }
+                if let Some(ver) = &wake.guestd_version {
+                    machine.insert("guestd_version".into(), json!(ver));
+                }
+                if let Some(commit) = &wake.guestd_commit {
+                    machine.insert("guestd_commit".into(), json!(commit));
+                }
+                if let Some(sw_commit) = &wake.guest_sw_commit {
+                    machine.insert("guest_sw_commit".into(), json!(sw_commit));
+                }
+                if let Some(manifest_digest) = &wake.manifest_digest {
+                    machine.insert("guest_manifest_digest".into(), json!(manifest_digest));
+                }
+            }
+            if let Value::Object(native) = &mut receipt.native {
+                native.insert("guest_converged".into(), json!(wake.guest_converged));
+                native.insert(
+                    "guest_upgrade_status".into(),
+                    json!(wake.guest_upgrade_status),
+                );
+            }
+        }
+        receipt
     }
 }
 
@@ -469,7 +507,21 @@ impl<S: Variant> Verb for Transition<S> {
         let prepared = self.request(write);
         let (lifecycle, request, id, kind) = prepared?;
         let done = lifecycle.transition(&op, request).await?;
-        of_receipt(self.receipt(&id, &kind, &done), Out::new)
+        let wake = if self.action == LifecycleAction::Start
+            && done.resource.state == MachineState::Running
+        {
+            crate::guest_wake::converge_on_wake(
+                &self.instances,
+                &id,
+                &kind,
+                &done.resource.name,
+                &op,
+            )
+            .await
+        } else {
+            None
+        };
+        of_receipt(self.receipt(&id, &kind, &done, wake.as_ref()), Out::new)
     }
 }
 
@@ -585,7 +637,7 @@ impl<S: Variant<Class = ReconcilableWrite>> Reconcile for Transition<S> {
                         native: outcome.native.clone(),
                     };
                     Reconciled::Completed {
-                        ran: of_receipt(self.receipt(&id, &kind, &done), Out::new)?,
+                        ran: of_receipt(self.receipt(&id, &kind, &done, None), Out::new)?,
                         observation,
                     }
                 }

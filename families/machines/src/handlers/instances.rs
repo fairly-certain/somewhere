@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -98,8 +98,18 @@ pub(crate) struct Instances {
     pub(crate) freshness: Arc<InventoryFreshness>,
     /// Optional host-configured target `sw-guestd` version for computing `guest_update_available`.
     pub(crate) target_guestd_version: Option<String>,
-    /// Observed or upgraded `sw-guestd` version keyed by canonical `<kind>/<name>`.
-    pub(crate) guestd_versions: Mutex<BTreeMap<String, String>>,
+    /// Optional host-configured target release commit for computing `guest_update_pending`.
+    pub(crate) target_guestd_commit: Option<String>,
+    /// Persistent per-machine guest version tracking store (`guest-versions.json`).
+    pub(crate) guest_versions: Arc<crate::guest_versions::GuestVersionsStore>,
+    /// Host release directory used for inline lazy wake-time guest convergence.
+    pub(crate) host_release_dir: Option<PathBuf>,
+    /// Optional trust roots override for verifying signed host release manifests.
+    pub(crate) trust_roots: Option<Value>,
+    /// Optional path to append `guest.upgrade.rolled_back` NDJSON evidence packets.
+    pub(crate) evidence_path: Option<PathBuf>,
+    /// Whether `machine.start.v1` runs inline lazy wake-time guest convergence before ready.
+    pub(crate) lazy_wake_convergence: bool,
     /// Durable owning Context IDs, staged pending alias removals, and load health (`machine-contexts.json`).
     pub(crate) machine_contexts: Mutex<crate::handlers::contexts::MachineContextsState>,
     /// Durable persistence path for `machine_contexts` (loaded synchronously on open).
@@ -172,6 +182,56 @@ pub(crate) fn refused(reason: sw_kernel_types::Reason, message: String) -> Effec
 }
 
 impl Instances {
+    pub(crate) fn new(
+        host: InstanceId,
+        host_name: String,
+        by_id: BTreeMap<InstanceId, Served>,
+        daemon: FamilyDaemonSlot,
+        freshness: Arc<InventoryFreshness>,
+        guest: &crate::guest_release::GuestUpgradeOptions,
+        machine_contexts_path: Option<PathBuf>,
+    ) -> Self {
+        let versions_path = guest.guest_versions_path.clone().or_else(|| {
+            machine_contexts_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join(crate::guest_versions::GUEST_VERSIONS_FILENAME))
+        });
+        let boot_now = daemon
+            .get()
+            .map(sw_compose::FamilyDaemon::now)
+            .filter(|t| *t != Timestamp::UNIX_EPOCH)
+            .unwrap_or_else(|| sw_compute::Clock::now(&sw_compute::SystemClock));
+        let manifest_meta = guest.host_release_dir.as_deref().and_then(|dir| {
+            crate::guest_wake::load_host_release(dir, guest.trust_roots.as_ref(), boot_now).ok()
+        });
+        let target_guestd_version = guest
+            .target_guestd_version
+            .clone()
+            .or_else(|| manifest_meta.as_ref().map(|m| m.manifest.version.clone()));
+        let target_guestd_commit = manifest_meta.map(|m| m.commit);
+        let machine_contexts =
+            Mutex::new(Self::load_machine_contexts(machine_contexts_path.as_ref()));
+        Self {
+            host,
+            host_name,
+            by_id,
+            daemon,
+            freshness,
+            target_guestd_version,
+            target_guestd_commit,
+            guest_versions: Arc::new(crate::guest_versions::GuestVersionsStore::open_tolerant(
+                versions_path,
+            )),
+            host_release_dir: guest.host_release_dir.clone(),
+            trust_roots: guest.trust_roots.clone(),
+            evidence_path: guest.evidence_path.clone(),
+            lazy_wake_convergence: guest.lazy_wake_convergence,
+            machine_contexts,
+            machine_contexts_path,
+        }
+    }
+
     /// The instance an `instance` argument names, or the host's own.
     pub(crate) fn named(
         &self,
@@ -269,31 +329,126 @@ impl Instances {
         Arc::new(sw_compute::SystemClock)
     }
 
-    pub(crate) fn record_guestd_version(&self, qualified_machine: &str, version: &str) {
+    pub(crate) fn record_guestd_version(
+        &self,
+        instance: &InstanceId,
+        qualified_machine: &str,
+        version: &str,
+    ) {
+        self.record_guestd_version_with_commit(instance, qualified_machine, version, None);
+    }
+
+    pub(crate) fn record_guestd_version_with_commit(
+        &self,
+        instance: &InstanceId,
+        qualified_machine: &str,
+        version: &str,
+        commit: Option<&str>,
+    ) {
         let trimmed = version.trim();
         if trimmed.is_empty() || trimmed == "unknown" {
             return;
         }
-        self.guestd_versions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(qualified_machine.to_owned(), trimmed.to_owned());
+        let rec = crate::guest_versions::GuestVersionRecord {
+            guestd_version: Some(trimmed.to_owned()),
+            guestd_commit: commit
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && *c != "unknown")
+                .map(str::to_owned),
+            observed_at: Some(self.effective_now().to_string()),
+            ..Default::default()
+        };
+        let key = crate::guest_versions::GuestVersionsStore::key(instance, qualified_machine);
+        if let Err(err) = self.guest_versions.merge_upsert(&key, rec) {
+            tracing::warn!(instance = %instance, machine = %qualified_machine, error = %err, "failed to persist guestd version");
+        }
     }
 
-    pub(crate) fn observed_guestd_version(&self, qualified_machine: &str) -> Option<String> {
-        self.guestd_versions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(qualified_machine)
-            .cloned()
+    pub(crate) fn record_guest_version_record(
+        &self,
+        instance: &InstanceId,
+        qualified_machine: &str,
+        record: crate::guest_versions::GuestVersionRecord,
+    ) {
+        let key = crate::guest_versions::GuestVersionsStore::key(instance, qualified_machine);
+        if let Err(err) = self.guest_versions.upsert(&key, record) {
+            tracing::warn!(instance = %instance, machine = %qualified_machine, error = %err, "failed to persist guest version record");
+        }
+    }
+
+    pub(crate) fn remove_guest_version(&self, instance: &InstanceId, qualified_machine: &str) {
+        let key = crate::guest_versions::GuestVersionsStore::key(instance, qualified_machine);
+        if let Err(err) = self.guest_versions.remove(&key) {
+            tracing::warn!(instance = %instance, machine = %qualified_machine, error = %err, "failed to remove guest version record");
+        }
+    }
+
+    fn effective_now(&self) -> Timestamp {
+        let t = self.now();
+        if t == Timestamp::UNIX_EPOCH {
+            self.clock().now()
+        } else {
+            t
+        }
+    }
+
+    fn effective_targets(&self) -> (Option<String>, Option<String>) {
+        if let Some(dir) = self.host_release_dir.as_deref()
+            && let Ok(rel) = crate::guest_wake::load_host_release(
+                dir,
+                self.trust_roots.as_ref(),
+                self.effective_now(),
+            )
+        {
+            return (Some(rel.manifest.version), Some(rel.commit));
+        }
+        (
+            self.target_guestd_version.clone(),
+            self.target_guestd_commit.clone(),
+        )
     }
 
     pub(crate) fn enrich_guestd_version(&self, row: &mut MachineRow) {
-        if row.guestd_version.is_none() {
-            row.guestd_version = self.observed_guestd_version(&row.machine);
+        let key = crate::guest_versions::GuestVersionsStore::key_str(
+            &row.provider_instance,
+            &row.machine,
+        );
+        let stored = self.guest_versions.get(&key);
+        if let Some(rec) = &stored {
+            if row.guestd_version.is_none() {
+                row.guestd_version = rec.guestd_version.clone();
+            }
+            if row.guestd_commit.is_none() {
+                row.guestd_commit = rec.guestd_commit.clone();
+            }
+            if row.guest_control_protocol.is_none() {
+                row.guest_control_protocol = rec.guest_control_protocol;
+            }
+            if row.guest_sw_commit.is_none() {
+                row.guest_sw_commit = rec.guest_sw_commit.clone();
+            }
+            if row.guest_arch.is_none() {
+                row.guest_arch = rec.guest_arch.clone();
+            }
         }
-        if let (Some(observed), Some(target)) = (&row.guestd_version, &self.target_guestd_version) {
-            row.guest_update_available = Some(observed != target);
+        let (target_ver, target_commit) = self.effective_targets();
+        let probe_rec = crate::guest_versions::GuestVersionRecord {
+            guestd_version: row.guestd_version.clone(),
+            guestd_commit: row.guestd_commit.clone(),
+            guest_control_protocol: row.guest_control_protocol,
+            guest_sw_commit: row.guest_sw_commit.clone(),
+            guest_arch: row.guest_arch.clone(),
+            observed_at: None,
+        };
+        row.guest_update_pending =
+            probe_rec.is_lagging(target_ver.as_deref(), target_commit.as_deref());
+        // Only running VMs advertise `guest_update_available` (which drives `issues` rows);
+        // sleeping VMs expose `guest_update_pending` calmly without raising an issue.
+        if row.observed.eq_ignore_ascii_case("running")
+            && row.guestd_version.is_some()
+            && (target_ver.is_some() || target_commit.is_some())
+        {
+            row.guest_update_available = Some(row.guest_update_pending);
         }
     }
 
@@ -554,17 +709,15 @@ mod tests {
             .into_iter()
             .map(|id| (InstanceId::new(id).expect("id"), served("firecracker")))
             .collect();
-        let instances = Instances {
-            host: InstanceId::new("fc-a").expect("id"),
-            host_name: "local".into(),
+        let instances = Instances::new(
+            InstanceId::new("fc-a").expect("id"),
+            "local".into(),
             by_id,
-            daemon: sw_core::Composer::new().family_daemon(),
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: Mutex::new(BTreeMap::new()),
-            machine_contexts: Mutex::new(Instances::load_machine_contexts(None)),
-            machine_contexts_path: None,
-        };
+            sw_core::Composer::new().family_daemon(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            None,
+        );
         let (id, _, name) = instances
             .target("firecracker/sb", Some("fc-b"))
             .expect("target");

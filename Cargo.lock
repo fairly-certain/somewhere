@@ -4722,6 +4722,7 @@ name = "sw-family-machines"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "libc",
  "proptest",
  "rusqlite",
  "serde",

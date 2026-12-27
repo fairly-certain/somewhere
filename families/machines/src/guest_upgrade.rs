@@ -30,85 +30,14 @@ pub const UPGRADE: &str = GuestUpgrade::NAME;
 
 const UPGRADE_TIMEOUT: SignedDuration = SignedDuration::from_mins(10);
 const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 5_000;
+mod scripts;
+
+#[cfg(test)]
+pub(crate) use scripts::DISARM_SCRIPT;
+pub(crate) use scripts::{ROLLBACK_SCRIPT, SWAP_SCRIPT, disarm_guestd_watchdog, make_tx_id};
+
 const GUEST_AGENT_PATH: &str = "/usr/local/libexec/sw-guestd";
 const GUEST_PREVIOUS_PATH: &str = "/usr/local/libexec/sw-guestd.previous";
-
-const PROBE_SCRIPT: &str = "cat /proc/sys/kernel/random/boot_id 2>/dev/null || true; echo '---'; (/usr/local/libexec/sw-guestd --version 2>/dev/null || sw-guestd --version 2>/dev/null || true)";
-
-const SWAP_SCRIPT: &str = r#"set -eu
-dest="/usr/local/libexec/sw-guestd"
-dest_dir="$(dirname "$dest")"
-staged="${dest}.staged"
-prev="${dest}.previous"
-marker="/tmp/.sw-guestd-upgrade.pending"
-deadline_s="${1:-10}"
-priv=""
-if [ ! -w "$dest_dir" ] 2>/dev/null || { [ -e "$dest" ] && [ ! -w "$dest" ]; }; then
-  if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-    priv="sudo -n"
-  fi
-fi
-umask 077
-tmp="/tmp/sw-guestd.staged.$$"
-trap 'rm -f "$tmp"' EXIT
-cat > "$tmp"
-chmod 0755 "$tmp"
-"$tmp" --version >/dev/null
-if [ -n "$priv" ]; then $priv chown 0:0 "$tmp" 2>/dev/null || true; fi
-$priv mkdir -p "$dest_dir"
-$priv mv -f "$tmp" "$staged"
-if [ -e "$dest" ]; then $priv cp -p "$dest" "$prev"; fi
-printf '%s\n' "$deadline_s" > "$marker"
-watchdog='sleep "$1"; if [ -f "$2" ] && [ -x "$3" ]; then cp -p "$3" "${4}.rb" && mv -f "${4}.rb" "$4"; if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then systemctl restart --no-block sw-guestd.service || true; fi; rm -f "$2"; fi'
-if command -v systemd-run >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-  $priv systemd-run --quiet --no-block --collect -- sh -c "$watchdog" _ "$deadline_s" "$marker" "$prev" "$dest"
-else
-  (
-    sleep "$deadline_s"
-    if [ -f "$marker" ] && [ -x "$prev" ]; then
-      $priv cp -p "$prev" "${dest}.rb"
-      $priv mv -f "${dest}.rb" "$dest"
-      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-        $priv systemctl restart --no-block sw-guestd.service || true
-      fi
-      rm -f "$marker"
-    fi
-  ) </dev/null >/dev/null 2>&1 &
-fi
-$priv mv -f "$staged" "$dest"
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-  if command -v systemd-run >/dev/null 2>&1; then
-    $priv systemd-run --quiet --no-block --collect -- systemctl restart sw-guestd.service
-  else
-    $priv systemctl restart --no-block sw-guestd.service
-  fi
-fi"#;
-
-const ROLLBACK_SCRIPT: &str = r#"set -eu
-dest="/usr/local/libexec/sw-guestd"
-dest_dir="$(dirname "$dest")"
-prev="${dest}.previous"
-marker="/tmp/.sw-guestd-upgrade.pending"
-priv=""
-if [ ! -w "$dest_dir" ] 2>/dev/null || { [ -e "$dest" ] && [ ! -w "$dest" ]; }; then
-  if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-    priv="sudo -n"
-  fi
-fi
-test -x "$prev" || { echo "no previous sw-guestd to restore" >&2; exit 1; }
-tmp="${dest}.rb.$$"
-$priv cp -p "$prev" "$tmp"
-$priv chmod 0755 "$tmp"
-$priv mv -f "$tmp" "$dest"
-rm -f "$marker"
-"$dest" --version
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sw-guestd.service 2>/dev/null; then
-  if command -v systemd-run >/dev/null 2>&1; then
-    $priv systemd-run --quiet --no-block --collect -- systemctl restart sw-guestd.service
-  else
-    $priv systemctl restart --no-block sw-guestd.service
-  fi
-fi"#;
 
 fn trust_roots_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["string", "object"]})
@@ -141,6 +70,10 @@ pub struct GuestUpgradeArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub binary: Option<String>,
+    /// Optional explicit host path to a guest `sw` CLI binary (or resolved beside `binary`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub sw_binary: Option<String>,
     /// Expected version string after swap (overrides or supplements manifest version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -170,56 +103,6 @@ pub struct GuestUpgradeOutput {
     pub update_available: bool,
 }
 
-fn parse_version_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .and_then(|line| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned))
-                .or_else(|| Some(line.to_owned()))
-        })
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-fn parse_probe_output(stdout: &[u8]) -> (Option<String>, String) {
-    let text = String::from_utf8_lossy(stdout);
-    let (boot_part, ver_part) = text.split_once("---").unwrap_or((&text, ""));
-    let boot_id = boot_part
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_owned);
-    (boot_id, parse_version_line(ver_part))
-}
-
-async fn probe_guest(
-    executor: &dyn Executor,
-    op: &OperationContext,
-    machine: &str,
-    timeout: SignedDuration,
-) -> Result<(Option<String>, String), String> {
-    let out = guest_io::run_checked(
-        executor,
-        op,
-        machine,
-        vec!["sh".into(), "-c".into(), PROBE_SCRIPT.into()],
-        Default::default(),
-        None,
-        false,
-        timeout,
-        "probe sw-guestd",
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let (boot_id, version) = parse_probe_output(&out.stdout);
-    if version == "unknown" {
-        return Err("sw-guestd --version returned no version".into());
-    }
-    Ok((boot_id, version))
-}
-
 async fn verify_post_swap(
     executor: &dyn Executor,
     op: &OperationContext,
@@ -228,7 +111,7 @@ async fn verify_post_swap(
     pre_boot_id: Option<&str>,
     expected_version: &str,
     timeout_ms: u64,
-) -> Result<(Option<String>, String), String> {
+) -> Result<crate::guest_wake::WakeProbe, String> {
     let timeout_ms = timeout_ms.max(1);
     let step_ms = (timeout_ms / 4).clamp(1, 200);
     let deadline = clock
@@ -238,14 +121,30 @@ async fn verify_post_swap(
         ))
         .unwrap_or_else(|_| clock.now());
     loop {
-        let probe = probe_guest(executor, op, machine, SignedDuration::from_secs(10)).await;
+        let probe = crate::guest_wake::probe_wake_guest(executor, op, machine).await;
         match probe {
-            Ok((post_boot_id, post_version)) => {
-                if let (Some(pre), Some(post)) = (pre_boot_id, post_boot_id.as_deref())
-                    && pre != post
+            Ok(post) => {
+                let Some(post_version) = post
+                    .guestd_version
+                    .as_deref()
+                    .filter(|v| !v.is_empty() && *v != "unknown")
+                else {
+                    let now = clock.now();
+                    if now >= deadline {
+                        return Err("sw-guestd --version returned no version".into());
+                    }
+                    let remaining_ms = now.duration_until(deadline).as_millis().max(1);
+                    let sleep_ms = i64::try_from(step_ms)
+                        .unwrap_or(200)
+                        .min(remaining_ms as i64);
+                    clock.sleep(SignedDuration::from_millis(sleep_ms)).await;
+                    continue;
+                };
+                if let (Some(pre), Some(post_boot)) = (pre_boot_id, post.boot_id.as_deref())
+                    && pre != post_boot
                 {
                     return Err(format!(
-                        "guest boot_id changed across hot-swap ({pre} -> {post})"
+                        "guest boot_id changed across hot-swap ({pre} -> {post_boot})"
                     ));
                 }
                 if expected_version != "custom" && post_version != expected_version {
@@ -256,7 +155,7 @@ async fn verify_post_swap(
                         ));
                     }
                 } else {
-                    return Ok((post_boot_id, post_version));
+                    return Ok(post);
                 }
             }
             Err(why) => {
@@ -328,6 +227,7 @@ impl Verb for GuestUpgrade {
             ("manifest_sig", "OpenSSH SSHSIG PEM signature over the canonical manifest in namespace sw-release."),
             ("trust_roots", "Optional trust roots JSON object, JSON string, or allowed_signers override."),
             ("binary", "Explicit host path to a sw-guestd Linux ELF64 binary carrying .sw.guestd."),
+            ("sw_binary", "Optional explicit host path to a guest sw binary (else resolved beside binary)."),
             ("target_version", "Expected target version string after swap."),
             ("dry_run", "Validate manifest/binary and probe current guestd version without swapping."),
             ("health_timeout_ms", "Post-swap ping/--version verification timeout in milliseconds (default 5000)."),
@@ -353,6 +253,13 @@ impl Verb for GuestUpgrade {
             input.target_version.as_deref(),
             input.dry_run,
             now,
+        )
+        .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e))?;
+        let sw_bytes = crate::guest_wake::resolve_sw_binary_bytes(
+            input.sw_binary.as_deref(),
+            input.binary.as_deref(),
+            artifact.manifest.as_ref(),
+            artifact.platform,
         )
         .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e))?;
         let (id, served, name) = self
@@ -397,22 +304,16 @@ impl Verb for GuestUpgrade {
             }
         }
 
-        let probe_out = guest_io::run_checked(
-            &*executor,
-            &op,
-            &name.name,
-            vec!["sh".into(), "-c".into(), PROBE_SCRIPT.into()],
-            Default::default(),
-            None,
-            false,
-            SignedDuration::from_secs(15),
-            "probe pre-swap guestd",
-        )
-        .await
-        .map_err(|e| refused(reason::SW_MACHINE_GUEST_UNREACHABLE, e.to_string()))?;
-        let (pre_boot_id, from_version) = parse_probe_output(&probe_out.stdout);
+        let pre_probe = crate::guest_wake::probe_wake_guest(&*executor, &op, &name.name)
+            .await
+            .map_err(|e| refused(reason::SW_MACHINE_GUEST_UNREACHABLE, e))?;
+        let pre_boot_id = pre_probe.boot_id.clone();
+        let from_version = pre_probe
+            .guestd_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
         self.instances
-            .record_guestd_version(&qualified, &from_version);
+            .record_guest_version_record(&id, &qualified, pre_probe.to_record(now));
 
         if input.dry_run {
             let update_available = from_version != artifact.to_version;
@@ -452,118 +353,202 @@ impl Verb for GuestUpgrade {
             .unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS)
             .max(1);
         let deadline_s = (timeout_ms / 1000).max(1) + 5;
-        let swap_res = guest_io::run_checked(
-            &*executor,
-            &op,
-            &name.name,
-            vec![
-                "sh".into(),
-                "-c".into(),
-                SWAP_SCRIPT.into(),
-                "_".into(),
-                deadline_s.to_string(),
-            ],
-            Default::default(),
-            Some(binary_bytes),
-            false,
-            SignedDuration::from_secs(60),
-            "swap sw-guestd",
-        )
-        .await;
-
-        // Restarting sw-guestd.service can close the guest-control stream before the swap
-        // script's exit frame flushes (SW_PROVIDER_READ_FAILED); verify_post_swap proves
-        // whether the new daemon actually came up healthy.
-        let swap_proceed = match &swap_res {
-            Ok(_) => Ok(()),
-            Err(sw_compute::ProviderError::Failed { reason, .. })
-                if *reason == sw_compute::reason::SW_PROVIDER_READ_FAILED =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err.to_string()),
+        let guestd_tx_id = make_tx_id(&op, "gd");
+        let sw_tx_id = make_tx_id(&op, "sw");
+        let mut sw_attempted = false;
+        let mut guestd_attempted = false;
+        let sw_err = if let Some(bytes) = sw_bytes {
+            sw_attempted = true;
+            crate::guest_wake::swap_sw_guest(&*executor, &op, &name.name, bytes, &sw_tx_id)
+                .await
+                .err()
+        } else {
+            None
         };
-
-        let failure = match swap_proceed {
-            Ok(()) => match verify_post_swap(
+        let failure = if let Some(why) = sw_err {
+            why
+        } else {
+            guestd_attempted = true;
+            let swap_res = guest_io::run_checked(
                 &*executor,
                 &op,
-                &clock,
                 &name.name,
-                pre_boot_id.as_deref(),
-                &artifact.to_version,
-                timeout_ms,
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    SWAP_SCRIPT.into(),
+                    "_".into(),
+                    deadline_s.to_string(),
+                    guestd_tx_id.clone(),
+                ],
+                Default::default(),
+                Some(binary_bytes),
+                false,
+                SignedDuration::from_secs(60),
+                "swap sw-guestd",
+            )
+            .await;
+
+            // Restarting sw-guestd.service can close the guest-control stream before the swap
+            // script's exit frame flushes (SW_PROVIDER_READ_FAILED); verify_post_swap proves
+            // whether the new daemon actually came up healthy.
+            let swap_proceed = match &swap_res {
+                Ok(_) => Ok(()),
+                Err(sw_compute::ProviderError::Failed { reason, .. })
+                    if *reason == sw_compute::reason::SW_PROVIDER_READ_FAILED =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+
+            match swap_proceed {
+                Ok(()) => match verify_post_swap(
+                    &*executor,
+                    &op,
+                    &clock,
+                    &name.name,
+                    pre_boot_id.as_deref(),
+                    &artifact.to_version,
+                    timeout_ms,
+                )
+                .await
+                {
+                    Ok(post_probe) => {
+                        match disarm_guestd_watchdog(&*executor, &op, &name.name, &guestd_tx_id)
+                            .await
+                        {
+                            Ok(()) => {
+                                if sw_attempted {
+                                    crate::guest_wake::cleanup_sw_guest(
+                                        &*executor, &op, &name.name, &sw_tx_id,
+                                    )
+                                    .await;
+                                }
+                                let post_boot_id = post_probe.boot_id.clone();
+                                let post_version = post_probe
+                                    .guestd_version
+                                    .clone()
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                self.instances.record_guest_version_record(
+                                    &id,
+                                    &qualified,
+                                    post_probe.to_record(clock.now()),
+                                );
+                                let output = GuestUpgradeOutput {
+                                    machine: qualified.clone(),
+                                    instance: id.to_string(),
+                                    dry_run: false,
+                                    upgraded: true,
+                                    from_version: from_version.clone(),
+                                    to_version: post_version.clone(),
+                                    manifest_digest: artifact.manifest_digest.clone(),
+                                    boot_id: post_boot_id.clone(),
+                                    update_available: false,
+                                };
+                                let summary = format!(
+                                    "Hot-swapped sw-guestd on {qualified} ({from_version} -> {post_version}, boot_id preserved)."
+                                );
+                                let native = json!({
+                                    "machine": qualified,
+                                    "upgraded": true,
+                                    "from_version": from_version,
+                                    "to_version": post_version,
+                                    "boot_id": post_boot_id,
+                                    "manifest_digest": artifact.manifest_digest,
+                                });
+                                return ran(output, native, summary, None, id.as_str());
+                            }
+                            Err(why) => why,
+                        }
+                    }
+                    Err(why) => why,
+                },
+                Err(err) => err,
+            }
+        };
+
+        let mut sw_rb_ok = true;
+        let mut guestd_rb_ok = true;
+        let mut rb_notes = Vec::new();
+        if sw_attempted {
+            match crate::guest_wake::rollback_sw_guest(&*executor, &op, &name.name, &sw_tx_id).await
+            {
+                Ok(()) => rb_notes.push("restored sw".to_owned()),
+                Err(rb_err) => {
+                    sw_rb_ok = false;
+                    rb_notes.push(format!("sw rollback failed: {rb_err}"));
+                }
+            }
+        }
+        if guestd_attempted {
+            match guest_io::run_checked(
+                &*executor,
+                &op,
+                &name.name,
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    ROLLBACK_SCRIPT.into(),
+                    "_".into(),
+                    guestd_tx_id.clone(),
+                ],
+                Default::default(),
+                None,
+                false,
+                SignedDuration::from_secs(30),
+                "rollback sw-guestd",
             )
             .await
             {
-                Ok((post_boot_id, post_version)) => {
-                    let _ = guest_io::run_raw(
-                        &*executor,
-                        &op,
-                        &name.name,
-                        vec![
-                            "rm".into(),
-                            "-f".into(),
-                            "/tmp/.sw-guestd-upgrade.pending".into(),
-                        ],
-                        Default::default(),
-                        None,
-                        false,
-                        SignedDuration::from_secs(10),
-                    )
-                    .await;
-                    self.instances
-                        .record_guestd_version(&qualified, &post_version);
-                    let output = GuestUpgradeOutput {
-                        machine: qualified.clone(),
-                        instance: id.to_string(),
-                        dry_run: false,
-                        upgraded: true,
-                        from_version: from_version.clone(),
-                        to_version: post_version.clone(),
-                        manifest_digest: artifact.manifest_digest.clone(),
-                        boot_id: post_boot_id.clone(),
-                        update_available: false,
-                    };
-                    let summary = format!(
-                        "Hot-swapped sw-guestd on {qualified} ({from_version} -> {post_version}, boot_id preserved)."
-                    );
-                    let native = json!({
-                        "machine": qualified,
-                        "upgraded": true,
-                        "from_version": from_version,
-                        "to_version": post_version,
-                        "boot_id": post_boot_id,
-                        "manifest_digest": artifact.manifest_digest,
-                    });
-                    return ran(output, native, summary, None, id.as_str());
+                Ok(_) => rb_notes.push(format!("auto-restored {GUEST_PREVIOUS_PATH}")),
+                Err(rb_err) => {
+                    guestd_rb_ok = false;
+                    rb_notes.push(format!("rollback failed: {rb_err}"));
                 }
-                Err(why) => why,
-            },
-            Err(err) => err.to_string(),
-        };
-
-        let rb_out = guest_io::run_checked(
-            &*executor,
-            &op,
-            &name.name,
-            vec!["sh".into(), "-c".into(), ROLLBACK_SCRIPT.into()],
-            Default::default(),
-            None,
-            false,
-            SignedDuration::from_secs(30),
-            "rollback sw-guestd",
-        )
-        .await;
-        let rollback_ok = rb_out.is_ok();
-        let detail = match rb_out {
-            Ok(out) => {
-                let restored_ver = parse_version_line(&String::from_utf8_lossy(&out.stdout));
-                self.instances
-                    .record_guestd_version(&qualified, &restored_ver);
-                format!("{failure}; auto-restored {GUEST_PREVIOUS_PATH}")
             }
-            Err(ref rb_err) => format!("{failure}; rollback failed: {rb_err}"),
+        }
+        let mut restored_matches_pre_swap = true;
+        match crate::guest_wake::probe_wake_guest(&*executor, &op, &name.name).await {
+            Ok(restored) => {
+                if guestd_attempted {
+                    let ver_ok = restored.guestd_version == pre_probe.guestd_version;
+                    let commit_ok = restored.guestd_commit == pre_probe.guestd_commit;
+                    if !ver_ok || !commit_ok {
+                        restored_matches_pre_swap = false;
+                        rb_notes.push(format!(
+                            "post-rollback sw-guestd mismatch (got {:?}/{:?}, expected {:?}/{:?})",
+                            restored.guestd_version,
+                            restored.guestd_commit,
+                            pre_probe.guestd_version,
+                            pre_probe.guestd_commit
+                        ));
+                    }
+                }
+                if sw_attempted && restored.guest_sw_commit != pre_probe.guest_sw_commit {
+                    restored_matches_pre_swap = false;
+                    rb_notes.push(format!(
+                        "post-rollback sw mismatch (got {:?}, expected {:?})",
+                        restored.guest_sw_commit, pre_probe.guest_sw_commit
+                    ));
+                }
+                self.instances.record_guest_version_record(
+                    &id,
+                    &qualified,
+                    restored.to_record(clock.now()),
+                );
+            }
+            Err(probe_err) => {
+                restored_matches_pre_swap = false;
+                rb_notes.push(format!("post-rollback probe failed: {probe_err}"));
+            }
+        }
+        let rollback_ok = sw_rb_ok && guestd_rb_ok && restored_matches_pre_swap;
+        let detail = format!("{failure}; {}", rb_notes.join("; "));
+        let rollback_target = if guestd_attempted {
+            format!("/usr/local/libexec/sw-guestd.prev.{guestd_tx_id}")
+        } else {
+            format!("/usr/local/bin/sw.prev.{sw_tx_id}")
         };
         if let Some(path) = self.resolve_evidence_path() {
             let packet = UpgradeEvidence {
@@ -580,12 +565,14 @@ impl Verb for GuestUpgrade {
                     "guest.upgrade.v1 rolled back on {qualified} after failure: {failure}"
                 ),
                 detail: detail.clone(),
-                rollback_target: GUEST_PREVIOUS_PATH.to_owned(),
+                rollback_target,
                 rollback_ok,
                 target: Some(qualified),
                 boot_id: pre_boot_id,
             };
-            let _ = append_evidence(&path, &packet);
+            if let Err(err) = append_evidence(&path, &packet) {
+                tracing::warn!(path = %path.display(), error = %err, "failed to append upgrade rollback evidence");
+            }
         }
         Err(refused(reason::SW_MACHINE_GUEST_UNREACHABLE, detail).into())
     }
@@ -615,3 +602,5 @@ pub(crate) fn register(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_regressions;

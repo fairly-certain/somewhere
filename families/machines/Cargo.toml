@@ -21,6 +21,7 @@ sw-store = { path = "../../core/store" }
 # golden proofs.
 sw-verb = { path = "../../core/verb" }
 jiff.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The SHA-256 of a checkpoint export's files and its manifest.

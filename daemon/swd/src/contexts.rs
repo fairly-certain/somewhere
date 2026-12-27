@@ -169,17 +169,6 @@ pub(crate) fn machine_context_options(
     }
 }
 
-/// Resolves machine-family [`sw_family_machines::GuestUpgradeOptions`] for this daemon build.
-pub(crate) fn machine_guest_upgrade_options() -> sw_family_machines::GuestUpgradeOptions {
-    sw_family_machines::GuestUpgradeOptions {
-        guest_upgrade: true,
-        target_guestd_version: option_env!("SOMEWHERE_VERSION")
-            .filter(|v| !v.is_empty() && *v != "dev")
-            .map(str::to_owned),
-        evidence_path: None,
-    }
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObserveArgs {
@@ -789,13 +778,6 @@ contexts:
         assert!(work.recipe_runner);
         assert_eq!(work.workspace_dir.as_deref(), Some("/workspace"));
         assert_eq!(work.idle_probe_ports, Some(Vec::new()));
-    }
-
-    #[test]
-    fn machine_guest_upgrade_options_enables_guest_upgrade() {
-        let opts = machine_guest_upgrade_options();
-        assert!(opts.guest_upgrade);
-        assert_eq!(opts.evidence_path, None);
     }
 
     #[tokio::test]

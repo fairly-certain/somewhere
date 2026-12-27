@@ -136,17 +136,15 @@ fn instances(
         cost: None,
         economics: None,
     };
-    Arc::new(Instances {
-        host: id.clone(),
-        host_name: "test".into(),
-        by_id: BTreeMap::from([(id, served)]),
-        daemon: sw_compose::FamilyDaemonSlot::default(),
-        freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-        target_guestd_version: None,
-        guestd_versions: Mutex::default(),
-        machine_contexts: Mutex::new(Default::default()),
-        machine_contexts_path: None,
-    })
+    Arc::new(Instances::new(
+        id.clone(),
+        "test".into(),
+        BTreeMap::from([(id, served)]),
+        sw_compose::FamilyDaemonSlot::default(),
+        Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+        &crate::GuestUpgradeOptions::default(),
+        None,
+    ))
 }
 
 fn op() -> OperationContext {

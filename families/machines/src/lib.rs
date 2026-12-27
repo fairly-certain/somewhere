@@ -83,6 +83,8 @@ pub mod freshness;
 pub mod guest;
 pub mod guest_release;
 pub mod guest_upgrade;
+pub mod guest_versions;
+pub mod guest_wake;
 mod handlers;
 pub mod idle;
 pub mod intent;
@@ -122,6 +124,7 @@ pub use freshness::{
     TransitionKind, canonical_inventory_hash, is_machine_activity_capability,
 };
 pub use guest_release::GuestUpgradeOptions;
+pub use guest_versions::{GuestVersionRecord, GuestVersionsStore};
 pub use intent_startup::{StartupIntentReconciler, StartupIntentReconcilerSlot};
 pub use lifecycle::PersonAllowancePolicy;
 pub use offered::{offered, offered_with_context, offered_with_guest_upgrade};
@@ -146,7 +149,7 @@ pub use tombstone::{
 pub use url::{PreviewUrlSlot, ResolvedPreviewUrl, UrlArguments, UrlResult};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use jiff::SignedDuration;
 use serde_json::json;
@@ -622,19 +625,15 @@ fn register_all(
         .configure_instances(host.as_str(), qualifiers);
     composer.activity_sink(handles.activity.clone());
     let freshness = Arc::new(InventoryFreshness::new(handles));
-    let instances = Arc::new(Instances {
-        host: host.clone(),
-        host_name: settings.host.clone(),
+    let instances = Arc::new(Instances::new(
+        host.clone(),
+        settings.host.clone(),
         by_id,
-        daemon: composer.daemon(),
+        composer.daemon(),
         freshness,
-        target_guestd_version: guest.target_guestd_version.clone(),
-        guestd_versions: Mutex::new(BTreeMap::new()),
-        machine_contexts: Mutex::new(Instances::load_machine_contexts(
-            durability.machine_contexts_path.as_ref(),
-        )),
-        machine_contexts_path: durability.machine_contexts_path.clone(),
-    });
+        guest,
+        durability.machine_contexts_path.clone(),
+    ));
     let lifecycle_durability =
         intent_startup::wire_durability(durability, &instances, &idle_actions, clock);
     let creates = instances.by_id.values().any(|s| s.provisioning.creates());

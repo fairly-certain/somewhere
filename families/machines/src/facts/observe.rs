@@ -171,7 +171,7 @@ impl Observe {
             .filter(|v| !v.is_empty())
         {
             self.instances
-                .record_guestd_version(&target.qualified, version);
+                .record_guestd_version(&target.instance, &target.qualified, version);
         }
         let state = collected.reached.state().to_owned();
         let subject = target.qualified.clone();

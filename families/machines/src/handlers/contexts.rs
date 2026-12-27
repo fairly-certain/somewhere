@@ -701,19 +701,15 @@ mod tests {
         started.daemon.stop();
         let _ = started.thread.join();
 
-        let instances = Instances {
-            host: InstanceId::new("local").expect("id"),
-            host_name: "local".into(),
-            by_id: BTreeMap::new(),
-            daemon: slot,
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-            machine_contexts: std::sync::Mutex::new(Instances::load_machine_contexts(Some(
-                &contexts_path,
-            ))),
-            machine_contexts_path: Some(contexts_path.clone()),
-        };
+        let instances = Instances::new(
+            InstanceId::new("local").expect("id"),
+            "local".into(),
+            BTreeMap::new(),
+            slot,
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            Some(contexts_path.clone()),
+        );
 
         let local = InstanceId::new("local").expect("id");
         let err = instances
@@ -737,19 +733,15 @@ mod tests {
         std::fs::write(&contexts_path, "{corrupt json").expect("write corrupt");
 
         let local = InstanceId::new("local").expect("id");
-        let instances = Instances {
-            host: local.clone(),
-            host_name: "local".into(),
-            by_id: BTreeMap::new(),
-            daemon: sw_core::Composer::new().family_daemon(),
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-            machine_contexts: std::sync::Mutex::new(Instances::load_machine_contexts(Some(
-                &contexts_path,
-            ))),
-            machine_contexts_path: Some(contexts_path.clone()),
-        };
+        let instances = Instances::new(
+            local.clone(),
+            "local".into(),
+            BTreeMap::new(),
+            sw_core::Composer::new().family_daemon(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            Some(contexts_path.clone()),
+        );
 
         // Even with an empty alias slice or empty in-memory map, both stage and purge MUST fail closed!
         let err_stage = instances
@@ -773,19 +765,15 @@ mod tests {
                 .expect("chmod 000");
             let is_unreadable = std::fs::read(&unreadable).is_err();
             if is_unreadable {
-                let locked_instances = Instances {
-                    host: local.clone(),
-                    host_name: "local".into(),
-                    by_id: BTreeMap::new(),
-                    daemon: sw_core::Composer::new().family_daemon(),
-                    freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-                    target_guestd_version: None,
-                    guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-                    machine_contexts: std::sync::Mutex::new(Instances::load_machine_contexts(
-                        Some(&unreadable),
-                    )),
-                    machine_contexts_path: Some(unreadable.clone()),
-                };
+                let locked_instances = Instances::new(
+                    local.clone(),
+                    "local".into(),
+                    BTreeMap::new(),
+                    sw_core::Composer::new().family_daemon(),
+                    Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+                    &crate::GuestUpgradeOptions::default(),
+                    Some(unreadable.clone()),
+                );
                 assert_eq!(
                     locked_instances
                         .purge_machine_contexts(&local, "secret-box", "r6/secret-box", &[])
@@ -837,19 +825,15 @@ mod tests {
         let local = InstanceId::new("local").expect("id");
 
         // Start cleanly with NotFound (file does not exist yet -> load_error == None, bindings empty).
-        let instances = Instances {
-            host: local.clone(),
-            host_name: "local".into(),
-            by_id: BTreeMap::new(),
-            daemon: sw_core::Composer::new().family_daemon(),
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-            machine_contexts: std::sync::Mutex::new(Instances::load_machine_contexts(Some(
-                &contexts_path,
-            ))),
-            machine_contexts_path: Some(contexts_path.clone()),
-        };
+        let instances = Instances::new(
+            local.clone(),
+            "local".into(),
+            BTreeMap::new(),
+            sw_core::Composer::new().family_daemon(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            Some(contexts_path.clone()),
+        );
 
         // Later, a corrupt file appears on disk: MUST NOT take empty-map shortcut!
         std::fs::write(&contexts_path, "{post-startup corrupt").expect("write corrupt");
@@ -906,24 +890,23 @@ mod tests {
                 .expect("chmod 555");
             let ro_blocks = std::fs::File::create(blocked_dir.join("probe")).is_err();
             if ro_blocks {
-                let ro_instances = Instances {
-                    host: local.clone(),
-                    host_name: "local".into(),
-                    by_id: BTreeMap::new(),
-                    daemon: sw_core::Composer::new().family_daemon(),
-                    freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-                    target_guestd_version: None,
-                    guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-                    machine_contexts: std::sync::Mutex::new(MachineContextsState {
-                        persisted: PersistedMachineContexts::default(),
-                        unsaved: PersistedMachineContexts {
-                            bindings: BTreeMap::from([("r11/mem-only".into(), "acme".into())]),
-                            pending_removals: BTreeMap::new(),
-                        },
-                        load_error: Some("startup err".into()),
-                    }),
-                    machine_contexts_path: Some(blocked_path.clone()),
-                };
+                let mut ro_instances = Instances::new(
+                    local.clone(),
+                    "local".into(),
+                    BTreeMap::new(),
+                    sw_core::Composer::new().family_daemon(),
+                    Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+                    &crate::GuestUpgradeOptions::default(),
+                    Some(blocked_path.clone()),
+                );
+                ro_instances.machine_contexts = std::sync::Mutex::new(MachineContextsState {
+                    persisted: PersistedMachineContexts::default(),
+                    unsaved: PersistedMachineContexts {
+                        bindings: BTreeMap::from([("r11/mem-only".into(), "acme".into())]),
+                        pending_removals: BTreeMap::new(),
+                    },
+                    load_error: Some("startup err".into()),
+                });
                 assert_eq!(
                     ro_instances
                         .stage_pending_context_aliases(&local, "r11/mem-only", &[])
@@ -954,19 +937,15 @@ mod tests {
 
         // 1. Start with `boat/box -> acme` on disk so the daemon caches `acme` in `persisted`.
         std::fs::write(&contexts_path, r#"{"boat/box":"acme"}"#).expect("seed acme");
-        let instances = Instances {
-            host: local.clone(),
-            host_name: "local".into(),
-            by_id: BTreeMap::new(),
-            daemon: sw_core::Composer::new().family_daemon(),
-            freshness: Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
-            target_guestd_version: None,
-            guestd_versions: std::sync::Mutex::new(BTreeMap::new()),
-            machine_contexts: std::sync::Mutex::new(Instances::load_machine_contexts(Some(
-                &contexts_path,
-            ))),
-            machine_contexts_path: Some(contexts_path.clone()),
-        };
+        let instances = Instances::new(
+            local.clone(),
+            "local".into(),
+            BTreeMap::new(),
+            sw_core::Composer::new().family_daemon(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            Some(contexts_path.clone()),
+        );
         assert_eq!(
             instances
                 .machine_contexts

@@ -106,21 +106,23 @@ impl Executor for FakeGuest {
         request: RunRequest,
     ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
         let cmd = request.argv.join(" ");
-        let (status, stdout, stderr) = if cmd.contains("boot_id") {
+        let (status, stdout, stderr) = if cmd.contains("uname -m") {
             let ver = self.current_version.lock().expect("lock").clone();
             if *self.fail_post_swap.lock().expect("lock") && ver == self.swapped_version {
                 (1, Vec::new(), b"ping failed after swap\n".to_vec())
             } else {
                 let body = format!(
-                    "{}\n---\n{{\"product\":\"somewhere\",\"command\":\"sw-guestd\",\"version\":\"{ver}\",\"protocol\":1}}\n",
+                    "{}\n---\nx86_64\n---\n{{\"product\":\"somewhere\",\"command\":\"sw-guestd\",\"version\":\"{ver}\",\"protocol\":1}}\n---\n\n",
                     self.boot_id
                 );
                 (0, body.into_bytes(), Vec::new())
             }
-        } else if cmd.contains(".staged") {
+        } else if cmd.contains("test ! -e \"$marker\"") {
+            (0, Vec::new(), Vec::new())
+        } else if cmd.contains("cat > \"$tmp\"") {
             *self.current_version.lock().expect("lock") = self.swapped_version.clone();
             (0, Vec::new(), Vec::new())
-        } else if cmd.contains("no previous sw-guestd") {
+        } else if cmd.contains("${dest}.rb.$$") {
             *self.current_version.lock().expect("lock") = self.initial_version.clone();
             (
                 0,
