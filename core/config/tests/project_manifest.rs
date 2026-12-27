@@ -370,3 +370,103 @@ fn plan_slug_falls_back_on_punctuation_only_workspace_name_and_local_providers_m
             .requires_trust_approval(None)
     );
 }
+
+#[test]
+fn parses_and_validates_declarative_bindings() {
+    let manifest = parse_project_manifest(
+        Path::new("/repo/somewhere.toml"),
+        r#"
+[workspace]
+name = "frontend-app"
+provider = "hostdir"
+
+[bindings.api]
+machine = "backend-1"
+service = "api-v1"
+port = 8080
+listen_port = 9080
+mode = "pin"
+tap = true
+fixture_ref = "fixtures/api"
+ttl_seconds = 300
+
+[bindings.auth]
+consumer = "custom-consumer"
+machine = "auth-1"
+service = "auth"
+"#,
+    )
+    .expect("valid bindings manifest");
+    assert_eq!(manifest.bindings.len(), 2);
+    assert!(manifest.effective_requires().providers.is_empty());
+    assert!(!manifest.effective_requires().requires_trust_approval(None));
+    let api = &manifest.bindings["api"];
+    assert_eq!(api.machine, "backend-1");
+    assert_eq!(api.service, "api-v1");
+    assert_eq!(api.port, Some(8080));
+    assert_eq!(api.listen_port, Some(9080));
+    assert_eq!(api.mode.as_deref(), Some("pin"));
+    assert!(api.tap);
+    assert_eq!(api.fixture_ref.as_deref(), Some("fixtures/api"));
+    assert_eq!(api.ttl_seconds, Some(300));
+    let auth = &manifest.bindings["auth"];
+    assert_eq!(auth.consumer.as_deref(), Some("custom-consumer"));
+    assert!(!auth.tap);
+    assert!(auth.mode.is_none());
+
+    // JSON round-trip preserves omitted fields as absent.
+    let val = serde_json::to_value(&manifest).expect("serialize");
+    assert!(val["bindings"]["auth"].get("tap").is_none());
+    assert!(val["bindings"]["auth"].get("mode").is_none());
+
+    for (label, bad_toml) in [
+        (
+            "unknown key",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nextra = true\n",
+        ),
+        ("missing machine", "[bindings.a]\nservice = \"api\"\n"),
+        (
+            "double dash in service",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api--v1\"\n",
+        ),
+        (
+            "bad service uppercase",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"API\"\n",
+        ),
+        (
+            "privileged port",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nport = 80\n",
+        ),
+        (
+            "privileged listen_port",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nlisten_port = 443\n",
+        ),
+        (
+            "duplicate listen_port",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nlisten_port = 9000\n[bindings.b]\nmachine = \"m\"\nservice = \"web\"\nlisten_port = 9000\n",
+        ),
+        (
+            "invalid mode",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nmode = \"sticky\"\n",
+        ),
+        (
+            "zero ttl",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nttl_seconds = 0\n",
+        ),
+        (
+            "too small ttl",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nttl_seconds = 59\n",
+        ),
+        (
+            "too large ttl",
+            "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nttl_seconds = 86401\n",
+        ),
+        (
+            "bad binding ident",
+            "[bindings.BadName]\nmachine = \"m\"\nservice = \"api\"\n",
+        ),
+    ] {
+        parse_project_manifest(Path::new("/repo/somewhere.toml"), bad_toml)
+            .expect_err(&format!("expected failure for {label}"));
+    }
+}

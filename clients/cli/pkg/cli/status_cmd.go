@@ -28,10 +28,16 @@ type statusWorkspaceRow struct {
 }
 
 type statusServiceRow struct {
-	Machine   string `json:"machine" yaml:"machine"`
-	Service   string `json:"service" yaml:"service"`
-	Readiness string `json:"readiness" yaml:"readiness"`
-	Owner     string `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Machine     string `json:"machine" yaml:"machine"`
+	Service     string `json:"service" yaml:"service"`
+	Readiness   string `json:"readiness" yaml:"readiness"`
+	Owner       string `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Provider    string `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Authority   string `json:"authority,omitempty" yaml:"authority,omitempty"`
+	Port        int    `json:"port,omitempty" yaml:"port,omitempty"`
+	URL         string `json:"url,omitempty" yaml:"url,omitempty"`
+	Observed    bool   `json:"observed,omitempty" yaml:"observed,omitempty"`
+	Incarnation string `json:"incarnation,omitempty" yaml:"incarnation,omitempty"`
 }
 
 type statusProviderConcurrency struct {
@@ -129,25 +135,27 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 	}
 
 	var (
-		machines     machinesView
-		machinesErr  error
-		providers    []contract.ProviderRow
-		providersErr error
-		condView     viewRead
-		condErr      error
-		briefView    viewRead
-		briefErr     error
-		peers        []contract.Peer
-		peersErr     error
-		alerts       []fleetAlert
-		daemonIssues []dashboard.FleetIssue
-		issuesOK     bool
-		moduleRows   []moduleStatusRow
-		modulesErr   error
-		wg           sync.WaitGroup
+		machines      machinesView
+		machinesErr   error
+		providers     []contract.ProviderRow
+		providersErr  error
+		condView      viewRead
+		condErr       error
+		briefView     viewRead
+		briefErr      error
+		peers         []contract.Peer
+		peersErr      error
+		alerts        []fleetAlert
+		daemonIssues  []dashboard.FleetIssue
+		issuesOK      bool
+		moduleRows    []moduleStatusRow
+		modulesErr    error
+		endpointsView viewRead
+		endpointsErr  error
+		wg            sync.WaitGroup
 	)
 
-	wg.Add(8)
+	wg.Add(9)
 	go func() {
 		defer wg.Done()
 		machineOpts := opts
@@ -182,6 +190,10 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 		defer wg.Done()
 		moduleRows, modulesErr = readModulesView(ctx, access, allContexts)
 	}()
+	go func() {
+		defer wg.Done()
+		endpointsView, endpointsErr = access.client.view(ctx, viewEndpoints)
+	}()
 	wg.Wait()
 
 	if machinesErr != nil {
@@ -206,6 +218,9 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 	}
 	if peersErr != nil && !isViewUnknownErr(peersErr) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("peers view unavailable: %v", refusedAt(peersErr)))
+	}
+	if endpointsErr != nil && !isViewUnknownErr(endpointsErr) {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("endpoints view unavailable: %v", refusedAt(endpointsErr)))
 	}
 
 	statusRows := dedupeStatusMachineRows(machines)
@@ -255,7 +270,12 @@ func collectStatusReport(ctx context.Context, access daemonAccess, refresh, allC
 		return report.Workspaces[i].Machine < report.Workspaces[j].Machine
 	})
 
-	report.Services = collectServiceReadinessFromViews(condView, condErr == nil, claimsView, claimsErr == nil)
+	report.Services = joinStatusEndpoints(
+		collectServiceReadinessFromViews(condView, condErr == nil, claimsView, claimsErr == nil),
+		endpointsView,
+		endpointsErr == nil,
+		access.localHost,
+	)
 	report.HostPressure = resolveStatusHostPressure(briefView, briefErr == nil, providers)
 	report.Providers = collectStatusProviderConcurrency(statusRows, providers, briefView, briefErr == nil)
 	if peersErr == nil {
@@ -385,36 +405,63 @@ const (
 	statusClaimPageRows    = 200
 )
 
-// readStatusServiceClaims fetches bounded, subject-filtered claims pages only for
-// machines present in status (prioritizing running workspaces) instead of scanning
-// the entire unbounded claims View.
+// readStatusServiceClaims fetches bounded, filtered claims pages only for machines
+// present in status (prioritizing running workspaces) instead of scanning the entire
+// unbounded claims View. Queries both `resource=<instance>/<machine>&type=serves`
+// (for scoped slot claims emitted by ensure.rs) and `subject=<machine>` (for legacy
+// bare-subject claims), deduplicating returned rows.
 func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []viewMachine) (viewRead, error) {
 	if len(rows) == 0 {
 		return viewRead{}, nil
 	}
-	seen := make(map[string]bool, len(rows))
-	var subjects []string
+	seenMachines := make(map[string]bool, len(rows))
+	seenQueries := make(map[string]bool, len(rows)*2)
+	var queries []map[string]string
+	addQuery := func(args map[string]string) {
+		key := args["resource"] + "\x00" + args["type"] + "\x00" + args["subject"]
+		if seenQueries[key] {
+			return
+		}
+		seenQueries[key] = true
+		queries = append(queries, args)
+	}
 	// Prioritize running machines first so stopped archives cannot crowd out active ones.
 	for _, wantRunning := range []bool{true, false} {
 		for _, r := range rows {
 			if (r.Observed == "running") != wantRunning {
 				continue
 			}
-			subj := strings.TrimSpace(r.Machine)
-			if subj == "" || seen[subj] {
+			machine := strings.TrimSpace(r.Machine)
+			if machine == "" {
 				continue
 			}
-			seen[subj] = true
-			subjects = append(subjects, subj)
-			if len(subjects) >= statusMaxClaimSubjects {
+			prov := strings.TrimSpace(r.ProviderInstance)
+			machineKey := prov + "/" + machine
+			if seenMachines[machineKey] {
+				continue
+			}
+			seenMachines[machineKey] = true
+			if prov != "" && !strings.HasPrefix(strings.ToLower(machine), strings.ToLower(prov)+"/") {
+				addQuery(map[string]string{
+					"resource": prov + "/" + machine,
+					"type":     "serves",
+				})
+			} else if strings.Contains(machine, "/") {
+				addQuery(map[string]string{
+					"resource": machine,
+					"type":     "serves",
+				})
+			}
+			addQuery(map[string]string{"subject": machine})
+			if len(seenMachines) >= statusMaxClaimSubjects {
 				break
 			}
 		}
-		if len(subjects) >= statusMaxClaimSubjects {
+		if len(seenMachines) >= statusMaxClaimSubjects {
 			break
 		}
 	}
-	if len(subjects) == 0 {
+	if len(queries) == 0 {
 		return viewRead{}, nil
 	}
 
@@ -422,23 +469,24 @@ func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []vi
 		rows []json.RawMessage
 		err  error
 	}
-	results := make([]claimBatch, len(subjects))
+	results := make([]claimBatch, len(queries))
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
-	for i, subj := range subjects {
+	for i, args := range queries {
 		wg.Add(1)
-		go func(idx int, s string) {
+		go func(idx int, q map[string]string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			page, err := client.viewPageWithArgs(ctx, viewClaims, map[string]string{"subject": s}, statusClaimPageRows)
+			page, err := client.viewPageWithArgs(ctx, viewClaims, q, statusClaimPageRows)
 			results[idx] = claimBatch{rows: page.Rows, err: err}
-		}(i, subj)
+		}(i, args)
 	}
 	wg.Wait()
 
 	var combined viewRead
 	var firstErr error
+	seenRows := make(map[string]bool)
 	for _, res := range results {
 		if res.err != nil {
 			if firstErr == nil {
@@ -446,12 +494,219 @@ func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []vi
 			}
 			continue
 		}
-		combined.Rows = append(combined.Rows, res.rows...)
+		for _, raw := range res.rows {
+			dedupeKey := statusClaimDedupeKey(raw)
+			if seenRows[dedupeKey] {
+				continue
+			}
+			seenRows[dedupeKey] = true
+			combined.Rows = append(combined.Rows, raw)
+		}
 	}
 	if len(combined.Rows) == 0 && firstErr != nil {
 		return viewRead{}, firstErr
 	}
 	return combined, firstErr
+}
+
+func statusClaimDedupeKey(raw json.RawMessage) string {
+	var row struct {
+		Key     string `json:"key"`
+		Current *struct {
+			Key string `json:"key"`
+		} `json:"current"`
+	}
+	if json.Unmarshal(raw, &row) == nil {
+		key := row.Key
+		if row.Current != nil {
+			key = cmpOr(row.Current.Key, key)
+		}
+		if key != "" {
+			return "k:" + key
+		}
+	}
+	return "raw:" + strings.TrimSpace(string(raw))
+}
+
+func parseServesSlotSubject(subject string) (provider, machine, service string, ok bool) {
+	base, slotKey, hasSlot := strings.Cut(strings.TrimSpace(subject), "/slot/")
+	if !hasSlot || strings.TrimSpace(slotKey) == "" {
+		return "", "", "", false
+	}
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if p, _, hasSlash := strings.Cut(base, "/"); hasSlash && strings.TrimSpace(p) != "" {
+		provider = strings.TrimSpace(p)
+	}
+	key := strings.TrimSpace(slotKey)
+	if rest, hasCtx := strings.CutPrefix(key, "ctx:"); hasCtx {
+		if _, afterCtx, okCtx := strings.Cut(rest, ":"); okCtx {
+			key = afterCtx
+		}
+	}
+	if rest, hasHost := strings.CutPrefix(key, "host:"); hasHost {
+		hostMachine, hostSlot, okHost := strings.Cut(rest, ":")
+		if okHost && strings.TrimSpace(hostMachine) != "" && strings.TrimSpace(hostSlot) != "" {
+			return provider, strings.TrimSpace(hostMachine), strings.TrimSpace(hostSlot), true
+		}
+	}
+	return provider, base, key, true
+}
+
+func extractClaimPort(m map[string]any) int {
+	if m == nil {
+		return 0
+	}
+	switch v := m["port"].(type) {
+	case float64:
+		if v >= 1 && v <= 65535 {
+			return int(v)
+		}
+	case int:
+		if v >= 1 && v <= 65535 {
+			return v
+		}
+	case int64:
+		if v >= 1 && v <= 65535 {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= 1 && n <= 65535 {
+			return int(n)
+		}
+	}
+	return 0
+}
+
+func decodeStatusEndpoints(endpointsView viewRead, hasEndpoints bool) []ingressServiceEndpoint {
+	if !hasEndpoints {
+		return nil
+	}
+	out := make([]ingressServiceEndpoint, 0, len(endpointsView.Rows))
+	for _, raw := range endpointsView.Rows {
+		var env struct {
+			Current *ingressServiceEndpoint `json:"current"`
+		}
+		if json.Unmarshal(raw, &env) == nil && env.Current != nil && env.Current.Machine != "" {
+			out = append(out, *env.Current)
+			continue
+		}
+		var ep ingressServiceEndpoint
+		if json.Unmarshal(raw, &ep) == nil && ep.Machine != "" {
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+func statusEndpointMatchesRow(ep ingressServiceEndpoint, row statusServiceRow, local bool) bool {
+	if !local {
+		if row.Authority == "" || !strings.EqualFold(row.Authority, ep.Authority) {
+			return false
+		}
+	}
+	if row.Authority != "" && ep.Authority != "" && !strings.EqualFold(row.Authority, ep.Authority) {
+		return false
+	}
+	if row.Provider != "" && ep.ProviderInstance != "" && !strings.EqualFold(row.Provider, ep.ProviderInstance) {
+		return false
+	}
+	if !strings.EqualFold(ep.Service, row.Service) {
+		return false
+	}
+	if strings.EqualFold(ep.Machine, row.Machine) {
+		return true
+	}
+	lowerRow := strings.ToLower(row.Machine)
+	lowerEp := strings.ToLower(ep.Machine)
+	return strings.HasSuffix(lowerRow, "/"+lowerEp) ||
+		strings.Contains(lowerRow, "/"+lowerEp+"@") ||
+		strings.HasPrefix(lowerRow, lowerEp+"@")
+}
+
+func sortStatusServices(services []statusServiceRow) {
+	sort.Slice(services, func(i, j int) bool {
+		if services[i].Machine != services[j].Machine {
+			return services[i].Machine < services[j].Machine
+		}
+		if services[i].Service != services[j].Service {
+			return services[i].Service < services[j].Service
+		}
+		if services[i].Provider != services[j].Provider {
+			return services[i].Provider < services[j].Provider
+		}
+		return services[i].Authority < services[j].Authority
+	})
+}
+
+func joinStatusEndpoints(services []statusServiceRow, endpointsView viewRead, hasEndpoints bool, localAuthority string) []statusServiceRow {
+	endpoints := decodeStatusEndpoints(endpointsView, hasEndpoints)
+	if len(endpoints) == 0 {
+		return services
+	}
+	for _, ep := range endpoints {
+		local := endpointIsLocal(ep, localAuthority)
+		projected := ""
+		if local {
+			if prefersMuxURL(ep) {
+				if ep.MuxPort != nil && *ep.MuxPort > 0 {
+					projected = projectMuxEndpointURL(ep, *ep.MuxPort, true)
+				}
+			} else {
+				projected = projectEndpointURL(ep, true)
+			}
+		}
+		isObserved := ep.Observed || ep.ProviderInstance == "_observed"
+		matched := false
+		for i := range services {
+			if !statusEndpointMatchesRow(ep, services[i], local) {
+				continue
+			}
+			matched = true
+			if ep.ProviderInstance != "" && services[i].Provider == "" {
+				services[i].Provider = ep.ProviderInstance
+			}
+			if ep.Authority != "" && services[i].Authority == "" {
+				services[i].Authority = ep.Authority
+			}
+			if ep.Port > 0 && services[i].Port == 0 {
+				services[i].Port = ep.Port
+			}
+			if projected != "" && services[i].URL == "" {
+				services[i].URL = projected
+			}
+			if ep.Incarnation != "" && services[i].Incarnation == "" {
+				services[i].Incarnation = ep.Incarnation
+			}
+			if isObserved {
+				services[i].Observed = true
+			}
+		}
+		if matched {
+			continue
+		}
+		readiness := strings.TrimSpace(ep.State)
+		if readiness == "" {
+			if isObserved {
+				readiness = "observed"
+			} else {
+				readiness = "listening"
+			}
+		}
+		services = append(services, statusServiceRow{
+			Machine:     ep.Machine,
+			Service:     ep.Service,
+			Readiness:   readiness,
+			Owner:       ep.Authority,
+			Provider:    ep.ProviderInstance,
+			Authority:   ep.Authority,
+			Port:        ep.Port,
+			URL:         projected,
+			Observed:    isObserved,
+			Incarnation: ep.Incarnation,
+		})
+	}
+	sortStatusServices(services)
+	return services
 }
 
 func collectServiceReadinessFromViews(condView viewRead, hasCond bool, claimsView viewRead, hasClaims bool) []statusServiceRow {
@@ -517,40 +772,64 @@ func collectServiceReadinessFromViews(condView viewRead, hasCond bool, claimsVie
 			if !strings.Contains(typ, "service") && typ != "serves" {
 				continue
 			}
+			machine := subj
+			provider := ""
 			svcName := ""
-			if val, ok := obj["slot"].(string); ok {
+			port := 0
+			state := ""
+			if parsedProvider, parsedMachine, parsedSlot, ok := parseServesSlotSubject(subj); ok {
+				provider = parsedProvider
+				machine = parsedMachine
+				svcName = parsedSlot
+			}
+			if valMap, ok := obj["value"].(map[string]any); ok {
+				if s, ok := valMap["state"].(string); ok {
+					state = strings.TrimSpace(s)
+				}
+				port = extractClaimPort(valMap)
+				if svcName == "" {
+					if s, ok := valMap["slot"].(string); ok {
+						svcName = s
+					} else if s, ok := valMap["service"].(string); ok {
+						svcName = s
+					}
+				}
+			} else if val, ok := obj["slot"].(string); ok {
 				svcName = val
 			} else if val, ok := obj["service"].(string); ok {
 				svcName = val
 			} else if val, ok := obj["value"].(string); ok {
 				svcName = val
 			}
+			if port == 0 {
+				port = extractClaimPort(obj)
+			}
 			if svcName == "" {
 				continue
 			}
-			key := subj + "#" + svcName
-			if seen[key] {
+			readyKey := machine + "#" + svcName
+			dedupeKey := provider + "#" + readyKey
+			if seen[dedupeKey] {
 				continue
 			}
-			seen[key] = true
+			seen[dedupeKey] = true
 			readiness := "listening"
-			if readyMap[key] || readyMap[subj] || readyMap[svcName] {
+			if readyMap[readyKey] || readyMap[subj+"#"+svcName] || readyMap[subj] || readyMap[machine] || readyMap[svcName] {
 				readiness = "ready"
+			} else if state != "" && state != "running" {
+				readiness = state
 			}
 			services = append(services, statusServiceRow{
-				Machine:   subj,
+				Machine:   machine,
 				Service:   svcName,
 				Readiness: readiness,
 				Owner:     owner,
+				Provider:  provider,
+				Port:      port,
 			})
 		}
 	}
-	sort.Slice(services, func(i, j int) bool {
-		if services[i].Machine != services[j].Machine {
-			return services[i].Machine < services[j].Machine
-		}
-		return services[i].Service < services[j].Service
-	})
+	sortStatusServices(services)
 	return services
 }
 
@@ -808,9 +1087,24 @@ func renderStatusReport(cmd *cobra.Command, options *globalOptions, r statusRepo
 		}
 	}
 	if len(r.Services) > 0 {
-		table := output.NewHumanTable(out, noColor, "SERVICE", "WORKSPACE", "READINESS", "OWNER")
+		hasURL := false
 		for _, svc := range r.Services {
-			table.AddRow(svc.Service, svc.Machine, svc.Readiness, orDash(svc.Owner))
+			if svc.URL != "" {
+				hasURL = true
+				break
+			}
+		}
+		var table *output.HumanTable
+		if hasURL {
+			table = output.NewHumanTable(out, noColor, "SERVICE", "WORKSPACE", "READINESS", "URL", "OWNER")
+			for _, svc := range r.Services {
+				table.AddRow(svc.Service, svc.Machine, svc.Readiness, orDash(svc.URL), orDash(svc.Owner))
+			}
+		} else {
+			table = output.NewHumanTable(out, noColor, "SERVICE", "WORKSPACE", "READINESS", "OWNER")
+			for _, svc := range r.Services {
+				table.AddRow(svc.Service, svc.Machine, svc.Readiness, orDash(svc.Owner))
+			}
 		}
 		return table.Render()
 	}

@@ -24,7 +24,8 @@ pub use validate::{
 };
 
 /// Top-level sections that identify a committed project manifest.
-pub const PROJECT_SECTIONS: &[&str] = &["workspace", "services", "workloads", "requires"];
+pub const PROJECT_SECTIONS: &[&str] =
+    &["workspace", "services", "workloads", "bindings", "requires"];
 
 /// Which project authoring source was discovered in a repository root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +164,163 @@ pub struct ProjectWorkload {
     pub artifacts: Vec<String>,
 }
 
+/// One `[bindings.<name>]` declarative ingress binding entry of a project manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumer: Option<String>,
+    pub machine: String,
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn parse_bindings(
+    path: &Path,
+    val: &toml::Value,
+) -> Result<BTreeMap<String, ProjectBinding>, ConfigError> {
+    const BINDING_KEYS: &[&str] = &[
+        "consumer",
+        "machine",
+        "service",
+        "port",
+        "listen_port",
+        "mode",
+        "tap",
+        "fixture_ref",
+        "ttl_seconds",
+    ];
+    let tbl = parse::as_table(path, "bindings", val)?;
+    let mut out = BTreeMap::new();
+    for (name, b_val) in tbl {
+        let p = format!("bindings.{name}");
+        let bt = parse::as_table(path, &p, b_val)?;
+        parse::check_known_keys(path, &p, bt, BINDING_KEYS)?;
+        let machine =
+            parse::opt_string(path, &format!("{p}.machine"), bt, "machine")?.ok_or_else(|| {
+                ConfigError::validation(format!("{}: {p}.machine is required", path.display()))
+            })?;
+        let service =
+            parse::opt_string(path, &format!("{p}.service"), bt, "service")?.ok_or_else(|| {
+                ConfigError::validation(format!("{}: {p}.service is required", path.display()))
+            })?;
+        let port = match bt.get("port") {
+            Some(v) => Some(parse::parse_one_port(path, &format!("{p}.port"), v)?),
+            None => None,
+        };
+        let listen_port = match bt.get("listen_port") {
+            Some(v) => Some(parse::parse_one_port(path, &format!("{p}.listen_port"), v)?),
+            None => None,
+        };
+        let tap = match bt.get("tap") {
+            Some(v) => v.as_bool().ok_or_else(|| {
+                ConfigError::validation(format!("{}: {p}.tap must be a boolean", path.display()))
+            })?,
+            None => false,
+        };
+        out.insert(
+            name.clone(),
+            ProjectBinding {
+                consumer: parse::opt_string(path, &format!("{p}.consumer"), bt, "consumer")?,
+                machine,
+                service,
+                port,
+                listen_port,
+                mode: parse::opt_string(path, &format!("{p}.mode"), bt, "mode")?,
+                tap,
+                fixture_ref: parse::opt_string(
+                    path,
+                    &format!("{p}.fixture_ref"),
+                    bt,
+                    "fixture_ref",
+                )?,
+                ttl_seconds: parse::opt_u64(path, &format!("{p}.ttl_seconds"), bt, "ttl_seconds")?,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn validate_binding(
+    name: &str,
+    b: &ProjectBinding,
+    listen_ports: &mut BTreeMap<u16, String>,
+) -> Result<(), ConfigError> {
+    let p = format!("bindings.{name}");
+    if b.machine.trim().is_empty() || b.machine.chars().any(char::is_control) {
+        return Err(ConfigError::validation(format!(
+            "{p}.machine must be a non-empty machine name without control chars"
+        )));
+    }
+    let sb = b.service.as_bytes();
+    let valid_svc = (1..=31).contains(&sb.len())
+        && sb[0].is_ascii_lowercase()
+        && sb
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && !b.service.contains("--");
+    if !valid_svc {
+        return Err(ConfigError::validation(format!(
+            "{p}.service {:?} must match ^[a-z][a-z0-9-]{{0,30}}$ without '--'",
+            b.service
+        )));
+    }
+    for (label, port) in [("port", b.port), ("listen_port", b.listen_port)] {
+        if let Some(v) = port
+            && v < 1024
+        {
+            return Err(ConfigError::validation(format!(
+                "{p}.{label} {v} must be between 1024 and 65535"
+            )));
+        }
+    }
+    if let Some(lp) = b.listen_port
+        && let Some(prev) = listen_ports.insert(lp, name.to_owned())
+    {
+        return Err(ConfigError::validation(format!(
+            "{p}.listen_port {lp} duplicates bindings.{prev}.listen_port"
+        )));
+    }
+    if let Some(m) = b.mode.as_deref()
+        && !matches!(m, "pin" | "follow")
+    {
+        return Err(ConfigError::validation(format!(
+            "{p}.mode {m:?} must be \"pin\" or \"follow\""
+        )));
+    }
+    if let Some(t) = b.ttl_seconds
+        && !(60..=86_400).contains(&t)
+    {
+        return Err(ConfigError::validation(format!(
+            "{p}.ttl_seconds {t} must be between 60 and 86400"
+        )));
+    }
+    for (label, opt) in [("consumer", &b.consumer), ("fixture_ref", &b.fixture_ref)] {
+        if let Some(v) = opt
+            && (v.trim().is_empty() || v.chars().any(char::is_control))
+        {
+            return Err(ConfigError::validation(format!(
+                "{p}.{label} must be non-empty without control chars"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// VPN requirement declared under `[requires].vpn`: either `true` (default VPN) or a named profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -263,6 +421,8 @@ pub struct ProjectManifest {
     pub services: BTreeMap<String, ProjectService>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workloads: BTreeMap<String, ProjectWorkload>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, ProjectBinding>,
     #[serde(default)]
     pub requires: ProjectRequires,
 }
@@ -276,6 +436,12 @@ impl ProjectManifest {
 
     /// Computes a deterministic slug for `sw.plan.v1` `plan_id` generation.
     pub fn plan_slug(&self) -> String {
+        self.plan_slug_with_root(None)
+    }
+
+    /// Computes a deterministic slug for `sw.plan.v1` `plan_id` generation, falling back to
+    /// `explicit_root` when the manifest has neither `workspace.name` nor `root`.
+    pub fn plan_slug_with_root(&self, explicit_root: Option<&Path>) -> String {
         if let Some(name) = self
             .workspace
             .name
@@ -288,12 +454,12 @@ impl ProjectManifest {
                 return slug;
             }
         }
-        if let Some(dir_name) = self
+        let root = self
             .root
             .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str())
-        {
+            .filter(|p| !p.as_os_str().is_empty())
+            .or(explicit_root);
+        if let Some(dir_name) = root.and_then(Path::file_name).and_then(|s| s.to_str()) {
             let slug = sanitize_slug(dir_name);
             if !slug.is_empty() {
                 return slug;

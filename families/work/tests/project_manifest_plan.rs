@@ -14,7 +14,8 @@ use sw_core::driver::{self, Open};
 use sw_core::{Composer, DriverConfig};
 use sw_family_work::PLAN_APPLY;
 use sw_family_work::plan_apply::{
-    PROJECT_APPROVE, compile_project_manifest_to_plan, compile_project_manifest_to_plan_at,
+    PROJECT_APPROVE, PlanEffectClass, compile_project_manifest_to_plan,
+    compile_project_manifest_to_plan_at,
 };
 use sw_kernel::approval::{ApprovalStore, Stored};
 use sw_kernel::policy::{Layer, Policy, Saved, SavedContext, SavedPattern};
@@ -78,6 +79,13 @@ fn shipped_with_local_approvals() -> Policy {
             scope: sw_kernel::policy::LayerName::User,
             principal: "alice@laptop".into(),
             action: "machine.*".into(),
+            resources: vec!["*".into()],
+            context: SavedContext::Exact(ContextId::default()),
+        },
+        SavedPattern {
+            scope: sw_kernel::policy::LayerName::User,
+            principal: "alice@laptop".into(),
+            action: sw_names::INGRESS_BIND_V1.into(),
             resources: vec!["*".into()],
             context: SavedContext::Exact(ContextId::default()),
         },
@@ -160,6 +168,7 @@ fn build_test_composer(
         (sw_names::MACHINE_SERVICE_ENSURE_V1, "reconcilable"),
         (sw_names::MACHINE_SERVICE_READY_V1, "read"),
         (sw_names::MACHINE_SERVICE_STOP_V1, "reconcilable"),
+        (sw_names::INGRESS_BIND_V1, "idempotent"),
     ] {
         let handler = Arc::new(RecordingHandler {
             cap,
@@ -1248,6 +1257,112 @@ port = 3000
         executed,
         vec![sw_names::MACHINE_EXEC_V1.to_owned()],
         "downstream service steps must not execute after failed setup step: {executed:?}"
+    );
+
+    daemon.stop();
+    let _ = started.thread.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rootless_manifest_with_binding_uses_explicit_root_slug_and_passes_idempotent_preflight() {
+    let mut manifest = parse_project_manifest(
+        Path::new("/repo/ignored/somewhere.toml"),
+        r#"
+[services.api]
+cmd = ["node", "server.js"]
+port = 8080
+
+[bindings.api]
+machine = "backend-1"
+service = "api"
+port = 8080
+listen_port = 9080
+mode = "pin"
+tap = true
+"#,
+    )
+    .expect("parse manifest");
+    // Simulate a rootless manifest (no workspace.name, no manifest.root).
+    manifest.root = None;
+
+    let ctx = ContextId::default();
+    let plan =
+        compile_project_manifest_to_plan_at(&manifest, "/repo/my-app", "local/dev-1", &ctx, None)
+            .expect("compile plan");
+    assert_eq!(plan.plan_id, "project:my-app");
+
+    let bind_step = plan
+        .steps
+        .iter()
+        .find(|s| s.id == "bind-api")
+        .expect("bind-api step");
+    assert_eq!(bind_step.capability, sw_names::INGRESS_BIND_V1);
+    assert_eq!(bind_step.effect_class, PlanEffectClass::IdempotentWrite);
+    assert_eq!(bind_step.arguments["consumer_scope"], json!("my-app"));
+    assert_eq!(bind_step.after, vec!["svc-api-ensure".to_owned()]);
+
+    // Execute through plan.apply.v1 against a live registry declaring ingress.bind.v1 as
+    // IdempotentWrite (matching sw_family_ingress::register) to prove verify_effect_classes passes.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-27T14:00:00Z".parse().expect("ts"),
+    ));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let approvals = Arc::new(MemoryApprovals::default());
+    let comp = build_test_composer(log.clone(), approvals);
+    let started = driver::open(
+        &comp,
+        Open {
+            path: &dir.path().join("bind-preflight.db"),
+            policy: shipped_with_local_approvals(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(505)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+    let daemon = started.daemon.clone();
+    let person: Principal = "alice@laptop".parse().expect("person");
+
+    let op_id = daemon
+        .submit(Intent {
+            principal: person,
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("bind-preflight-1").expect("key"),
+            capability: CapabilityName::new(PLAN_APPLY).expect("cap"),
+            arguments: serde_json::to_value(&plan).expect("plan json"),
+            expires: None,
+            preconditions: Vec::new(),
+            context: ctx,
+        })
+        .await
+        .expect("submit plan")
+        .operation();
+
+    let rec = wait_settled(&daemon, op_id).await;
+    let res = rec.result.expect("settled result");
+    assert_eq!(
+        res.state,
+        TerminalKind::Succeeded,
+        "plan.apply.v1 preflight must accept ingress.bind.v1 as idempotent_write: {:?}",
+        res.error
+    );
+
+    let executed: Vec<String> = log
+        .lock()
+        .expect("log")
+        .iter()
+        .map(|(cap, _)| cap.clone())
+        .collect();
+    assert_eq!(
+        executed,
+        vec![
+            sw_names::MACHINE_SERVICE_ENSURE_V1.to_owned(),
+            sw_names::INGRESS_BIND_V1.to_owned(),
+        ]
     );
 
     daemon.stop();

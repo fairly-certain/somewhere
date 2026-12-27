@@ -6,6 +6,7 @@
 //! digest-keyed `[requires]` trust metadata. Zero provider kind names appear here (Rule 14).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use sw_config::{
@@ -207,9 +208,62 @@ pub fn compile_project_manifest_to_plan_at(
         }
     }
 
+    let explicit_root = Some(Path::new(project_root)).filter(|p| !p.as_os_str().is_empty());
+    let plan_slug = manifest.plan_slug_with_root(explicit_root);
+    let default_consumer = manifest
+        .workspace
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| plan_slug.clone());
+    for (name, binding) in &manifest.bindings {
+        let mut after = Vec::new();
+        if let Some(gate_id) = service_ready_gate.get(&binding.service) {
+            after.push(gate_id.clone());
+        } else if let Some(setup_id) = &last_setup_step {
+            after.push(setup_id.clone());
+        }
+        let consumer_scope = binding
+            .consumer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_consumer.as_str());
+        let mode = binding.mode.as_deref().unwrap_or("follow");
+        let mut bind_args = Map::new();
+        bind_args.insert("machine".into(), json!(binding.machine));
+        bind_args.insert("service".into(), json!(binding.service));
+        bind_args.insert("consumer_scope".into(), json!(consumer_scope));
+        bind_args.insert("mode".into(), json!(mode));
+        bind_args.insert("tap".into(), json!(binding.tap));
+        if let Some(port) = binding.port {
+            bind_args.insert("port".into(), json!(port));
+        }
+        if let Some(listen_port) = binding.listen_port {
+            bind_args.insert("listen_port".into(), json!(listen_port));
+        }
+        if let Some(fixture_ref) = &binding.fixture_ref {
+            bind_args.insert("fixture_ref".into(), json!(fixture_ref));
+        }
+        if let Some(ttl_seconds) = binding.ttl_seconds {
+            bind_args.insert("ttl_seconds".into(), json!(ttl_seconds));
+        }
+        steps.push(PlanStep {
+            id: format!("bind-{name}"),
+            capability: sw_names::INGRESS_BIND_V1.to_owned(),
+            effect_class: PlanEffectClass::IdempotentWrite,
+            after,
+            arguments: Value::Object(bind_args),
+            bindings: None,
+            cleanup: None,
+        });
+    }
+
     let plan = SwPlanV1 {
         version: PLAN_SCHEMA_VERSION.to_owned(),
-        plan_id: format!("project:{}", manifest.plan_slug()),
+        plan_id: format!("project:{plan_slug}"),
         mode: Some(PlanMode::Apply),
         trust,
         steps,

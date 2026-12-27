@@ -391,8 +391,13 @@ func TestIngressProjectsEnrolledPeerEndpointsInListAndURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingress url --mux for enrolled peer failed: %v", err)
 	}
-	if strings.TrimSpace(peerMuxURL) != "http://30000--int-peer.linux-ws.sw.localhost:7480/" {
+	if strings.TrimSpace(peerMuxURL) != "http://frontend--int-peer.linux-ws.sw.localhost:7480/" {
 		t.Fatalf("unexpected peer mux URL: %q", peerMuxURL)
+	}
+	// Numeric fallback only when ep.Service is empty.
+	fallbackEP := ingressServiceEndpoint{Machine: "int-peer", Port: 30000}
+	if got := projectPeerMuxEndpointURL(fallbackEP, "linux-ws", 7480); got != "http://30000--int-peer.linux-ws.sw.localhost:7480/" {
+		t.Fatalf("unexpected numeric fallback peer mux URL: %q", got)
 	}
 }
 

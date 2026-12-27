@@ -79,6 +79,20 @@ func (m ProjectManifest) Validate() error {
 			return err
 		}
 	}
+	bindNames := make([]string, 0, len(m.Bindings))
+	for name := range m.Bindings {
+		bindNames = append(bindNames, name)
+	}
+	sort.Strings(bindNames)
+	listenPorts := make(map[int]string, len(m.Bindings))
+	for _, name := range bindNames {
+		if err := validateProjectIdent("bindings."+name, name); err != nil {
+			return err
+		}
+		if err := validateProjectBinding(name, m.Bindings[name], listenPorts); err != nil {
+			return err
+		}
+	}
 	return validateProjectRequires(m.Requires)
 }
 
@@ -180,6 +194,54 @@ func validateProjectWorkload(name string, w ProjectWorkload, services map[string
 		}
 	}
 	return nil
+}
+
+func validateProjectBinding(name string, b ProjectBinding, listenPorts map[int]string) error {
+	prefix := "bindings." + name
+	if strings.TrimSpace(b.Machine) == "" || strings.ContainsFunc(b.Machine, unicode.IsControl) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.machine must be a non-empty machine name without control chars", prefix))
+	}
+	if !validBindingServiceLabel(b.Service) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.service %q must match ^[a-z][a-z0-9-]{0,30}$ without '--'", prefix, b.Service))
+	}
+	if b.Port != 0 && (b.Port < 1024 || b.Port > 65535) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.port %d must be between 1024 and 65535", prefix, b.Port))
+	}
+	if b.ListenPort != 0 {
+		if b.ListenPort < 1024 || b.ListenPort > 65535 {
+			return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.listen_port %d must be between 1024 and 65535", prefix, b.ListenPort))
+		}
+		if prev, dup := listenPorts[b.ListenPort]; dup {
+			return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.listen_port %d duplicates bindings.%s.listen_port", prefix, b.ListenPort, prev))
+		}
+		listenPorts[b.ListenPort] = name
+	}
+	if b.Mode != "" && b.Mode != "pin" && b.Mode != "follow" {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.mode %q must be \"pin\" or \"follow\"", prefix, b.Mode))
+	}
+	if b.TTLSeconds != 0 && (b.TTLSeconds < 60 || b.TTLSeconds > 86400) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.ttl_seconds %d must be between 60 and 86400", prefix, b.TTLSeconds))
+	}
+	if b.Consumer != "" && (strings.TrimSpace(b.Consumer) == "" || strings.ContainsFunc(b.Consumer, unicode.IsControl)) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.consumer must be non-empty without control chars", prefix))
+	}
+	if b.FixtureRef != "" && (strings.TrimSpace(b.FixtureRef) == "" || strings.ContainsFunc(b.FixtureRef, unicode.IsControl)) {
+		return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.fixture_ref must be non-empty without control chars", prefix))
+	}
+	return nil
+}
+
+func validBindingServiceLabel(s string) bool {
+	if len(s) == 0 || len(s) > 31 || s[0] < 'a' || s[0] > 'z' || strings.Contains(s, "--") {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !isLowerAlnum(c) && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateProjectRequires(req ProjectRequires) error {

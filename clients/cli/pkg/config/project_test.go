@@ -245,3 +245,81 @@ func TestDiscoverProjectManifestSeparationAndMutualExclusion(t *testing.T) {
 		t.Fatalf("expected %s, got %v", ReasonAmbiguousProjectManifest, err)
 	}
 }
+
+func TestProjectManifestBindingsAndHostdirLocalFreeParity(t *testing.T) {
+	t.Parallel()
+	tomlText := `
+[workspace]
+name = "frontend-app"
+provider = "hostdir"
+
+[bindings.api]
+machine = "backend-1"
+service = "api-v1"
+port = 8080
+listen_port = 9080
+mode = "pin"
+tap = true
+fixture_ref = "fixtures/api"
+ttl_seconds = 300
+
+[bindings.auth]
+consumer = "custom-consumer"
+machine = "auth-1"
+service = "auth"
+`
+	m, err := ParseProjectManifest("/repo/somewhere.toml", tomlText)
+	if err != nil {
+		t.Fatalf("ParseProjectManifest: %v", err)
+	}
+	eff := EffectiveRequires(m)
+	if len(eff.Providers) != 0 || RequiresTrustApproval(eff, "") {
+		t.Fatalf("hostdir provider must be local-free, got effective requires %+v", eff)
+	}
+	if len(m.Bindings) != 2 {
+		t.Fatalf("expected 2 bindings, got %d", len(m.Bindings))
+	}
+	api := m.Bindings["api"]
+	if api.Machine != "backend-1" || api.Service != "api-v1" || api.Port != 8080 || api.ListenPort != 9080 || api.Mode != "pin" || !api.Tap || api.FixtureRef != "fixtures/api" || api.TTLSeconds != 300 {
+		t.Fatalf("unexpected api binding: %+v", api)
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	bindingsMap, ok := decoded["bindings"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected bindings in manifest JSON: %s", raw)
+	}
+	authMap := bindingsMap["auth"].(map[string]any)
+	if _, hasTap := authMap["tap"]; hasTap {
+		t.Fatalf("expected false tap to be omitted: %s", raw)
+	}
+
+	cases := []struct {
+		name string
+		toml string
+	}{
+		{"unknown key", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nextra = true\n"},
+		{"missing machine", "[bindings.a]\nservice = \"api\"\n"},
+		{"double dash service", "[bindings.a]\nmachine = \"m\"\nservice = \"api--v1\"\n"},
+		{"uppercase service", "[bindings.a]\nmachine = \"m\"\nservice = \"API\"\n"},
+		{"privileged port", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nport = 80\n"},
+		{"privileged listen_port", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nlisten_port = 443\n"},
+		{"duplicate listen_port", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nlisten_port = 9000\n[bindings.b]\nmachine = \"m\"\nservice = \"web\"\nlisten_port = 9000\n"},
+		{"invalid mode", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nmode = \"sticky\"\n"},
+		{"zero ttl", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nttl_seconds = 0\n"},
+		{"too small ttl", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nttl_seconds = 59\n"},
+		{"too large ttl", "[bindings.a]\nmachine = \"m\"\nservice = \"api\"\nttl_seconds = 86401\n"},
+		{"invalid binding ident", "[bindings.BadName]\nmachine = \"m\"\nservice = \"api\"\n"},
+	}
+	for _, tc := range cases {
+		if _, err := ParseProjectManifest("/repo/somewhere.toml", tc.toml); err == nil {
+			t.Errorf("%s: expected validation error", tc.name)
+		}
+	}
+}

@@ -8,7 +8,7 @@ use crate::ConfigError;
 use super::validate::split_command_words;
 use super::{
     PROJECT_SECTIONS, ProjectManifest, ProjectRequires, ProjectService, ProjectVpnRequirement,
-    ProjectWorkload, ProjectWorkspace, ServiceReady, ServiceRestart, WorkloadWhere,
+    ProjectWorkload, ProjectWorkspace, ServiceReady, ServiceRestart, WorkloadWhere, parse_bindings,
 };
 
 const WORKSPACE_KEYS: &[&str] = &[
@@ -79,6 +79,10 @@ pub(super) fn parse_table(
         Some(v) => parse_workloads(path, v)?,
         None => BTreeMap::new(),
     };
+    let bindings = match table.get("bindings") {
+        Some(v) => parse_bindings(path, v)?,
+        None => BTreeMap::new(),
+    };
     let requires = match table.get("requires") {
         Some(v) => parse_requires(path, v)?,
         None => ProjectRequires::default(),
@@ -88,11 +92,12 @@ pub(super) fn parse_table(
         workspace,
         services,
         workloads,
+        bindings,
         requires,
     })
 }
 
-fn check_known_keys(
+pub(super) fn check_known_keys(
     path: &Path,
     prefix: &str,
     table: &toml::map::Map<String, toml::Value>,
@@ -115,7 +120,7 @@ fn check_known_keys(
     Ok(())
 }
 
-fn as_table<'a>(
+pub(super) fn as_table<'a>(
     path: &Path,
     section: &str,
     value: &'a toml::Value,
@@ -125,7 +130,7 @@ fn as_table<'a>(
     })
 }
 
-fn opt_string(
+pub(super) fn opt_string(
     path: &Path,
     field: &str,
     table: &toml::map::Map<String, toml::Value>,
@@ -147,7 +152,7 @@ fn opt_string(
     Ok(Some(trimmed.to_owned()))
 }
 
-fn opt_u64(
+pub(super) fn opt_u64(
     path: &Path,
     field: &str,
     table: &toml::map::Map<String, toml::Value>,
@@ -179,6 +184,32 @@ fn opt_u32(
     u32::try_from(n).map(Some).map_err(|_| {
         ConfigError::validation(format!("{}: {field} is out of range", path.display()))
     })
+}
+
+fn parse_cmd_or_run(
+    path: &Path,
+    prefix: &str,
+    tbl: &toml::map::Map<String, toml::Value>,
+    required: bool,
+) -> Result<Vec<String>, ConfigError> {
+    if tbl.contains_key("cmd") && tbl.contains_key("run") {
+        return Err(ConfigError::validation(format!(
+            "{}: {prefix} cannot set both cmd and run",
+            path.display()
+        )));
+    }
+    if let Some(c) = tbl.get("cmd") {
+        parse_cmd_value(path, &format!("{prefix}.cmd"), c)
+    } else if let Some(r) = tbl.get("run") {
+        parse_cmd_value(path, &format!("{prefix}.run"), r)
+    } else if required {
+        Err(ConfigError::validation(format!(
+            "{}: {prefix} must specify cmd (or run)",
+            path.display()
+        )))
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 fn string_list(
@@ -339,19 +370,7 @@ fn parse_services(
         let svc_tbl = as_table(path, &prefix, svc_val)?;
         check_known_keys(path, &prefix, svc_tbl, SERVICE_KEYS)?;
 
-        if svc_tbl.contains_key("cmd") && svc_tbl.contains_key("run") {
-            return Err(ConfigError::validation(format!(
-                "{}: {prefix} cannot set both cmd and run",
-                path.display()
-            )));
-        }
-        let cmd = if let Some(c) = svc_tbl.get("cmd") {
-            parse_cmd_value(path, &format!("{prefix}.cmd"), c)?
-        } else if let Some(r) = svc_tbl.get("run") {
-            parse_cmd_value(path, &format!("{prefix}.run"), r)?
-        } else {
-            Vec::new()
-        };
+        let cmd = parse_cmd_or_run(path, &prefix, svc_tbl, false)?;
 
         if svc_tbl.contains_key("port") && svc_tbl.contains_key("ports") {
             return Err(ConfigError::validation(format!(
@@ -431,7 +450,11 @@ fn parse_ports(
     Ok(ports)
 }
 
-fn parse_one_port(path: &Path, field: &str, val: &toml::Value) -> Result<u16, ConfigError> {
+pub(super) fn parse_one_port(
+    path: &Path,
+    field: &str,
+    val: &toml::Value,
+) -> Result<u16, ConfigError> {
     let n = val.as_integer().ok_or_else(|| {
         ConfigError::validation(format!("{}: {field} must be an integer", path.display()))
     })?;
@@ -515,22 +538,7 @@ fn parse_workloads(
         let w_tbl = as_table(path, &prefix, w_val)?;
         check_known_keys(path, &prefix, w_tbl, WORKLOAD_KEYS)?;
 
-        if w_tbl.contains_key("cmd") && w_tbl.contains_key("run") {
-            return Err(ConfigError::validation(format!(
-                "{}: {prefix} cannot set both cmd and run",
-                path.display()
-            )));
-        }
-        let cmd = if let Some(c) = w_tbl.get("cmd") {
-            parse_cmd_value(path, &format!("{prefix}.cmd"), c)?
-        } else if let Some(r) = w_tbl.get("run") {
-            parse_cmd_value(path, &format!("{prefix}.run"), r)?
-        } else {
-            return Err(ConfigError::validation(format!(
-                "{}: {prefix} must specify cmd (or run)",
-                path.display()
-            )));
-        };
+        let cmd = parse_cmd_or_run(path, &prefix, w_tbl, true)?;
         let locality = match opt_string(path, &format!("{prefix}.where"), w_tbl, "where")? {
             None => WorkloadWhere::Inplace,
             Some(s) => match s.as_str() {

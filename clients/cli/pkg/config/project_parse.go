@@ -14,6 +14,7 @@ var (
 	serviceKeys   = []string{"uses", "cmd", "run", "cwd", "env", "port", "ports", "ready", "needs", "memory_ceiling_mib", "restart"}
 	readyKeys     = []string{"http", "cmd", "timeout_seconds"}
 	workloadKeys  = []string{"cmd", "run", "cwd", "env", "where", "needs", "memory_mib", "shards", "timeout_seconds", "artifacts"}
+	bindingKeys   = []string{"consumer", "machine", "service", "port", "listen_port", "mode", "tap", "fixture_ref", "ttl_seconds"}
 	requiresKeys  = []string{"destinations", "secrets", "vpn", "network", "providers", "bundles"}
 )
 
@@ -57,6 +58,18 @@ func optTOMLString(path, field string, tbl map[string]any, key string) (string, 
 		return "", clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s: %s must not be empty", path, field))
 	}
 	return trimmed, nil
+}
+
+func optTOMLBool(path, field string, tbl map[string]any, key string) (bool, error) {
+	val, ok := tbl[key]
+	if !ok {
+		return false, nil
+	}
+	b, ok := val.(bool)
+	if !ok {
+		return false, clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s: %s must be a boolean", path, field))
+	}
+	return b, nil
 }
 
 func optTOMLUint64(path, field string, tbl map[string]any, key string) (*uint64, error) {
@@ -470,6 +483,81 @@ func parseProjectWorkloads(path string, val any) (map[string]ProjectWorkload, er
 			return nil, err
 		}
 		out[name] = w
+	}
+	return out, nil
+}
+
+func parseProjectBindings(path string, val any) (map[string]ProjectBinding, error) {
+	tbl, err := asTOMLTable(path, "bindings", val)
+	if err != nil {
+		return nil, err
+	}
+	if len(tbl) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(tbl))
+	for k := range tbl {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make(map[string]ProjectBinding, len(tbl))
+	for _, name := range names {
+		prefix := "bindings." + name
+		bTbl, err := asTOMLTable(path, prefix, tbl[name])
+		if err != nil {
+			return nil, err
+		}
+		if err := checkKnownTOMLKeys(path, prefix, bTbl, bindingKeys); err != nil {
+			return nil, err
+		}
+		var b ProjectBinding
+		if b.Consumer, err = optTOMLString(path, prefix+".consumer", bTbl, "consumer"); err != nil {
+			return nil, err
+		}
+		if b.Machine, err = optTOMLString(path, prefix+".machine", bTbl, "machine"); err != nil {
+			return nil, err
+		}
+		if b.Machine == "" {
+			return nil, clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s: %s.machine is required", path, prefix))
+		}
+		if b.Service, err = optTOMLString(path, prefix+".service", bTbl, "service"); err != nil {
+			return nil, err
+		}
+		if b.Service == "" {
+			return nil, clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s: %s.service is required", path, prefix))
+		}
+		if pVal, ok := bTbl["port"]; ok {
+			p, err := parseOneTOMLPort(path, prefix+".port", pVal)
+			if err != nil {
+				return nil, err
+			}
+			b.Port = int(p)
+		}
+		if lpVal, ok := bTbl["listen_port"]; ok {
+			lp, err := parseOneTOMLPort(path, prefix+".listen_port", lpVal)
+			if err != nil {
+				return nil, err
+			}
+			b.ListenPort = int(lp)
+		}
+		if b.Mode, err = optTOMLString(path, prefix+".mode", bTbl, "mode"); err != nil {
+			return nil, err
+		}
+		if b.Tap, err = optTOMLBool(path, prefix+".tap", bTbl, "tap"); err != nil {
+			return nil, err
+		}
+		if b.FixtureRef, err = optTOMLString(path, prefix+".fixture_ref", bTbl, "fixture_ref"); err != nil {
+			return nil, err
+		}
+		if ttl, err := optTOMLUint64(path, prefix+".ttl_seconds", bTbl, "ttl_seconds"); err != nil {
+			return nil, err
+		} else if ttl != nil {
+			if *ttl < 60 || *ttl > 86400 {
+				return nil, clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s: %s.ttl_seconds %d must be between 60 and 86400", path, prefix, *ttl))
+			}
+			b.TTLSeconds = *ttl
+		}
+		out[name] = b
 	}
 	return out, nil
 }

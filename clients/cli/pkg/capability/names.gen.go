@@ -81,6 +81,12 @@ const (
 	HostUpgradeV1 = "host.upgrade.v1"
 	// IngressAttachV1 is ingress.attach.v1: Attach an already-running loopback host listener to the local ingress mux proxy as an observed endpoint with zero kill authority.
 	IngressAttachV1 = "ingress.attach.v1"
+	// IngressBindV1 is ingress.bind.v1: Create a directed, both-end-fenced local loopback binding to a running machine or observed service with optional incarnation pinning and redacted L7 tap summaries.
+	IngressBindV1 = "ingress.bind.v1"
+	// IngressBindingsObserveV1 is ingress.bindings.observe.v1: List active directed service bindings and their incarnation/fan-in status.
+	IngressBindingsObserveV1 = "ingress.bindings.observe.v1"
+	// IngressBindingsSweepV1 is ingress.bindings.sweep.v1: Recover persisted bindings, expire past-TTL listeners, refresh fan-in/incarnation status, and publish the bindings View.
+	IngressBindingsSweepV1 = "ingress.bindings.sweep.v1"
 	// IngressDetachV1 is ingress.detach.v1: Detach an observed host listener route without killing or signaling its process.
 	IngressDetachV1 = "ingress.detach.v1"
 	// IngressForkShareUndoV1 is ingress.fork-share.undo.v1: Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.
@@ -111,8 +117,12 @@ const (
 	IngressShareV1 = "ingress.share.v1"
 	// IngressSharesSweepV1 is ingress.shares.sweep.v1: Recurring background sweep that revokes expired or stale-Generation ingress shares and refreshes the shares View.
 	IngressSharesSweepV1 = "ingress.shares.sweep.v1"
+	// IngressUnbindV1 is ingress.unbind.v1: Release a directed service binding and close its local loopback listener.
+	IngressUnbindV1 = "ingress.unbind.v1"
 	// IngressUnpinV1 is ingress.unpin.v1: Release a bare http://localhost:<port>/ pin.
 	IngressUnpinV1 = "ingress.unpin.v1"
+	// IngressWitnessV1 is ingress.witness.v1: Probe a bound or addressed service with a fresh nonce and produce an epistemic witness distinguishing Declared, Observed, IndependentlyConfirmed, and Unknown.
+	IngressWitnessV1 = "ingress.witness.v1"
 	// InventoryObserveV1 is inventory.observe.v1: Read one provider instance's machines into the machines View.
 	InventoryObserveV1 = "inventory.observe.v1"
 	// InventoryPollV1 is inventory.poll.v1: Poll one provider instance's machines on an adaptive schedule into the machines View.
@@ -442,6 +452,9 @@ var All = []string{
 	HostSetupCheckV1,
 	HostUpgradeV1,
 	IngressAttachV1,
+	IngressBindV1,
+	IngressBindingsObserveV1,
+	IngressBindingsSweepV1,
 	IngressDetachV1,
 	IngressForkShareUndoV1,
 	IngressForkShareV1,
@@ -457,7 +470,9 @@ var All = []string{
 	IngressRevokeV1,
 	IngressShareV1,
 	IngressSharesSweepV1,
+	IngressUnbindV1,
 	IngressUnpinV1,
+	IngressWitnessV1,
 	InventoryObserveV1,
 	InventoryPollV1,
 	KernelApprovalSaveV1,

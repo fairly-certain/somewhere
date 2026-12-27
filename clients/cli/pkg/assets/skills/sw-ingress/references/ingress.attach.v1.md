@@ -8,7 +8,7 @@ Attach an already-running loopback host listener to the local ingress mux proxy 
 - Arguments:
   - `machine` string, required: Target host label matching [a-z0-9][a-z0-9-]{0,62}.
   - `port` integer, required: Already-listening loopback TCP port (1024..=65535).
-  - `service` string, required: Service label matching [a-z][a-z0-9-]{0,30} without "--".
+  - `service` string, required
   - `host_rewrite`: Upstream Host header mode: preserve (default) or localhost.
   - `incarnation`: Optional listener incarnation identity.
   - `realm`: Optional realm label for <service>--<machine>.<realm>.sw.localhost.

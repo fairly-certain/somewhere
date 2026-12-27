@@ -36,6 +36,7 @@ type ingressServiceEndpoint struct {
 	Incarnation       string `json:"incarnation,omitempty" yaml:"incarnation,omitempty"`
 	Exposure          string `json:"exposure,omitempty" yaml:"exposure,omitempty"`
 	Observed          bool   `json:"observed,omitempty" yaml:"observed,omitempty"`
+	MuxPort           *int   `json:"mux_port,omitempty" yaml:"mux_port,omitempty"`
 }
 
 type ingressPortPin struct {
@@ -135,7 +136,13 @@ func projectPeerEndpointURL(ep ingressServiceEndpoint, peerLabel string) string 
 // projectPeerMuxEndpointURL computes the conflict-free mux URL for a peer ServiceEndpoint.
 func projectPeerMuxEndpointURL(ep ingressServiceEndpoint, peerLabel string, muxPort int) string {
 	peerLabel = sanitizeDNSLabel(peerLabel)
-	if peerLabel == "" || muxPort < 1 || muxPort > 65535 || strings.TrimSpace(ep.Machine) == "" || ep.Port < 1 || ep.Port > 65535 {
+	if peerLabel == "" || muxPort < 1 || muxPort > 65535 || strings.TrimSpace(ep.Machine) == "" {
+		return ""
+	}
+	if service := strings.TrimSpace(ep.Service); service != "" {
+		return fmt.Sprintf("http://%s--%s:%d/", service, swPeerLocalhostDomain(ep.Machine, peerLabel, ep.Realm), muxPort)
+	}
+	if ep.Port < 1 || ep.Port > 65535 {
 		return ""
 	}
 	return fmt.Sprintf("http://%d--%s:%d/", ep.Port, swPeerLocalhostDomain(ep.Machine, peerLabel, ep.Realm), muxPort)
@@ -283,6 +290,10 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newIngressUnpinCommand(options, daemon),
 		newIngressAttachCommand(options, daemon),
 		newIngressDetachCommand(options, daemon),
+		newIngressBindCommand(options, daemon),
+		newIngressUnbindCommand(options, daemon),
+		newIngressBindingsCommand(options, daemon),
+		newIngressWitnessCommand(options, daemon),
 		newIngressShareCommand(options, daemon),
 		newIngressSharesCommand(options, daemon),
 		newIngressRevokeCommand(options, daemon),
@@ -765,7 +776,7 @@ func submitAndFollowIngress(
 	if err != nil {
 		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, err)
 	}
-	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve {
+	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve && capName != capability.IngressBindingsObserveV1 {
 		access = access.withWriteIntent()
 	}
 	op, accepted, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, arguments)

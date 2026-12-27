@@ -7,7 +7,7 @@ use crate::ConfigError;
 
 use super::{
     ProjectManifest, ProjectRequires, ProjectService, ProjectVpnRequirement, ProjectWorkload,
-    ProjectWorkspace, ServiceReady, WorkloadWhere,
+    ProjectWorkspace, ServiceReady, WorkloadWhere, validate_binding,
 };
 
 /// Reason code returned when both a TOML project manifest and a TypeScript blueprint (or two
@@ -75,6 +75,11 @@ pub(super) fn validate_manifest(m: &ProjectManifest) -> Result<(), ConfigError> 
     for (name, workload) in &m.workloads {
         validate_ident(&format!("workloads.{name}"), name)?;
         validate_workload(name, workload, &m.services)?;
+    }
+    let mut listen_ports = BTreeMap::new();
+    for (name, binding) in &m.bindings {
+        validate_ident(&format!("bindings.{name}"), name)?;
+        validate_binding(name, binding, &mut listen_ports)?;
     }
     validate_requires(&m.requires)?;
     Ok(())

@@ -135,7 +135,7 @@ func CompileProjectPlan(manifest ProjectManifest, projectRoot, targetMachine, co
 		}
 	}
 
-	steps := make([]PlanStep, 0, len(manifest.Workspace.Setup)+len(manifest.Services)*2)
+	steps := make([]PlanStep, 0, len(manifest.Workspace.Setup)+len(manifest.Services)*2+len(manifest.Bindings))
 	lastSetup := ""
 	for i, argv := range manifest.Workspace.Setup {
 		stepID := fmt.Sprintf("setup-%d", i+1)
@@ -269,6 +269,58 @@ func CompileProjectPlan(manifest ProjectManifest, projectRoot, targetMachine, co
 	manifestForSlug := manifest
 	if manifestForSlug.Root == "" {
 		manifestForSlug.Root = root
+	}
+	defaultConsumer := strings.TrimSpace(manifest.Workspace.Name)
+	if defaultConsumer == "" {
+		defaultConsumer = manifestForSlug.PlanSlug()
+	}
+	bindingNames := make([]string, 0, len(manifest.Bindings))
+	for name := range manifest.Bindings {
+		bindingNames = append(bindingNames, name)
+	}
+	sort.Strings(bindingNames)
+	for _, name := range bindingNames {
+		b := manifest.Bindings[name]
+		after := []string{}
+		if gate := serviceGates[b.Service]; gate != "" {
+			after = append(after, gate)
+		} else if lastSetup != "" {
+			after = append(after, lastSetup)
+		}
+		consumerScope := strings.TrimSpace(b.Consumer)
+		if consumerScope == "" {
+			consumerScope = defaultConsumer
+		}
+		mode := b.Mode
+		if mode == "" {
+			mode = "follow"
+		}
+		bindArgs := map[string]any{
+			"machine":        b.Machine,
+			"service":        b.Service,
+			"consumer_scope": consumerScope,
+			"mode":           mode,
+			"tap":            b.Tap,
+		}
+		if b.Port > 0 {
+			bindArgs["port"] = b.Port
+		}
+		if b.ListenPort > 0 {
+			bindArgs["listen_port"] = b.ListenPort
+		}
+		if b.FixtureRef != "" {
+			bindArgs["fixture_ref"] = b.FixtureRef
+		}
+		if b.TTLSeconds > 0 {
+			bindArgs["ttl_seconds"] = b.TTLSeconds
+		}
+		steps = append(steps, PlanStep{
+			ID:          "bind-" + name,
+			Capability:  capability.IngressBindV1,
+			EffectClass: "idempotent_write",
+			After:       after,
+			Arguments:   bindArgs,
+		})
 	}
 	return SwPlanV1{
 		Version: SwPlanVersion,

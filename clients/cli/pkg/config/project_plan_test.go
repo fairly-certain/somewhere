@@ -340,3 +340,108 @@ func TestCompileProjectPlanMatchesWithRequiresGoldenFixture(t *testing.T) {
 		t.Fatalf("Go CompileProjectPlan drifted from shared with-requires golden fixture:\ngot:\n%s\nwant:\n%s", gotPretty, wantBytes)
 	}
 }
+
+func TestCompileProjectPlanEmitsBindingsAndHostdirIsLocalFree(t *testing.T) {
+	t.Parallel()
+	tomlText := `
+[workspace]
+name = "web-app"
+provider = "hostdir"
+
+[services.api]
+run = "node server.js"
+port = 8080
+ready = { http = "/health" }
+
+[bindings.api]
+machine = "backend-1"
+service = "api"
+port = 8080
+listen_port = 9080
+mode = "pin"
+tap = true
+fixture_ref = "fixtures/api"
+ttl_seconds = 120
+
+[bindings.auth]
+consumer = "auth-consumer"
+machine = "auth-1"
+service = "auth"
+`
+	m, err := ParseProjectManifest("/repo/somewhere.toml", tomlText)
+	if err != nil {
+		t.Fatalf("ParseProjectManifest: %v", err)
+	}
+	plan, err := CompileProjectPlan(m, "/repo", "hostdir/web-app", "default", "")
+	if err != nil {
+		t.Fatalf("CompileProjectPlan: %v", err)
+	}
+	if plan.Trust != nil {
+		t.Fatalf("hostdir workspace must not require trust approval, got %+v", plan.Trust)
+	}
+	if len(plan.Steps) != 4 {
+		t.Fatalf("expected 4 steps (ensure, ready, 2 binds), got %d: %+v", len(plan.Steps), plan.Steps)
+	}
+	bindAPI := plan.Steps[2]
+	if bindAPI.ID != "bind-api" || bindAPI.Capability != "ingress.bind.v1" || bindAPI.EffectClass != "idempotent_write" {
+		t.Fatalf("unexpected bind-api step: %+v", bindAPI)
+	}
+	if !reflect.DeepEqual(bindAPI.After, []string{"svc-api-ready"}) {
+		t.Fatalf("bind-api.After = %v, want [svc-api-ready]", bindAPI.After)
+	}
+	if bindAPI.Arguments["consumer_scope"] != "web-app" || bindAPI.Arguments["mode"] != "pin" || bindAPI.Arguments["tap"] != true || bindAPI.Arguments["port"] != 8080 || bindAPI.Arguments["listen_port"] != 9080 || bindAPI.Arguments["fixture_ref"] != "fixtures/api" || bindAPI.Arguments["ttl_seconds"] != uint64(120) {
+		t.Fatalf("unexpected bind-api args: %#v", bindAPI.Arguments)
+	}
+	bindAuth := plan.Steps[3]
+	if bindAuth.ID != "bind-auth" || bindAuth.Arguments["consumer_scope"] != "auth-consumer" || bindAuth.Arguments["mode"] != "follow" || bindAuth.Arguments["tap"] != false {
+		t.Fatalf("unexpected bind-auth step: %+v", bindAuth)
+	}
+	if _, hasPort := bindAuth.Arguments["port"]; hasPort {
+		t.Fatalf("expected omitted port on bind-auth, got %#v", bindAuth.Arguments)
+	}
+	if len(bindAuth.After) != 0 {
+		t.Fatalf("expected no after edge on unrelated bind-auth, got %v", bindAuth.After)
+	}
+}
+
+func TestCompileProjectPlanRootlessManifestUsesExplicitRootSlug(t *testing.T) {
+	t.Parallel()
+	tomlText := `
+[services.api]
+run = "node server.js"
+port = 8080
+
+[bindings.api]
+machine = "backend-1"
+service = "api"
+port = 8080
+`
+	m, err := ParseProjectManifest("/repo/ignored/somewhere.toml", tomlText)
+	if err != nil {
+		t.Fatalf("ParseProjectManifest: %v", err)
+	}
+	m.Root = ""
+	plan, err := CompileProjectPlan(m, "/repo/my-app", "local/dev-1", "default", "")
+	if err != nil {
+		t.Fatalf("CompileProjectPlan: %v", err)
+	}
+	if plan.PlanID != "project:my-app" {
+		t.Fatalf("plan_id = %q, want project:my-app", plan.PlanID)
+	}
+	var bindStep *PlanStep
+	for i := range plan.Steps {
+		if plan.Steps[i].ID == "bind-api" {
+			bindStep = &plan.Steps[i]
+			break
+		}
+	}
+	if bindStep == nil {
+		t.Fatalf("missing bind-api step: %+v", plan.Steps)
+	}
+	if bindStep.EffectClass != "idempotent_write" {
+		t.Fatalf("bind-api effect_class = %q, want idempotent_write", bindStep.EffectClass)
+	}
+	if bindStep.Arguments["consumer_scope"] != "my-app" {
+		t.Fatalf("bind-api consumer_scope = %v, want my-app", bindStep.Arguments["consumer_scope"])
+	}
+}

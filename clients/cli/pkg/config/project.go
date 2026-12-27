@@ -20,7 +20,7 @@ import (
 // blueprint exist in the same project root directory.
 const ReasonAmbiguousProjectManifest = "SW_CONFIG_AMBIGUOUS_PROJECT_MANIFEST"
 
-var projectSections = []string{"workspace", "services", "workloads", "requires"}
+var projectSections = []string{"workspace", "services", "workloads", "bindings", "requires"}
 
 // ProjectSourceKind identifies the discovered project manifest format.
 type ProjectSourceKind string
@@ -84,6 +84,19 @@ type ProjectWorkload struct {
 	Artifacts      []string          `json:"artifacts,omitempty"`
 }
 
+// ProjectBinding holds one `[bindings.<name>]` declarative ingress binding entry.
+type ProjectBinding struct {
+	Consumer   string `json:"consumer,omitempty"`
+	Machine    string `json:"machine"`
+	Service    string `json:"service"`
+	Port       int    `json:"port,omitempty"`
+	ListenPort int    `json:"listen_port,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Tap        bool   `json:"tap,omitempty"`
+	FixtureRef string `json:"fixture_ref,omitempty"`
+	TTLSeconds uint64 `json:"ttl_seconds,omitempty"`
+}
+
 // ProjectVPNRequirement represents `[requires].vpn` (`true` or a named VPN profile).
 type ProjectVPNRequirement struct {
 	Enabled bool   `json:"-"`
@@ -134,11 +147,11 @@ func (r ProjectRequires) Normalized() ProjectRequires {
 	return out
 }
 
-// isLocalFreeProvider reports whether p is one of the 5 exact case-sensitive
-// local-only provider identifiers matching Rust `forge_config` / `plan_apply`.
+// isLocalFreeProvider reports whether p is one of the 6 exact case-sensitive
+// local-only provider identifiers matching Rust `sw_config` / `plan_apply`.
 func isLocalFreeProvider(p string) bool {
 	switch p {
-	case "local", "local_free", "docker", "apple", "firecracker":
+	case "local", "local_free", "docker", "apple", "firecracker", "hostdir":
 		return true
 	default:
 		return false
@@ -161,7 +174,7 @@ func EffectiveRequires(m ProjectManifest) ProjectRequires {
 // RequiresTrustApproval reports whether `[requires]` or a `.env.ts` blueprint
 // requires a digest-keyed `Decision`. Plain local manifests (empty `[requires]`
 // or only exact local-free providers `local`, `local_free`, `docker`, `apple`,
-// `firecracker`) return false.
+// `firecracker`, `hostdir`) return false.
 func RequiresTrustApproval(req ProjectRequires, blueprintDigest string) bool {
 	if strings.TrimSpace(blueprintDigest) != "" {
 		return true
@@ -187,6 +200,7 @@ type ProjectManifest struct {
 	Workspace ProjectWorkspace           `json:"workspace"`
 	Services  map[string]ProjectService  `json:"services,omitempty"`
 	Workloads map[string]ProjectWorkload `json:"workloads,omitempty"`
+	Bindings  map[string]ProjectBinding  `json:"bindings,omitempty"`
 	Requires  ProjectRequires            `json:"requires"`
 }
 
@@ -298,6 +312,13 @@ func ParseProjectManifest(path string, text string) (ProjectManifest, error) {
 			return ProjectManifest{}, err
 		}
 		manifest.Workloads = wls
+	}
+	if bindVal, ok := raw["bindings"]; ok {
+		binds, err := parseProjectBindings(path, bindVal)
+		if err != nil {
+			return ProjectManifest{}, err
+		}
+		manifest.Bindings = binds
 	}
 	if reqVal, ok := raw["requires"]; ok {
 		req, err := parseProjectRequires(path, reqVal)
