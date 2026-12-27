@@ -773,7 +773,7 @@ func readInstalledModalBridgeBase(bundlesRoot string) string {
 	}
 	candidates = append(candidates, filepath.Join(bundleDir, "manifest.json"))
 	for _, manifestPath := range candidates {
-		data, err := os.ReadFile(manifestPath) // #nosec G304 -- canonical bundle manifest.
+		data, err := os.ReadFile(manifestPath) // #nosec G304,G703 -- canonical bundle manifest (cur validated as a single path segment above).
 		if err != nil {
 			continue
 		}
