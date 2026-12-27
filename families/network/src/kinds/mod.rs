@@ -5,9 +5,11 @@
 //! - `TailscaleGuestKind` (`tailscale-guest`)
 //! - `HostRoutesKind` (`host-routes`)
 //! - `HostGatewayKind` (`host-gateway`)
+//! - `MobileBindingKind` (`mobile-adb-reverse`)
 
 mod guest;
 mod host;
+mod mobile;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -18,6 +20,7 @@ use sw_conditions::{Carries, ConditionClause, REACH_V1};
 
 pub use guest::{RoutedKind, SshForwardKind, TailscaleGuestKind, WireGuardKind};
 pub use host::{HostGatewayKind, HostRoutesKind};
+pub use mobile::MobileBindingKind;
 
 pub(super) fn check_carries(
     carries: &Carries,
@@ -207,13 +210,32 @@ impl OwnedLedger {
         created
     }
 
-    pub(super) fn remove_attempt(&self, attempt_key: &str) -> Vec<OwnedResource> {
+    pub(super) fn extend(&self, resources: Vec<OwnedResource>) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.extend(resources);
+        }
+    }
+
+    pub(super) fn update_where(&self, mut update: impl FnMut(&mut OwnedResource) -> bool) -> usize {
+        let Ok(mut guard) = self.entries.lock() else {
+            return 0;
+        };
+        let mut updated = 0;
+        for entry in guard.iter_mut() {
+            if update(entry) {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    pub(super) fn remove_where(&self, pred: impl Fn(&OwnedResource) -> bool) -> Vec<OwnedResource> {
         let Ok(mut guard) = self.entries.lock() else {
             return Vec::new();
         };
         let mut removed = Vec::new();
         guard.retain(|r| {
-            if r.owner_attempt == attempt_key {
+            if pred(r) {
                 removed.push(r.clone());
                 false
             } else {
@@ -221,6 +243,10 @@ impl OwnedLedger {
             }
         });
         removed
+    }
+
+    pub(super) fn remove_attempt(&self, attempt_key: &str) -> Vec<OwnedResource> {
+        self.remove_where(|r| r.owner_attempt == attempt_key)
     }
 }
 

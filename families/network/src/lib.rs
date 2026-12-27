@@ -27,7 +27,8 @@ use sw_kernel_types::{CapabilityName, EffectFuture, InvalidCapability, RegistryE
 use sw_verb::{Invalid, Verb, complete, declare};
 
 pub use kinds::{
-    HostGatewayKind, HostRoutesKind, RoutedKind, SshForwardKind, TailscaleGuestKind, WireGuardKind,
+    HostGatewayKind, HostRoutesKind, MobileBindingKind, RoutedKind, SshForwardKind,
+    TailscaleGuestKind, WireGuardKind,
 };
 pub use verbs::reason::{self, CLASSES, HINTS};
 
@@ -46,6 +47,7 @@ pub enum ConfiguredNetwork {
     WireGuard(Arc<WireGuardKind>),
     HostRoutes(Arc<HostRoutesKind>),
     HostGateway(Arc<HostGatewayKind>),
+    MobileAdbReverse(Arc<MobileBindingKind>),
 }
 
 impl ConfiguredNetwork {
@@ -57,6 +59,7 @@ impl ConfiguredNetwork {
             Self::WireGuard(k) => k.describe(),
             Self::HostRoutes(k) => k.describe(),
             Self::HostGateway(k) => k.describe(),
+            Self::MobileAdbReverse(k) => k.describe(),
         }
     }
 
@@ -83,6 +86,7 @@ impl ConfiguredNetwork {
             Self::WireGuard(k) => k.verify(&req, runner).await,
             Self::HostRoutes(k) => k.verify(&req, runner).await,
             Self::HostGateway(k) => k.verify(&req, runner).await,
+            Self::MobileAdbReverse(k) => k.verify(&req, runner).await,
         }
     }
 }
