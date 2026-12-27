@@ -148,6 +148,7 @@ func performDevDown(cmd *cobra.Command, daemon daemonPaths, r runner.Runner, tar
 		return res, err
 	}
 	_ = os.Remove(stateFile)
+	_ = os.Remove(devHashManifestPath(gitDir))
 	return res, nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -61,7 +62,8 @@ func newDevCommand(options *globalOptions, daemon daemonPaths, commandRunner run
 }
 
 func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner) *cobra.Command {
-	var provider, name, target, repoDir string
+	var provider, name, target, repoDir, resourceProfile string
+	var memoryMiB int
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:         "up",
@@ -69,6 +71,20 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			profile := strings.TrimSpace(resourceProfile)
+			if memoryMiB < 0 || (cmd.Flags().Changed("memory-mib") && memoryMiB == 0) {
+				return clierror.New("SW_USAGE", "--memory-mib must be a positive integer")
+			}
+			if cmd.Flags().Changed("resource-profile") && profile == "" {
+				return clierror.New("SW_USAGE", "--resource-profile must not be empty; choose standard or solver")
+			}
+			if profile != "" {
+				switch profile {
+				case "standard", "solver":
+				default:
+					return clierror.New("SW_USAGE", fmt.Sprintf("unknown --resource-profile %q; choose standard or solver", profile))
+				}
+			}
 			repoRoot, gitDir, headSHA, err := resolveGitContext(cmd.Context(), commandRunner)
 			if err != nil {
 				return err
@@ -92,17 +108,25 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 				prov, machineName = splitTargetProvider(resolvedTarget)
 			}
 			res := devUpResult{
-				Target:    resolvedTarget,
-				Provider:  prov,
-				Name:      machineName,
-				RepoDir:   repoDir,
-				StateFile: stateFile,
-				DryRun:    dryRun,
+				Target:          resolvedTarget,
+				Provider:        prov,
+				Name:            machineName,
+				RepoDir:         repoDir,
+				MemoryMiB:       memoryMiB,
+				ResourceProfile: profile,
+				StateFile:       stateFile,
+				DryRun:          dryRun,
 			}
 			if !dryRun {
 				createArgs := map[string]any{"machine": resolvedTarget}
 				if prov != "" {
 					createArgs["instance"] = prov
+				}
+				if memoryMiB > 0 {
+					createArgs["memory_mib"] = memoryMiB
+				}
+				if profile != "" {
+					createArgs["resource_profile"] = profile
 				}
 				if _, err := submitSimpleOperation[map[string]any](cmd, daemon, capability.MachineCreateV1, createArgs); err != nil {
 					return err
@@ -117,10 +141,49 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 					cleanupSandbox()
 					return err
 				}
-				files := collectSyncFiles(cmd.Context(), commandRunner, repoRoot, "")
-				if _, err := syncFilesOverDaemon(cmd.Context(), access, localHostName(options.config), resolvedTarget, repoDir, repoRoot, files); err != nil {
+				cands, err := collectSyncCandidates(cmd.Context(), commandRunner, repoRoot, "")
+				if err != nil {
 					cleanupSandbox()
 					return err
+				}
+				headCands, err := collectSyncCandidates(cmd.Context(), commandRunner, repoRoot, headSHA)
+				if err != nil {
+					cleanupSandbox()
+					return err
+				}
+				initialManifest, err := buildInitialDevHashManifest(cmd.Context(), commandRunner, repoRoot, resolvedTarget, repoDir, headSHA, cands.Files)
+				if err != nil {
+					cleanupSandbox()
+					return err
+				}
+				localHost := localHostName(options.config)
+				removeDirs, _ := collectConflictingRemoteDirs(cands.Files, headCands.Deleted, nil)
+				if len(removeDirs) > 0 {
+					if err := prepareRemoteUploadTargetsOverDaemon(cmd.Context(), access, localHost, resolvedTarget, repoDir, removeDirs); err != nil {
+						cleanupSandbox()
+						return err
+					}
+				}
+				if len(headCands.Deleted) > 0 {
+					if err := deleteRemoteFilesOverDaemon(cmd.Context(), access, localHost, resolvedTarget, repoDir, headCands.Deleted); err != nil {
+						cleanupSandbox()
+						return err
+					}
+				}
+				if _, err := syncFilesOverDaemon(cmd.Context(), access, localHost, resolvedTarget, repoDir, repoRoot, cands.Files); err != nil {
+					if isRemoteDirConflictError(err) {
+						if prepErr := prepareRemoteUploadTargetsOverDaemon(cmd.Context(), access, localHost, resolvedTarget, repoDir, cands.Files); prepErr != nil {
+							cleanupSandbox()
+							return prepErr
+						}
+						if _, retryErr := syncFilesOverDaemon(cmd.Context(), access, localHost, resolvedTarget, repoDir, repoRoot, cands.Files); retryErr != nil {
+							cleanupSandbox()
+							return retryErr
+						}
+					} else {
+						cleanupSandbox()
+						return err
+					}
 				}
 				if err := saveDevState(stateFile, devState{
 					Target:       resolvedTarget,
@@ -131,12 +194,24 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 					cleanupSandbox()
 					return err
 				}
+				if err := saveDevHashManifest(devHashManifestPath(gitDir), initialManifest); err != nil {
+					_ = os.Remove(stateFile)
+					cleanupSandbox()
+					return err
+				}
 			}
 			if options != nil && structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
 			if res.DryRun {
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=up target=%s repo_dir=%s state=%s\n", res.Target, res.RepoDir, res.StateFile)
+				var extras strings.Builder
+				if res.MemoryMiB > 0 {
+					fmt.Fprintf(&extras, " memory_mib=%d", res.MemoryMiB)
+				}
+				if res.ResourceProfile != "" {
+					fmt.Fprintf(&extras, " resource_profile=%s", res.ResourceProfile)
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=up target=%s repo_dir=%s state=%s%s\n", res.Target, res.RepoDir, res.StateFile, extras.String())
 				return err
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), res.Target)
@@ -147,20 +222,22 @@ func newDevUpCommand(options *globalOptions, daemon daemonPaths, commandRunner r
 	cmd.Flags().StringVar(&name, "name", "", "Machine name for the sandbox (default: derived from worktree/branch)")
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
+	cmd.Flags().IntVar(&memoryMiB, "memory-mib", 0, "Memory limit for a new machine in MiB, overriding its provider default")
+	cmd.Flags().StringVar(&resourceProfile, "resource-profile", "", "Machine sizing preset for providers with configured guest profiles (e.g. firecracker, apple): standard (8 CPU/12 GiB) or solver (16 CPU/24 GiB)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without creating machines or syncing files (may read the swd providers view to resolve the default provider)")
 	return cmd
 }
 
 func newDevSyncCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner) *cobra.Command {
 	var target, repoDir string
-	var dryRun bool
+	var full, dryRun bool
 	cmd := &cobra.Command{
 		Use:         "sync",
 		Short:       "Delta-sync commits, edits, and untracked files to the bound sandbox",
 		Args:        cobra.NoArgs,
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := performDevSync(cmd, options, daemon, commandRunner, target, repoDir, dryRun)
+			res, err := performDevSync(cmd, options, daemon, commandRunner, target, repoDir, full, dryRun)
 			if err != nil {
 				return err
 			}
@@ -172,7 +249,11 @@ func newDevSyncCommand(options *globalOptions, daemon daemonPaths, commandRunner
 				if base == "" {
 					base = "none"
 				}
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=sync target=%s base=%s head=%s\n", res.Target, base, res.HeadSHA)
+				extra := ""
+				if res.Full {
+					extra = " full=true"
+				}
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "action=sync target=%s base=%s head=%s%s\n", res.Target, base, res.HeadSHA, extra)
 				return err
 			}
 			shortHead := res.HeadSHA
@@ -185,11 +266,12 @@ func newDevSyncCommand(options *globalOptions, daemon daemonPaths, commandRunner
 	}
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
+	cmd.Flags().BoolVar(&full, "full", false, "Force a full resync of the worktree, bypassing the synced-file hash manifest")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
 	return cmd
 }
 
-func performDevSync(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, commandRunner runner.Runner, targetOverride, repoDirOverride string, dryRun bool) (devSyncResult, error) {
+func performDevSync(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, commandRunner runner.Runner, targetOverride, repoDirOverride string, full, dryRun bool) (devSyncResult, error) {
 	repoRoot, gitDir, headSHA, err := resolveGitContext(cmd.Context(), commandRunner)
 	if err != nil {
 		return devSyncResult{}, err
@@ -214,30 +296,117 @@ func performDevSync(cmd *cobra.Command, options *globalOptions, daemon daemonPat
 	if resolvedRepoDir == "" {
 		resolvedRepoDir = defaultDevRepoDir(repoRoot)
 	}
+	sameBoundDest := bound && resolvedTarget == st.Target && resolvedRepoDir == st.RepoDir
+	// Explicit destination overrides (--target / --repo-dir) on a bound worktree must not
+	// inherit the bound BaseSHA or overwrite the bound destination's manifest or state.
+	persistManifest := !bound || sameBoundDest
+	effectiveStateBase := st.BaseSHA
+	if !sameBoundDest {
+		effectiveStateBase = ""
+	}
 	res := devSyncResult{
 		Target:    resolvedTarget,
 		RepoDir:   resolvedRepoDir,
-		BaseSHA:   st.BaseSHA,
+		BaseSHA:   effectiveStateBase,
 		HeadSHA:   headSHA,
+		Full:      full,
 		DryRun:    dryRun,
 		StateFile: stateFile,
 	}
 	if dryRun {
 		return res, nil
 	}
-	access, err := daemon.open(cmd)
+	manifestPath := devHashManifestPath(gitDir)
+	var (
+		prevManifest   devHashManifest
+		manifestLoaded bool
+	)
+	if persistManifest {
+		prevManifest, manifestLoaded = loadDevHashManifest(manifestPath)
+	}
+	plan, err := planDevSync(cmd.Context(), commandRunner, repoRoot, effectiveStateBase, headSHA, resolvedTarget, resolvedRepoDir, full, persistManifest, sameBoundDest, prevManifest, manifestLoaded)
 	if err != nil {
 		return res, err
 	}
-	files := collectSyncFiles(cmd.Context(), commandRunner, repoRoot, st.BaseSHA)
-	summary, err := syncFilesOverDaemon(cmd.Context(), access, localHostName(options.config), resolvedTarget, resolvedRepoDir, repoRoot, files)
+	hasMutations := len(plan.ToRemoveDirs) > 0 || len(plan.ToDelete) > 0 || len(plan.ToUpload) > 0
+	if hasMutations {
+		access, openErr := daemon.open(cmd)
+		if openErr != nil {
+			return res, openErr
+		}
+		var inflightManifest devHashManifest
+		if persistManifest {
+			if plan.ManifestValid {
+				inflightManifest = buildPreMutationDevHashManifest(prevManifest, plan)
+			} else {
+				manifestSameDest := manifestLoaded && prevManifest.Target == resolvedTarget && prevManifest.RepoDir == resolvedRepoDir
+				inflightManifest = buildPreMutationFullDevHashManifest(resolvedTarget, resolvedRepoDir, effectiveStateBase, prevManifest, manifestSameDest, plan)
+			}
+			if err := saveDevHashManifest(manifestPath, inflightManifest); err != nil {
+				return res, err
+			}
+		}
+		localHost := localHostName(options.config)
+		prepPaths := plan.ToRemoveDirs
+		preparedAllUploads := false
+		if !plan.ManifestValid && len(plan.ToUpload) > 0 {
+			prepPaths = mergeSortedUnique(plan.ToRemoveDirs, plan.ToUpload)
+			preparedAllUploads = true
+		}
+		if len(prepPaths) > 0 {
+			if rmErr := prepareRemoteUploadTargetsOverDaemon(cmd.Context(), access, localHost, resolvedTarget, resolvedRepoDir, prepPaths); rmErr != nil {
+				return res, rmErr
+			}
+		}
+		if len(plan.ToDelete) > 0 {
+			if delErr := deleteRemoteFilesOverDaemon(cmd.Context(), access, localHost, resolvedTarget, resolvedRepoDir, plan.ToDelete); delErr != nil {
+				return res, delErr
+			}
+			res.Deleted = len(plan.ToDelete)
+			if persistManifest && len(plan.ToUpload) > 0 {
+				inflightManifest = markCompletedDevSyncDeletions(inflightManifest, plan)
+				if err := saveDevHashManifest(manifestPath, inflightManifest); err != nil {
+					return res, err
+				}
+			}
+		}
+		if len(plan.ToUpload) > 0 {
+			summary, syncErr := syncFilesOverDaemon(cmd.Context(), access, localHost, resolvedTarget, resolvedRepoDir, repoRoot, plan.ToUpload)
+			if syncErr != nil && !preparedAllUploads && isRemoteDirConflictError(syncErr) {
+				if prepErr := prepareRemoteUploadTargetsOverDaemon(cmd.Context(), access, localHost, resolvedTarget, resolvedRepoDir, plan.ToUpload); prepErr != nil {
+					return res, prepErr
+				}
+				summary, syncErr = syncFilesOverDaemon(cmd.Context(), access, localHost, resolvedTarget, resolvedRepoDir, repoRoot, plan.ToUpload)
+			}
+			if syncErr != nil {
+				return res, syncErr
+			}
+			res.Files, res.Bytes, res.SHA256 = summary.Files, summary.Bytes, summary.SHA256
+		}
+	}
+	res.Skipped = plan.Skipped
+
+	if !persistManifest {
+		return res, nil
+	}
+	nextManifest, err := buildNextDevHashManifest(cmd.Context(), commandRunner, repoRoot, resolvedTarget, resolvedRepoDir, headSHA, prevManifest, plan)
 	if err != nil {
 		return res, err
 	}
-	res.Files, res.Bytes, res.SHA256 = summary.Files, summary.Bytes, summary.SHA256
-	if bound {
+	if sameBoundDest && st.BaseSHA != headSHA {
 		st.BaseSHA = headSHA
-		_ = saveDevState(stateFile, st)
+		if err := saveDevState(stateFile, st); err != nil {
+			return res, err
+		}
+	}
+	manifestChanged := !plan.ManifestValid ||
+		hasMutations ||
+		prevManifest.BaseSHA != headSHA ||
+		!slices.Equal(prevManifest.TrackedDirty, nextManifest.TrackedDirty)
+	if manifestChanged {
+		if err := saveDevHashManifest(manifestPath, nextManifest); err != nil {
+			return res, err
+		}
 	}
 	return res, nil
 }
@@ -442,7 +611,7 @@ func newDevExecCommand(options *globalOptions, daemon daemonPaths, commandRunner
 func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRunner runner.Runner, withSync bool) *cobra.Command {
 	var target, repoDir string
 	timeoutFlag := newDurationSecondsFlag(0, "")
-	var dryRun bool
+	var full, dryRun bool
 	use := "exec [flags] -- <command> [args...]"
 	short := "Execute a command inside the bound remote sandbox without syncing"
 	if withSync {
@@ -456,7 +625,7 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if withSync {
-				if _, err := performDevSync(cmd, options, daemon, commandRunner, target, repoDir, dryRun); err != nil {
+				if _, err := performDevSync(cmd, options, daemon, commandRunner, target, repoDir, full, dryRun); err != nil {
 					return err
 				}
 			}
@@ -526,6 +695,9 @@ func newDevExecLikeCommand(options *globalOptions, daemon daemonPaths, commandRu
 	cmd.Flags().StringVar(&target, "target", "", "Override the bound sandbox target")
 	cmd.Flags().StringVar(&repoDir, "repo-dir", "", "Checkout directory inside the sandbox (default: ~/workspace/<repo>)")
 	cmd.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 15m; default: 900)")
+	if withSync {
+		cmd.Flags().BoolVar(&full, "full", false, "Force a full resync of the worktree before running, bypassing the synced-file hash manifest")
+	}
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print planned actions without calling swd")
 	return cmd
 }

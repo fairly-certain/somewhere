@@ -54,15 +54,18 @@ func WriteFileAtomic(targetPath string, src io.Reader, mode os.FileMode) (int64,
 }
 
 // CleanRelativePath validates that rel is a clean, non-empty relative path without traversal.
+// Leading and trailing whitespace are preserved because POSIX filenames may contain them.
 func CleanRelativePath(rel string) (string, error) {
-	trimmed := strings.TrimSpace(rel)
-	if trimmed == "" {
+	if rel == "" {
 		return "", errors.New("empty relative path")
 	}
-	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("path %q contains NUL byte", rel)
+	}
+	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, `\`) {
 		return "", fmt.Errorf("absolute path %q is not allowed", rel)
 	}
-	cleaned := filepath.Clean(filepath.FromSlash(trimmed))
+	cleaned := filepath.Clean(filepath.FromSlash(rel))
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
 		return "", fmt.Errorf("path %q escapes root", rel)
 	}

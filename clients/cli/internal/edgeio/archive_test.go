@@ -66,3 +66,51 @@ func TestExtractRejectsTraversal(t *testing.T) {
 		t.Fatal("expected path traversal archive to be rejected")
 	}
 }
+
+func TestPackAndExtractPreservesWhitespaceAndSpecialFilenames(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	names := []string{
+		" leading.txt",
+		"trailing.txt ",
+		" both spaces .txt ",
+		"-leading-dash.txt",
+		"quote's \"and\" $var.txt",
+		"ünïcode name.txt",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(src, name), []byte("body:"+name+"\n"), 0o600); err != nil {
+			t.Fatalf("write %q: %v", name, err)
+		}
+	}
+
+	var buf bytes.Buffer
+	packed, err := PackFiles(&buf, src, names)
+	if err != nil {
+		t.Fatalf("PackFiles: %v", err)
+	}
+	if packed.Files != len(names) {
+		t.Fatalf("packed.Files = %d, want %d", packed.Files, len(names))
+	}
+
+	extracted, err := ExtractArchive(&buf, dst)
+	if err != nil {
+		t.Fatalf("ExtractArchive: %v", err)
+	}
+	if extracted.Files != len(names) {
+		t.Fatalf("extracted.Files = %d, want %d", extracted.Files, len(names))
+	}
+	for _, name := range names {
+		got, readErr := os.ReadFile(filepath.Join(dst, name))
+		if readErr != nil || string(got) != "body:"+name+"\n" {
+			t.Fatalf("extracted %q = %q (err=%v)", name, string(got), readErr)
+		}
+	}
+
+	for _, bad := range []string{"", "/abs.txt", "../up.txt", "a\x00b.txt", "."} {
+		if _, err := CleanRelativePath(bad); err == nil {
+			t.Fatalf("CleanRelativePath(%q) succeeded, want error", bad)
+		}
+	}
+}
