@@ -5254,6 +5254,7 @@ dependencies = [
  "sw-federation-iroh",
  "sw-harness",
  "sw-kernel",
+ "sw-kernel-types",
  "sw-names",
  "sw-provider-apple",
  "sw-provider-fake",

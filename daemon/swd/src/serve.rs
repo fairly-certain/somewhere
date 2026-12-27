@@ -244,6 +244,7 @@ pub struct Composed {
     pub brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
     forwards: Arc<crate::forward::TcpForwarder>,
+    mobile_sessions: Arc<crate::mobile_session::MobileSessionManager>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<devices::Coordinator>,
     offload_artifacts: Arc<dyn sw_compute::OffloadArtifactStore>,
@@ -656,6 +657,7 @@ fn compose(
     composer.approvals(Arc::new(crate::approvals::FileApprovals::new(
         crate::approvals::path(config_path),
     )));
+    let mobile_sessions = bootstrap::mobile_sessions(&composer, paths, clock)?;
     Ok(Composed {
         composition: composer.compose(1).map_err(composition_error)?,
         driver,
@@ -664,6 +666,7 @@ fn compose(
         brokered,
         terminals,
         forwards,
+        mobile_sessions,
         preview_urls,
         device_seats,
         offload_artifacts,
@@ -754,6 +757,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
         brokered,
         terminals,
         forwards,
+        mobile_sessions,
         preview_urls,
         device_seats,
         offload_artifacts,
@@ -839,6 +843,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             brokered,
             terminals,
             forwards,
+            mobile_sessions,
             preview_urls,
             device_seats,
             offload_artifacts,
@@ -892,6 +897,7 @@ struct Serving {
     brokered: Option<Arc<crate::access::Brokered>>,
     terminals: Arc<crate::terminal::TerminalHub>,
     forwards: Arc<crate::forward::TcpForwarder>,
+    mobile_sessions: Arc<crate::mobile_session::MobileSessionManager>,
     preview_urls: Arc<dyn sw_transport::PreviewUrls>,
     device_seats: Arc<devices::Coordinator>,
     offload_artifacts: Arc<dyn sw_compute::OffloadArtifactStore>,
@@ -962,9 +968,6 @@ async fn lifetime(
         &daemon,
         flags.no_schedules,
     );
-    let shutdown = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
-        let _ = stopped.wait_for(|s| *s).await;
-    };
     bundles::spawn_control_server(
         &mut servers,
         extras.control(&daemon, clock),
@@ -984,10 +987,9 @@ async fn lifetime(
         .with_offload_artifacts(serving.offload_artifacts)
         .with_client_devices(serving.client_devices.clone())
         .with_shared_allowed_contexts(serving.allowed_contexts);
-    let app = sw_transport::app(
-        workspace::serving(transport.clone(), serving.fast, &peers.federation),
-        serving.owner.clone(),
-    );
+    let ws = workspace::serving(transport.clone(), serving.fast, &peers.federation);
+    let mob = bootstrap::mobile_router(&serving.mobile_sessions, &serving.owner);
+    let app = sw_transport::app(ws, serving.owner.clone()).merge(mob);
     // The peer routes and enrolled client devices on the tailnet listener, and the carriers.
     bootstrap::spawn_carriers(
         &mut background,
@@ -1005,7 +1007,8 @@ async fn lifetime(
         stopped.clone(),
     );
     servers.spawn(async move {
-        if let Err(e) = sw_transport::serve(listener, app, shutdown(stopped)).await {
+        let done = bootstrap::wait_stop(stopped);
+        if let Err(e) = sw_transport::serve(listener, app, done).await {
             tracing::warn!(error = %e, "the socket's server ended with an error");
         }
     });
@@ -1033,6 +1036,7 @@ async fn lifetime(
         .await?
         .unwrap_or_else(|_| Exit::Failed("the driver thread panicked".into()));
     let _ = stop.send(true);
+    serving.mobile_sessions.shutdown_all().await;
     signals.abort();
     crate::signals::drain_servers(&mut servers, clock).await;
     background.abort_all();

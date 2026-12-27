@@ -16,7 +16,66 @@ use crate::SwdError;
 use crate::config::{self, Config};
 use crate::flags::Flags;
 
-use super::Extras;
+use super::{Composed, Extras};
+
+impl Composed {
+    /// Returns the daemon's managed mobile session authority.
+    pub fn mobile_sessions(&self) -> &Arc<crate::mobile_session::MobileSessionManager> {
+        &self.mobile_sessions
+    }
+}
+
+pub(super) fn mobile_sessions(
+    composer: &sw_core::Composer,
+    paths: &Paths,
+    clock: &Arc<dyn sw_compute::Clock>,
+) -> Result<Arc<crate::mobile_session::MobileSessionManager>, SwdError> {
+    let mgr = crate::mobile_session::MobileSessionManager::with_state_dir(
+        clock.clone(),
+        paths.state.join("mobile_sessions"),
+    )
+    .map(Arc::new)
+    .map_err(SwdError::Failed)?;
+    let guest_runner = crate::network_work::InstanceGuestRunner::from_composer(composer);
+    let socket_dir = resolve_mobile_socket_dir(&paths.state);
+    mgr.set_daemon_http_config(guest_runner, socket_dir);
+    Ok(mgr)
+}
+
+pub(super) fn resolve_mobile_socket_dir(state_dir: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    let preferred = state_dir.join("mob");
+    let probe = format!("m-{}-999999999.sock", std::process::id());
+    if preferred.join(probe).as_os_str().len()
+        <= crate::mobile_session::MANAGED_SESSION_SOCKET_MAX_BYTES
+    {
+        return preferred;
+    }
+    let uid = std::fs::metadata(state_dir)
+        .or_else(|_| std::fs::metadata("/proc/self"))
+        .map(|m| m.uid())
+        .unwrap_or(0);
+    PathBuf::from(format!("/tmp/sw-mob-{uid}"))
+}
+
+pub(super) fn mobile_router(
+    mobile_sessions: &Arc<crate::mobile_session::MobileSessionManager>,
+    owner: &sw_transport::Owner,
+) -> axum::Router {
+    let (guest_runner, socket_dir) = mobile_sessions
+        .daemon_http_config()
+        .unwrap_or_else(|| (None, resolve_mobile_socket_dir(Path::new("/tmp"))));
+    crate::mobile_session::http::router(
+        Arc::clone(mobile_sessions),
+        guest_runner,
+        socket_dir,
+        owner.clone(),
+    )
+}
+
+pub(super) async fn wait_stop(mut stopped: tokio::sync::watch::Receiver<bool>) {
+    let _ = stopped.wait_for(|s| *s).await;
+}
 
 /// Minimum and maximum Tokio worker threads for `swd`'s runtime.
 pub(crate) const MIN_WORKER_THREADS: usize = 2;

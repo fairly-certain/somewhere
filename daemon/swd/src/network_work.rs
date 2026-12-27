@@ -22,7 +22,9 @@ use sw_conditions::{
 };
 use sw_config::{Config, VpnDriver};
 use sw_core::{Composer, DaemonSlot};
-use sw_family_network::{ConfiguredNetwork, HostGatewayKind, HostRoutesKind, WireGuardKind};
+use sw_family_network::{
+    ConfiguredNetwork, HostGatewayKind, HostRoutesKind, MobileBindingKind, WireGuardKind,
+};
 use sw_family_vpn::ConditionEmitter;
 use sw_family_work::{
     AllowAllAccess, OfferSource, RecipeCatalog, StaticOffers, StaticRecipeCatalog, WorkStore,
@@ -134,6 +136,14 @@ impl ConditionEmitter for VpnConditionEmitter {
     }
 }
 
+/// Builds a `ConfiguredNetwork::MobileAdbReverse` binding tied to an emulator `boot_id`.
+pub fn mobile_adb_reverse(
+    instance: impl Into<String>,
+    boot_id: impl Into<String>,
+) -> ConfiguredNetwork {
+    ConfiguredNetwork::MobileAdbReverse(Arc::new(MobileBindingKind::new(instance, boot_id)))
+}
+
 fn build_paths(config: &Config) -> BTreeMap<String, ConfiguredNetwork> {
     let mut paths = BTreeMap::new();
     paths.insert(
@@ -201,7 +211,7 @@ impl std::fmt::Debug for InstanceGuestRunner {
 }
 
 impl InstanceGuestRunner {
-    fn from_composer(composer: &Composer) -> Option<Arc<dyn GuestRunner>> {
+    pub(crate) fn from_composer(composer: &Composer) -> Option<Arc<dyn GuestRunner>> {
         let entries: Vec<GuestExecutorEntry> = composer
             .instances()
             .filter_map(|inst| {
