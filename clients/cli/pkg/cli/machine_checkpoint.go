@@ -178,11 +178,15 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 	if err != nil {
 		return printRefusal(cmd, options.format, err)
 	}
+	capture := checkpointCapture(settled, machineRes)
 	if structured(options.format) {
 		payload := map[string]any{
 			"checkpoint": settled.ID,
 			"operation":  settled.ID,
 			"machine":    machineRes,
+		}
+		if capture != "" {
+			payload["capture"] = capture
 		}
 		if settled.Result != nil {
 			if sealed, ok := (*settled.Result)["sealed"]; ok && sealed != nil {
@@ -191,10 +195,24 @@ func runCheckpointCreate(cmd *cobra.Command, options *globalOptions, daemon daem
 		}
 		return encodeOutput(out, options.format, payload)
 	}
-	return renderCheckpointCreateResult(out, fallbackMachine, settled.ID, machineRes)
+	return renderCheckpointCreateResult(out, fallbackMachine, settled.ID, capture, machineRes)
 }
 
-func renderCheckpointCreateResult(out io.Writer, fallbackMachine, checkpointID string, result map[string]any) error {
+func checkpointCapture(settled contract.Operation, machineRes map[string]any) string {
+	if c, ok := machineRes["capture"].(string); ok && strings.TrimSpace(c) != "" {
+		return strings.TrimSpace(c)
+	}
+	if settled.Result != nil {
+		if sealed, ok := (*settled.Result)["sealed"].(map[string]any); ok {
+			if c, ok := sealed["capture"].(string); ok && strings.TrimSpace(c) != "" {
+				return strings.TrimSpace(c)
+			}
+		}
+	}
+	return ""
+}
+
+func renderCheckpointCreateResult(out io.Writer, fallbackMachine, checkpointID, capture string, result map[string]any) error {
 	machineName := fallbackMachine
 	if m, ok := result["machine"].(string); ok && m != "" {
 		machineName = m
@@ -211,12 +229,24 @@ func renderCheckpointCreateResult(out io.Writer, fallbackMachine, checkpointID s
 	if checkpointID != "" {
 		suffix = " (" + checkpointID + ")"
 	}
+	captureSuffix := ""
+	if capture != "" {
+		captureSuffix = " capture " + capture
+	}
+	var err error
 	if state != "" {
-		_, err := fmt.Fprintf(out, "checkpoint sealed for %s (%s)%s\n", machineName, state, suffix)
+		_, err = fmt.Fprintf(out, "checkpoint sealed for %s (%s)%s%s\n", machineName, state, suffix, captureSuffix)
+	} else {
+		_, err = fmt.Fprintf(out, "checkpoint sealed for %s%s%s\n", machineName, suffix, captureSuffix)
+	}
+	if err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(out, "checkpoint sealed for %s%s\n", machineName, suffix)
-	return err
+	if capture != "" {
+		_, err = fmt.Fprintf(out, "Next: sw machine create <name> --from-snapshot %s\n", capture)
+		return err
+	}
+	return nil
 }
 
 func runCheckpointIntent(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, capName, member string, f checkpointFlags, arguments map[string]any) error {

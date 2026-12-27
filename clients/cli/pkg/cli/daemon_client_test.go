@@ -150,10 +150,11 @@ func newFakeForged(t *testing.T) *fakeForged {
 		"required":   []any{"machine"},
 	}
 	// The lifecycle capabilities' members share the one schema the fake serves.
-	for _, name := range []string{"branch", "from", "seed", "resource_profile"} {
+	for _, name := range []string{"branch", "from", "seed", "resource_profile", "lease_until", "reap_action", "ttl_mode"} {
 		document["properties"].(map[string]any)[name] = map[string]any{"type": "string"}
 	}
 	document["properties"].(map[string]any)["memory_mib"] = map[string]any{"type": "integer"}
+	document["properties"].(map[string]any)["ttl_seconds"] = map[string]any{"type": "integer"}
 	document["properties"].(map[string]any)["metadata"] = map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}}
 	// The facts read's selection.
 	document["properties"].(map[string]any)["repo"] = map[string]any{"type": "string"}

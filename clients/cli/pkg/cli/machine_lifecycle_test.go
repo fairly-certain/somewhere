@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
@@ -233,4 +234,148 @@ func TestMachineCreateSurfacesApprovalAndFailsFastNonInteractive(t *testing.T) {
 	if !strings.Contains(stderr, "Allow it once") || !strings.Contains(stdout, "created int-7536 for branch INT-7536") {
 		t.Fatalf("unexpected tty output:\nstdout=%s\nstderr=%s", stdout, stderr)
 	}
+}
+
+func TestMachineCreateFromSnapshotAndTTLLeases(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	prevNow := machineCreateNow
+	machineCreateNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() { machineCreateNow = prevNow })
+
+	f := newFakeForged(t)
+	f.lifecycle = cliLifecycleResult{Machine: "worker-1", Action: "created", Provisioned: true}
+
+	t.Run("from-snapshot and sliding ttl", func(t *testing.T) {
+		if _, _, err := f.run(t, "machine", "create", "worker-1", "--instance", "boat", "--from-snapshot", "snap_toolchain_1", "--ttl", "2h", "--metadata", "owner=bench"); err != nil {
+			t.Fatalf("machine create failed: %v", err)
+		}
+		capName, args := f.lastSent(t)
+		if capName != "machine.create.v1" {
+			t.Fatalf("capability = %q, want machine.create.v1", capName)
+		}
+		if args["from"] != "snap_toolchain_1" {
+			t.Fatalf("from = %v, want snap_toolchain_1", args["from"])
+		}
+		if args["ttl_seconds"] != float64(7200) || args["ttl_mode"] != "sliding" || args["reap_action"] != "delete" {
+			t.Fatalf("unexpected ttl args: %v", args)
+		}
+		if _, hasLease := args["lease_until"]; hasLease {
+			t.Fatalf("CLI must not compute wall-clock lease_until: %v", args)
+		}
+		meta, _ := args["metadata"].(map[string]any)
+		if meta["owner"] != "bench" {
+			t.Fatalf("unexpected metadata: %v", meta)
+		}
+		for _, reserved := range []string{"sw.managed", "sw.lease_until", "sw.reap_action", "sw.ttl_seconds", "sw.ttl_mode"} {
+			if _, ok := meta[reserved]; ok {
+				t.Fatalf("CLI must not inject reserved metadata %s: %v", reserved, meta)
+			}
+		}
+	})
+
+	t.Run("ttl-fixed", func(t *testing.T) {
+		if _, _, err := f.run(t, "machine", "create", "worker-2", "--ttl", "30m", "--ttl-fixed"); err != nil {
+			t.Fatalf("machine create --ttl-fixed failed: %v", err)
+		}
+		_, args := f.lastSent(t)
+		if args["ttl_seconds"] != float64(1800) || args["ttl_mode"] != "fixed" || args["reap_action"] != "delete" {
+			t.Fatalf("unexpected fixed ttl args: %v", args)
+		}
+		if _, hasLease := args["lease_until"]; hasLease {
+			t.Fatalf("CLI must not compute wall-clock lease_until: %v", args)
+		}
+		if _, hasMeta := args["metadata"]; hasMeta {
+			t.Fatalf("CLI must not inject metadata for --ttl: %v", args["metadata"])
+		}
+	})
+
+	t.Run("plan and apply-plan stay deterministic across clock advance", func(t *testing.T) {
+		planOut1, _, err := f.run(t, "machine", "create", "worker-drift", "--from-snapshot", "snap_p1", "--ttl", "90m", "--ttl-fixed", "--plan", "-o", "json")
+		if err != nil {
+			t.Fatalf("machine create --plan failed: %v", err)
+		}
+		var plan1 mutationPlan
+		if err := json.Unmarshal([]byte(planOut1), &plan1); err != nil {
+			t.Fatalf("unmarshal plan1: %v (%s)", err, planOut1)
+		}
+		// Advance clock by 5 minutes between --plan and --apply-plan.
+		machineCreateNow = func() time.Time { return fixedNow.Add(5 * time.Minute) }
+		t.Cleanup(func() { machineCreateNow = func() time.Time { return fixedNow } })
+
+		planOut2, _, err := f.run(t, "machine", "create", "worker-drift", "--from-snapshot", "snap_p1", "--ttl", "90m", "--ttl-fixed", "--plan", "-o", "json")
+		if err != nil {
+			t.Fatalf("second machine create --plan failed: %v", err)
+		}
+		var plan2 mutationPlan
+		if err := json.Unmarshal([]byte(planOut2), &plan2); err != nil {
+			t.Fatalf("unmarshal plan2: %v (%s)", err, planOut2)
+		}
+		if plan1.PlanHash != plan2.PlanHash {
+			t.Fatalf("plan hash drifted across clock advance: %q != %q", plan1.PlanHash, plan2.PlanHash)
+		}
+		if _, _, err := f.run(t, "machine", "create", "worker-drift", "--from-snapshot", "snap_p1", "--ttl", "90m", "--ttl-fixed", "--apply-plan", plan1.PlanHash); err != nil {
+			t.Fatalf("--apply-plan failed after clock advance: %v", err)
+		}
+		// Same --key retry 5 minutes later must produce identical payload (no SW_INTENT_KEY_USED).
+		machineCreateNow = func() time.Time { return fixedNow.Add(10 * time.Minute) }
+		if _, _, err := f.run(t, "machine", "create", "worker-retry", "--from-snapshot", "snap_p1", "--ttl", "90m", "--key", "det-retry-key"); err != nil {
+			t.Fatalf("first keyed create failed: %v", err)
+		}
+		_, firstArgs := f.lastSent(t)
+		machineCreateNow = func() time.Time { return fixedNow.Add(15 * time.Minute) }
+		if _, _, err := f.run(t, "machine", "create", "worker-retry", "--from-snapshot", "snap_p1", "--ttl", "90m", "--key", "det-retry-key"); err != nil {
+			t.Fatalf("second keyed create failed after clock advance: %v", err)
+		}
+		_, secondArgs := f.lastSent(t)
+		firstJSON, _ := json.Marshal(firstArgs)
+		secondJSON, _ := json.Marshal(secondArgs)
+		if string(firstJSON) != string(secondJSON) {
+			t.Fatalf("keyed retry payload drifted: %s != %s", firstJSON, secondJSON)
+		}
+	})
+
+	t.Run("plan preserves from-snapshot and ttl without reserved metadata duplication", func(t *testing.T) {
+		stdout, _, err := f.run(t, "machine", "create", "worker-plan", "--from-snapshot", "snap_p1", "--ttl", "90m", "--ttl-fixed", "--plan", "-o", "json")
+		if err != nil {
+			t.Fatalf("machine create --plan failed: %v", err)
+		}
+		if !strings.Contains(stdout, "--from-snapshot") || !strings.Contains(stdout, "--ttl 1h30m0s --ttl-fixed") {
+			t.Fatalf("plan output missing expected flags: %s", stdout)
+		}
+		if strings.Contains(stdout, "sw.ttl_seconds=") || strings.Contains(stdout, "sw.ttl_mode=") {
+			t.Fatalf("plan replan command duplicated reserved ttl metadata: %s", stdout)
+		}
+	})
+
+	t.Run("validation rejects bad combinations and bounds", func(t *testing.T) {
+		sendsBefore := f.sends
+		cases := []struct {
+			code string
+			args []string
+		}{
+			{"SW_USAGE", []string{"--from", "base", "--from-snapshot", "snap_1"}},
+			{"SW_USAGE", []string{"--from", "", "--from-snapshot", ""}},
+			{"SW_USAGE", []string{"--from-snapshot", "   ", "--plan"}},
+			{"SW_USAGE", []string{"--from", "   ", "--plan"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl-fixed"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "30s"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "0s"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "-5m"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "721h"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "1h", "--metadata", "sw.managed=false"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "1h", "--metadata", "sw.lease_until=2026-12-27T20:00:00Z"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "1h", "--metadata", "sw.reap_action=stop"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "1h", "--metadata", "sw.ttl_seconds=60"}},
+			{"SW_MACHINE_TTL_INVALID", []string{"--ttl", "1h", "--metadata", "sw.ttl_mode=fixed"}},
+		}
+		for _, tc := range cases {
+			_, _, err := f.run(t, append([]string{"machine", "create", "bad-vm"}, tc.args...)...)
+			if errorCode(err) != tc.code {
+				t.Errorf("args %v: got err=%v (code=%q), want %q", tc.args, err, errorCode(err), tc.code)
+			}
+		}
+		if f.sends != sendsBefore {
+			t.Fatalf("invalid create flags sent Intents (%d -> %d)", sendsBefore, f.sends)
+		}
+	})
 }

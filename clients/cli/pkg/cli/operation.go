@@ -633,7 +633,7 @@ func renderOperation(cmd *cobra.Command, options *globalOptions, op contract.Ope
 // exit status still says the command failed.
 func printRefusal(cmd *cobra.Command, format output.Format, err error) error {
 	if err != nil && (encodedData(format) || format == output.JSONL) {
-		_ = encodeOutput(cmd.OutOrStdout(), jsonForStream(format), structuredError(err))
+		_ = encodeOutput(cmd.OutOrStdout(), jsonForStream(format), structuredErrorWithFallback(cmd, err))
 	}
 	return err
 }

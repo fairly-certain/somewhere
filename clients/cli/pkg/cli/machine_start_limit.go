@@ -46,7 +46,7 @@ var (
 	// A create's own message says which provider action was refused, also when a composite
 	// Operation repeats its child's message under its own reason. The second form is what
 	// boat bundles built before they used SW_PROVIDER_RATE_LIMITED for a create say.
-	startLimitedMessage = regexp.MustCompile(`(?s)SW_PROVIDER_(?:RATE_LIMITED \(create\): (.*)|FAILED \(create\): (.*(?:sandbox starts included in the last|HTTP 429).*))`)
+	startLimitedMessage = regexp.MustCompile(`(?s)SW_PROVIDER_(?:RATE_LIMITED \((?:create|restore)\): (.*)|FAILED \((?:create|restore)\): (.*(?:sandbox starts included in the last|HTTP 429).*))`)
 	startsAgainAt       = regexp.MustCompile(`start again at (\d{2}):(\d{2}) UTC`)
 	startLongWindow     = regexp.MustCompile(`in the last (?:hour|day|week|month)`)
 )
@@ -67,16 +67,22 @@ func readStartLimit(err error, now time.Time) (startLimit, bool) {
 	}
 	message := err.Error()
 	var typed *clierror.Error
+	isTypedRateLimit := false
 	if errors.As(err, &typed) {
 		message = typed.Message
+		isTypedRateLimit = typed.Code == "SW_PROVIDER_RATE_LIMITED"
 	}
-	match := startLimitedMessage.FindStringSubmatch(message)
-	if match == nil {
+	var rawSaid string
+	if match := startLimitedMessage.FindStringSubmatch(message); match != nil {
+		rawSaid = match[1] + match[2]
+	} else if isTypedRateLimit && !strings.Contains(message, "SW_PROVIDER_RATE_LIMITED (") {
+		rawSaid = message
+	} else {
 		return startLimit{}, false
 	}
 	// boat lists ways to pay for more starts after the first blank line. Spending money is
 	// for the person to raise, so that part is never shown.
-	said, _, _ := strings.Cut(match[1]+match[2], "\n\n")
+	said, _, _ := strings.Cut(rawSaid, "\n\n")
 	limit := startLimit{facts: strings.Join(strings.Fields(said), " ")}
 	if at := startsAgainAt.FindStringSubmatch(limit.facts); at != nil {
 		if clock, parseErr := time.Parse("15:04", at[1]+":"+at[2]); parseErr == nil {

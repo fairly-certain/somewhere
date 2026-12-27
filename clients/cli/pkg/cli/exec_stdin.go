@@ -98,7 +98,16 @@ func errLateExecStdin() error {
 // terminal, a closed descriptor, or a socket that sends no byte and does not close within
 // execStdinFirstByteWait, which comes back as unclaimed. Anything else is waited for, and
 // waiting is told once when that time is over. Once a byte arrives the rest is read to its end.
+type execStdinOptions struct {
+	nonInteractive bool
+	nextCommand    string
+}
+
 func readExecStdin(ctx context.Context, stdin io.Reader, mode string, waiting func()) ([]byte, *unclaimedStdin, error) {
+	return readExecStdinWithOptions(ctx, stdin, mode, execStdinOptions{}, waiting)
+}
+
+func readExecStdinWithOptions(ctx context.Context, stdin io.Reader, mode string, opts execStdinOptions, waiting func()) ([]byte, *unclaimedStdin, error) {
 	if stdin == nil || mode == execStdinNone {
 		return nil, nil, nil
 	}
@@ -159,6 +168,15 @@ func readExecStdin(ctx context.Context, stdin io.Reader, mode string, waiting fu
 		case <-grace:
 			if socket {
 				return nil, &unclaimedStdin{first: first, stop: stopOnce, done: done}, nil
+			}
+			if opts.nonInteractive {
+				stopOnce()
+				refusal := clierror.New("SW_EXEC_STDIN_AMBIGUOUS", "standard input is an open idle pipe under --non-interactive; specify whether the command expects stdin").
+					WithHint("Pass --stdin none if the command takes no input, or --stdin wait to wait for piped input.")
+				if opts.nextCommand != "" {
+					refusal = refusal.WithNextCommand(opts.nextCommand)
+				}
+				return nil, nil, refusal
 			}
 			grace = nil
 			waiting()

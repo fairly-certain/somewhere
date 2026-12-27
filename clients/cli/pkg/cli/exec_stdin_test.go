@@ -234,6 +234,27 @@ func TestExecFailsWhenASocketSendsAfterTheCommandStartedWithoutIt(t *testing.T) 
 	if cliErrorCode(err) != "SW_EXEC_STDIN_LATE" || clierror.ExitCode(err) == 0 {
 		t.Fatalf("stdout=%q err=%v", stdout, err)
 	}
+
+	// Under -o json, late stdin emits ONE combined JSON document with error.reason == SW_EXEC_STDIN_LATE.
+	fireExecStdinTimer(t)()
+	input2, peer2 := stdinSocket(t)
+	f.execHandler = func(args map[string]any) (int, string, string, *contract.ErrorDetail) {
+		if _, err := peer2.WriteString("late2"); err != nil {
+			t.Error(err)
+		}
+		return echoStdin(args)
+	}
+	stdoutJSON, _, err := runExecWithStdin(t, f, input2, "-o", "json", "exec", "9054", "--", "cat")
+	if cliErrorCode(err) != "SW_EXEC_STDIN_LATE" {
+		t.Fatalf("json stdout=%q err=%v", stdoutJSON, err)
+	}
+	resp := decodeSingleStructuredError(t, stdoutJSON)
+	if *resp.Error.Reason != "SW_EXEC_STDIN_LATE" {
+		t.Fatalf("reason=%q, want SW_EXEC_STDIN_LATE", *resp.Error.Reason)
+	}
+	if resp.NextCommand == "" {
+		t.Fatalf("expected next_command on SW_EXEC_STDIN_LATE: %+v", resp)
+	}
 }
 
 func TestExecStreamsLargePipedStdinWhole(t *testing.T) {

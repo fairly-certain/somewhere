@@ -4,12 +4,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract/problems"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
 
@@ -71,12 +73,13 @@ func trimLineEnd(data []byte) []byte {
 }
 
 func contractError(err error) contract.ErrorResponse {
+	var cliErr *clierror.Error
+	hasCLIErr := errors.As(err, &cliErr)
 	var refused *daemonRefusal
 	if errors.As(err, &refused) {
 		detail := refused.detail
-		var cliErr *clierror.Error
-		if errors.As(err, &cliErr) {
-			if detail.Reason == nil && cliErr.Code != "" {
+		if hasCLIErr {
+			if (detail.Reason == nil || *detail.Reason == "") && cliErr.Code != "" {
 				code := cliErr.Code
 				detail.Reason = &code
 			}
@@ -87,14 +90,71 @@ func contractError(err error) contract.ErrorResponse {
 		}
 		return contract.ErrorResponse{ContractVersion: contract.ContractVersionV9, Error: detail}
 	}
-	return contract.ErrorResponse{ContractVersion: contract.ContractVersionV9, Error: problems.Detail(err)}
+	detail := problems.Detail(err)
+	if hasCLIErr {
+		if (detail.Reason == nil || *detail.Reason == "") && cliErr.Code != "" {
+			code := cliErr.Code
+			detail.Reason = &code
+		}
+		if cliErr.Hint != "" && (detail.Hint == nil || *detail.Hint == "") {
+			hint := cliErr.Hint
+			detail.Hint = &hint
+		}
+	}
+	return contract.ErrorResponse{ContractVersion: contract.ContractVersionV9, Error: detail}
 }
 
 type structuredErrorResponse struct {
 	ContractVersion contract.ContractVersion `json:"contract_version" yaml:"contract_version"`
 	Operation       string                   `json:"operation,omitempty" yaml:"operation,omitempty"`
 	Retryable       bool                     `json:"retryable" yaml:"retryable"`
+	NextCommand     string                   `json:"next_command,omitempty" yaml:"next_command,omitempty"`
+	Details         any                      `json:"details,omitempty" yaml:"details,omitempty"`
 	Error           contract.ErrorDetail     `json:"error" yaml:"error"`
+}
+
+var hintCommandPattern = regexp.MustCompile("`(sw [^`]+)`|'(sw [^']+)'")
+
+func extractNextCommandFromHint(hint string) string {
+	if strings.TrimSpace(hint) == "" {
+		return ""
+	}
+	matches := hintCommandPattern.FindAllStringSubmatch(hint, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	firstAny := ""
+	for _, m := range matches {
+		cmd := strings.TrimSpace(cmpOr(m[1], m[2]))
+		if cmd == "" {
+			continue
+		}
+		if firstAny == "" {
+			firstAny = cmd
+		}
+		if !strings.Contains(cmd, "<") && !strings.Contains(cmd, "...") {
+			return cmd
+		}
+	}
+	return firstAny
+}
+
+func nextCommandOf(err error, detail contract.ErrorDetail) string {
+	var cliErr *clierror.Error
+	if errors.As(err, &cliErr) {
+		if cmd := strings.TrimSpace(cliErr.NextCommand); cmd != "" {
+			return cmd
+		}
+		if cmd := extractNextCommandFromHint(cliErr.Hint); cmd != "" {
+			return cmd
+		}
+	}
+	if detail.Hint != nil {
+		if cmd := extractNextCommandFromHint(*detail.Hint); cmd != "" {
+			return cmd
+		}
+	}
+	return ""
 }
 
 func operationIDOf(err error) string {
@@ -159,10 +219,27 @@ func retryableOf(err error, detail contract.ErrorDetail) bool {
 
 func structuredError(err error) structuredErrorResponse {
 	resp := contractError(err)
+	var details any
+	var cliErr *clierror.Error
+	if errors.As(err, &cliErr) && cliErr.Details != nil {
+		details = cliErr.Details
+	}
 	return structuredErrorResponse{
 		ContractVersion: resp.ContractVersion,
 		Operation:       operationIDOf(err),
 		Retryable:       retryableOf(err, resp.Error),
+		NextCommand:     nextCommandOf(err, resp.Error),
+		Details:         details,
 		Error:           resp.Error,
 	}
+}
+
+func structuredErrorWithFallback(cmd *cobra.Command, err error) structuredErrorResponse {
+	resp := structuredError(err)
+	if resp.NextCommand == "" && cmd != nil {
+		if cmdPath := strings.TrimSpace(cmd.CommandPath()); cmdPath != "" {
+			resp.NextCommand = cmdPath + " --help"
+		}
+	}
+	return resp
 }

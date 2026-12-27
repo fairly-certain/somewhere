@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,20 +32,20 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(repositoryName) != "" && strings.TrimSpace(cwd) != "" {
-				return clierror.New("SW_EXEC_TARGET_INVALID", "--repo and --cwd cannot be used together")
+				return printRefusal(cmd, options.format, clierror.New("SW_EXEC_TARGET_INVALID", "--repo and --cwd cannot be used together"))
 			}
 			if interactive && encodedData(options.format) {
-				return clierror.New("SW_EXEC_OUTPUT_INVALID", "-t/--tty cannot be combined with structured JSON or YAML output")
+				return printRefusal(cmd, options.format, clierror.New("SW_EXEC_OUTPUT_INVALID", "-t/--tty cannot be combined with structured JSON or YAML output"))
 			}
 			if err := validateExecStdinMode(stdinMode, interactive, scriptPath); err != nil {
-				return err
+				return printRefusal(cmd, options.format, err)
 			}
 			rawArgv := append([]string(nil), args[1:]...)
 			if scriptPath == "" && len(rawArgv) == 0 {
-				return clierror.New("SW_EXEC_COMMAND_REQUIRED", "a command is required after -- (or pass --script <local-path>)")
+				return printRefusal(cmd, options.format, clierror.New("SW_EXEC_COMMAND_REQUIRED", "a command is required after -- (or pass --script <local-path>)"))
 			}
 			if len(rawArgv) > 0 && strings.TrimSpace(rawArgv[0]) == "" {
-				return clierror.New("SW_EXEC_COMMAND_REQUIRED", "a command is required after --")
+				return printRefusal(cmd, options.format, clierror.New("SW_EXEC_COMMAND_REQUIRED", "a command is required after --"))
 			}
 
 			dir := ""
@@ -53,18 +54,18 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			if strings.TrimSpace(repositoryName) != "" {
 				manifest, err := loadEmbeddedRepoManifest()
 				if err != nil {
-					return err
+					return printRefusal(cmd, options.format, err)
 				}
 				entry, err := resolveRepoEntry(manifest, repositoryName)
 				if err != nil {
-					return err
+					return printRefusal(cmd, options.format, err)
 				}
 				resolvedRepo = entry.Path
 				dir = path.Join("stack", entry.Path)
 				resolvedCwd = dir
 			} else if cleanCwd := strings.TrimSpace(cwd); cleanCwd != "" {
 				if strings.ContainsRune(cleanCwd, 0) {
-					return clierror.New("SW_EXEC_CWD_INVALID", "--cwd must not contain NUL bytes")
+					return printRefusal(cmd, options.format, clierror.New("SW_EXEC_CWD_INVALID", "--cwd must not contain NUL bytes"))
 				}
 				resolvedCwd = cleanCwd
 				if !strings.HasPrefix(cleanCwd, "/") {
@@ -72,11 +73,15 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				}
 			}
 
-			prepared, err := prepareExecInput(cmd.Context(), rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin(), stdinMode, func() {
+			stdinOpts := execStdinOptions{
+				nonInteractive: isNonInteractiveCmd(cmd),
+				nextCommand:    execStdinNoneCommand(cmd, args[0], rawArgv),
+			}
+			prepared, err := prepareExecInputWithOptions(cmd.Context(), rawArgv, dir, scriptPath, cleanEnv, interactive, cmd.InOrStdin(), stdinMode, stdinOpts, func() {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: the command has not started: still waiting for standard input to send something or close, after %s (--stdin none starts it without input)\n", execStdinFirstByteWait)
 			})
 			if err != nil {
-				return err
+				return printRefusal(cmd, options.format, err)
 			}
 			if prepared.Unclaimed != nil && !options.quiet && options.format != "quiet" {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "sw: standard input is a socket that sent nothing for %s; starting the command without input (--stdin wait waits for it, --stdin none skips this wait)\n", execStdinFirstByteWait)
@@ -105,7 +110,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 
 			access, err := daemon.open(cmd)
 			if err != nil {
-				return err
+				return printRefusal(cmd, options.format, err)
 			}
 
 			budget := execOutputBudget{
@@ -154,7 +159,22 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				execResult.ExitCode = &status
 				if status != 0 {
 					execResult.FailedPhase = "command"
-					exitErr = clierror.New("SW_EXEC_FAILED", fmt.Sprintf("command exited with status %d", status)).WithQuiet().WithExitCode(status)
+					opID := strings.TrimSpace(res.OperationID)
+					nextCmd := cliBinaryName(cmd) + " exec --help"
+					hint := fmt.Sprintf("Command exited with status %d; inspect stdout/stderr above and fix the failing command before retrying.", status)
+					if opID != "" {
+						ctxFlag := ""
+						if ctxName := hintContextFor(cmd, access.client); ctxName != "" {
+							ctxFlag = " --context " + shellQuoteArg(ctxName)
+						}
+						nextCmd = fmt.Sprintf("%s%s operation show %s", cliBinaryName(cmd), ctxFlag, shellQuoteArg(opID))
+						hint = fmt.Sprintf("Command exited with status %d; inspect stdout/stderr above or run `%s` for operation details.", status, nextCmd)
+					}
+					exitErr = clierror.New("SW_EXEC_FAILED", fmt.Sprintf("command exited with status %d", status)).
+						WithQuiet().
+						WithExitCode(status).
+						WithHint(hint).
+						WithNextCommand(nextCmd)
 				} else if prepared.Unclaimed.arrived() {
 					execResult.FailedPhase = "command"
 					exitErr = errLateExecStdin()
@@ -166,7 +186,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				if encodedData(options.format) {
 					if budget.LogFile != "" {
 						if logErr := writeOutputLog(budget.LogFile, res.Stdout, res.Stderr); logErr != nil {
-							return logErr
+							return printRefusal(cmd, options.format, logErr)
 						}
 						savedLog = budget.LogFile
 					}
@@ -186,7 +206,30 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 						Cwd:        resolvedCwd,
 						LogFile:    savedLog,
 					}
-					if encErr := encodeOutput(cmd.OutOrStdout(), options.format, record); encErr != nil {
+					var payload any = record
+					if exitErr != nil {
+						errResp := structuredErrorWithFallback(cmd, exitErr)
+						opID := errResp.Operation
+						if opID == "" {
+							opID = res.OperationID
+						}
+						payload = execJSONErrorRecord{
+							ContractVersion: errResp.ContractVersion,
+							Operation:       opID,
+							Retryable:       errResp.Retryable,
+							NextCommand:     errResp.NextCommand,
+							Error:           errResp.Error,
+							ExitCode:        record.ExitCode,
+							Stdout:          record.Stdout,
+							Stderr:          record.Stderr,
+							Truncated:       record.Truncated,
+							DurationMS:      record.DurationMS,
+							Machine:         record.Machine,
+							Cwd:             record.Cwd,
+							LogFile:         record.LogFile,
+						}
+					}
+					if encErr := encodeOutput(cmd.OutOrStdout(), options.format, payload); encErr != nil {
 						return encErr
 					}
 				} else if budget.active() {
@@ -209,6 +252,9 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 				writeExecResult(resultFile, newExecResultRecord(execOpts, execResult, exitErr, started, ended), func(message string) {
 					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), message)
 				})
+			}
+			if exitErr != nil && !clierror.IsQuiet(exitErr) && err != nil {
+				return printRefusal(cmd, options.format, exitErr)
 			}
 			return exitErr
 		},
@@ -251,4 +297,65 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 		return values, cobra.ShellCompDirectiveNoFileComp
 	}
 	return command
+}
+
+func execStdinNoneCommand(cmd *cobra.Command, machine string, rawArgv []string) string {
+	parts := []string{cliBinaryName(cmd)}
+	if cmd != nil {
+		root := cmd.Root()
+		lookupGlobal := func(name string) (string, bool) {
+			flag := root.PersistentFlags().Lookup(name)
+			if flag == nil && root == cmd {
+				flag = cmd.Flags().Lookup(name)
+			}
+			if flag == nil || !flag.Changed {
+				return "", false
+			}
+			return flag.Value.String(), true
+		}
+		if ctxVal, ok := lookupGlobal("context"); ok && strings.TrimSpace(ctxVal) != "" {
+			parts = append(parts, "--context", shellQuoteArg(strings.TrimSpace(ctxVal)))
+		}
+		if niVal, ok := lookupGlobal("non-interactive"); ok && niVal == "true" {
+			parts = append(parts, "--non-interactive")
+		}
+		if outFlag := root.PersistentFlags().Lookup("output"); outFlag != nil && outFlag.Changed {
+			outVal := strings.TrimSpace(outFlag.Value.String())
+			if outVal != "" && outVal != outFlag.DefValue {
+				parts = append(parts, "-o", shellQuoteArg(outVal))
+			}
+		}
+	}
+	parts = append(parts, "exec", shellQuoteArg(machine))
+	if cmd != nil {
+		flags := cmd.Flags()
+		for _, name := range []string{"repo", "cwd", "clean-env", "timeout", "tail", "max-bytes", "log-file", "result-file", "key"} {
+			flag := flags.Lookup(name)
+			if flag == nil || !flag.Changed {
+				continue
+			}
+			if name == "clean-env" {
+				if flag.Value.String() == "true" {
+					parts = append(parts, "--clean-env")
+				}
+				continue
+			}
+			if val := flag.Value.String(); val != "" {
+				if name == "timeout" {
+					if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+						val += "s"
+					}
+				}
+				parts = append(parts, "--"+name, shellQuoteArg(val))
+			}
+		}
+	}
+	parts = append(parts, "--stdin", "none")
+	if len(rawArgv) > 0 {
+		parts = append(parts, "--")
+		for _, a := range rawArgv {
+			parts = append(parts, shellQuoteArg(a))
+		}
+	}
+	return strings.Join(parts, " ")
 }

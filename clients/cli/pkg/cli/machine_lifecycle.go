@@ -23,17 +23,26 @@ var lifecycleCapabilities = map[string]string{
 	machineOpCreate: capability.MachineCreateV1, machineOpProvision: capability.MachineProvisionV1, machineOpRefresh: capability.MachineRefreshV1,
 }
 
+// machineCreateNow returns the current time for --ttl lease computation. It is a var so tests
+// can freeze the clock deterministically.
+var machineCreateNow = time.Now
+
+const maxMachineTTL = 30 * 24 * time.Hour
+
 // lifecycleFlags are the flags the three lifecycle commands share, and the Intent's
 // arguments they set: only the ones given, so the same command gives the same payload.
 type lifecycleFlags struct {
-	key, instance, branch, from, seed, resourceProfile string
-	memoryMiB                                          int
-	metadataRaw                                        []string
-	metadata                                           map[string]any
-	noWait, dryRun, offline, resume, refreshDB         bool
-	noCredentials, noAgentCredentials, repair          bool
-	plan                                               bool
-	applyPlan                                          string
+	key, instance, branch, from, fromSnapshot, seed, resourceProfile string
+	memoryMiB                                                        int
+	metadataRaw                                                      []string
+	metadata                                                         map[string]any
+	ttl                                                              time.Duration
+	ttlSet                                                           bool
+	ttlFixed                                                         bool
+	noWait, dryRun, offline, resume, refreshDB                       bool
+	noCredentials, noAgentCredentials, repair                        bool
+	plan                                                             bool
+	applyPlan                                                        string
 	// startWait is how long a create keeps trying while the provider's start limit refuses it.
 	startWait time.Duration
 }
@@ -44,10 +53,23 @@ func (f lifecycleFlags) arguments(target string) map[string]any {
 		machineArg = f.instance + "/" + machineArg
 	}
 	arguments := map[string]any{"machine": machineArg}
-	for name, value := range map[string]string{"instance": f.instance, "branch": f.branch, "from": f.from, "seed": f.seed, "resource_profile": f.resourceProfile} {
+	from := strings.TrimSpace(f.from)
+	if from == "" {
+		from = strings.TrimSpace(f.fromSnapshot)
+	}
+	for name, value := range map[string]string{"instance": f.instance, "branch": f.branch, "from": from, "seed": f.seed, "resource_profile": f.resourceProfile} {
 		if value != "" {
 			arguments[name] = value
 		}
+	}
+	if f.ttlSet && f.ttl > 0 {
+		arguments["ttl_seconds"] = int64(f.ttl / time.Second)
+		mode := "sliding"
+		if f.ttlFixed {
+			mode = "fixed"
+		}
+		arguments["ttl_mode"] = mode
+		arguments["reap_action"] = "delete"
 	}
 	if f.memoryMiB != 0 {
 		arguments["memory_mib"] = f.memoryMiB
@@ -68,6 +90,55 @@ func (f lifecycleFlags) arguments(target string) map[string]any {
 		}
 	}
 	return arguments
+}
+
+func prepareMachineCreateFlags(cmd *cobra.Command, f *lifecycleFlags) error {
+	fromChanged := cmd != nil && cmd.Flags().Changed("from")
+	fromSnapshotChanged := cmd != nil && cmd.Flags().Changed("from-snapshot")
+	if (fromChanged && fromSnapshotChanged) || (strings.TrimSpace(f.from) != "" && strings.TrimSpace(f.fromSnapshot) != "") {
+		return clierror.New("SW_USAGE", "specify either --from or --from-snapshot, not both").
+			WithNextCommand("sw machine create --help")
+	}
+	if fromSnapshotChanged && strings.TrimSpace(f.fromSnapshot) == "" {
+		return clierror.New("SW_USAGE", "--from-snapshot must not be empty").
+			WithNextCommand("sw machine create --help")
+	}
+	if fromChanged && strings.TrimSpace(f.from) == "" {
+		return clierror.New("SW_USAGE", "--from must not be empty").
+			WithNextCommand("sw machine create --help")
+	}
+	metadata, err := parseMetadataFlags(f.metadataRaw)
+	if err != nil {
+		return err
+	}
+	ttlChanged := cmd != nil && cmd.Flags().Changed("ttl")
+	if f.ttlFixed && !ttlChanged && f.ttl == 0 {
+		return clierror.New("SW_MACHINE_TTL_INVALID", "--ttl-fixed requires --ttl").
+			WithHint("Re-run with a duration such as --ttl 2h --ttl-fixed.").
+			WithNextCommand("sw machine create --help")
+	}
+	if ttlChanged || f.ttl != 0 {
+		f.ttlSet = true
+		if f.ttl < time.Minute {
+			return clierror.New("SW_MACHINE_TTL_INVALID", fmt.Sprintf("--ttl %s must be at least 1m", f.ttl)).
+				WithHint("Use a duration such as --ttl 30m or --ttl 2h.").
+				WithNextCommand("sw machine create --help")
+		}
+		if f.ttl > maxMachineTTL {
+			return clierror.New("SW_MACHINE_TTL_INVALID", fmt.Sprintf("--ttl %s exceeds the 720h (30 day) maximum", f.ttl)).
+				WithHint("Use a duration of at most 720h (2592000s).").
+				WithNextCommand("sw machine create --help")
+		}
+		for _, reserved := range []string{"sw.managed", "sw.lease_until", "sw.reap_action", "sw.ttl_seconds", "sw.ttl_mode"} {
+			if _, exists := metadata[reserved]; exists {
+				return clierror.New("SW_MACHINE_TTL_INVALID", fmt.Sprintf("--metadata %s conflicts with --ttl", reserved)).
+					WithHint("Remove the conflicting --metadata entry and let --ttl set it.").
+					WithNextCommand("sw machine create --help")
+			}
+		}
+	}
+	f.metadata = metadata
+	return nil
 }
 
 func parseMetadataFlags(entries []string) (map[string]any, error) {
@@ -114,7 +185,10 @@ naming the ones that failed. When the provider says its limit on machine starts 
 line, waits and tries again for up to --start-wait (default 5m; 0 fails at once). It never pays for extra starts.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if f.startWait < 0 {
-				return clierror.New("SW_MACHINE_START_WAIT_INVALID", fmt.Sprintf("--start-wait %s must not be negative", f.startWait))
+				return printRefusal(cmd, options.format, clierror.New("SW_MACHINE_START_WAIT_INVALID", fmt.Sprintf("--start-wait %s must not be negative", f.startWait)))
+			}
+			if err := prepareMachineCreateFlags(cmd, &f); err != nil {
+				return printRefusal(cmd, options.format, err)
 			}
 			if cmd.Flags().Changed("count") {
 				return runMachineCreateMany(cmd, options, daemon, f, args[0], count)
@@ -127,7 +201,10 @@ line, waits and tries again for up to --start-wait (default 5m; 0 fails at once)
 	command.Flags().BoolVar(&f.resume, "resume", false, "Skip the Apple provisioning steps a previous run of the same branch completed (credentials and repository branches); database checks, builds and units always run")
 	command.Flags().IntVar(&f.memoryMiB, "memory-mib", 0, "Memory limit for a new machine in MiB, overriding its provider default; existing machines retain their limits")
 	command.Flags().StringArrayVar(&f.metadataRaw, "metadata", nil, "Key-value metadata tag in key=value form attached to the created machine (repeatable)")
-	command.Flags().StringVar(&f.from, "from", "", "Existing machine to clone")
+	command.Flags().StringVar(&f.from, "from", "", "Existing machine, snapshot, or capture ID to clone")
+	command.Flags().StringVar(&f.fromSnapshot, "from-snapshot", "", "Saved snapshot or capture ID to boot the new machine from (cannot be combined with --from)")
+	command.Flags().DurationVar(&f.ttl, "ttl", 0, "Auto-delete lease duration (e.g. 30m, 2h; 1m..=720h), sliding on activity unless --ttl-fixed is set")
+	command.Flags().BoolVar(&f.ttlFixed, "ttl-fixed", false, "Expire --ttl at a fixed wall-clock time instead of extending on activity")
 	command.Flags().StringVar(&f.resourceProfile, "resource-profile", "", "Machine sizing preset: standard (8 CPU/12 GiB) or solver (16 CPU/24 GiB)")
 	command.Flags().StringVar(&f.seed, "seed", "", "Stored Apple base disk to copy (default: base)")
 	command.Flags().BoolVar(&f.offline, "offline", false, "Use the Apple seed's cached Git refs; never claim they are fresh remote refs")
@@ -151,6 +228,8 @@ func installMachineCreateGroupedUsage(command *cobra.Command) {
 		"start-wait":       true,
 		"branch":           true,
 		"from":             true,
+		"from-snapshot":    true,
+		"ttl":              true,
 		"resource-profile": true,
 		"memory-mib":       true,
 		"dry-run":          true,
@@ -247,13 +326,15 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 	}
 	key, explicit := f.key, f.key != ""
 	if explicit && !intentKeyPattern.MatchString(key) {
-		return clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit")
+		return printRefusal(cmd, options.format, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit"))
 	}
-	metadata, err := parseMetadataFlags(f.metadataRaw)
-	if err != nil {
-		return printRefusal(cmd, options.format, err)
+	if f.metadata == nil && len(f.metadataRaw) > 0 {
+		metadata, err := parseMetadataFlags(f.metadataRaw)
+		if err != nil {
+			return printRefusal(cmd, options.format, err)
+		}
+		f.metadata = metadata
 	}
-	f.metadata = metadata
 	if f.plan || expectedPlanHash != "" {
 		plan, replanCmd, planErr := buildMachineCreatePlan(cmd, operation, f, target)
 		if planErr != nil {
@@ -269,12 +350,12 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 	if !explicit {
 		var err error
 		if key, err = newIntentKey(); err != nil {
-			return err
+			return printRefusal(cmd, options.format, err)
 		}
 	}
 	access, err := daemon.open(cmd)
 	if err != nil {
-		return err
+		return printRefusal(cmd, options.format, err)
 	}
 	access = access.withWriteIntent()
 	pacer := newStartPacer(f.startWait, cmd.ErrOrStderr())
@@ -285,7 +366,7 @@ func runLifecycle(cmd *cobra.Command, options *globalOptions, daemon daemonPaths
 		}
 		op, fresh, authority, err := submitLifecycle(cmd, access, operation, f, target, startAttemptKey(key, attempt), explicit)
 		if err != nil {
-			return err
+			return printRefusal(cmd, options.format, err)
 		}
 		if f.noWait {
 			if structured(options.format) || options.format == output.JSONL {
@@ -526,11 +607,18 @@ func buildMachineCreatePlan(cmd *cobra.Command, operation string, f lifecycleFla
 		{"--instance", f.instance},
 		{"--branch", f.branch},
 		{"--from", f.from},
+		{"--from-snapshot", f.fromSnapshot},
 		{"--seed", f.seed},
 		{"--resource-profile", f.resourceProfile},
 	} {
 		if flag.val != "" {
 			parts = append(parts, flag.name, shellQuoteArg(flag.val))
+		}
+	}
+	if f.ttlSet {
+		parts = append(parts, "--ttl", f.ttl.String())
+		if f.ttlFixed {
+			parts = append(parts, "--ttl-fixed")
 		}
 	}
 	if f.memoryMiB != 0 {
@@ -539,6 +627,9 @@ func buildMachineCreatePlan(cmd *cobra.Command, operation string, f lifecycleFla
 	if len(f.metadata) > 0 {
 		keys := make([]string, 0, len(f.metadata))
 		for k := range f.metadata {
+			if f.ttlSet && (k == "sw.ttl_seconds" || k == "sw.ttl_mode") {
+				continue
+			}
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)

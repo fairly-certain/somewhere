@@ -56,198 +56,11 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"Relative remote paths resolve under the guest user's home directory. Verifies SHA-256 on both upload and download.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			timeoutSeconds := timeoutFlag.seconds()
-			if cmd.Flags().Changed("timeout") && (timeoutSeconds < 1 || timeoutSeconds > maxMachineCPTimeoutSeconds) {
-				return clierror.New(
-					"SW_CP_TIMEOUT_INVALID",
-					fmt.Sprintf("--timeout %d must be between 1 and %d seconds", timeoutSeconds, maxMachineCPTimeoutSeconds),
-				)
-			}
-			networkScope, scopeErr := resolveMachineCPNetworkScope(networkScopeFlag, noNetwork)
-			if scopeErr != nil {
-				return scopeErr
-			}
-			srcMachine, srcPath, srcRemote := parseRemotePath(args[0])
-			dstMachine, dstPath, dstRemote := parseRemotePath(args[1])
-			if !srcRemote && !dstRemote {
-				return clierror.New(
-					"SW_CP_TARGET_INVALID",
-					"at least one of <source> or <destination> must be a remote <machine>:<path>",
-				).WithHint("Example upload: sw machine cp ./app.tar.gz boat/my-vm:/tmp/app.tar.gz\nExample download: sw machine cp boat/my-vm:/tmp/app.apk ./app.apk\nExample cross-machine: sw machine cp docker/app:/out/app.bin apple/mac:/tmp/app.bin")
-			}
-
-			access, err := daemon.open(cmd)
+			err := runMachineCP(cmd, options, daemon, args, modeText, resume, networkScopeFlag, noNetwork, timeoutFlag.seconds())
 			if err != nil {
-				return err
+				return printRefusal(cmd, options.format, err)
 			}
-			localHost := localHostName(options.config)
-
-			if srcRemote && dstRemote {
-				if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
-					return clierror.New("SW_CP_TARGET_INVALID", "both remote source and destination paths must not be empty")
-				}
-				mode := os.FileMode(0o644)
-				modeExplicit := strings.TrimSpace(modeText) != ""
-				if modeExplicit {
-					parsed, parseErr := strconv.ParseUint(strings.TrimSpace(modeText), 8, 32)
-					if parseErr != nil || parsed > 0o777 {
-						return clierror.New("SW_CP_MODE_INVALID", fmt.Sprintf("--mode %q must be an octal permission such as 0644 or 0755", modeText))
-					}
-					mode = os.FileMode(parsed)
-				}
-				srcRow, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", srcMachine, false)
-				if err != nil {
-					return err
-				}
-				dstRow, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", dstMachine, false)
-				if err != nil {
-					return err
-				}
-				if err := enforceMachineCPNetworkScope(networkScope, localHost, srcRow, dstRow); err != nil {
-					return err
-				}
-				res, err := copyMachineToMachine(cmd.Context(), access, localHost, srcRow, srcPath, dstRow, dstPath, mode, modeExplicit, networkScope, resume, timeoutSeconds)
-				if err != nil {
-					return err
-				}
-				if structured(options.format) {
-					return encodeOutput(cmd.OutOrStdout(), options.format, res)
-				}
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "copied %s -> %s (%d bytes, route=%s, sha256:%s)\n",
-					res.Source, res.Destination, res.Bytes, res.Route, res.SHA256[:min(12, len(res.SHA256))])
-				return err
-			}
-
-			if dstRemote {
-				if strings.TrimSpace(dstPath) == "" {
-					return clierror.New("SW_CP_TARGET_INVALID", "remote destination path must not be empty")
-				}
-				info, statErr := os.Stat(srcPath)
-				if statErr != nil {
-					return clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", srcPath)).WithCause(statErr)
-				}
-				if info.IsDir() {
-					return clierror.New("SW_CP_SOURCE_IS_DIR", fmt.Sprintf("%q is a directory; archive it first (for example tar -czf)", srcPath))
-				}
-				mode := info.Mode().Perm()
-				if mode == 0 {
-					mode = 0o644
-				}
-				if strings.TrimSpace(modeText) != "" {
-					parsed, parseErr := strconv.ParseUint(strings.TrimSpace(modeText), 8, 32)
-					if parseErr != nil || parsed > 0o777 {
-						return clierror.New("SW_CP_MODE_INVALID", fmt.Sprintf("--mode %q must be an octal permission such as 0644 or 0755", modeText))
-					}
-					mode = os.FileMode(parsed)
-				}
-				row, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", dstMachine, false)
-				if err != nil {
-					return err
-				}
-				if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
-					return err
-				}
-				var res machineCPResult
-				handled := false
-				if !resume {
-					res, handled, err = tryNativeMachineTransfer(cmd, options, access, localHost, row, "upload", srcPath, dstPath, mode, true, networkScope)
-					if err != nil {
-						return err
-					}
-				}
-				if !handled {
-					targetName := qualifiedMachineTarget(row)
-					upRes, upErr := pushFileFromDiskViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, dstPath, mode, timeoutSeconds)
-					if upErr != nil {
-						return upErr
-					}
-					res = machineCPResult{
-						Machine:     row.Machine,
-						Instance:    row.ProviderInstance,
-						Direction:   "upload",
-						Source:      srcPath,
-						Destination: dstPath,
-						Bytes:       int64(upRes.Bytes),
-						Chunks:      upRes.Chunks,
-						Route:       "exec-ranges",
-						SHA256:      upRes.SHA256,
-					}
-					if upRes.Chunks <= 1 {
-						res.Route = "exec-inline"
-					}
-				}
-				if structured(options.format) {
-					return encodeOutput(cmd.OutOrStdout(), options.format, res)
-				}
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s -> %s:%s (%d bytes, sha256:%s)\n",
-					srcPath, cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, dstPath, res.Bytes, res.SHA256[:min(12, len(res.SHA256))])
-				return err
-			}
-
-			// Download: guest -> host.
-			if strings.TrimSpace(srcPath) == "" {
-				return clierror.New("SW_CP_TARGET_INVALID", "remote source path must not be empty")
-			}
-			row, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", srcMachine, false)
-			if err != nil {
-				return err
-			}
-			if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
-				return err
-			}
-			localDst := dstPath
-			if info, statErr := os.Stat(localDst); statErr == nil && info.IsDir() {
-				localDst = filepath.Join(localDst, filepath.Base(srcPath))
-			}
-			var res machineCPResult
-			handled := false
-			if !resume {
-				res, handled, err = tryNativeMachineTransfer(cmd, options, access, localHost, row, "download", localDst, srcPath, 0, false, networkScope)
-				if err != nil {
-					return err
-				}
-			}
-			if !handled {
-				targetName := qualifiedMachineTarget(row)
-				dlRes, dlErr := downloadVerifiedFileViaDaemonExec(cmd.Context(), access, verifiedDownloadRequest{
-					Machine:            targetName,
-					LocalHost:          localHost,
-					RemotePath:         srcPath,
-					LocalPath:          localDst,
-					ExpandRelativeHome: true,
-					Resume:             resume,
-					TimeoutSeconds:     resolveMachineCPTimeout(timeoutSeconds),
-					Arg0:               "forge-cp",
-				})
-				if dlErr != nil {
-					return dlErr
-				}
-				res = machineCPResult{
-					Machine:      row.Machine,
-					Instance:     row.ProviderInstance,
-					Direction:    "download",
-					Source:       srcPath,
-					Destination:  localDst,
-					Bytes:        dlRes.Bytes,
-					ResumedBytes: dlRes.ResumedBytes,
-					Chunks:       dlRes.Chunks,
-					Route:        dlRes.Route,
-					SHA256:       dlRes.SHA256,
-				}
-			}
-			if structured(options.format) {
-				return encodeOutput(cmd.OutOrStdout(), options.format, res)
-			}
-			extra := ""
-			if res.Chunks > 1 {
-				extra = fmt.Sprintf(", %d chunks", res.Chunks)
-				if res.ResumedBytes > 0 {
-					extra += fmt.Sprintf(", %d bytes resumed", res.ResumedBytes)
-				}
-			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s:%s -> %s (%d bytes%s, sha256:%s)\n",
-				cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, extra, res.SHA256[:min(12, len(res.SHA256))])
-			return err
+			return nil
 		},
 	}
 	command.Flags().StringVar(&modeText, "mode", "", "Octal file permissions on upload (defaults to local file mode)")
@@ -256,6 +69,201 @@ func newMachineCP(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.Flags().BoolVar(&noNetwork, "no-network", false, "Forbid cloud and cross-host peer transfers (shorthand for --network-scope=local_only)")
 	command.Flags().Var(timeoutFlag, "timeout", "Command timeout in seconds or a Go duration (e.g. 10m; 1..=86400; defaults to 300)")
 	return command
+}
+
+func runMachineCP(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, args []string, modeText string, resume bool, networkScopeFlag string, noNetwork bool, timeoutSeconds int) error {
+	if cmd.Flags().Changed("timeout") && (timeoutSeconds < 1 || timeoutSeconds > maxMachineCPTimeoutSeconds) {
+		return clierror.New(
+			"SW_CP_TIMEOUT_INVALID",
+			fmt.Sprintf("--timeout %d must be between 1 and %d seconds", timeoutSeconds, maxMachineCPTimeoutSeconds),
+		)
+	}
+	networkScope, scopeErr := resolveMachineCPNetworkScope(networkScopeFlag, noNetwork)
+	if scopeErr != nil {
+		return scopeErr
+	}
+	srcMachine, srcPath, srcRemote := parseRemotePath(args[0])
+	dstMachine, dstPath, dstRemote := parseRemotePath(args[1])
+	if !srcRemote && !dstRemote {
+		return clierror.New(
+			"SW_CP_TARGET_INVALID",
+			"at least one of <source> or <destination> must be a remote <machine>:<path>",
+		).WithHint("Example upload: sw machine cp ./app.tar.gz boat/my-vm:/tmp/app.tar.gz\nExample download: sw machine cp boat/my-vm:/tmp/app.apk ./app.apk\nExample cross-machine: sw machine cp docker/app:/out/app.bin apple/mac:/tmp/app.bin").
+			WithNextCommand("sw machine cp --help")
+	}
+
+	access, err := daemon.open(cmd)
+	if err != nil {
+		return err
+	}
+	localHost := localHostName(options.config)
+
+	if srcRemote && dstRemote {
+		if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+			return clierror.New("SW_CP_TARGET_INVALID", "both remote source and destination paths must not be empty")
+		}
+		mode := os.FileMode(0o644)
+		modeExplicit := strings.TrimSpace(modeText) != ""
+		if modeExplicit {
+			parsed, parseErr := strconv.ParseUint(strings.TrimSpace(modeText), 8, 32)
+			if parseErr != nil || parsed > 0o777 {
+				return clierror.New("SW_CP_MODE_INVALID", fmt.Sprintf("--mode %q must be an octal permission such as 0644 or 0755", modeText))
+			}
+			mode = os.FileMode(parsed)
+		}
+		srcRow, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", srcMachine, false)
+		if err != nil {
+			return err
+		}
+		dstRow, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", dstMachine, false)
+		if err != nil {
+			return err
+		}
+		if err := enforceMachineCPNetworkScope(networkScope, localHost, srcRow, dstRow); err != nil {
+			return err
+		}
+		res, err := copyMachineToMachine(cmd.Context(), access, localHost, srcRow, srcPath, dstRow, dstPath, mode, modeExplicit, networkScope, resume, timeoutSeconds)
+		if err != nil {
+			return err
+		}
+		if structured(options.format) {
+			return encodeOutput(cmd.OutOrStdout(), options.format, res)
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "copied %s -> %s (%d bytes, route=%s, sha256:%s)\n",
+			res.Source, res.Destination, res.Bytes, res.Route, res.SHA256[:min(12, len(res.SHA256))])
+		return err
+	}
+
+	if dstRemote {
+		if strings.TrimSpace(dstPath) == "" {
+			return clierror.New("SW_CP_TARGET_INVALID", "remote destination path must not be empty")
+		}
+		info, statErr := os.Stat(srcPath)
+		if statErr != nil {
+			return clierror.New("SW_CP_SOURCE_UNREADABLE", fmt.Sprintf("cannot read %q", srcPath)).WithCause(statErr)
+		}
+		if info.IsDir() {
+			return clierror.New("SW_CP_SOURCE_IS_DIR", fmt.Sprintf("%q is a directory; archive it first (for example tar -czf)", srcPath))
+		}
+		mode := info.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if strings.TrimSpace(modeText) != "" {
+			parsed, parseErr := strconv.ParseUint(strings.TrimSpace(modeText), 8, 32)
+			if parseErr != nil || parsed > 0o777 {
+				return clierror.New("SW_CP_MODE_INVALID", fmt.Sprintf("--mode %q must be an octal permission such as 0644 or 0755", modeText))
+			}
+			mode = os.FileMode(parsed)
+		}
+		row, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", dstMachine, false)
+		if err != nil {
+			return err
+		}
+		if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
+			return err
+		}
+		var res machineCPResult
+		handled := false
+		if !resume {
+			res, handled, err = tryNativeMachineTransfer(cmd, options, access, localHost, row, "upload", srcPath, dstPath, mode, true, networkScope)
+			if err != nil {
+				return err
+			}
+		}
+		if !handled {
+			targetName := qualifiedMachineTarget(row)
+			upRes, upErr := pushFileFromDiskViaDaemonExec(cmd.Context(), access, localHost, targetName, srcPath, dstPath, mode, timeoutSeconds)
+			if upErr != nil {
+				return upErr
+			}
+			res = machineCPResult{
+				Machine:     row.Machine,
+				Instance:    row.ProviderInstance,
+				Direction:   "upload",
+				Source:      srcPath,
+				Destination: dstPath,
+				Bytes:       int64(upRes.Bytes),
+				Chunks:      upRes.Chunks,
+				Route:       "exec-ranges",
+				SHA256:      upRes.SHA256,
+			}
+			if upRes.Chunks <= 1 {
+				res.Route = "exec-inline"
+			}
+		}
+		if structured(options.format) {
+			return encodeOutput(cmd.OutOrStdout(), options.format, res)
+		}
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s -> %s:%s (%d bytes, sha256:%s)\n",
+			srcPath, cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, dstPath, res.Bytes, res.SHA256[:min(12, len(res.SHA256))])
+		return err
+	}
+
+	// Download: guest -> host.
+	if strings.TrimSpace(srcPath) == "" {
+		return clierror.New("SW_CP_TARGET_INVALID", "remote source path must not be empty")
+	}
+	row, err := ensureDaemonMachine(cmd.Context(), access, localHost, "", srcMachine, false)
+	if err != nil {
+		return err
+	}
+	if err := enforceMachineCPNetworkScope(networkScope, localHost, row); err != nil {
+		return err
+	}
+	localDst := dstPath
+	if info, statErr := os.Stat(localDst); statErr == nil && info.IsDir() {
+		localDst = filepath.Join(localDst, filepath.Base(srcPath))
+	}
+	var res machineCPResult
+	handled := false
+	if !resume {
+		res, handled, err = tryNativeMachineTransfer(cmd, options, access, localHost, row, "download", localDst, srcPath, 0, false, networkScope)
+		if err != nil {
+			return err
+		}
+	}
+	if !handled {
+		targetName := qualifiedMachineTarget(row)
+		dlRes, dlErr := downloadVerifiedFileViaDaemonExec(cmd.Context(), access, verifiedDownloadRequest{
+			Machine:            targetName,
+			LocalHost:          localHost,
+			RemotePath:         srcPath,
+			LocalPath:          localDst,
+			ExpandRelativeHome: true,
+			Resume:             resume,
+			TimeoutSeconds:     resolveMachineCPTimeout(timeoutSeconds),
+			Arg0:               "forge-cp",
+		})
+		if dlErr != nil {
+			return dlErr
+		}
+		res = machineCPResult{
+			Machine:      row.Machine,
+			Instance:     row.ProviderInstance,
+			Direction:    "download",
+			Source:       srcPath,
+			Destination:  localDst,
+			Bytes:        dlRes.Bytes,
+			ResumedBytes: dlRes.ResumedBytes,
+			Chunks:       dlRes.Chunks,
+			Route:        dlRes.Route,
+			SHA256:       dlRes.SHA256,
+		}
+	}
+	if structured(options.format) {
+		return encodeOutput(cmd.OutOrStdout(), options.format, res)
+	}
+	extra := ""
+	if res.Chunks > 1 {
+		extra = fmt.Sprintf(", %d chunks", res.Chunks)
+		if res.ResumedBytes > 0 {
+			extra += fmt.Sprintf(", %d bytes resumed", res.ResumedBytes)
+		}
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "downloaded %s:%s -> %s (%d bytes%s, sha256:%s)\n",
+		cmpOr(row.ProviderInstance, row.Fleet.Provider)+"/"+row.Fleet.Name, srcPath, localDst, res.Bytes, extra, res.SHA256[:min(12, len(res.SHA256))])
+	return err
 }
 
 // parseRemotePath splits `<machine>:<path>` while treating local paths (starting with

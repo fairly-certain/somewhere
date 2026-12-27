@@ -64,3 +64,36 @@ func TestMachineCheckpointCreateSubmitsCapabilityAndRenders(t *testing.T) {
 		}
 	}
 }
+
+func TestMachineCheckpointCreateIncludesCaptureAndHint(t *testing.T) {
+	t.Run("capture on machine result", func(t *testing.T) {
+		var out bytes.Buffer
+		err := renderCheckpointCreateResult(&out, "boat/vm1", "op_cp1", "snap_abc123", map[string]any{
+			"machine":  "boat/vm1",
+			"observed": "stopped",
+			"capture":  "snap_abc123",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		for _, want := range []string{
+			"checkpoint sealed for boat/vm1 (stopped) (op_cp1) capture snap_abc123",
+			"Next: sw machine create <name> --from-snapshot snap_abc123",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing %q in %q", want, got)
+			}
+		}
+	})
+
+	t.Run("capture falls back to sealed member", func(t *testing.T) {
+		res := map[string]any{
+			"sealed": map[string]any{"capture": "snap_from_sealed"},
+		}
+		op := contract.Operation{ID: "op_cp2", State: contract.OperationStateSucceeded, Result: &res}
+		if got := checkpointCapture(op, map[string]any{}); got != "snap_from_sealed" {
+			t.Fatalf("checkpointCapture = %q, want snap_from_sealed", got)
+		}
+	})
+}

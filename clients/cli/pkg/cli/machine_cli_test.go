@@ -245,9 +245,15 @@ func TestMachineDestroyStructuredOutputRequiresYes(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_CONFIRMATION_REQUIRED") || f.deleteCalls != 0 {
 		t.Fatalf("err=%v calls=%d", err, f.deleteCalls)
 	}
-	var analysis cliDestructionAnalysis
-	if json.Unmarshal([]byte(stdout), &analysis) != nil || analysis.Machine != "int-9054" {
-		t.Fatalf("analysis was not rendered before refusing: %q", stdout)
+	var resp structuredErrorResponse
+	if decErr := json.Unmarshal([]byte(stdout), &resp); decErr != nil {
+		t.Fatalf("expected structured JSON error on refusal (%v): %q", decErr, stdout)
+	}
+	if resp.Error.Reason == nil || *resp.Error.Reason != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+		t.Fatalf("unexpected error reason: %+v", resp)
+	}
+	if !strings.Contains(resp.NextCommand, "machine destroy") || !strings.Contains(resp.NextCommand, "--yes") {
+		t.Fatalf("expected runnable next_command with --yes, got %q", resp.NextCommand)
 	}
 }
 

@@ -43,30 +43,45 @@ type createManyResult struct {
 	Machines  []createdMachine `json:"machines" yaml:"machines"`
 }
 
+type createManyErrorResponse struct {
+	ContractVersion contract.ContractVersion `json:"contract_version" yaml:"contract_version"`
+	Operation       string                   `json:"operation,omitempty" yaml:"operation,omitempty"`
+	Retryable       bool                     `json:"retryable" yaml:"retryable"`
+	NextCommand     string                   `json:"next_command,omitempty" yaml:"next_command,omitempty"`
+	Error           contract.ErrorDetail     `json:"error" yaml:"error"`
+	Requested       int                      `json:"requested" yaml:"requested"`
+	Created         int                      `json:"created" yaml:"created"`
+	Failed          []string                 `json:"failed" yaml:"failed"`
+	Machines        []createdMachine         `json:"machines" yaml:"machines"`
+}
+
 func runMachineCreateMany(cmd *cobra.Command, options *globalOptions, daemon daemonPaths, f lifecycleFlags, name string, count int) error {
 	if count < 1 || count > maxCreateCount {
-		return clierror.New("SW_MACHINE_COUNT_INVALID", fmt.Sprintf("--count %d must be between 1 and %d", count, maxCreateCount))
+		return printRefusal(cmd, options.format, clierror.New("SW_MACHINE_COUNT_INVALID", fmt.Sprintf("--count %d must be between 1 and %d", count, maxCreateCount)))
 	}
 	if f.plan || f.applyPlan != "" {
-		return clierror.New("SW_MACHINE_COUNT_INVALID", "--count cannot be combined with --plan or --apply-plan, which describe one machine")
+		return printRefusal(cmd, options.format, clierror.New("SW_MACHINE_COUNT_INVALID", "--count cannot be combined with --plan or --apply-plan, which describe one machine"))
 	}
-	metadata, err := parseMetadataFlags(f.metadataRaw)
-	if err != nil {
-		return printRefusal(cmd, options.format, err)
+	if f.metadata == nil && len(f.metadataRaw) > 0 {
+		metadata, err := parseMetadataFlags(f.metadataRaw)
+		if err != nil {
+			return printRefusal(cmd, options.format, err)
+		}
+		f.metadata = metadata
 	}
-	f.metadata = metadata
 	explicit := f.key != ""
 	if explicit && !intentKeyPattern.MatchString(f.key) {
-		return clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit")
+		return printRefusal(cmd, options.format, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit"))
 	}
 	if !explicit {
+		var err error
 		if f.key, err = newIntentKey(); err != nil {
-			return err
+			return printRefusal(cmd, options.format, err)
 		}
 	}
 	access, err := daemon.open(cmd)
 	if err != nil {
-		return err
+		return printRefusal(cmd, options.format, err)
 	}
 
 	creator := &machineCreator{cmd: cmd, access: access.withWriteIntent(), flags: f, explicit: explicit, pacer: newStartPacer(f.startWait, cmd.ErrOrStderr())}
@@ -102,17 +117,41 @@ func runMachineCreateMany(cmd *cobra.Command, options *globalOptions, daemon dae
 			result.Created++
 		}
 	}
-	if structured(options.format) {
-		if err := encodeOutput(cmd.OutOrStdout(), options.format, result); err != nil {
-			return err
-		}
-	}
 	if len(result.Failed) == 0 {
+		if structured(options.format) {
+			if err := encodeOutput(cmd.OutOrStdout(), options.format, result); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	failure := clierror.New("SW_MACHINE_CREATE_INCOMPLETE", fmt.Sprintf("%d of %d machines were not created: %s", len(result.Failed), count, strings.Join(result.Failed, ", ")))
+	ctxFlag := ""
+	if ctxName := hintContextFor(cmd, access.client); ctxName != "" {
+		ctxFlag = " --context " + shellQuoteArg(ctxName)
+	}
+	listCmd := fmt.Sprintf("%s%s machine list", cliBinaryName(cmd), ctxFlag)
+	failure := clierror.New("SW_MACHINE_CREATE_INCOMPLETE", fmt.Sprintf("%d of %d machines were not created: %s", len(result.Failed), count, strings.Join(result.Failed, ", "))).
+		WithHint(fmt.Sprintf("Inspect per-machine errors in `machines` and check existing resources with `%s`.", listCmd)).
+		WithNextCommand(listCmd)
 	if cmd.Context().Err() != nil {
-		return failure.WithHint("The daemon carries on with the ones already sent. Check them with sw machine list.").WithExitCode(exitOperationCancelled)
+		failure = failure.WithHint(fmt.Sprintf("The daemon carries on with the ones already sent. Check them with `%s`.", listCmd)).WithExitCode(exitOperationCancelled)
+	}
+	if structured(options.format) {
+		errResp := structuredErrorWithFallback(cmd, failure)
+		combined := createManyErrorResponse{
+			ContractVersion: errResp.ContractVersion,
+			Operation:       errResp.Operation,
+			Retryable:       errResp.Retryable,
+			NextCommand:     errResp.NextCommand,
+			Error:           errResp.Error,
+			Requested:       result.Requested,
+			Created:         result.Created,
+			Failed:          result.Failed,
+			Machines:        result.Machines,
+		}
+		if err := encodeOutput(cmd.OutOrStdout(), options.format, combined); err != nil {
+			return err
+		}
 	}
 	return failure
 }
@@ -158,7 +197,14 @@ type machineCreator struct {
 func (c *machineCreator) create(ctx context.Context, target, key string) createdMachine {
 	machine := createdMachine{Machine: target, Status: "created"}
 	fail := func(err error) createdMachine {
-		detail := structuredError(err)
+		detail := structuredErrorWithFallback(c.cmd, err)
+		if detail.Error.Hint == nil || strings.TrimSpace(*detail.Error.Hint) == "" {
+			hint := "Inspect the daemon and machine state before retrying."
+			if detail.NextCommand != "" {
+				hint = fmt.Sprintf("Run `%s` for command options or inspect the daemon/machine state before retrying.", detail.NextCommand)
+			}
+			detail.Error.Hint = &hint
+		}
 		machine.Status, machine.Error, machine.err = "failed", &detail, err
 		return machine
 	}
@@ -169,7 +215,8 @@ func (c *machineCreator) create(ctx context.Context, target, key string) created
 		machine.Tries = attempt
 		tryKey := startAttemptKey(key, attempt)
 		if !intentKeyPattern.MatchString(tryKey) {
-			return fail(clierror.New("SW_INTENT_KEY", fmt.Sprintf("the key %q is over 128 characters; use a shorter --key", tryKey)))
+			return fail(clierror.New("SW_INTENT_KEY", fmt.Sprintf("the key %q is over 128 characters; use a shorter --key", tryKey)).
+				WithHint("Pass a shorter --key (1 to 128 letters, digits, dots, dashes, and underscores, starting with a letter or digit)."))
 		}
 		capability := lifecycleCapabilities[machineOpCreate]
 		op, fresh, authority, err := c.access.submitRoot(ctx, capability, tryKey, c.explicit, c.flags.arguments(target))

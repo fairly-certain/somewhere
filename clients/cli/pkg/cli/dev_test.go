@@ -382,6 +382,25 @@ func TestDevSnapshotRefreshWireSequenceAndDevStatusJSONError(t *testing.T) {
 		t.Fatalf("unexpected snapshot refresh result: %+v err=%v", snapRes, err)
 	}
 
+	// When machine.checkpoint.v1 returns machine.capture, prefer it over checkpoint op ID.
+	f.flatResult = func(op *contract.Operation) (map[string]any, bool) {
+		if op.Capability == capability.MachineCheckpointV1 {
+			return map[string]any{
+				"checkpoint": "op_cp_fallback",
+				"machine":    map[string]any{"capture": "snap_capture_preferred"},
+			}, true
+		}
+		return map[string]any{"ok": true}, true
+	}
+	stdoutCapture, _, err := runCLIWithFake(t, f, &devHybridRunner{}, "--config", cfgPath, "dev", "snapshot", "refresh", "--instance", "boat-dev", "-o", "json")
+	if err != nil {
+		t.Fatalf("dev snapshot refresh (capture) failed: %v", err)
+	}
+	var snapResCapture devSnapshotRefreshResult
+	if err := json.Unmarshal([]byte(stdoutCapture), &snapResCapture); err != nil || snapResCapture.NewSnapshot != "snap_capture_preferred" {
+		t.Fatalf("expected NewSnapshot=snap_capture_preferred, got %+v err=%v", snapResCapture, err)
+	}
+
 	// Structured JSON error parity for dev status/down outside a Git repo.
 	t.Chdir(t.TempDir())
 	for _, sub := range []string{"status", "down"} {

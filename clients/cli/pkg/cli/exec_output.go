@@ -12,6 +12,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"golang.org/x/term"
 )
@@ -32,6 +33,22 @@ type execJSONRecord struct {
 	Machine    string `json:"machine" yaml:"machine"`
 	Cwd        string `json:"cwd,omitempty" yaml:"cwd,omitempty"`
 	LogFile    string `json:"log_file,omitempty" yaml:"log_file,omitempty"`
+}
+
+type execJSONErrorRecord struct {
+	ContractVersion contract.ContractVersion `json:"contract_version" yaml:"contract_version"`
+	Operation       string                   `json:"operation,omitempty" yaml:"operation,omitempty"`
+	Retryable       bool                     `json:"retryable" yaml:"retryable"`
+	NextCommand     string                   `json:"next_command,omitempty" yaml:"next_command,omitempty"`
+	Error           contract.ErrorDetail     `json:"error" yaml:"error"`
+	ExitCode        int                      `json:"exit_code" yaml:"exit_code"`
+	Stdout          string                   `json:"stdout" yaml:"stdout"`
+	Stderr          string                   `json:"stderr" yaml:"stderr"`
+	Truncated       bool                     `json:"truncated" yaml:"truncated"`
+	DurationMS      int64                    `json:"duration_ms" yaml:"duration_ms"`
+	Machine         string                   `json:"machine" yaml:"machine"`
+	Cwd             string                   `json:"cwd,omitempty" yaml:"cwd,omitempty"`
+	LogFile         string                   `json:"log_file,omitempty" yaml:"log_file,omitempty"`
 }
 
 type execOutputBudget struct {
@@ -173,9 +190,9 @@ func rewriteOversizedArgv(argv []string) ([]string, string) {
 	return []string{"sh", "-s"}, "exec " + strings.Join(quoted, " ") + "\n"
 }
 
-// prepareExecInput handles --script, --clean-env, stdin piping, and oversized argv/stdin
+// prepareExecInputWithOptions handles --script, --clean-env, stdin piping, and oversized argv/stdin
 // transport so callers never hit SW_ENTRY_TOO_LARGE.
-func prepareExecInput(ctx context.Context, argv []string, dir, scriptPath string, cleanEnv, interactive bool, stdin io.Reader, stdinMode string, waiting func()) (preparedExecInput, error) {
+func prepareExecInputWithOptions(ctx context.Context, argv []string, dir, scriptPath string, cleanEnv, interactive bool, stdin io.Reader, stdinMode string, stdinOpts execStdinOptions, waiting func()) (preparedExecInput, error) {
 	out := preparedExecInput{
 		Argv: append([]string(nil), argv...),
 	}
@@ -206,7 +223,7 @@ func prepareExecInput(ctx context.Context, argv []string, dir, scriptPath string
 		return out, nil
 	}
 
-	stdinBytes, unclaimed, err := readExecStdin(ctx, stdin, stdinMode, waiting)
+	stdinBytes, unclaimed, err := readExecStdinWithOptions(ctx, stdin, stdinMode, stdinOpts, waiting)
 	if err != nil {
 		return out, err
 	}
@@ -263,7 +280,12 @@ func writeOutputLog(targetPath, stdout, stderr string) error {
 		}
 		buf.WriteString(stderr)
 	}
-	return atomicfile.Write(targetPath, buf.Bytes(), 0o600, 0o750)
+	if err := atomicfile.Write(targetPath, buf.Bytes(), 0o600, 0o750); err != nil {
+		return clierror.New("SW_EXEC_LOG_WRITE_FAILED", fmt.Sprintf("cannot write --log-file %s", targetPath)).
+			WithCause(err).
+			WithHint("Check that the --log-file parent directory exists and is writable, or choose a different path.")
+	}
+	return nil
 }
 
 // applyOutputBudget writes full logs if configured or auto-spilled, emits tailed output,
@@ -281,7 +303,7 @@ func applyOutputBudget(stdout, stderr, opID string, exitCode int, budget execOut
 	}
 	if logPath != "" {
 		if err := writeOutputLog(logPath, stdout, stderr); err != nil {
-			return fmt.Errorf("write --log-file %s: %w", logPath, err)
+			return err
 		}
 	}
 

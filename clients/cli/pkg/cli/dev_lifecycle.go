@@ -356,8 +356,15 @@ func newDevSnapshotRefreshCommand(options *globalOptions, daemon daemonPaths, co
 				if cpErr != nil {
 					return cpErr
 				}
-				if id, ok := cp["checkpoint"].(string); ok {
-					res.NewSnapshot = id
+				if m, ok := cp["machine"].(map[string]any); ok {
+					if capture, ok := m["capture"].(string); ok && strings.TrimSpace(capture) != "" {
+						res.NewSnapshot = strings.TrimSpace(capture)
+					}
+				}
+				if res.NewSnapshot == "" {
+					if id, ok := cp["checkpoint"].(string); ok {
+						res.NewSnapshot = id
+					}
 				}
 				if delErr != nil {
 					return delErr

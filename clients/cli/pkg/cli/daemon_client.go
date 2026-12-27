@@ -439,13 +439,17 @@ func (e *daemonRefusal) asCLIError() *clierror.Error {
 	switch {
 	case isOutcomeUnknown:
 		out = out.WithHint(outcomeUnknownHint(opID))
+		if opID != "" {
+			out = out.WithNextCommand("sw operation follow " + opID)
+		}
 	case code == "SW_CONTEXT_BOUNDARY_VIOLATION":
 		hint := ""
 		if e.detail.Hint != nil {
 			hint = *e.detail.Hint
 		}
-		if !strings.Contains(hint, "--context") {
-			if m := contextOwnerPattern.FindStringSubmatch(e.detail.Message); len(m) == 2 {
+		if m := contextOwnerPattern.FindStringSubmatch(e.detail.Message); len(m) == 2 {
+			out = out.WithNextCommand("sw context use " + m[1])
+			if !strings.Contains(hint, "--context") {
 				hint = fmt.Sprintf("Re-run with --context %s (or switch with 'sw context use %s').", m[1], m[1])
 			}
 		}

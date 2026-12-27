@@ -13,7 +13,9 @@ type Error struct {
 	Message     string
 	Operation   string
 	Hint        string
+	NextCommand string
 	Suggestions []string
+	Details     any
 	Cause       error
 	Status      int
 	// Quiet marks an outcome the person chose, such as cancelling a picker:
@@ -38,9 +40,21 @@ func (e *Error) WithHint(hint string) *Error {
 	return e
 }
 
+// WithNextCommand records a concrete runnable command to resolve or advance this error.
+func (e *Error) WithNextCommand(cmd string) *Error {
+	e.NextCommand = cmd
+	return e
+}
+
 // WithSuggestions adds concrete alternatives.
 func (e *Error) WithSuggestions(suggestions ...string) *Error {
 	e.Suggestions = append(e.Suggestions, suggestions...)
+	return e
+}
+
+// WithDetails attaches structured refusal context for JSON/YAML callers.
+func (e *Error) WithDetails(details any) *Error {
+	e.Details = details
 	return e
 }
 

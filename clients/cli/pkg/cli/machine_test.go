@@ -77,11 +77,22 @@ func TestMachineDryRunNeverNeedsPrompt(t *testing.T) {
 // would otherwise render as "safe: all committed".
 func TestMachineDestroyOfAnUnknownMachinePrintsNoVerdict(t *testing.T) {
 	f := startExecFakeDaemon(t)
-	for _, args := range [][]string{{"--dry-run"}, {"--yes"}, {"--dry-run", "--output", "json"}} {
+	for _, args := range [][]string{{"--dry-run"}, {"--yes"}} {
 		stdout, _, err := f.run("", append([]string{"machine", "destroy", "int-1002"}, args...)...)
 		if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_NOT_FOUND") || stdout != "" {
 			t.Fatalf("%v: stdout=%q err=%v", args, stdout, err)
 		}
+	}
+	stdoutJSON, _, err := f.run("", "machine", "destroy", "int-1002", "--dry-run", "--output", "json")
+	if err == nil || !strings.Contains(err.Error(), "SW_MACHINE_NOT_FOUND") {
+		t.Fatalf("[--dry-run --output json]: stdout=%q err=%v", stdoutJSON, err)
+	}
+	var resp structuredErrorResponse
+	if decErr := json.Unmarshal([]byte(stdoutJSON), &resp); decErr != nil {
+		t.Fatalf("[--dry-run --output json]: expected structured JSON error (%v): %q", decErr, stdoutJSON)
+	}
+	if resp.Error.Reason == nil || *resp.Error.Reason != "SW_MACHINE_NOT_FOUND" || strings.Contains(stdoutJSON, `"safe"`) {
+		t.Fatalf("[--dry-run --output json]: unexpected JSON error response: %s", stdoutJSON)
 	}
 	var snap viewMachine
 	snap.Host, snap.Machine, snap.ProviderInstance, snap.Observed = "lab", "apple/base", "local", "snapshot"

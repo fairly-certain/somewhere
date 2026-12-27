@@ -272,3 +272,102 @@ func TestMachineCreateDoesNotBypassLongStartLimitOnRerun(t *testing.T) {
 		t.Fatalf("rerun bypassed long start limit and accepted %d ops, want 1", f.accepted)
 	}
 }
+
+func TestMachineCreateCountForwardsFromSnapshotAndTTL(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 27, 19, 0, 0, 0, time.UTC)
+	prevNow := machineCreateNow
+	machineCreateNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() { machineCreateNow = prevNow })
+
+	f := newFakeForged(t)
+	if _, _, err := f.run(t, "machine", "create", "pool", "--count", "2", "--from-snapshot", "snap_pool_1", "--ttl", "1h", "--ttl-fixed"); err != nil {
+		t.Fatalf("machine create --count failed: %v", err)
+	}
+	if len(f.sent) != 2 {
+		t.Fatalf("sent %d intents, want 2", len(f.sent))
+	}
+	for _, in := range f.sent {
+		if in.Arguments["from"] != "snap_pool_1" {
+			t.Errorf("machine %v: from=%v, want snap_pool_1", in.Arguments["machine"], in.Arguments["from"])
+		}
+		if in.Arguments["ttl_seconds"] != float64(3600) || in.Arguments["ttl_mode"] != "fixed" || in.Arguments["reap_action"] != "delete" {
+			t.Errorf("machine %v: unexpected ttl args %v", in.Arguments["machine"], in.Arguments)
+		}
+		if _, hasLease := in.Arguments["lease_until"]; hasLease {
+			t.Errorf("machine %v: CLI must not compute lease_until: %v", in.Arguments["machine"], in.Arguments)
+		}
+		if _, hasMeta := in.Arguments["metadata"]; hasMeta {
+			t.Errorf("machine %v: CLI must not inject ttl metadata: %v", in.Arguments["machine"], in.Arguments["metadata"])
+		}
+	}
+}
+
+func TestMachineCreateRestoreRateLimitPacingAndBatchJSONError(t *testing.T) {
+	t.Run("single from-snapshot create retries restore rate limit", func(t *testing.T) {
+		slept := fakeStartTime(t)
+		f := newFakeForged(t)
+		limitStarts(f, 1, "SW_PROVIDER_RATE_LIMITED (restore): You used all 12 sandbox starts included in the last minute.")
+		stdout, _, err := f.run(t, "machine", "create", "restored-1", "--from-snapshot", "snap_1", "--start-wait", "2m")
+		if err != nil || !strings.HasPrefix(stdout, "created restored-1\n") {
+			t.Fatalf("stdout=%q err=%v", stdout, err)
+		}
+		if len(*slept) != 1 || (*slept)[0] != startLimitPause {
+			t.Fatalf("slept=%v, want [%v]", *slept, startLimitPause)
+		}
+	})
+
+	t.Run("batch from-snapshot create retries restore rate limit", func(t *testing.T) {
+		slept := fakeStartTime(t)
+		f := newFakeForged(t)
+		limitStarts(f, 1, "SW_PROVIDER_RATE_LIMITED (restore): You used all 12 sandbox starts included in the last minute.")
+		if _, _, err := f.run(t, "machine", "create", "restored-pool", "--count", "2", "--from-snapshot", "snap_1", "--start-wait", "2m"); err != nil {
+			t.Fatalf("batch restore create failed: %v", err)
+		}
+		if len(*slept) == 0 {
+			t.Fatalf("expected pacer wait on restore rate limit")
+		}
+	})
+
+	t.Run("typed SW_PROVIDER_RATE_LIMITED without action prefix is recognised", func(t *testing.T) {
+		limit, ok := readStartLimit(clierror.New("SW_PROVIDER_RATE_LIMITED", "too many requests"), time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC))
+		if !ok || limit.facts != "too many requests" {
+			t.Fatalf("readStartLimit = (%+v, %v), want ok=true", limit, ok)
+		}
+		if _, ok := readStartLimit(clierror.New("SW_PROVIDER_RATE_LIMITED", "SW_PROVIDER_RATE_LIMITED (exec): too many commands"), time.Now()); ok {
+			t.Fatal("exec rate limit must not be treated as start limit")
+		}
+	})
+
+	t.Run("batch partial failure emits single combined JSON error document", func(t *testing.T) {
+		fakeStartTime(t)
+		f := newFakeForged(t)
+		f.lifecycleFailure = func(op *contract.Operation) *contract.ErrorDetail {
+			if fmt.Sprint((*op.Arguments)["machine"]) == "part-2" {
+				return childFailed("boom on part-2")
+			}
+			return nil
+		}
+		stdout, _, err := f.run(t, "machine", "create", "part", "--count", "2", "-o", "json")
+		if cliErrorCode(err) != "SW_MACHINE_CREATE_INCOMPLETE" {
+			t.Fatalf("err=%v, want SW_MACHINE_CREATE_INCOMPLETE", err)
+		}
+		dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(stdout)))
+		var resp createManyErrorResponse
+		if decErr := dec.Decode(&resp); decErr != nil {
+			t.Fatalf("invalid combined JSON (%v):\n%s", decErr, stdout)
+		}
+		var trailing any
+		if trailErr := dec.Decode(&trailing); trailErr != io.EOF {
+			t.Fatalf("expected single JSON document, trailing err=%v val=%v", trailErr, trailing)
+		}
+		if len(resp.Machines) != 2 || resp.Created != 1 || len(resp.Failed) != 1 || resp.Failed[0] != "part-2" {
+			t.Fatalf("unexpected combined counts/machines: %+v", resp)
+		}
+		if resp.Error.Reason == nil || *resp.Error.Reason != "SW_MACHINE_CREATE_INCOMPLETE" {
+			t.Fatalf("missing structured error.reason: %+v", resp.Error)
+		}
+		if resp.ContractVersion == 0 || resp.NextCommand == "" {
+			t.Fatalf("missing contract_version or next_command: %+v", resp)
+		}
+	})
+}
