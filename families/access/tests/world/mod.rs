@@ -47,6 +47,8 @@ pub(crate) fn destination(
         credential: Credential::Header("PRIVATE-TOKEN".into()),
         methods: methods.iter().map(|m| (*m).to_owned()).collect(),
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        allowed_hosts: Vec::new(),
+        configurable_base: false,
     }
 }
 

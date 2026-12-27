@@ -435,7 +435,8 @@ fn compose(
     let brokered = (brokering || bundle_destinations).then(|| {
         Arc::new(
             crate::access::Brokered::new(access.clone(), &access_file, &paths.state, clock.clone())
-                .with_contexts(config.contexts.clone()),
+                .with_contexts(config.contexts.clone())
+                .with_destination_overrides(config.destinations.clone()),
         )
     });
     let terminals = Arc::new(crate::terminal::TerminalHub::new());

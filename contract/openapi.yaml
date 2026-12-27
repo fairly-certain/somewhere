@@ -3020,6 +3020,13 @@ components:
         credential: { description: "How the broker adds the secret." }
         methods: { type: array, items: { type: string } }
         paths: { type: array, items: { type: string } }
+        allowed_hosts:
+          type: array
+          items: { type: string }
+          description: "Optional hostname allowlist (exact DNS hosts or *.suffix patterns) restricting runtime base overrides."
+        configurable_base:
+          type: boolean
+          description: "True when the host may override this destination's base URL from [destinations.<name>].base subject to allowed_hosts."
     BundleProvider:
       type: object
       required: [kind, verbs, constraints, class, sockets, ready, sealed]

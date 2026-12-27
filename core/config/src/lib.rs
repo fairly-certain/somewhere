@@ -25,6 +25,7 @@ pub mod bundles;
 pub mod bundles_lock;
 mod context_boundary;
 pub mod contexts;
+pub mod destinations;
 pub mod format;
 pub mod placement;
 pub mod project;
@@ -41,6 +42,7 @@ pub use contexts::{
     encode_namespace_env, read_active_context, resolve_context, valid_context_name,
     valid_gcp_account, write_active_context,
 };
+pub use destinations::{DestinationOverride, valid_destination_name, validate_destination_base};
 pub use format::{discover_workspace_blueprint, discover_workspace_config};
 pub use placement::{
     ComputeAllowanceConfig, Cost, HostPressureConfig, PlacementConfig, PlacementTerms,
@@ -357,6 +359,9 @@ pub struct Config {
     /// Pluggable secret providers and named bindings (`secrets:` in `config.toml` / `forge.yaml`).
     #[serde(default, skip_serializing_if = "SecretsConfig::is_empty")]
     pub secrets: SecretsConfig,
+    /// Runtime destination base overrides (`destinations:` in `config.toml` / `forge.yaml`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub destinations: BTreeMap<String, DestinationOverride>,
 }
 
 impl Config {
@@ -371,6 +376,7 @@ impl Config {
         bundles::validate(&self.bundle_registries, &self.bundles)?;
         self.placement.validate()?;
         contexts::validate_contexts(self.default_context.as_deref(), &self.contexts)?;
+        destinations::validate(&self.destinations)?;
         Ok(())
     }
 
@@ -574,6 +580,11 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     }
     bundles::validate(&bundle_registries, &bundles_cfg)?;
     let (default_context, contexts_cfg) = contexts::load_section(path, &document, &mut owned)?;
+    let destinations_cfg = destinations::parse_destinations(path, &document)?;
+    if let Some(raw) = document.get("destinations").filter(|v| !v.is_null()) {
+        owned.insert("destinations".to_owned(), raw.clone());
+    }
+    destinations::validate(&destinations_cfg)?;
     if let Some(mode) = &fleet.tailnet
         && !matches!(mode.as_str(), "" | "host")
     {
@@ -630,6 +641,7 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
         default_context,
         contexts: contexts_cfg,
         secrets: secrets_cfg,
+        destinations: destinations_cfg,
     })
 }
 

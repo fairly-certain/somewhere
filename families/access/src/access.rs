@@ -637,6 +637,8 @@ mod gcp_ttl_tests {
             credential: Credential::GcpBearer,
             methods: vec!["GET".into()],
             paths: vec!["/compute/v1/projects/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         }
         .checked()
         .expect("valid destination");

@@ -19,7 +19,7 @@ use sw_broker::protocol::{FromBroker, ToBroker, Verdict};
 use sw_compute::{Clock, ProcessRunner};
 use sw_config::ContextConfig;
 use sw_core::Daemon;
-use sw_family_access::{Access, Answer, Ask, Destination, Destinations};
+use sw_family_access::{Access, Answer, Ask};
 use sw_kernel::{ContextId, EffectFuture, Seq};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -75,6 +75,8 @@ pub struct Brokered {
     executable: PathBuf,
     roots: Option<PathBuf>,
     contexts: crate::contexts::BrokerContextGate,
+    /// Runtime `[destinations.<name>].base` overrides applied fail-closed on bundle declare.
+    destination_overrides: BTreeMap<String, String>,
     sockets: Mutex<BTreeMap<String, Socket>>,
     /// Each bundle process's socket and live reference count, by principal (K3): opened at
     /// module start in its private directory, closed only when the last process referencing
@@ -112,6 +114,7 @@ impl Brokered {
             executable,
             roots: file.roots.clone(),
             contexts: crate::contexts::BrokerContextGate::default(),
+            destination_overrides: BTreeMap::new(),
             sockets: Mutex::new(BTreeMap::new()),
             bundles: Mutex::new(BTreeMap::new()),
             waiting: Mutex::new(BTreeMap::new()),
@@ -128,6 +131,17 @@ impl Brokered {
     pub fn with_contexts(mut self, contexts: BTreeMap<String, ContextConfig>) -> Self {
         crate::contexts::bind_context_policies(&self.access, &contexts);
         self.contexts.config_contexts = contexts;
+        self
+    }
+
+    /// Attaches runtime `[destinations.<name>].base` overrides validated fail-closed
+    /// against each destination's `configurable_base` and `allowed_hosts`.
+    #[must_use]
+    pub fn with_destination_overrides(
+        mut self,
+        overrides: BTreeMap<String, sw_config::DestinationOverride>,
+    ) -> Self {
+        self.destination_overrides = crate::access_overrides::extract_overrides(overrides);
         self
     }
 
@@ -562,11 +576,10 @@ impl sw_extensions::Brokering for Brokered {
         channel: &str,
         destinations: &[Value],
     ) -> Result<(), String> {
-        let list: Vec<Destination> = destinations
-            .iter()
-            .map(|d| serde_json::from_value(d.clone()).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let destinations = Destinations::new(list).map_err(|e| e.to_string())?;
+        let destinations = crate::access_overrides::apply_destination_overrides(
+            destinations,
+            &self.destination_overrides,
+        )?;
         if let Some(ctx) = crate::contexts::bundle_principal_context(principal) {
             self.bind_principal_context(principal, &ctx);
         }
@@ -643,7 +656,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use sw_compute::{ProcessError, SecretReader};
-    use sw_family_access::{Credential, GrantRow};
+    use sw_family_access::{Credential, Destination, Destinations, GrantRow};
     use sw_family_accounts::store::Store;
     use sw_family_accounts::values::Environment;
 
@@ -669,6 +682,8 @@ mod tests {
             credential: Credential::Bearer,
             methods: vec!["GET".into()],
             paths: vec!["/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         }])
         .expect("a destination");
         let access = Arc::new(Access::new(destinations, Arc::new(Secret), Arc::new(at)));
@@ -879,6 +894,8 @@ mod tests {
             credential: Credential::Bearer,
             methods: vec!["GET".into()],
             paths: vec!["/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         }])
         .expect("dest");
 

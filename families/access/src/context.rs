@@ -395,6 +395,8 @@ mod tests {
                 credential: Credential::Bearer,
                 methods: vec!["GET".into()],
                 paths: vec!["/".into()],
+                allowed_hosts: Vec::new(),
+                configurable_base: false,
             },
             Destination {
                 name: "gitlab".into(),
@@ -403,6 +405,8 @@ mod tests {
                 credential: Credential::Header("PRIVATE-TOKEN".into()),
                 methods: vec!["GET".into()],
                 paths: vec!["/api/v4/".into()],
+                allowed_hosts: Vec::new(),
+                configurable_base: false,
             },
             Destination {
                 name: "proget".into(),
@@ -411,6 +415,8 @@ mod tests {
                 credential: Credential::Header("X-ApiKey".into()),
                 methods: vec!["GET".into()],
                 paths: vec!["/".into()],
+                allowed_hosts: Vec::new(),
+                configurable_base: false,
             },
         ])
         .expect("destinations");

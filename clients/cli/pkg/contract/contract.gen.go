@@ -3010,7 +3010,13 @@ type BundleCapabilityWhenBusy string
 // BundleDestination One HTTPS destination of a bundle (K3), in the shape of access.yaml's: name is the first segment of a request's path on the broker's socket; base is the service's https URL; account names where the person keeps the secret, an environment variable's name in capitals, <account>/<field> in the accounts store, or gcloud[:<account>] for gcp_bearer, never a value; credential says how the broker adds it: {"header": <name>}, "bearer", "gcp_bearer", or {"basic": {"user": <user>}}. methods and paths bound what a grant may allow.
 type BundleDestination struct {
 	Account string `json:"account"`
-	Base    string `json:"base"`
+
+	// AllowedHosts Optional hostname allowlist (exact DNS hosts or *.suffix patterns) restricting runtime base overrides.
+	AllowedHosts *[]string `json:"allowed_hosts,omitempty"`
+	Base         string    `json:"base"`
+
+	// ConfigurableBase True when the host may override this destination's base URL from [destinations.<name>].base subject to allowed_hosts.
+	ConfigurableBase *bool `json:"configurable_base,omitempty"`
 
 	// Credential How the broker adds the secret.
 	Credential interface{} `json:"credential"`

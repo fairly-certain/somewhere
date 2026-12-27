@@ -738,7 +738,13 @@ impl ::std::convert::TryFrom<::std::string::String> for BundleCapabilityWhenBusy
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct BundleDestination {
     pub account: BundleDestinationAccount,
+    ///Optional hostname allowlist (exact DNS hosts or *.suffix patterns) restricting runtime base overrides.
+    #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
+    pub allowed_hosts: ::std::vec::Vec<::std::string::String>,
     pub base: BundleDestinationBase,
+    ///True when the host may override this destination's base URL from [destinations.<name>].base subject to allowed_hosts.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub configurable_base: ::std::option::Option<bool>,
     ///How the broker adds the secret.
     pub credential: ::serde_json::Value,
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]

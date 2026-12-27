@@ -72,6 +72,12 @@ pub struct Destination {
     /// The path prefixes a grant may allow, each starting with `/`.
     #[serde(default = "every_path")]
     pub paths: Vec<String>,
+    /// Allowed host patterns for runtime base overrides (exact DNS names or `*.<domain>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    /// Whether operators may override `base` at runtime via `[destinations.<name>].base`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configurable_base: bool,
 }
 
 fn every_method() -> Vec<String> {
@@ -170,7 +176,28 @@ impl Destination {
                 self.paths
             )));
         }
+        let mut normalized_hosts = Vec::with_capacity(self.allowed_hosts.len());
+        for pattern in &self.allowed_hosts {
+            normalized_hosts.push(
+                crate::destination_base::validate_allowed_host_pattern(pattern).map_err(bad)?,
+            );
+        }
+        self.allowed_hosts = normalized_hosts;
         Ok(self)
+    }
+
+    /// Validates a runtime `base` override against `configurable_base` and `allowed_hosts`,
+    /// returning the normalized `https://` URL with no trailing slash.
+    pub fn validate_override_base(&self, override_base: &str) -> Result<String, Invalid> {
+        crate::destination_base::validate_override_base(self, override_base)
+    }
+
+    /// Returns a cloned destination with `base` replaced by the validated runtime override.
+    pub fn with_runtime_base(&self, override_base: &str) -> Result<Destination, Invalid> {
+        let normalized = self.validate_override_base(override_base)?;
+        let mut updated = self.clone();
+        updated.base = normalized;
+        updated.checked()
     }
 
     /// The methods and paths a grant asks for, narrowed to this destination's, or refused
@@ -254,6 +281,8 @@ mod tests {
             credential: Credential::Header("PRIVATE-TOKEN".into()),
             methods: vec!["GET".into(), "POST".into()],
             paths: vec!["/api/v4/".into(), "/group/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         }
     }
 

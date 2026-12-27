@@ -392,3 +392,62 @@ fn syncing_and_replication_blocked_peers_do_not_emit_tailscale_hint() {
         blocked.hint
     );
 }
+
+#[test]
+fn bridge_outdated_humanizes_cleanly_for_modal_and_readiness() {
+    let input = IssuesInput {
+        local_daemon_id: "dmn_local".into(),
+        providers_rows: vec![json!({
+            "owner": "dmn_local",
+            "reachable": true,
+            "current": {
+                "instance": "modal",
+                "kind": "modal",
+                "health": "unavailable",
+                "detail": "SW_BRIDGE_OUTDATED: Modal bridge API v1 is too old; run modal deploy providers/compute/modal/bridge/app.py"
+            }
+        })],
+        readiness_rows: vec![json!({
+            "subject": "machine:cloud-x",
+            "step": "api",
+            "holds": false,
+            "detail": "SW_BRIDGE_OUTDATED: cloud-x bridge protocol mismatch"
+        })],
+        ..IssuesInput::default()
+    };
+
+    let issues = derive_issues(&input);
+    let modal = issues
+        .iter()
+        .find(|i| i.instance.as_deref() == Some("modal"))
+        .expect("modal bridge outdated issue");
+    assert_eq!(modal.title, "Modal bridge needs an upgrade");
+    assert_eq!(
+        modal.hint.as_deref(),
+        Some("modal deploy providers/compute/modal/bridge/app.py")
+    );
+    assert!(
+        modal
+            .detail
+            .contains("modal deploy providers/compute/modal/bridge/app.py"),
+        "{modal:?}"
+    );
+    assert!(
+        !modal.title.contains("SW_"),
+        "title must stay humanized: {modal:?}"
+    );
+    assert!(
+        modal
+            .technical_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("SW_BRIDGE_OUTDATED")),
+        "technical_detail must preserve raw code: {modal:?}"
+    );
+
+    let cloud = issues
+        .iter()
+        .find(|i| i.instance.as_deref() == Some("cloud-x"))
+        .expect("cloud-x bridge outdated readiness issue");
+    assert_eq!(cloud.title, "Cloud-x bridge needs an upgrade");
+    assert_eq!(cloud.hint.as_deref(), Some("sw provider list --refresh"));
+}

@@ -112,6 +112,11 @@ fn has_non_404_http_status(raw_lc: &str) -> bool {
     false
 }
 
+pub(super) fn is_bridge_outdated(raw_detail: &str) -> bool {
+    raw_detail.contains("SW_BRIDGE_OUTDATED")
+        || raw_detail.to_ascii_lowercase().contains("bridge_outdated")
+}
+
 pub(super) fn is_endpoint_404(raw_detail: &str) -> bool {
     let raw_lc = raw_detail.to_ascii_lowercase();
     if has_non_404_http_status(&raw_lc) || is_auth_failure(raw_detail) {
@@ -203,6 +208,43 @@ pub(super) fn humanize_provider(
         || kind.eq_ignore_ascii_case("modal")
         || raw_lc.contains("modal bridge")
         || raw_lc.contains("modal upstream target not found");
+    if is_bridge_outdated(raw_detail) {
+        let label = if is_modal {
+            "Modal".to_owned()
+        } else {
+            provider_display_name(instance, kind)
+        };
+        let (title, remediation) = match peer_name {
+            Some(peer) => (format!("{label} bridge on {peer} needs an upgrade"), None),
+            None => (
+                format!("{label} bridge needs an upgrade"),
+                Some("open_compute".into()),
+            ),
+        };
+        let (detail, hint) = if is_modal {
+            (
+                "The deployed Modal bridge is older than this daemon expects. Redeploy it with `modal deploy providers/compute/modal/bridge/app.py`."
+                    .into(),
+                Some("modal deploy providers/compute/modal/bridge/app.py".into()),
+            )
+        } else {
+            let cleaned = strip_wrapper_prefixes(raw_detail);
+            let detail = if cleaned.is_empty() {
+                format!("The deployed {label} bridge is older than this daemon expects.")
+            } else {
+                cleaned.to_owned()
+            };
+            (detail, Some("sw provider list --refresh".into()))
+        };
+        return HumanizedIssue {
+            title,
+            detail,
+            hint,
+            remediation,
+            technical_detail,
+        };
+    }
+
     if is_endpoint_404(raw_detail) {
         let label = if is_modal {
             "Modal".to_owned()
@@ -414,6 +456,7 @@ pub(super) fn humanize_readiness(
             );
         }
         if is_apple_container_stopped(inst_str, "", raw_detail)
+            || is_bridge_outdated(raw_detail)
             || is_endpoint_404(raw_detail)
             || is_auth_failure(raw_detail)
         {

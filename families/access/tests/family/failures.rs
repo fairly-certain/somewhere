@@ -329,6 +329,8 @@ async fn every_failure_and_receipt_is_the_table() {
         credential: Credential::Bearer,
         methods: vec!["GET".into(), "POST".into()],
         paths: vec!["/v1/".into()],
+        allowed_hosts: Vec::new(),
+        configurable_base: false,
     };
     access.declare_bundle(
         BUNDLE,

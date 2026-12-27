@@ -47,6 +47,8 @@ fn destinations() -> Destinations {
             credential: Credential::Header("PRIVATE-TOKEN".into()),
             methods: vec!["GET".into(), "POST".into()],
             paths: vec!["/api/v4/".into(), "/group/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         },
         Destination {
             name: "model".into(),
@@ -55,6 +57,8 @@ fn destinations() -> Destinations {
             credential: Credential::Header("x-api-key".into()),
             methods: vec!["POST".into()],
             paths: vec!["/v1/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         },
         Destination {
             name: "proget".into(),
@@ -63,6 +67,8 @@ fn destinations() -> Destinations {
             credential: Credential::Header("X-ApiKey".into()),
             methods: vec!["GET".into()],
             paths: vec!["/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         },
     ])
     .expect("the destinations")
@@ -572,6 +578,8 @@ async fn a_bundles_process_reaches_only_the_destinations_it_declares() {
         credential: Credential::Bearer,
         methods: vec!["GET".into(), "POST".into()],
         paths: vec!["/v1/".into()],
+        allowed_hosts: Vec::new(),
+        configurable_base: false,
     };
     access.declare_bundle(
         &principal,
@@ -637,6 +645,8 @@ async fn contexts_isolate_shared_destination_grants_leases_and_revocations() {
             credential: Credential::Bearer,
             methods: vec!["GET".into(), "POST".into()],
             paths: vec!["/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         }
         .checked()
         .expect("personal github.com"),
@@ -650,6 +660,8 @@ async fn contexts_isolate_shared_destination_grants_leases_and_revocations() {
             credential: Credential::Bearer,
             methods: vec!["GET".into(), "POST".into()],
             paths: vec!["/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
         }
         .checked()
         .expect("work github.com"),
