@@ -773,7 +773,7 @@ func readInstalledModalBridgeBase(bundlesRoot string) string {
 	}
 	candidates = append(candidates, filepath.Join(bundleDir, "manifest.json"))
 	for _, manifestPath := range candidates {
-		data, err := os.ReadFile(manifestPath) // #nosec G304,G703 -- canonical bundle manifest (cur validated as a single path segment above).
+		data, err := os.ReadFile(manifestPath) // #nosec G304,G703 -- canonical bundle manifest under validated bundleDir.
 		if err != nil {
 			continue
 		}
@@ -822,7 +822,7 @@ func typeScriptBuildArgsAndEnv(name, configPath, bundlesRoot string) ([]string, 
 	return []string{"--env=MODAL_BRIDGE_BASE*"}, map[string]string{"MODAL_BRIDGE_BASE": base}
 }
 
-func buildTypeScriptKind(ctx context.Context, errOut io.Writer, options *globalOptions, daemon daemonPaths, dir string) (string, string, error) {
+func buildTypeScriptKind(ctx context.Context, errOut io.Writer, _ *globalOptions, _ daemonPaths, dir string) (string, string, error) {
 	bunBin, err := findBun()
 	if err != nil {
 		return "", "", err
@@ -840,19 +840,15 @@ func buildTypeScriptKind(ctx context.Context, errOut io.Writer, options *globalO
 	if err := os.MkdirAll(releaseDir, 0o750); err != nil {
 		return "", "", err
 	}
-	cfgPath, _ := resolveProviderConfigPath(options)
-	bundlesRoot, _ := canonicalBundlesRoot(options, daemon)
-	extraArgs, extraEnv := typeScriptBuildArgsAndEnv(name, cfgPath, bundlesRoot)
+	// Do not bake host MODAL_BRIDGE_BASE or other host secrets into compiled bundles or
+	// manifest.json during default installs; hosts configure overrides via [destinations.<name>].
 	executable := filepath.Join(releaseDir, name)
-	buildArgs := []string{"build", "--compile"}
-	buildArgs = append(buildArgs, extraArgs...)
-	buildArgs = append(buildArgs, "--outfile", executable, entry)
+	buildArgs := []string{"build", "--compile", "--outfile", executable, entry}
 	r := runner.ExecRunner{}
 	if _, err := r.Run(ctx, runner.Command{
 		Name:   bunBin,
 		Args:   buildArgs,
 		Dir:    absDir,
-		Env:    extraEnv,
 		Stdout: errOut,
 		Stderr: errOut,
 	}); err != nil {
@@ -860,11 +856,12 @@ func buildTypeScriptKind(ctx context.Context, errOut io.Writer, options *globalO
 	}
 	bundle := filepath.Join(target, "sw-bundle")
 	if _, err := r.Run(ctx, runner.Command{
-		Name:   executable,
-		Args:   []string{"manifest", bundle},
-		Env:    extraEnv,
-		Stdout: errOut,
-		Stderr: errOut,
+		Name:     executable,
+		Args:     []string{"manifest", bundle},
+		CleanEnv: true,
+		Env:      map[string]string{"PATH": "/usr/bin:/bin"},
+		Stdout:   errOut,
+		Stderr:   errOut,
 	}); err != nil {
 		return "", "", fmt.Errorf("%s manifest: %w", executable, err)
 	}
@@ -1079,16 +1076,15 @@ func installBuiltProviderBundleWithDaemon(ctx context.Context, out io.Writer, op
 		name:            {data: exeBytes, mode: 0o555},
 	}
 	record := map[string]any{"executable": name, "executable_sha256": sum, "trust": "trusted"}
-	// The last conformance report counts only when it ran the same executable.
+	// The last conformance report counts only when it strictly verifies against this exact build.
+	var conformanceErr error
 	if text, err := os.ReadFile(filepath.Join(filepath.Dir(bundle), "sw-conform", "report.json")); err == nil { // #nosec G304 -- the kind's own report.
-		var report struct {
-			ExecutableSHA256 string "json:\"executable_sha256\""
-		}
-		if json.Unmarshal(text, &report) == nil && report.ExecutableSHA256 == sum {
-			digest := sha256.Sum256(text)
-			record["conformance"] = "sha256:" + hex.EncodeToString(digest[:])
+		if confDigest, vErr := verifyInstallConformanceReport(text, manifest.Bundle, genDigest, sum); vErr == nil {
+			record["conformance"] = confDigest
 			// swd reads the report itself when a person raises the kind's class (K4).
 			stagedFiles[conformanceFile] = bundleFileSpec{data: text, mode: 0o444}
+		} else {
+			conformanceErr = vErr
 		}
 	}
 	installText, err := json.MarshalIndent(record, "", "  ")
@@ -1120,7 +1116,11 @@ func installBuiltProviderBundleWithDaemon(ctx context.Context, out io.Writer, op
 	_, _ = fmt.Fprintf(out, "Installed %s into %s.\n", manifest.Bundle, into)
 	reportInstalledGeneration(ctx, out, daemon, bundlesRoot, manifest.Bundle, genDigest)
 	if _, ok := record["conformance"]; !ok {
-		_, _ = fmt.Fprintln(out, "No conformance report of this build was found: run sw provider conform first to record one.")
+		if conformanceErr != nil {
+			_, _ = fmt.Fprintf(out, "Conformance report rejected (not recorded in install.json): %v\n", conformanceErr)
+		} else {
+			_, _ = fmt.Fprintln(out, "No conformance report of this build was found: run sw provider conform first to record one.")
+		}
 	}
 	if instance != "" {
 		added, err := upsertConfigInstance(cfgPath, instance, manifest.Provider.Kind)

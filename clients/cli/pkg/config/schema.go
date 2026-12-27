@@ -32,6 +32,7 @@ type Config struct {
 	Updates          Updates                         `yaml:"updates" json:"updates"`
 	BundleRegistries map[string]BundleRegistryConfig `yaml:"bundle_registries,omitempty" json:"bundle_registries,omitempty"`
 	Bundles          map[string]BundleDesiredConfig  `yaml:"bundles,omitempty" json:"bundles,omitempty"`
+	Destinations     map[string]DestinationOverride  `yaml:"destinations,omitempty" json:"destinations,omitempty"`
 	DefaultContext   string                          `yaml:"default_context,omitempty" json:"default_context,omitempty"`
 	Contexts         map[string]ContextConfig        `yaml:"contexts,omitempty" json:"contexts,omitempty"`
 }
@@ -425,4 +426,10 @@ func (b BundleDesiredConfig) EffectiveTrust() string {
 		return "untrusted"
 	}
 	return strings.TrimSpace(b.Trust)
+}
+
+// DestinationOverride configures an HTTPS base URL override for a named broker destination
+// under `destinations.<name>` (matching Rust's `[destinations.<name>]` config table).
+type DestinationOverride struct {
+	Base string `yaml:"base" json:"base"`
 }

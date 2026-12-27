@@ -31,6 +31,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 )
 
 const (
@@ -1093,10 +1094,10 @@ func updateBundleOffline(
 	conformanceOK := false
 	conformanceDetail := "missing conformance.json"
 	if len(fetched.ConformanceJSON) > 0 {
-		sum := sha256.Sum256(fetched.ConformanceJSON)
-		conformanceDigest = "sha256:" + hex.EncodeToString(sum[:])
 		if len(fetched.ConformanceSig) > 0 {
-			if ok, detail := verifyConformanceArtifact(ctx, fetched.ConformanceJSON, fetched.ConformanceSig, signersPath, genDigest, fetched.ExecutableSHA256); ok {
+			if ok, detail := verifyConformanceArtifact(ctx, bundleID, fetched.ConformanceJSON, fetched.ConformanceSig, signersPath, genDigest, fetched.ExecutableSHA256); ok {
+				sum := sha256.Sum256(fetched.ConformanceJSON)
+				conformanceDigest = "sha256:" + hex.EncodeToString(sum[:])
 				conformanceOK = true
 				conformanceDetail = detail
 			} else {
@@ -1339,6 +1340,26 @@ func rollbackBundleOffline(ctx context.Context, bundlesRoot, cfgDir, cfgPath str
 	installMap["trust"] = hostTrust
 	if effectiveSigner != "" {
 		installMap["signer"] = effectiveSigner
+	}
+	// Revalidate historical conformance.json against the rolled-back generation and
+	// executable SHA-256 before preserving conformance metadata on disk or in bundles.lock.
+	keepConformance := false
+	if confSpec, hasConfFile := restoredFiles[conformanceFile]; hasConfFile && len(confSpec.data) > 0 {
+		if recordedRaw, hasRecorded := installMap["conformance"]; hasRecorded {
+			if recordedDigest, ok := recordedRaw.(string); ok {
+				if verifiedDigest, vErr := verifyInstallConformanceReport(confSpec.data, bundleID, prevLocked.BundleGeneration, prevMeta.ExecutableSHA256); vErr == nil && strings.TrimSpace(recordedDigest) == verifiedDigest {
+					installMap["conformance"] = verifiedDigest
+					prevLocked.ConformanceDigest = verifiedDigest
+					keepConformance = true
+				}
+			}
+		}
+	}
+	if !keepConformance {
+		delete(installMap, "conformance")
+		delete(restoredFiles, conformanceFile)
+		delete(restoredFiles, bundleConformanceSig)
+		prevLocked.ConformanceDigest = ""
 	}
 	installBytes, err := json.MarshalIndent(installMap, "", "  ")
 	if err != nil {
@@ -1631,17 +1652,10 @@ func lockedBundleFromPayloadDir(dir, id, registryName, reference string) (config
 }
 
 func computeBundleGeneration(manifestDigest, executableSHA256 string) (string, error) {
-	d, err := kernel.DigestOf(map[string]string{
-		"manifest":   manifestDigest,
-		"executable": executableSHA256,
-	})
-	if err != nil {
-		return "", err
-	}
-	return string(d), nil
+	return updater.BundleGenerationDigest(manifestDigest, executableSHA256)
 }
 
-func verifyConformanceArtifact(ctx context.Context, reportBytes, sigBytes []byte, signersPath, generation, executableSHA256 string) (bool, string) {
+func verifyConformanceArtifact(ctx context.Context, bundleID string, reportBytes, sigBytes []byte, signersPath, generation, executableSHA256 string) (bool, string) {
 	rawSigners, err := os.ReadFile(signersPath) // #nosec G304 -- bundle-signers beside forge.yaml.
 	if err != nil {
 		return false, "missing bundle-signers"
@@ -1687,25 +1701,8 @@ func verifyConformanceArtifact(ctx context.Context, reportBytes, sigBytes []byte
 	if !verified {
 		return false, "conformance.sig invalid"
 	}
-	var report struct {
-		Generation       string `json:"generation"`
-		ExecutableSHA256 string `json:"executable_sha256"`
-		Counts           struct {
-			Failed  int `json:"failed"`
-			Skipped int `json:"skipped"`
-		} `json:"counts"`
-	}
-	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		return false, "conformance.json is not valid JSON"
-	}
-	if report.Generation != generation {
-		return false, fmt.Sprintf("conformance generation %q != %s", report.Generation, generation)
-	}
-	if report.ExecutableSHA256 != executableSHA256 {
-		return false, "conformance executable_sha256 mismatch"
-	}
-	if report.Counts.Failed != 0 || report.Counts.Skipped != 0 {
-		return false, fmt.Sprintf("conformance counts failed=%d skipped=%d", report.Counts.Failed, report.Counts.Skipped)
+	if _, err := verifyInstallConformanceReport(reportBytes, bundleID, generation, executableSHA256); err != nil {
+		return false, err.Error()
 	}
 	return true, "verified"
 }

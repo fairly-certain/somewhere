@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -65,7 +66,21 @@ type VersionRange struct {
 
 // PlatformRelease holds the components shipped for a single OS/architecture platform.
 type PlatformRelease struct {
-	Components map[string]ComponentRelease `json:"components" yaml:"components"`
+	Components map[string]ComponentRelease   `json:"components" yaml:"components"`
+	Bundles    map[string]BundleReleaseEntry `json:"bundles,omitempty" yaml:"bundles,omitempty"`
+}
+
+// BundleReleaseEntry describes an optional staged first-party bundle shipped alongside
+// a platform's host components in release-manifest.json.
+type BundleReleaseEntry struct {
+	Bundle           string `json:"bundle" yaml:"bundle"`
+	Version          string `json:"version" yaml:"version"`
+	Digest           string `json:"digest" yaml:"digest"` // sha256:... of manifest.json
+	Archive          string `json:"archive,omitempty" yaml:"archive,omitempty"`
+	ArchiveSHA256    string `json:"archive_sha256,omitempty" yaml:"archive_sha256,omitempty"`
+	ExecutableName   string `json:"executable_name,omitempty" yaml:"executable_name,omitempty"`
+	ExecutableSHA256 string `json:"executable_sha256,omitempty" yaml:"executable_sha256,omitempty"`
+	Size             int64  `json:"size,omitempty" yaml:"size,omitempty"`
 }
 
 // ComponentRelease describes a single binary component in a release.
@@ -231,6 +246,59 @@ func validateManifestMetadata(manifest ReleaseManifest) error {
 				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("component %s/%s is missing archive metadata", platform, compName))
 			}
 		}
+		if err := validateBundleReleaseEntries(platform, plat.Bundles); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var releaseBundleIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+
+func isValidPrefixedSHA256(value string) bool {
+	rest, ok := strings.CutPrefix(value, "sha256:")
+	return ok && isValidSHA256Hex(rest)
+}
+
+func isSafeBundleFilename(name string) bool {
+	return name != "" &&
+		name != "." &&
+		name != ".." &&
+		!strings.HasPrefix(name, ".") &&
+		!strings.ContainsAny(name, `/\`) &&
+		filepath.Base(name) == name
+}
+
+func validateBundleReleaseEntries(platform string, bundles map[string]BundleReleaseEntry) error {
+	for id, entry := range bundles {
+		if !releaseBundleIDPattern.MatchString(id) {
+			return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s has invalid bundle ID", platform, id))
+		}
+		if entry.Bundle != id {
+			return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s entry bundle %q does not match key", platform, id, entry.Bundle))
+		}
+		if strings.TrimSpace(entry.Version) == "" {
+			return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s version is empty", platform, id))
+		}
+		if !isValidPrefixedSHA256(entry.Digest) {
+			return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s digest %q must be sha256:<64-hex>", platform, id, entry.Digest))
+		}
+		if entry.Archive != "" || entry.ArchiveSHA256 != "" {
+			if !isSafeBundleFilename(entry.Archive) || !isValidPrefixedSHA256(entry.ArchiveSHA256) {
+				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s has invalid archive metadata", platform, id))
+			}
+			if entry.Size <= 0 {
+				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s archive size must be positive", platform, id))
+			}
+		}
+		if entry.ExecutableName != "" || entry.ExecutableSHA256 != "" {
+			if !isSafeBundleFilename(entry.ExecutableName) || !isValidPrefixedSHA256(entry.ExecutableSHA256) {
+				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s has invalid executable metadata", platform, id))
+			}
+			if entry.Size <= 0 {
+				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s/%s executable size must be positive", platform, id))
+			}
+		}
 	}
 	return nil
 }
@@ -352,10 +420,112 @@ func scanDistLayout(dir string, out map[string]PlatformRelease) error {
 			}
 		}
 		if len(comps) > 0 {
-			out[platform] = PlatformRelease{Components: comps}
+			bundles, err := scanDistBundles(filepath.Join(dir, platform, "bundles"))
+			if err != nil {
+				return err
+			}
+			out[platform] = PlatformRelease{Components: comps, Bundles: bundles}
 		}
 	}
 	return nil
+}
+
+// scanDistBundles discovers optional staged first-party bundles under
+// dist/<platform>/bundles/<bundle-id>/ (containing manifest.json and one regular executable).
+// Returns nil when the bundles directory is absent so existing manifests remain unchanged.
+func scanDistBundles(bundlesDir string) (map[string]BundleReleaseEntry, error) {
+	entries, err := os.ReadDir(bundlesDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot read %s", bundlesDir)).WithCause(err)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	var out map[string]BundleReleaseEntry
+	for _, entry := range entries {
+		bundleID := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(bundleID, ".") {
+			continue
+		}
+		if !releaseBundleIDPattern.MatchString(bundleID) {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("invalid staged bundle directory name %q under %s", bundleID, bundlesDir))
+		}
+		bundlePath := filepath.Join(bundlesDir, bundleID)
+		manifestPath := filepath.Join(bundlePath, "manifest.json")
+		manifestRaw, err := os.ReadFile(filepath.Clean(manifestPath)) // #nosec G304 -- staged dist bundle manifest.
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot read %s", manifestPath)).WithCause(err)
+		}
+		manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestRaw))
+		if err != nil {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot digest %s", manifestPath)).WithCause(err)
+		}
+		var parsed struct {
+			Bundle  string `json:"bundle"`
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(manifestRaw, &parsed); err != nil {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot parse %s", manifestPath)).WithCause(err)
+		}
+		if parsed.Bundle != bundleID {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("%s declares bundle %q, expected %q", manifestPath, parsed.Bundle, bundleID))
+		}
+		if strings.TrimSpace(parsed.Version) == "" {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("%s is missing version", manifestPath))
+		}
+		exeName, exePath, err := findSingleBundleExecutable(bundlePath)
+		if err != nil {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("staged bundle %s: %s", bundleID, err.Error()))
+		}
+		exeHex, exeSize, err := fileSHA256AndSize(exePath)
+		if err != nil {
+			return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot hash %s", exePath)).WithCause(err)
+		}
+		if out == nil {
+			out = make(map[string]BundleReleaseEntry)
+		}
+		out[bundleID] = BundleReleaseEntry{
+			Bundle:           bundleID,
+			Version:          parsed.Version,
+			Digest:           string(manifestDigest),
+			ExecutableName:   exeName,
+			ExecutableSHA256: "sha256:" + exeHex,
+			Size:             exeSize,
+		}
+	}
+	return out, nil
+}
+
+func findSingleBundleExecutable(dir string) (name, path string, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", err
+	}
+	var foundName, foundPath string
+	count := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		if !isSafeBundleFilename(entry.Name()) {
+			return "", "", fmt.Errorf("unsafe executable name %q", entry.Name())
+		}
+		foundName = entry.Name()
+		foundPath = filepath.Join(dir, entry.Name())
+		count++
+	}
+	if count != 1 {
+		return "", "", fmt.Errorf("expected exactly 1 executable file, found %d", count)
+	}
+	return foundName, foundPath, nil
 }
 
 func scanReleaseAssetsLayout(dir string, out map[string]PlatformRelease) error {
@@ -392,10 +562,152 @@ func scanReleaseAssetsLayout(dir string, out map[string]PlatformRelease) error {
 			}
 		}
 		if len(comps) > 0 {
-			out[platform] = PlatformRelease{Components: comps}
+			bundles, err := scanReleaseAssetsBundles(dir, platform)
+			if err != nil {
+				return err
+			}
+			out[platform] = PlatformRelease{Components: comps, Bundles: bundles}
 		}
 	}
 	return nil
+}
+
+// scanReleaseAssetsBundles discovers optional bundle archives in the flat release-assets
+// directory matching <bundle-id>_<os>_<arch>.tar.gz (skipping host components), validates
+// each archive safely, and populates PlatformRelease.Bundles entries.
+func scanReleaseAssetsBundles(dir, platform string) (map[string]BundleReleaseEntry, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot read %s", dir)).WithCause(err)
+	}
+	hostComps := make(map[string]bool)
+	for _, spec := range HostComponents(platform) {
+		hostComps[spec.Name] = true
+	}
+	suffix := "_" + strings.ReplaceAll(platform, "-", "_") + ".tar.gz"
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	var out map[string]BundleReleaseEntry
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		bundleID := strings.TrimSuffix(name, suffix)
+		if hostComps[bundleID] || !releaseBundleIDPattern.MatchString(bundleID) || !isSafeBundleFilename(name) {
+			continue
+		}
+		archivePath := filepath.Join(dir, name)
+		info, statErr := os.Lstat(archivePath)
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		bundleEntry, ok, inspectErr := inspectReleaseAssetBundleArchive(archivePath, name, bundleID)
+		if inspectErr != nil {
+			return nil, inspectErr
+		}
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]BundleReleaseEntry)
+		}
+		out[bundleID] = bundleEntry
+	}
+	return out, nil
+}
+
+func inspectReleaseAssetBundleArchive(archivePath, archiveName, bundleID string) (BundleReleaseEntry, bool, error) {
+	archiveBytes, err := readRegularNoFollowBounded(archivePath, maxBundleArchiveBytes)
+	if err != nil {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot read bundle archive %s", archivePath)).WithCause(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
+	if err != nil {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("cannot decompress bundle archive %s", archiveName)).WithCause(err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	var manifestRaw []byte
+	var exeName string
+	var exeBytes []byte
+	exeCount := 0
+	seen := make(map[string]bool)
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("cannot read bundle archive %s", archiveName)).WithCause(err)
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("refusing symlink or hardlink entry %q in bundle archive %s", hdr.Name, archiveName))
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("refusing non-regular entry %q in bundle archive %s", hdr.Name, archiveName))
+		}
+		if strings.Contains(hdr.Name, "\\") || strings.Contains(hdr.Name, "..") || filepath.IsAbs(hdr.Name) {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("unsafe entry %q in bundle archive %s", hdr.Name, archiveName))
+		}
+		name := filepath.Base(hdr.Name)
+		if !isSafeBundleFilename(name) || hdr.Name != name {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("unsafe entry %q in bundle archive %s", hdr.Name, archiveName))
+		}
+		if seen[name] {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("duplicate entry %q in bundle archive %s", name, archiveName))
+		}
+		seen[name] = true
+		if hdr.Size < 0 || total+hdr.Size > maxBundleArchiveBytes {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("bundle archive %s exceeds size limit", archiveName))
+		}
+		body, readErr := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
+		if readErr != nil || int64(len(body)) != hdr.Size {
+			return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_ARCHIVE_INVALID", fmt.Sprintf("invalid entry %q in bundle archive %s", name, archiveName))
+		}
+		total += hdr.Size
+		if name == "manifest.json" {
+			manifestRaw = body
+		}
+		if hdr.Mode&0o111 != 0 && name != "install.json" {
+			exeCount++
+			exeName = name
+			exeBytes = body
+		}
+	}
+	if len(manifestRaw) == 0 {
+		return BundleReleaseEntry{}, false, nil
+	}
+	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestRaw))
+	if err != nil {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot digest manifest.json in %s", archiveName)).WithCause(err)
+	}
+	var parsed struct {
+		Bundle  string `json:"bundle"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(manifestRaw, &parsed); err != nil {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("cannot parse manifest.json in %s", archiveName)).WithCause(err)
+	}
+	if parsed.Bundle != bundleID {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("%s manifest.json declares bundle %q, expected %q", archiveName, parsed.Bundle, bundleID))
+	}
+	if strings.TrimSpace(parsed.Version) == "" {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("%s manifest.json is missing version", archiveName))
+	}
+	if exeCount != 1 {
+		return BundleReleaseEntry{}, false, clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle archive %s must contain exactly 1 executable file, found %d", archiveName, exeCount))
+	}
+	return BundleReleaseEntry{
+		Bundle:           bundleID,
+		Version:          parsed.Version,
+		Digest:           string(manifestDigest),
+		Archive:          archiveName,
+		ArchiveSHA256:    "sha256:" + sha256BytesHex(archiveBytes),
+		ExecutableName:   exeName,
+		ExecutableSHA256: "sha256:" + sha256BytesHex(exeBytes),
+		Size:             int64(len(archiveBytes)),
+	}, true, nil
 }
 
 func buildMacClientRelease(releaseVersion, zipPath, appcastPath string) (ClientRelease, error) {

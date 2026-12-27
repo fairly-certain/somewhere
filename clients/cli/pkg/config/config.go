@@ -226,6 +226,7 @@ var daemonSections = map[string]yaml.Kind{
 	"vpns":              yaml.MappingNode,
 	"bundle_registries": yaml.MappingNode,
 	"bundles":           yaml.MappingNode,
+	"destinations":      yaml.MappingNode,
 	"default_context":   yaml.ScalarNode,
 	"contexts":          yaml.MappingNode,
 }
@@ -274,6 +275,23 @@ func decodeDynamicSections(cfg *Config, document *yaml.Node, path string) error 
 					cfg.Bundles = make(map[string]BundleDesiredConfig)
 				}
 				cfg.Bundles[id] = desired
+				return nil
+			}); err != nil {
+				return err
+			}
+		case "destinations":
+			if err := decodeDynamicMapSection(value, path, section, func(name string, entry *yaml.Node) error {
+				if err := checkStrictSubMapping(entry, path, section+"."+name); err != nil {
+					return err
+				}
+				var dest DestinationOverride
+				if err := decodeStrictNode(entry, &dest, path, section+"."+name); err != nil {
+					return err
+				}
+				if cfg.Destinations == nil {
+					cfg.Destinations = make(map[string]DestinationOverride)
+				}
+				cfg.Destinations[name] = dest
 				return nil
 			}); err != nil {
 				return err

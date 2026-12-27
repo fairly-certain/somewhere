@@ -968,7 +968,16 @@ pub(crate) fn run_nested_boot_orphan_cleanup_and_untrusted_to_trusted_sync_gate(
         write_tx_dir(&bundle_dir.join(&v2_hex), &m2_text, &s2_text, &e2_bytes, &e2_sha);
         std::fs::write(bundle_dir.join(installed::CURRENT), &v2_hex).expect("write .current v2");
 
-        let conformance_body = r#"{"passed":true,"suite":"w3-r13"}"#.to_owned();
+        let conformance_body = json!({
+            "bundle": TX_BUNDLE,
+            "generation": gen1.to_string(),
+            "executable_sha256": e1_sha,
+            "passed": true,
+            "suite": "w3-r13",
+            "counts": { "passed": 1, "failed": 0, "skipped": 0 },
+            "lines": [{ "parts": [{ "outcome": "pass" }] }]
+        })
+        .to_string();
         let expected_conformance = format!("sha256:{}", sha256_hex(conformance_body.as_bytes()));
         let fetcher: Arc<dyn BundleFetcher> = Arc::new(QueueFetcher(Mutex::new(VecDeque::from([
             FetchedBundle {

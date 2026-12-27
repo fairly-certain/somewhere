@@ -219,14 +219,6 @@ pub(crate) fn verify_fetched_and_stage(
     if let Some(sig) = &fetched.bundle_sig {
         write_atomic(&staging.join(SIGNATURE), sig.as_bytes())?;
     }
-    let mut conformance_digest = None;
-    if let Some(conf) = &fetched.conformance_json {
-        write_atomic(&staging.join(CONFORMANCE), conf.as_bytes())?;
-        conformance_digest = Some(format!("sha256:{}", sha256_hex(conf.as_bytes())));
-    }
-    if let Some(conf_sig) = &fetched.conformance_sig {
-        write_atomic(&staging.join(CONFORMANCE_SIGNATURE), conf_sig.as_bytes())?;
-    }
 
     let trust = settings
         .desired_trust
@@ -333,6 +325,39 @@ pub(crate) fn verify_fetched_and_stage(
         return Err(failed(reason, "bundle is missing bundle.sig"));
     };
 
+    let report_valid = fetched.conformance_json.as_deref().map(|raw| {
+        class::verify_conformance_report(
+            raw.as_bytes(),
+            &new_gen.to_string(),
+            &actual_sha,
+            Some(manifest.id()),
+        )
+    });
+    let (conformance_ok, conformance_reason) = check_signed_conformance(
+        fetched.conformance_json.as_deref(),
+        fetched.conformance_sig.as_deref(),
+        &new_gen.to_string(),
+        &actual_sha,
+        manifest.id(),
+        &settings.config_dir,
+    );
+    let conformance_digest = match (
+        &fetched.conformance_json,
+        &fetched.conformance_sig,
+        &report_valid,
+    ) {
+        (Some(conf), Some(conf_sig), Some(Ok(()))) if conformance_ok => {
+            write_atomic(&staging.join(CONFORMANCE), conf.as_bytes())?;
+            write_atomic(&staging.join(CONFORMANCE_SIGNATURE), conf_sig.as_bytes())?;
+            Some(format!("sha256:{}", sha256_hex(conf.as_bytes())))
+        }
+        (Some(conf), None, Some(Ok(()))) => {
+            write_atomic(&staging.join(CONFORMANCE), conf.as_bytes())?;
+            Some(format!("sha256:{}", sha256_hex(conf.as_bytes())))
+        }
+        _ => None,
+    };
+
     write_install(
         staging,
         &InstallRecord {
@@ -362,13 +387,6 @@ pub(crate) fn verify_fetched_and_stage(
         ProviderClass::Authoritative { chain } => Some(chain.links().to_vec()),
         ProviderClass::EvidenceOnly => None,
     });
-    let (conformance_ok, conformance_reason) = check_signed_conformance(
-        fetched.conformance_json.as_deref(),
-        fetched.conformance_sig.as_deref(),
-        &new_gen.to_string(),
-        &actual_sha,
-        &settings.config_dir,
-    );
     let can_promote =
         trust == Trust::Trusted && sig_verified && prior_chain.is_some() && conformance_ok;
     let auto_promoted = can_promote && args.promote_authoritative != Some(false);
@@ -421,6 +439,7 @@ fn check_signed_conformance(
     conformance_sig: Option<&str>,
     generation: &str,
     executable_sha256: &str,
+    bundle: &str,
     config_dir: &Path,
 ) -> (bool, String) {
     let Some(report_str) = conformance_json else {
@@ -432,30 +451,15 @@ fn check_signed_conformance(
     if let Err(err) = signature::verify_conformance(report_str.as_bytes(), sig_str, config_dir) {
         return (false, format!("conformance.sig invalid: {err}"));
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(report_str) else {
-        return (false, "conformance.json is not valid JSON".into());
-    };
-    if parsed["generation"].as_str() != Some(generation) {
-        return (
-            false,
-            format!(
-                "conformance generation {:?} != {generation}",
-                parsed["generation"]
-            ),
-        );
+    match class::verify_conformance_report(
+        report_str.as_bytes(),
+        generation,
+        executable_sha256,
+        Some(bundle),
+    ) {
+        Ok(()) => (true, "verified".into()),
+        Err(why) => (false, why),
     }
-    if parsed["executable_sha256"].as_str() != Some(executable_sha256) {
-        return (false, "conformance executable_sha256 mismatch".into());
-    }
-    let failed = parsed["counts"]["failed"].as_u64();
-    let skipped = parsed["counts"]["skipped"].as_u64();
-    if failed != Some(0) || skipped != Some(0) {
-        return (
-            false,
-            format!("conformance counts failed={failed:?} skipped={skipped:?}"),
-        );
-    }
-    (true, "verified".into())
 }
 
 static MODULES_REGISTRY: std::sync::LazyLock<
@@ -591,5 +595,269 @@ mod tests {
             err.message
         );
         assert!(!dst.exists());
+    }
+
+    fn ssh_keygen(dir: &Path, args: &[&str]) -> bool {
+        match std::process::Command::new("ssh-keygen")
+            .args(args)
+            .current_dir(dir)
+            .output()
+        {
+            Ok(out) => {
+                assert!(out.status.success(), "ssh-keygen {args:?}: {out:?}");
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn ssh_sign(dir: &Path, key: &Path, namespace: &str, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write to sign");
+        let sig_path = dir.join(format!("{name}.sig"));
+        let _ = std::fs::remove_file(&sig_path);
+        assert!(ssh_keygen(
+            dir,
+            &[
+                "-q",
+                "-Y",
+                "sign",
+                "-f",
+                key.to_str().expect("key path"),
+                "-n",
+                namespace,
+                path.to_str().expect("file path"),
+            ]
+        ));
+        std::fs::read_to_string(&sig_path).expect("read sig")
+    }
+
+    #[test]
+    fn failed_skipped_or_incomplete_conformance_reports_never_record_in_install_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_dir = dir.path().join("keys");
+        let cfg_dir = dir.path().join("config");
+        std::fs::create_dir_all(&key_dir).expect("mkdir keys");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        if !ssh_keygen(
+            &key_dir,
+            &[
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "tester",
+                "-f",
+                "id_ed25519",
+            ],
+        ) {
+            eprintln!("skipped: no ssh-keygen");
+            return;
+        }
+        let key = key_dir.join("id_ed25519");
+        let pubkey = std::fs::read_to_string(key_dir.join("id_ed25519.pub")).expect("pubkey");
+        std::fs::write(
+            cfg_dir.join(signature::SIGNERS),
+            format!("tester@example namespaces=\"sw-bundle,sw-conformance\" {pubkey}"),
+        )
+        .expect("write signers");
+
+        let cfg_schema = json!({"type": "object"});
+        let cfg_text = cfg_schema.to_string();
+        let cfg_digest = sw_digest::digest::<sw_digest::Schema>(&cfg_text)
+            .expect("schema digest")
+            .to_string();
+        let schemas_json = json!({ cfg_digest.clone(): cfg_schema }).to_string();
+        let manifest_json = json!({
+            "bundle": "conf-test",
+            "version": "1.0.0",
+            "publisher": "acme",
+            "host": "subprocess",
+            "host_protocol": {"min": 1, "max": 2},
+            "platforms": [crate::manifest::platform()],
+            "configuration": cfg_digest,
+            "secrets": [],
+            "devices": [],
+            "permissions": [],
+            "network": [],
+            "optional": [],
+            "requires": [],
+            "limits": {"in_flight": 1},
+            "code_role": {
+                "kind": "scoped-git",
+                "verbs": ["resolve"],
+                "class": "evidence_only"
+            },
+            "provides": []
+        })
+        .to_string();
+        let exe_bytes = b"#!/bin/sh\nexit 0\n".to_vec();
+        let exe_sha = sha256_hex(&exe_bytes);
+        let schemas_map: BTreeMap<String, Value> =
+            serde_json::from_str(&schemas_json).expect("schemas");
+        let manifest =
+            crate::manifest::Manifest::read(&manifest_json, &schemas_map).expect("manifest");
+        let generation_id = installed::generation(&manifest.digest, &exe_sha)
+            .expect("gen")
+            .to_string();
+        let stmt = signature::Statement {
+            bundle: "conf-test",
+            version: "1.0.0",
+            platform: &crate::manifest::platform(),
+            manifest: manifest.digest.to_string(),
+            schemas: signature::schemas_digest(&schemas_json).expect("schemas dig"),
+            executable_sha256: &exe_sha,
+        }
+        .text()
+        .expect("stmt");
+        let bundle_sig = ssh_sign(
+            &key_dir,
+            &key,
+            signature::NAMESPACE,
+            "stmt",
+            stmt.as_bytes(),
+        );
+
+        let settings = UpgradeSettings {
+            bundles_dir: dir.path().join("bundles"),
+            config_dir: cfg_dir,
+            work_dir: dir.path().join("work"),
+            confine: crate::confine::Confine {
+                state: dir.path().join("state"),
+                socket: dir.path().join("state/sw.sock"),
+                config: dir.path().join("config"),
+                runtime: None,
+                sockets: Vec::new(),
+            },
+            ceilings: crate::scope::Ceilings::default(),
+            kill_group: std::sync::Arc::new(|_| {}),
+            now: std::sync::Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+            providers: Default::default(),
+            daemon: sw_core::DaemonSlot::default(),
+            desired_trust: BTreeMap::from([("conf-test".into(), Trust::Trusted)]),
+            probe_timeout: std::time::Duration::from_secs(5),
+            default_drain_timeout: std::time::Duration::from_secs(5),
+            fetcher: std::sync::Arc::new(NoopFetcher),
+            modules: None,
+        };
+        let args: UpgradeArgs = serde_json::from_value(json!({
+            "bundle": "conf-test",
+            "trust": "trusted",
+            "promote_authoritative": false
+        }))
+        .expect("upgrade args");
+        let op = OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1);
+
+        let bad_reports = [
+            ("failed", json!({"bundle": "conf-test", "generation": generation_id, "executable_sha256": exe_sha, "counts": {"passed": 2, "failed": 1, "skipped": 0}}).to_string()),
+            ("skipped", json!({"bundle": "conf-test", "generation": generation_id, "executable_sha256": exe_sha, "counts": {"passed": 2, "failed": 0, "skipped": 1}}).to_string()),
+            ("incomplete", json!({"passed": true, "suite": "incomplete"}).to_string()),
+            ("malformed", "{not-json".into()),
+            ("sha_mismatch", json!({"bundle": "conf-test", "generation": generation_id, "executable_sha256": "0".repeat(64), "counts": {"passed": 2, "failed": 0, "skipped": 0}}).to_string()),
+            ("gen_mismatch", json!({"bundle": "conf-test", "generation": format!("sha256:{}", "0".repeat(64)), "executable_sha256": exe_sha, "counts": {"passed": 2, "failed": 0, "skipped": 0}}).to_string()),
+        ];
+        for (idx, (label, report)) in bad_reports.iter().enumerate() {
+            let staging = dir.path().join(format!("stage-{idx}"));
+            let conf_sig = ssh_sign(
+                &key_dir,
+                &key,
+                signature::CONFORMANCE_NAMESPACE,
+                &format!("conf-{idx}"),
+                report.as_bytes(),
+            );
+            let fetched = FetchedBundle {
+                manifest_json: manifest_json.clone(),
+                schemas_json: schemas_json.clone(),
+                executable_name: "conf-exe".into(),
+                executable_bytes: exe_bytes.clone(),
+                executable_sha256: exe_sha.clone(),
+                bundle_sig: Some(bundle_sig.clone()),
+                conformance_json: Some(report.clone()),
+                conformance_sig: Some(conf_sig),
+                signer: Some("tester@example".into()),
+                version: "1.0.0".into(),
+                resolved_reference: None,
+            };
+            let (staged, auto_promoted, evidence) = verify_fetched_and_stage(
+                &settings,
+                &args,
+                &fetched,
+                &staging,
+                dir.path(),
+                None,
+                op,
+            )
+            .unwrap_or_else(|e| panic!("{label}: unexpected err {e}"));
+            assert!(!auto_promoted, "{label}: must not auto-promote");
+            assert!(
+                staged.conformance.is_none(),
+                "{label}: install.json must NOT record conformance"
+            );
+            assert!(
+                !staging.join(CONFORMANCE).exists(),
+                "{label}: bad conformance.json must NOT be staged"
+            );
+            assert_eq!(evidence["conformance_ok"], false, "{label}: {evidence}");
+        }
+
+        // Valid signed report records conformance digest in install.json.
+        let good_report = json!({
+            "bundle": "conf-test",
+            "generation": generation_id,
+            "executable_sha256": exe_sha,
+            "counts": {"passed": 2, "failed": 0, "skipped": 0},
+            "lines": [{"line": "l1", "parts": [{"part": "p1", "outcome": "pass"}, {"part": "p2", "outcome": "pass"}]}]
+        })
+        .to_string();
+        let good_sig = ssh_sign(
+            &key_dir,
+            &key,
+            signature::CONFORMANCE_NAMESPACE,
+            "conf-good",
+            good_report.as_bytes(),
+        );
+        let good_staging = dir.path().join("stage-good");
+        let good_fetched = FetchedBundle {
+            manifest_json,
+            schemas_json,
+            executable_name: "conf-exe".into(),
+            executable_bytes: exe_bytes,
+            executable_sha256: exe_sha,
+            bundle_sig: Some(bundle_sig),
+            conformance_json: Some(good_report.clone()),
+            conformance_sig: Some(good_sig),
+            signer: Some("tester@example".into()),
+            version: "1.0.0".into(),
+            resolved_reference: None,
+        };
+        let (staged, _, evidence) = verify_fetched_and_stage(
+            &settings,
+            &args,
+            &good_fetched,
+            &good_staging,
+            dir.path(),
+            None,
+            op,
+        )
+        .expect("good report");
+        assert_eq!(
+            staged.conformance.as_deref(),
+            Some(format!("sha256:{}", sha256_hex(good_report.as_bytes())).as_str())
+        );
+        assert_eq!(evidence["conformance_ok"], true);
+    }
+
+    #[derive(Debug)]
+    struct NoopFetcher;
+    impl crate::upgrade::BundleFetcher for NoopFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _req: &'a crate::upgrade::FetchRequest,
+        ) -> sw_kernel::EffectFuture<'a, Result<FetchedBundle, crate::upgrade::FetchError>>
+        {
+            Box::pin(async { Err(crate::upgrade::FetchError::FetchFailed("noop".into())) })
+        }
     }
 }

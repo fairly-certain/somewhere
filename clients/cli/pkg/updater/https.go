@@ -318,7 +318,7 @@ func (r githubRelease) asset(name string) (githubAsset, bool) {
 	return githubAsset{}, false
 }
 
-// archiveNames lists each distinct component archive of manifest, refusing any name that is
+// archiveNames lists each distinct component and bundle archive of manifest, refusing any name that is
 // not a plain file name.
 func archiveNames(manifest ReleaseManifest) []string {
 	seen := map[string]struct{}{}
@@ -337,6 +337,16 @@ func archiveNames(manifest ReleaseManifest) []string {
 			}
 			seen[comp.Archive] = struct{}{}
 			names = append(names, comp.Archive)
+		}
+		for _, bundle := range plat.Bundles {
+			if bundle.Archive == "" {
+				continue
+			}
+			if _, dup := seen[bundle.Archive]; dup {
+				continue
+			}
+			seen[bundle.Archive] = struct{}{}
+			names = append(names, bundle.Archive)
 		}
 	}
 	return names

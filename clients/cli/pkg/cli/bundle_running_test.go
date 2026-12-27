@@ -54,10 +54,14 @@ func (h *bundleHome) write(path, text string) {
 func (h *bundleHome) install(version string, out io.Writer) string {
 	h.t.Helper()
 	built := filepath.Join(h.t.TempDir(), "bundle")
-	h.write(filepath.Join(built, "manifest.json"), `{"bundle":"sw-kind-demo","version":"`+version+`","provider":{"kind":"demo"}}`)
+	manifest := `{"bundle":"sw-kind-demo","version":"` + version + `","provider":{"kind":"demo"}}`
+	h.write(filepath.Join(built, "manifest.json"), manifest)
 	h.write(filepath.Join(built, "schemas.json"), `{}`)
 	executable := filepath.Join(built, "sw-kind-demo")
-	h.write(executable, version)
+	h.write(executable, fakeBundleHelloScript(h.t, []byte(manifest), version))
+	if err := os.Chmod(executable, 0o700); err != nil {
+		h.t.Fatal(err)
+	}
 	if err := installBuiltProviderBundleWithDaemon(h.t.Context(), out, h.options, h.daemon, built, executable, built, "", false); err != nil {
 		h.t.Fatal(err)
 	}

@@ -2,6 +2,7 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -28,11 +30,14 @@ const WaitDelay = 2 * time.Second
 
 // Command describes one executable invocation without implicit shell parsing.
 type Command struct {
-	Name          string
-	Args          []string
-	Dir           string
-	Env           map[string]string
-	UnsetEnv      []string
+	Name     string
+	Args     []string
+	Dir      string
+	Env      map[string]string
+	UnsetEnv []string
+	// CleanEnv starts the process with an empty environment (env -i semantics)
+	// before applying Env, never inheriting parent process secrets.
+	CleanEnv      bool
 	SensitiveArgs map[int]bool
 	// PublicEnv names Env keys whose values are known not to be secret. A
 	// backend that passes environment entries as argv marks every other entry
@@ -82,7 +87,7 @@ func (ExecRunner) Run(ctx context.Context, command Command) (Result, error) {
 	}
 	cmd := exec.CommandContext(ctx, command.Name, command.Args...)
 	cmd.Dir = command.Dir
-	cmd.Env = environment(command.Env, command.UnsetEnv)
+	cmd.Env = buildEnvironment(command.CleanEnv, command.Env, command.UnsetEnv)
 	cmd.Stdin = command.Stdin
 	var stdout, stderr bytes.Buffer
 	// A nil writer is the null device in os/exec, which needs no pipe.
@@ -130,6 +135,164 @@ func (ExecRunner) Run(ctx context.Context, command Command) (Result, error) {
 	return result, err
 }
 
+const defaultMaxReplyBytes = 1 << 20
+const maxCapturedStderrBytes = 64 << 10
+
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	origLen := len(p)
+	remaining := b.max - b.buf.Len()
+	if remaining <= 0 {
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+// RunRequestReply starts command in its own process group, writes requestLine to stdin
+// WITHOUT closing stdin yet, reads the first non-empty reply line from stdout (bounded
+// by maxReplyBytes), and only then closes stdin and cleanly terminates/waits for the
+// child process group so no orphan lingers. This prevents EOF-triggered disconnects in
+// framed JSON-RPC subprocesses (e.g. bundle hello handshakes).
+func RunRequestReply(ctx context.Context, command Command, requestLine []byte, maxReplyBytes int) (Result, error) {
+	if strings.TrimSpace(command.Name) == "" {
+		return Result{}, fmt.Errorf("runner: executable name is required")
+	}
+	if maxReplyBytes <= 0 {
+		maxReplyBytes = defaultMaxReplyBytes
+	}
+	cmd := exec.CommandContext(ctx, command.Name, command.Args...)
+	cmd.Dir = command.Dir
+	cmd.Env = buildEnvironment(command.CleanEnv, command.Env, command.UnsetEnv)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = WaitDelay
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return Result{ExitCode: -1}, fmt.Errorf("runner: open stdin pipe: %w", err)
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		return Result{ExitCode: -1}, fmt.Errorf("runner: open stdout pipe: %w", err)
+	}
+	stderr := &boundedBuffer{max: maxCapturedStderrBytes}
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		_ = stdoutPipe.Close()
+		return Result{ExitCode: -1}, err
+	}
+	if command.Started != nil {
+		command.Started(cmd.Process.Pid)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := stdinPipe.Write(requestLine)
+		writeDone <- wErr
+	}()
+
+	reader := bufio.NewReaderSize(io.LimitReader(stdoutPipe, int64(maxReplyBytes)+1), 4096)
+	var replyLine []byte
+	var readErr error
+	var totalRead int
+	for {
+		line, err := reader.ReadBytes('\n')
+		totalRead += len(line)
+		if totalRead > maxReplyBytes {
+			readErr = fmt.Errorf("runner: reply exceeded %d bytes", maxReplyBytes)
+			break
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			replyLine = bytes.Clone(trimmed)
+			break
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
+	}
+
+	// Only after reading the reply line (or hitting EOF/error/size limit) do we close stdin.
+	_ = stdinPipe.Close()
+
+	var graceKilled atomic.Bool
+	pid := cmd.Process.Pid
+	killGroup := func() {
+		graceKilled.Store(true)
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	var timer *time.Timer
+	if readErr != nil || ctx.Err() != nil {
+		killGroup()
+	} else {
+		timer = time.AfterFunc(WaitDelay, killGroup)
+	}
+	waitErr := cmd.Wait()
+	if timer != nil {
+		timer.Stop()
+	}
+	writeErr := <-writeDone
+
+	result := Result{Stderr: stderr.Bytes()}
+	if len(replyLine) > 0 {
+		out := make([]byte, len(replyLine)+1)
+		copy(out, replyLine)
+		out[len(replyLine)] = '\n'
+		result.Stdout = out
+	}
+
+	if readErr != nil {
+		result.ExitCode = exitCodeFromErr(waitErr)
+		return result, readErr
+	}
+	if ctx.Err() != nil {
+		result.ExitCode = exitCodeFromErr(waitErr)
+		return result, ctx.Err()
+	}
+	if waitErr != nil && (!graceKilled.Load() || len(replyLine) == 0) {
+		result.ExitCode = exitCodeFromErr(waitErr)
+		return result, waitErr
+	}
+	if len(replyLine) == 0 && writeErr != nil {
+		return result, fmt.Errorf("runner: write request: %w", writeErr)
+	}
+	return result, nil
+}
+
+func exitCodeFromErr(err error) int {
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
 // hasControllingTerminal reports whether Forge can reach a terminal its
 // children might prompt on. Agents, CI and systemd units have none.
 var hasControllingTerminal = sync.OnceValue(func() bool {
@@ -152,7 +315,7 @@ func (ExecRunner) Replace(command Command) error {
 			return err
 		}
 	}
-	return syscall.Exec(path, argv, environment(command.Env, command.UnsetEnv))
+	return syscall.Exec(path, argv, buildEnvironment(command.CleanEnv, command.Env, command.UnsetEnv))
 }
 
 // Display returns a diagnostic command line with selected arguments redacted.
@@ -171,12 +334,14 @@ func Display(command Command) string {
 	return strings.Join(parts, " ")
 }
 
-func environment(add map[string]string, remove []string) []string {
+func buildEnvironment(clean bool, add map[string]string, remove []string) []string {
 	values := make(map[string]string)
-	for _, pair := range os.Environ() {
-		key, value, ok := strings.Cut(pair, "=")
-		if ok {
-			values[key] = value
+	if !clean {
+		for _, pair := range os.Environ() {
+			key, value, ok := strings.Cut(pair, "=")
+			if ok {
+				values[key] = value
+			}
 		}
 	}
 	for _, key := range remove {

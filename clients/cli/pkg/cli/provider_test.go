@@ -213,11 +213,12 @@ func TestProviderInstallInstanceDefaultsToGlobalConfigTOML(t *testing.T) {
 	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
+	manifest := `{"bundle":"sw-kind-demo","provider":{"kind":"demo"}}`
 	exePath := filepath.Join(bundleDir, "sw-kind-demo")
-	if err := os.WriteFile(exePath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err := os.WriteFile(exePath, []byte(fakeBundleHelloScript(t, []byte(manifest), "demo")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte(`{"bundle":"sw-kind-demo","provider":{"kind":"demo"}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bundleDir, "schemas.json"), []byte(`{}`), 0o600); err != nil {
@@ -675,12 +676,17 @@ func writeBuiltBundle(t *testing.T, destinations string) (string, string) {
 		t.Fatal(err)
 	}
 	exePath := filepath.Join(bundleDir, "sw-kind-demo")
+	manifest := `{"bundle":"sw-kind-demo","provider":{"kind":"demo"},"destinations":` + destinations + `}`
 	for name, text := range map[string]string{
-		"sw-kind-demo":  "#!/bin/sh\nexit 0\n",
-		"manifest.json": `{"bundle":"sw-kind-demo","provider":{"kind":"demo"},"destinations":` + destinations + `}`,
+		"sw-kind-demo":  fakeBundleHelloScript(t, []byte(manifest), "demo"),
+		"manifest.json": manifest,
 		"schemas.json":  `{}`,
 	} {
-		if err := os.WriteFile(filepath.Join(bundleDir, name), []byte(text), 0o600); err != nil {
+		mode := os.FileMode(0o600)
+		if name == "sw-kind-demo" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, name), []byte(text), mode); err != nil {
 			t.Fatal(err)
 		}
 	}

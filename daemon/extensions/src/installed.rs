@@ -124,7 +124,13 @@ pub fn is_digest_dir_name(name: &str) -> bool {
 pub(crate) fn is_host_control_entry(name: &str) -> bool {
     matches!(
         name,
-        CURRENT | ".previous" | ".previous.next" | ".previous.old" | ".classes"
+        CURRENT
+            | ".previous"
+            | ".previous.next"
+            | ".previous.old"
+            | ".classes"
+            | ".quarantine.json"
+            | ".quarantine.json.tmp"
     ) || name.ends_with(".upgrade.tmp")
         || name.starts_with(".current.restore.")
         || name

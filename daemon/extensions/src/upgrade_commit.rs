@@ -111,6 +111,7 @@ pub(crate) struct CommittedGeneration {
     pub(crate) previous_preserved: bool,
     pub(crate) final_installed: Installed,
     pub(crate) final_class: String,
+    pub(crate) claim_attempt_owner: Option<String>,
 }
 
 async fn stop_candidate(
@@ -125,13 +126,13 @@ async fn stop_candidate(
     }
 }
 
-enum TargetDisposition {
+pub(crate) enum TargetDisposition {
     Unchanged,
     CreatedNew,
     ReplacedStashed(PathBuf),
 }
 
-fn verified_unchanged_target(
+pub(crate) fn verified_unchanged_target(
     target_dir: &Path,
     staging: &Path,
     staged_installed: &Installed,
@@ -239,7 +240,7 @@ fn verified_existing_executable(target_dir: &Path, expected_sha256: &str) -> Opt
 /// When `target_dir` already holds a verified regular-file executable matching
 /// `staged_installed.executable_sha256`, hard-links it to `tmp_dir/<staged_exe_name>` so the
 /// executable inode is preserved across atomic directory replacement (falling back to atomic copy).
-fn prepare_target_tmp_dir(
+pub(crate) fn prepare_target_tmp_dir(
     staging: &Path,
     target_dir: &Path,
     tmp_dir: &Path,
@@ -304,7 +305,7 @@ fn prepare_target_tmp_dir(
 
 /// Atomically installs `tmp_dir` into `target_dir`, stashing any existing `target_dir` at
 /// `.<digest_hex>.old` so rollback or crash recovery restores it intact.
-fn commit_target_tmp_dir(
+pub(crate) fn commit_target_tmp_dir(
     bundle_root: &Path,
     digest_hex: &str,
     tmp_dir: &Path,
@@ -343,7 +344,7 @@ fn write_current_pointer(bundle_root: &Path, digest_hex: &str) -> Result<(), Eff
     write_atomic(&bundle_root.join(installed::CURRENT), digest_hex.as_bytes())
 }
 
-fn unregister_attempt_claims(modules: Option<&Arc<Modules>>, owner: &str) {
+pub(crate) fn unregister_attempt_claims(modules: Option<&Arc<Modules>>, owner: &str) {
     if let Some(modules) = modules {
         crate::manifest::Manifest::unregister_claims_by_owner(
             modules.settings.claim_types.as_ref(),
@@ -352,7 +353,7 @@ fn unregister_attempt_claims(modules: Option<&Arc<Modules>>, owner: &str) {
     }
 }
 
-fn rollback_target_dir(
+pub(crate) fn rollback_target_dir(
     target_dir: &Path,
     disposition: &TargetDisposition,
     current_dir: Option<&Path>,
@@ -518,15 +519,18 @@ pub(crate) async fn commit_generation_transactional(
             CLAIM_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed),
             ctx.staged_installed.generation
         );
-        if let Some(modules) = ctx.modules
-            && let Err(e) = ctx.staged_installed.manifest.register_claims_with_owner(
+        let registered_claim_owner = if let Some(modules) = ctx.modules {
+            if let Err(e) = ctx.staged_installed.manifest.register_claims_with_owner(
                 modules.settings.claim_types.as_ref(),
                 &claim_attempt_owner,
-            )
-        {
-            remove_entry_any(&target_tmp);
-            return Err(failed(ROLLED_BACK, e.to_string()));
-        }
+            ) {
+                remove_entry_any(&target_tmp);
+                return Err(failed(ROLLED_BACK, e.to_string()));
+            }
+            Some(claim_attempt_owner.clone())
+        } else {
+            None
+        };
 
         // Step 4: Rotate `.previous` -> `.previous.old` and `.previous.next` -> `.previous`
         // before committing `<target_hex>` and `.current`.
@@ -620,19 +624,25 @@ pub(crate) async fn commit_generation_transactional(
             previous_preserved,
             final_installed,
             final_class,
+            claim_attempt_owner: registered_claim_owner,
         })
     })();
 
     match disk_and_claims {
         Ok(committed) => Ok(committed),
-        Err(err) => {
+        Err(mut err) => {
             remove_entry_any(&prev_next);
             remove_entry_any(&target_tmp);
             restore_current_pointer(&current_ptr, &old_current);
-            if let Some(daemon) = daemon {
-                let _ = daemon
+            if let Some(daemon) = daemon
+                && let Err(restore_err) = daemon
                     .replace_bundle_declarations(ctx.bundle.to_owned(), old_views, old_rules)
-                    .await;
+                    .await
+            {
+                err.message = format!(
+                    "{}; kernel_restore_errors=replace_bundle_declarations: {restore_err}",
+                    err.message
+                );
             }
             stop_candidate(ctx.settings, ctx.modules, ctx.candidate_proc, ctx.principal).await;
             Err(err)

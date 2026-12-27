@@ -73,7 +73,7 @@ func makeSignedBundleFixture(t *testing.T, keysDir, keyName, bundleID, version, 
 		t.Fatal(err)
 	}
 	schemasBytes := []byte(`{"type":"object"}`)
-	exeBytes := []byte(exeBody)
+	exeBytes := []byte(fakeBundleHelloScript(t, manifestBytes, exeBody))
 	exeSHA := sha256RawHex(exeBytes)
 
 	manifestDig, err := kernel.DigestOf(json.RawMessage(manifestBytes))
@@ -113,6 +113,18 @@ func makeSignedBundleFixture(t *testing.T, keysDir, keyName, bundleID, version, 
 			"generation":        genDig,
 			"executable_sha256": exeSHA,
 			"counts":            map[string]any{"passed": 5, "failed": 0, "skipped": 0},
+			"lines": []map[string]any{
+				{
+					"line": "core",
+					"parts": []map[string]any{
+						{"part": "hello", "outcome": "pass"},
+						{"part": "manifest", "outcome": "pass"},
+						{"part": "schemas", "outcome": "pass"},
+						{"part": "capabilities", "outcome": "pass"},
+						{"part": "health", "outcome": "pass"},
+					},
+				},
+			},
 		}
 		confJSON, err = json.Marshal(confObj)
 		if err != nil {
@@ -687,7 +699,7 @@ func TestProviderLockAndOfflineRollbackStress(t *testing.T) {
 		t.Helper()
 		mBytes := []byte(fmt.Sprintf(`{"bundle":"demo-bundle","version":%q,"host":"subprocess"}`, version))
 		sBytes := []byte(`{"type":"object"}`)
-		eBytes := []byte(script)
+		eBytes := []byte(fakeBundleHelloScript(t, mBytes, script))
 		eSHA := sha256RawHex(eBytes)
 		instBytes, _ := json.Marshal(bundleInstallRecord{
 			Executable:       "demo-bundle",
@@ -751,6 +763,82 @@ func TestProviderLockAndOfflineRollbackStress(t *testing.T) {
 	}
 	if _, ok := lock.Bundles["demo-bundle"]; !ok {
 		t.Fatalf("demo-bundle missing from bundles.lock: %+v", lock)
+	}
+}
+
+func TestRollbackBundleOfflineStripsInvalidConformance(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "forge.yaml")
+	if err := os.WriteFile(cfgPath, []byte("fleet:\n  local_name: rb\nbundles:\n  demo-bundle:\n    trust: trusted\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(cfgDir, "bundles", "demo-bundle")
+	prevDir := filepath.Join(bundleDir, bundlePreviousDir)
+	if err := os.MkdirAll(prevDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	mPrev := []byte(`{"bundle":"demo-bundle","version":"0.1.0","host":"subprocess"}`)
+	sPrev := []byte(`{"type":"object"}`)
+	ePrev := []byte(fakeBundleHelloScript(t, mPrev, "v1"))
+	ePrevSHA := sha256RawHex(ePrev)
+	badConf := []byte(`{"bundle":"demo-bundle","generation":"sha256:` + strings.Repeat("b", 64) + `","executable_sha256":"` + strings.Repeat("a", 64) + `","passed":true,"counts":{"passed":1,"failed":0,"skipped":0},"checks":[{"name":"ok","passed":true}]}`)
+	badConfDigest := "sha256:" + sha256RawHex(badConf)
+	instPrev, _ := json.Marshal(bundleInstallRecord{
+		Executable:       "demo-bundle",
+		ExecutableSHA256: ePrevSHA,
+		Trust:            "trusted",
+		Conformance:      badConfDigest,
+	})
+	for name, data := range map[string][]byte{
+		"manifest.json":      mPrev,
+		"schemas.json":       sPrev,
+		"install.json":       instPrev,
+		"demo-bundle":        ePrev,
+		conformanceFile:      badConf,
+		bundleConformanceSig: []byte("stale-sig"),
+	} {
+		mode := os.FileMode(0o600)
+		if name == "demo-bundle" {
+			mode = 0o700
+		}
+		if err := os.WriteFile(filepath.Join(prevDir, name), data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.Config{
+		Bundles: map[string]config.BundleDesiredConfig{
+			"demo-bundle": {Trust: "trusted"},
+		},
+	}
+	res, err := rollbackBundleOffline(context.Background(), filepath.Join(cfgDir, "bundles"), cfgDir, cfgPath, cfg, "demo-bundle")
+	if err != nil {
+		t.Fatalf("rollbackBundleOffline: %v", err)
+	}
+	activeDir := filepath.Join(bundleDir, strings.TrimPrefix(res.ToGeneration, "sha256:"))
+	rawInst, err := os.ReadFile(filepath.Join(activeDir, "install.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var instMap map[string]any
+	if err := json.Unmarshal(rawInst, &instMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasConf := instMap["conformance"]; hasConf {
+		t.Fatalf("expected invalid conformance to be stripped from install.json, got %s", rawInst)
+	}
+	for _, f := range []string{conformanceFile, bundleConformanceSig} {
+		if _, err := os.Stat(filepath.Join(activeDir, f)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be omitted from rolled-back generation, stat err=%v", f, err)
+		}
+	}
+	lock, err := config.ReadBundlesLock(config.BundlesLockPathBeside(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lock.Bundles["demo-bundle"].ConformanceDigest; got != "" {
+		t.Fatalf("expected bundles.lock ConformanceDigest cleared, got %q", got)
 	}
 }
 

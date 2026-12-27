@@ -320,6 +320,46 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 				return Result{}, err
 			}
 		}
+		for bundleID, entry := range plat.Bundles {
+			if entry.Archive == "" {
+				continue
+			}
+			if !isSafeBundleFilename(entry.Archive) {
+				return Result{}, clierror.New("SW_UPDATE_BUNDLE_INVALID", fmt.Sprintf("unsafe bundle archive name %q for %s/%s", entry.Archive, platform, bundleID))
+			}
+			bundleEnabled := false
+			if platform == m.platform() {
+				bundleDir := filepath.Join(m.HomeDir, ".local", "state", "somewhere", "bundles", bundleID)
+				_, installed, chkErr := resolveBundleVersionDir(m.HomeDir, bundleDir)
+				if chkErr != nil {
+					return Result{}, clierror.New("SW_UPDATE_BUNDLE_FAILED", fmt.Sprintf("inspect installed bundle %s", bundleID)).WithCause(chkErr)
+				}
+				bundleEnabled = installed
+			}
+			archivePath := filepath.Join(temp, entry.Archive)
+			if _, statErr := os.Lstat(archivePath); errors.Is(statErr, os.ErrNotExist) {
+				if bundleEnabled {
+					return Result{}, clierror.New("SW_UPDATE_DOWNLOAD_FAILED", fmt.Sprintf("release bundle archive %s for enabled bundle %s is missing", entry.Archive, bundleID))
+				}
+				continue
+			} else if statErr != nil {
+				return Result{}, clierror.New("SW_UPDATE_BUNDLE_FAILED", fmt.Sprintf("stat bundle archive %s", archivePath)).WithCause(statErr)
+			}
+			archiveBytes, readErr := readRegularNoFollowBounded(archivePath, maxBundleArchiveBytes)
+			if readErr != nil {
+				return Result{}, clierror.New("SW_UPDATE_BUNDLE_FAILED", fmt.Sprintf("read bundle archive %s", archivePath)).WithCause(readErr)
+			}
+			if gotArchive := "sha256:" + sha256BytesHex(archiveBytes); gotArchive != entry.ArchiveSHA256 {
+				return Result{}, clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("bundle archive %s digest %s does not match manifest %s", entry.Archive, gotArchive, entry.ArchiveSHA256))
+			}
+			extractedFiles, exErr := extractBundleTarGz(archiveBytes)
+			if exErr != nil {
+				return Result{}, clierror.New("SW_UPDATE_BUNDLE_INVALID", fmt.Sprintf("extract bundle archive %s", entry.Archive)).WithCause(exErr)
+			}
+			if err := stageBundleFilesDir(filepath.Join(extracted, platform, ReleaseBundlesDir, bundleID), entry.ExecutableName, extractedFiles); err != nil {
+				return Result{}, clierror.New("SW_UPDATE_BUNDLE_FAILED", fmt.Sprintf("stage extracted bundle %s/%s", platform, bundleID)).WithCause(err)
+			}
+		}
 	}
 
 	smoke := m.SmokeBinary

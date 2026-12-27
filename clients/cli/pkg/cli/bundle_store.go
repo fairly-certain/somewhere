@@ -19,6 +19,7 @@ import (
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 )
 
 const (
@@ -577,10 +578,11 @@ func removeDirForce(path string) {
 // renameBundleDir atomically renames a staged directory whose files were written through
 // atomicfile.Write, then best-effort syncs the parent directory.
 func renameBundleDir(from, to string) error {
+	// #nosec G703 -- validated bundle generation paths under bundlesRoot.
 	if err := os.Rename(from, to); err != nil { //nolint:forbidigo // ok(files): atomic directory swap over atomicfile-synced bundle files
 		return err
 	}
-	if dir, err := os.Open(filepath.Dir(to)); err == nil { // #nosec G304 -- parent directory of destination path.
+	if dir, err := os.Open(filepath.Dir(to)); err == nil { // #nosec G304,G703 -- parent directory of validated bundle destination path.
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
@@ -590,7 +592,7 @@ func renameBundleDir(from, to string) error {
 // writeImmutablePayloadDir stages files into dir with read-only payload modes
 // (0555 executable, 0444 non-executable) and leaves dir at 0750.
 func writeImmutablePayloadDir(dir, exeName string, files map[string]bundleFileSpec) error {
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil { // #nosec G703 -- caller validates bundle staging path containment.
 		return err
 	}
 	names := make([]string, 0, len(files))
@@ -612,7 +614,7 @@ func writeImmutablePayloadDir(dir, exeName string, files map[string]bundleFileSp
 		if err := atomicfile.Write(dst, spec.data, 0o600, 0o750); err != nil {
 			return err
 		}
-		if err := os.Chmod(dst, mode); err != nil {
+		if err := os.Chmod(dst, mode); err != nil { // #nosec G703 -- name validated by validateExecutableName under dir.
 			return err
 		}
 	}
@@ -689,6 +691,9 @@ func commitContentAddressedBundleWithSigners(
 		return false, err
 	}
 	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
+		return false, err
+	}
+	if err := updater.CheckBundleNotQuarantined(bundleDir, genDigest); err != nil {
 		return false, err
 	}
 
@@ -783,6 +788,48 @@ func commitContentAddressedBundleWithSigners(
 		return false, err
 	}
 
+	// Pre-flip clean-env hello digest parity gate: spawn the staged binary with minimal
+	// environment (CleanEnv=true, PATH=/usr/bin:/bin) and confirm exact RFC 8785 manifest
+	// SHA-256 parity and protocol compatibility BEFORE rotating .previous or moving .current.
+	manifestBytes := files["manifest.json"].data
+	if len(manifestBytes) == 0 {
+		removeDirForce(tmpDir)
+		if stagedPrev {
+			removeDirForce(prevNext)
+		}
+		return false, clierror.New("SW_EXTENSION_HELLO", "staged bundle is missing manifest.json")
+	}
+	manifestDigest, digErr := kernel.DigestOf(json.RawMessage(manifestBytes))
+	if digErr != nil {
+		removeDirForce(tmpDir)
+		if stagedPrev {
+			removeDirForce(prevNext)
+		}
+		return false, clierror.New("SW_EXTENSION_HELLO", "cannot digest staged manifest.json").WithCause(digErr)
+	}
+	preHelloHashes, snapErr := updater.SnapshotBundleDir(tmpDir)
+	if snapErr != nil {
+		removeDirForce(tmpDir)
+		if stagedPrev {
+			removeDirForce(prevNext)
+		}
+		return false, snapErr
+	}
+	if helloErr := updater.VerifyBundleHello(ctx, bundleHelloRunner, filepath.Join(tmpDir, exeName), manifestBytes, string(manifestDigest)); helloErr != nil {
+		removeDirForce(tmpDir)
+		if stagedPrev {
+			removeDirForce(prevNext)
+		}
+		return false, helloErr
+	}
+	if revalErr := updater.VerifyBundleDirSnapshot(tmpDir, preHelloHashes); revalErr != nil {
+		removeDirForce(tmpDir)
+		if stagedPrev {
+			removeDirForce(prevNext)
+		}
+		return false, revalErr
+	}
+
 	// Rotate .previous if staged.
 	hadPrevOld := false
 	if stagedPrev {
@@ -810,7 +857,7 @@ func commitContentAddressedBundleWithSigners(
 	targetDir := filepath.Join(bundleDir, digestHex)
 	targetOld := filepath.Join(bundleDir, fmt.Sprintf(".%s.old", digestHex))
 	replacedTarget := false
-	if _, statErr := os.Lstat(targetDir); statErr == nil {
+	if _, statErr := os.Lstat(targetDir); statErr == nil { // #nosec G703 -- digestHex validated 64-hex under validated bundleDir.
 		removeDirForce(targetOld)
 		if err := renameBundleDir(targetDir, targetOld); err != nil {
 			removeDirForce(tmpDir)

@@ -96,6 +96,31 @@ func ComponentReceiptsDir(home string) string {
 	return filepath.Join(home, ".local", "state", "somewhere", "components")
 }
 
+// validateComponentReceiptPath verifies before flipping .current that the receipt
+// directory has no symlink ancestors and that any existing receipt file is regular.
+func validateComponentReceiptPath(home, component string) error {
+	comp := strings.TrimSpace(component)
+	if comp == "" || comp == "." || comp == ".." || strings.ContainsAny(comp, `/\`) {
+		return clierror.New("SW_UPDATE_RECEIPT_INVALID", fmt.Sprintf("invalid component receipt name %q", component))
+	}
+	dir := ComponentReceiptsDir(home)
+	if err := validateNoSymlinkAncestors(home, dir); err != nil {
+		return clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("unsafe receipt directory for %s", comp)).WithCause(err)
+	}
+	path := filepath.Join(dir, comp+".json")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot inspect component receipt for %s", comp)).WithCause(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("refusing non-regular or symlink component receipt %s", path))
+	}
+	return nil
+}
+
 // WriteComponentReceipt writes receipt atomically to
 // ~/.local/state/somewhere/components/<component>.json (0644, parent 0755).
 func WriteComponentReceipt(home string, receipt ComponentReceipt) error {

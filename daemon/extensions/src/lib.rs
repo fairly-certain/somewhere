@@ -57,6 +57,7 @@ mod modules_submit;
 pub mod network;
 mod parked;
 pub mod provider;
+pub mod quarantine;
 mod repair;
 pub mod roles;
 pub mod scope;
@@ -64,6 +65,7 @@ pub mod signature;
 mod startup;
 pub mod upgrade;
 mod upgrade_commit;
+mod upgrade_health;
 mod upgrade_rollback;
 mod upgrade_stage;
 

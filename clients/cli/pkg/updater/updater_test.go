@@ -65,12 +65,8 @@ func (s fixtureManifestSource) Download(_ context.Context, _ Release, directory 
 			path := filepath.Join(directory, name)
 			payload := []byte(platform + ":" + spec.Name)
 			if spec.Name == "sw-kind-docker" {
-				payload = []byte(`#!/bin/sh
-set -eu
-test "$1" = manifest
-echo '{"bundle":"sw-kind-docker"}' >"$2/manifest.json"
-echo '{}' >"$2/schemas.json"
-`)
+				dockerDigest := "sha256:" + sha256BytesHex([]byte(`{"bundle":"sw-kind-docker"}`))
+				payload = []byte("#!/bin/sh\nset -eu\nif [ \"$#\" -ge 2 ] && [ \"$1\" = manifest ]; then\n  printf '%s\\n' '{\"bundle\":\"sw-kind-docker\"}' >\"$2/manifest.json\"\n  printf '%s\\n' '{}' >\"$2/schemas.json\"\n  exit 0\nfi\nIFS= read -r _req\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"bundle\":\"" + dockerDigest + "\",\"capabilities\":[]}}'\n")
 			}
 			if err := writeComponentArchive(path, spec.Name, payload); err != nil {
 				return err

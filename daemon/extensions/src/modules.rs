@@ -517,21 +517,16 @@ impl Modules {
                 Ok(None)
             }
             Behind::Installed(installed) => {
+                crate::quarantine::ensure_installed_not_quarantined(installed)?;
+                let reference = installed.manifest.reference();
                 if (installed.signer.is_some()
                     || installed.trust == crate::installed::Trust::Untrusted)
                     && !cfg!(feature = "planted")
                 {
-                    crate::signature::check(installed, &self.settings.confine.config).map_err(
-                        |why| {
-                            failed(
-                                crate::signature::REASON,
-                                format!(
-                                    "{} did not start: {why}; nothing ran",
-                                    installed.manifest.reference()
-                                ),
-                            )
-                        },
-                    )?;
+                    let cfg = &self.settings.confine.config;
+                    let msg = |w| format!("{reference} did not start: {w}; nothing ran");
+                    crate::signature::check(installed, cfg)
+                        .map_err(|w| failed(crate::signature::REASON, msg(w)))?;
                 }
                 let default_ctx = ContextId::default();
                 let ctx_for_settings = key.context.as_ref().unwrap_or(&default_ctx);

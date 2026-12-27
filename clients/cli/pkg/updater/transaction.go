@@ -283,9 +283,10 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 	result.SignerPrincipal = in.signerPrincipal
 	result.WaitedForDrain = waited
 
-	// 6. If no daemon is managed and --apply-daemon was not requested (or no forged in release), we're done.
+	// 6. If no daemon is managed and --apply-daemon was not requested (or no forged in release),
+	//    still upgrade already-enabled first-party bundles before finalizing.
 	if !hasForged || (!in.applyDaemon && !daemonManaged) {
-		if err := m.finalizeActivation(in, releaseDir, &result); err != nil {
+		if err := m.upgradeBundlesAndFinalize(ctx, releaseDir, platRelease, in, &result); err != nil {
 			return Result{}, err
 		}
 		return m.withPrivileged(result, releaseDir, in)
@@ -322,10 +323,29 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 		}
 	}
 
-	if err := m.finalizeActivation(in, releaseDir, &result); err != nil {
+	// 10. Upgrade any already-installed first-party bundles shipped in this release
+	//     through the OS-confined clean-env pre-flip hello digest parity gate.
+	if err := m.upgradeBundlesAndFinalize(ctx, releaseDir, platRelease, in, &result); err != nil {
 		return Result{}, err
 	}
 	return m.withPrivileged(result, releaseDir, in)
+}
+
+func (m *Manager) upgradeBundlesAndFinalize(ctx context.Context, releaseDir string, platRelease PlatformRelease, in transactionInput, result *Result) error {
+	if err := m.upgradeEnabledBundles(ctx, releaseDir, platRelease, in); err != nil {
+		reconcileErr := m.reconcileActivationMetadata(in, releaseDir, result)
+		m.recordState(in, StateError, nil, &UpdateStateError{Reason: "SW_UPDATE_BUNDLE_FAILED", Message: err.Error()})
+		cause := err
+		if reconcileErr != nil {
+			cause = errors.Join(err, reconcileErr)
+		}
+		var coded *clierror.Error
+		if errors.As(err, &coded) {
+			return clierror.New(coded.Code, coded.Message).WithCause(cause)
+		}
+		return clierror.New("SW_UPDATE_BUNDLE_FAILED", err.Error()).WithCause(cause)
+	}
+	return m.finalizeActivation(in, releaseDir, result)
 }
 
 func (m *Manager) reconcileActivationMetadata(in transactionInput, releaseDir string, result *Result) error {

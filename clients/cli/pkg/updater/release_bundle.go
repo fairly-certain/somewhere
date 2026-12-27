@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 )
 
@@ -56,11 +58,36 @@ func PrepareDockerBundle(ctx context.Context, sourceDir, daemonDir string) error
 	if err != nil {
 		return err
 	}
+	manifestBytes, err := readRegularNoFollowBounded(filepath.Join(stage, "manifest.json"), maxBundleArchiveBytes)
+	if err != nil {
+		return fmt.Errorf("read packaged Docker provider manifest.json: %w", err)
+	}
+	manifestDigest, err := kernel.DigestOf(json.RawMessage(manifestBytes))
+	if err != nil {
+		return fmt.Errorf("digest packaged Docker provider manifest.json: %w", err)
+	}
+	genDigest, err := BundleGenerationDigest(string(manifestDigest), sum)
+	if err != nil {
+		return fmt.Errorf("compute packaged Docker provider generation: %w", err)
+	}
 	record := []byte(fmt.Sprintf("{\"executable\":%q,\"executable_sha256\":%q,\"trust\":\"trusted\"}\n", name, sum))
 	if err := writeSyncedFile(filepath.Join(stage, "install.json"), record, 0o600); err != nil {
 		return err
 	}
 	dest := filepath.Join(root, name)
+	if err := CheckBundleNotQuarantined(dest, genDigest); err != nil {
+		return err
+	}
+	preHelloHashes, err := SnapshotBundleDir(stage)
+	if err != nil {
+		return err
+	}
+	if err := VerifyBundleHello(ctx, runner.ExecRunner{}, binary, manifestBytes, string(manifestDigest)); err != nil {
+		return err
+	}
+	if err := VerifyBundleDirSnapshot(stage, preHelloHashes); err != nil {
+		return err
+	}
 	if err := os.Rename(stage, dest); err == nil { //nolint:forbidigo // ok(files): publishes a complete staged bundle with its verified executable
 		return nil
 	} else if info, statErr := os.Lstat(dest); statErr != nil || !info.IsDir() {

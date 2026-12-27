@@ -17,12 +17,19 @@ use sw_kernel::{
 };
 
 use crate::confine::Confine;
-use crate::host::{self, Process};
+use crate::host::Process;
 use crate::installed::{self, Trust};
 use crate::modules::{self, Modules, ProcessKey, Running};
 use crate::provider::Providers;
 use crate::scope::Ceilings;
 use crate::upgrade_commit::{CommitContext, CommittedGeneration, commit_generation_transactional};
+pub use crate::upgrade_health::{
+    RollbackOutcome, auto_rollback_unhealthy_generation, verify_previous_rollback_trust,
+    verify_promoted_health,
+};
+use crate::upgrade_health::{
+    enforce_post_promotion_health, refuse_if_quarantined, spawn_candidate_gated,
+};
 use crate::upgrade_rollback::stage_rollback;
 pub(crate) use crate::upgrade_stage::register_modules;
 use crate::upgrade_stage::{
@@ -289,7 +296,7 @@ async fn run_upgrade(
                 FetchError::FetchFailed(msg) => failed(FETCH_FAILED, msg),
                 FetchError::DigestMismatch(msg) => failed(DIGEST_MISMATCH, msg),
             })?;
-            verify_fetched_and_stage(
+            let (staged, auto_promoted, evidence) = verify_fetched_and_stage(
                 settings,
                 &args,
                 &fetched,
@@ -297,7 +304,9 @@ async fn run_upgrade(
                 from_dir,
                 from_generation.as_deref(),
                 operation,
-            )?
+            )?;
+            refuse_if_quarantined(&bundle_dir, &args.bundle, &staged.generation.to_string())?;
+            (staged, auto_promoted, evidence)
         }
         UpgradeAction::Rollback => stage_rollback(
             &previous_dir,
@@ -407,14 +416,16 @@ async fn run_upgrade(
     let resolved_settings = modules
         .as_ref()
         .and_then(|m| m.settings_for(&args.bundle, context));
-    let (candidate_proc, candidate_requests) = match host::spawn(
+    let (candidate_proc, candidate_requests) = match spawn_candidate_gated(
         &staged_installed,
         operation,
         &work_root,
-        &settings.kill_group,
+        settings,
         broker,
-        &settings.confine,
         resolved_settings.as_ref(),
+        &args.bundle,
+        from_generation.as_deref(),
+        &to_generation,
     )
     .await
     {
@@ -427,13 +438,7 @@ async fn run_upgrade(
                     b.close(p);
                 }
             }
-            return Err(rolled_back_error(
-                &args.bundle,
-                from_generation.as_deref(),
-                &to_generation,
-                "spawn_and_probe",
-                &err.to_string(),
-            ));
+            return Err(err);
         }
     };
 
@@ -487,6 +492,7 @@ async fn run_upgrade(
         previous_preserved,
         final_installed,
         final_class,
+        claim_attempt_owner,
     } = commit_generation_transactional(CommitContext {
         settings,
         modules: modules.as_ref(),
@@ -504,6 +510,27 @@ async fn run_upgrade(
         principal: principal.as_deref(),
     })
     .await?;
+
+    if args.action == UpgradeAction::Upgrade
+        && let Err(err) = enforce_post_promotion_health(
+            settings,
+            modules.as_ref(),
+            &args.bundle,
+            &bundle_dir,
+            &previous_dir,
+            current_installed.as_ref(),
+            &to_generation,
+            claim_attempt_owner.as_deref(),
+            &candidate_proc,
+            principal.as_deref(),
+            broker,
+            &work_root,
+        )
+        .await
+    {
+        drop(upgrade_guard);
+        return Err(err);
+    }
 
     if let Some(modules) = &modules {
         let new_digest = final_installed.generation;

@@ -237,6 +237,18 @@ func Schema() ([]byte, error) {
 			},
 		},
 	}
+	rootProps["destinations"] = map[string]any{
+		"description": "Named broker destination HTTPS base URL overrides.",
+		"type":        "object",
+		"additionalProperties": map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"base"},
+			"properties": map[string]any{
+				"base": map[string]any{"type": "string"},
+			},
+		},
+	}
 	rootProps["default_context"] = map[string]any{
 		"description": "Default workspace context name when no flag, environment variable, directory match, or active-context file selects one.",
 		"type":        "string",

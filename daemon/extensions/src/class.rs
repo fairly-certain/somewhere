@@ -236,6 +236,181 @@ impl Raise {
     }
 }
 
+/// Strictly verifies a conformance report JSON payload against the expected bundle generation,
+/// executable SHA-256, and optional bundle ID. Fails closed on missing/malformed JSON,
+/// `passed != true` when present, missing/nonzero `failed` or `skipped` counts, empty `passed`
+/// count, any individual check outcome other than `"pass"` (or `"not declared"` for `lines`),
+/// or any generation/executable/bundle mismatch.
+pub fn verify_conformance_report(
+    bytes: &[u8],
+    expected_generation: &str,
+    expected_executable_sha256: &str,
+    expected_bundle: Option<&str>,
+) -> Result<(), String> {
+    let parsed: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("{CONFORMANCE} is not valid JSON: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(format!("{CONFORMANCE} is not a JSON object"));
+    };
+    if let Some(want_bundle) = expected_bundle
+        && let Some(got_bundle) = obj.get("bundle")
+        && got_bundle.as_str() != Some(want_bundle)
+    {
+        return Err(format!(
+            "the report names bundle {got_bundle}, not {want_bundle}"
+        ));
+    }
+    if obj.get("executable_sha256").and_then(Value::as_str) != Some(expected_executable_sha256) {
+        return Err(format!(
+            "the report ran the executable {}, not the installed {expected_executable_sha256}",
+            obj.get("executable_sha256").unwrap_or(&Value::Null)
+        ));
+    }
+    if obj.get("generation").and_then(Value::as_str) != Some(expected_generation) {
+        return Err(format!(
+            "the report ran Generation {}, not the installed {expected_generation}",
+            obj.get("generation").unwrap_or(&Value::Null)
+        ));
+    }
+    if let Some(passed_flag) = obj.get("passed")
+        && passed_flag.as_bool() != Some(true)
+    {
+        return Err(format!(
+            "the report has passed={passed_flag}, expected true"
+        ));
+    }
+    let Some(counts) = obj.get("counts").and_then(Value::as_object) else {
+        return Err("the report is missing counts object".into());
+    };
+    let failed = counts.get("failed").and_then(Value::as_u64);
+    let skipped = counts.get("skipped").and_then(Value::as_u64);
+    if failed != Some(0) || skipped != Some(0) {
+        return Err(format!(
+            "the report has {} failed and {} skipped",
+            failed.map_or("an unknown number".into(), |n| n.to_string()),
+            skipped.map_or("an unknown number".into(), |n| n.to_string())
+        ));
+    }
+    let passed = counts.get("passed").and_then(Value::as_u64);
+    if !matches!(passed, Some(n) if n > 0) {
+        return Err(format!(
+            "the report has passed={passed:?}, expected at least 1 passing check"
+        ));
+    }
+    let mut saw_concrete = false;
+    let mut tallied_passed: u64 = 0;
+    let mut tallied_undeclared: u64 = 0;
+    if let Some(lines) = obj.get("lines") {
+        let Some(lines) = lines.as_array() else {
+            return Err("the report lines field is not an array".into());
+        };
+        if lines.is_empty() {
+            return Err("the report lines array is empty".into());
+        }
+        saw_concrete = true;
+        for line in lines {
+            let Some(parts) = line.get("parts").and_then(Value::as_array) else {
+                return Err("a report line is missing its parts array".into());
+            };
+            if parts.is_empty() {
+                return Err("a report line has an empty parts array".into());
+            }
+            for part in parts {
+                match part.get("outcome").and_then(Value::as_str) {
+                    Some("pass") => tallied_passed = tallied_passed.saturating_add(1),
+                    Some("not declared") => {
+                        tallied_undeclared = tallied_undeclared.saturating_add(1);
+                    }
+                    other => {
+                        return Err(format!(
+                            "the report contains non-passing part outcome {other:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(expected_nd) = counts.get("not_declared")
+            && expected_nd.as_u64() != Some(tallied_undeclared)
+        {
+            return Err(format!(
+                "the report counts.not_declared={expected_nd} does not match lines ({tallied_undeclared})"
+            ));
+        }
+    }
+    for key in ["checks", "results"] {
+        if let Some(items) = obj.get(key) {
+            let Some(items) = items.as_array() else {
+                return Err(format!("the report {key} field is not an array"));
+            };
+            if items.is_empty() {
+                return Err(format!("the report {key} array is empty"));
+            }
+            saw_concrete = true;
+            for item in items {
+                verify_check_item(key, item)?;
+                tallied_passed = tallied_passed.saturating_add(1);
+            }
+        }
+    }
+    if !saw_concrete {
+        return Err(
+            "the report is summary-only: requires at least one non-empty lines, checks, or results section"
+                .into(),
+        );
+    }
+    let Some(expected_passed) = passed else {
+        return Err("the report is missing counts.passed".into());
+    };
+    if tallied_passed == 0 || tallied_passed != expected_passed {
+        return Err(format!(
+            "the report counts.passed={expected_passed} does not match tallied concrete passing checks ({tallied_passed})"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_check_item(section: &str, item: &Value) -> Result<(), String> {
+    if let Some(ok) = item.as_bool() {
+        return if ok {
+            Ok(())
+        } else {
+            Err(format!("the report {section} contains false entry"))
+        };
+    }
+    let Some(obj) = item.as_object() else {
+        return Err(format!(
+            "the report {section} contains non-object entry {item}"
+        ));
+    };
+    let mut saw_status = false;
+    for key in ["result", "outcome", "status"] {
+        if let Some(val) = obj.get(key) {
+            saw_status = true;
+            if val.as_str() != Some("pass") {
+                return Err(format!(
+                    "the report {section} contains non-passing {key}={val}"
+                ));
+            }
+        }
+    }
+    for key in ["passed", "ok"] {
+        if let Some(val) = obj.get(key) {
+            saw_status = true;
+            if val.as_bool() != Some(true) {
+                return Err(format!(
+                    "the report {section} contains non-passing {key}={val}"
+                ));
+            }
+        }
+    }
+    if !saw_status {
+        return Err(format!(
+            "the report {section} entry is missing a pass status"
+        ));
+    }
+    Ok(())
+}
+
 /// Checks that `report` is the digest of the passing conformance report of `installed`'s
 /// Generation that its install record names.
 fn check_report(installed: &Installed, report: &str) -> Result<(), EffectError> {
@@ -265,29 +440,13 @@ fn check_report(installed: &Installed, report: &str) -> Result<(), EffectError> 
             "{CONFORMANCE} has the digest sha256:{digest}"
         )));
     }
-    let parsed: Value =
-        serde_json::from_slice(&bytes).map_err(|e| refused(format!("{CONFORMANCE}: {e}")))?;
-    if parsed["executable_sha256"].as_str() != Some(installed.executable_sha256.as_str()) {
-        return Err(refused(format!(
-            "the report ran the executable {}, not the installed {}",
-            parsed["executable_sha256"], installed.executable_sha256
-        )));
-    }
-    if parsed["generation"].as_str() != Some(installed.generation.to_string().as_str()) {
-        return Err(refused(format!(
-            "the report ran Generation {}, not the installed {}",
-            parsed["generation"], installed.generation
-        )));
-    }
-    let count = |name: &str| parsed["counts"][name].as_u64();
-    match (count("failed"), count("skipped")) {
-        (Some(0), Some(0)) => Ok(()),
-        (failed, skipped) => Err(refused(format!(
-            "the report has {} failed and {} skipped",
-            failed.map_or("an unknown number".into(), |n| n.to_string()),
-            skipped.map_or("an unknown number".into(), |n| n.to_string())
-        ))),
-    }
+    verify_conformance_report(
+        &bytes,
+        &installed.generation.to_string(),
+        &installed.executable_sha256,
+        Some(bundle),
+    )
+    .map_err(refused)
 }
 
 /// Writes the class promotion record into `<bundle_root>/.classes/<sha256>.json` (outside
@@ -414,8 +573,16 @@ mod tests {
             .expect("the manifest");
         let digest = sw_digest::digest::<sw_digest::Bundle>(&manifest).expect("a digest");
         let generation = crate::installed::generation(&digest, SHA).expect("a Generation");
-        let report = json!({"generation": generation.to_string(), "executable_sha256": ran, "counts": {"passed": 51, "failed": failed, "skipped": 0}})
-            .to_string();
+        let parts: Vec<Value> = (0..51)
+            .map(|i| json!({"part": format!("p{i}"), "outcome": "pass"}))
+            .collect();
+        let report = json!({
+            "generation": generation.to_string(),
+            "executable_sha256": ran,
+            "counts": {"passed": 51, "failed": failed, "skipped": 0},
+            "lines": [{"line": "core", "parts": parts}]
+        })
+        .to_string();
         std::fs::write(dir.path().join(CONFORMANCE), &report).expect("the report");
         let digest: String = sha2::Sha256::digest(report.as_bytes())
             .iter()
@@ -562,5 +729,179 @@ mod tests {
 
         // Restore write permission so TempDir drops cleanly.
         let _ = std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn verify_conformance_report_enforces_strict_fail_closed_parity() {
+        let generation = format!("sha256:{}", "1".repeat(64));
+        let ok = json!({
+            "bundle": "sw-kind-docker",
+            "generation": generation,
+            "executable_sha256": SHA,
+            "counts": {"passed": 2, "failed": 0, "skipped": 0, "not_declared": 1},
+            "lines": [{"line": "l1", "parts": [{"part": "p1", "outcome": "pass"}, {"part": "p2", "outcome": "not declared"}]}],
+            "checks": [{"name": "c1", "result": "pass"}]
+        });
+        assert!(
+            verify_conformance_report(
+                ok.to_string().as_bytes(),
+                &generation,
+                SHA,
+                Some("sw-kind-docker")
+            )
+            .is_ok()
+        );
+        let ok_results = json!({
+            "bundle": "sw-kind-docker",
+            "generation": generation,
+            "executable_sha256": SHA,
+            "counts": {"passed": 2, "failed": 0, "skipped": 0},
+            "results": [{"name": "r1", "outcome": "pass", "passed": true}, true]
+        });
+        assert!(
+            verify_conformance_report(
+                ok_results.to_string().as_bytes(),
+                &generation,
+                SHA,
+                Some("sw-kind-docker")
+            )
+            .is_ok()
+        );
+
+        let one_line = json!([{"line": "l1", "parts": [{"part": "p1", "outcome": "pass"}]}]);
+        let cases = [
+            ("malformed json", b"{bad".to_vec()),
+            (
+                "summary only rejected",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "empty lines rejected",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": []})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "empty parts rejected",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": [{"line": "l1", "parts": []}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "empty checks rejected",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "checks": []})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "empty results rejected",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "results": []})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "mismatched tallied passed count",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 3, "failed": 0, "skipped": 0}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "mismatched not_declared count",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0, "not_declared": 2}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "only not declared parts rejected",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": [{"line": "l1", "parts": [{"part": "p1", "outcome": "not declared"}]}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "failing results entry",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "results": [{"name": "r1", "outcome": "fail"}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "false boolean results entry",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "results": [false]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "conflicting status keys on check object",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "checks": [{"name": "c1", "result": "pass", "status": "fail"}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "conflicting string and bool status keys",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "checks": [{"name": "c1", "outcome": "pass", "passed": false}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "missing status key on check object",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "checks": [{"name": "c1"}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "passed false",
+                json!({"generation": generation, "executable_sha256": SHA, "passed": false, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "missing counts",
+                json!({"generation": generation, "executable_sha256": SHA, "passed": true, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "nonzero skipped",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 1}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "zero passed",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 0, "failed": 0, "skipped": 0}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "non-passing line part",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": [{"line": "l1", "parts": [{"part": "p1", "outcome": "skip"}]}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "non-passing check entry",
+                json!({"generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "checks": [{"name": "c1", "result": "fail"}]})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "bundle mismatch",
+                json!({"bundle": "other", "generation": generation, "executable_sha256": SHA, "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            (
+                "sha mismatch",
+                json!({"generation": generation, "executable_sha256": "9".repeat(64), "counts": {"passed": 1, "failed": 0, "skipped": 0}, "lines": one_line})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        ];
+        for (label, bytes) in cases {
+            let err = verify_conformance_report(&bytes, &generation, SHA, Some("sw-kind-docker"))
+                .expect_err(label);
+            assert!(!err.is_empty(), "{label}");
+        }
     }
 }

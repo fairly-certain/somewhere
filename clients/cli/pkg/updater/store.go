@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 )
@@ -64,6 +65,82 @@ func stageAndCommitRelease(root, releaseDirName string, manifestBytes, sigBytes 
 			dst := filepath.Join(stage, platform, compName)
 			if err := copyFile(src, dst, 0o755); err != nil {
 				return "", err
+			}
+		}
+		for bundleID, entry := range plat.Bundles {
+			// Prefer pre-extracted release-bundles/<id> (from remote archive extraction),
+			// falling back to dist layout bundles/<id>. Always commit into release-bundles/<id>
+			// so swd never auto-discovers disabled bundles under bundles/.
+			srcBundleDir := filepath.Join(sourceDir, platform, ReleaseBundlesDir, bundleID)
+			info, statErr := os.Lstat(srcBundleDir)
+			if errors.Is(statErr, os.ErrNotExist) {
+				srcBundleDir = filepath.Join(sourceDir, platform, "bundles", bundleID)
+				info, statErr = os.Lstat(srcBundleDir)
+			}
+			if errors.Is(statErr, os.ErrNotExist) {
+				if entry.Archive == "" {
+					continue
+				}
+				if !isSafeBundleFilename(entry.Archive) {
+					return "", clierror.New("SW_UPDATE_BUNDLE_INVALID", fmt.Sprintf("unsafe bundle archive name %q for %s/%s", entry.Archive, platform, bundleID))
+				}
+				archivePath := filepath.Join(sourceDir, platform, ReleaseBundlesDir, entry.Archive)
+				if _, aErr := os.Lstat(archivePath); errors.Is(aErr, os.ErrNotExist) {
+					archivePath = filepath.Join(sourceDir, entry.Archive)
+				}
+				if _, aErr := os.Lstat(archivePath); errors.Is(aErr, os.ErrNotExist) {
+					continue
+				} else if aErr != nil {
+					return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot inspect bundle archive %s/%s", platform, bundleID)).WithCause(aErr)
+				}
+				archiveBytes, aReadErr := readRegularNoFollowBounded(archivePath, maxBundleArchiveBytes)
+				if aReadErr != nil {
+					return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot read bundle archive %s/%s", platform, bundleID)).WithCause(aReadErr)
+				}
+				if gotArchive := "sha256:" + sha256BytesHex(archiveBytes); gotArchive != entry.ArchiveSHA256 {
+					return "", clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("bundle archive %s digest %s does not match manifest %s", entry.Archive, gotArchive, entry.ArchiveSHA256))
+				}
+				extractedFiles, exErr := extractBundleTarGz(archiveBytes)
+				if exErr != nil {
+					return "", clierror.New("SW_UPDATE_BUNDLE_INVALID", fmt.Sprintf("extract bundle archive %s", entry.Archive)).WithCause(exErr)
+				}
+				if err := stageBundleFilesDir(filepath.Join(stage, platform, ReleaseBundlesDir, bundleID), entry.ExecutableName, extractedFiles); err != nil {
+					return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot stage extracted bundle %s/%s", platform, bundleID)).WithCause(err)
+				}
+				continue
+			}
+			if statErr != nil {
+				return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot inspect staged bundle %s/%s", platform, bundleID)).WithCause(statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("refusing symlink or non-directory staged bundle %s/%s", platform, bundleID))
+			}
+			dirEntries, readErr := os.ReadDir(srcBundleDir)
+			if readErr != nil {
+				return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot read staged bundle %s/%s", platform, bundleID)).WithCause(readErr)
+			}
+			for _, de := range dirEntries {
+				if strings.HasPrefix(de.Name(), ".") || de.Name() == "install.json" {
+					continue
+				}
+				if !isSafeBundleFilename(de.Name()) {
+					return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("unsafe filename %q in staged bundle %s/%s", de.Name(), platform, bundleID))
+				}
+				srcFile := filepath.Join(srcBundleDir, de.Name())
+				fi, fiErr := os.Lstat(srcFile)
+				if fiErr != nil {
+					return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("cannot inspect %s in staged bundle %s/%s", de.Name(), platform, bundleID)).WithCause(fiErr)
+				}
+				if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+					return "", clierror.New("SW_UPDATE_INSTALL_FAILED", fmt.Sprintf("refusing symlink or non-regular entry %s in staged bundle %s/%s", de.Name(), platform, bundleID))
+				}
+				mode := os.FileMode(0o644)
+				if de.Name() == entry.ExecutableName || fi.Mode().Perm()&0o111 != 0 {
+					mode = 0o755
+				}
+				if err := copyFile(srcFile, filepath.Join(stage, platform, ReleaseBundlesDir, bundleID, de.Name()), mode); err != nil {
+					return "", err
+				}
 			}
 		}
 	}

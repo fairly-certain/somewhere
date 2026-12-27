@@ -1208,10 +1208,14 @@ async fn test_promotion_gating_and_digest_mismatch() {
     .text()
     .expect("upgrade test");
     let bundle_sig = ssh_sign(&keys, &key_path, "sw-bundle", "stmt", stmt.as_bytes());
+    let conf_parts: Vec<Value> = (0..12)
+        .map(|i| json!({"part": format!("p{i}"), "outcome": "pass"}))
+        .collect();
     let conformance = json!({
         "generation": gen_v2,
         "executable_sha256": payload.executable_sha256,
-        "counts": {"passed": 12, "failed": 0, "skipped": 0}
+        "counts": {"passed": 12, "failed": 0, "skipped": 0},
+        "lines": [{"line": "core", "parts": conf_parts}]
     })
     .to_string();
     let conf_sig = ssh_sign(

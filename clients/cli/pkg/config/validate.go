@@ -163,6 +163,9 @@ func (cfg Config) Validate() error {
 	if err := validateBundles(cfg); err != nil {
 		return err
 	}
+	if err := validateDestinations(cfg.Destinations); err != nil {
+		return err
+	}
 	if err := validateContexts(cfg.DefaultContext, cfg.Contexts); err != nil {
 		return err
 	}
@@ -230,6 +233,110 @@ func validateBundleMap(prefix string, bundles map[string]BundleDesiredConfig) er
 		}
 		if !validBundleTrust(desired.Trust) {
 			return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("%s.%s.trust %q must be trusted or untrusted", prefix, id, desired.Trust))
+		}
+	}
+	return nil
+}
+
+var (
+	destinationNamePattern = regexp.MustCompile(`^[a-z0-9-.]{1,32}$`)
+	dnsLabelPattern        = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	allDigitsPattern       = regexp.MustCompile(`^[0-9]+$`)
+	hexLiteralPattern      = regexp.MustCompile(`^0[xX][0-9a-fA-F]+$`)
+)
+
+func validDestinationName(name string) bool {
+	if !destinationNamePattern.MatchString(name) {
+		return false
+	}
+	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
+		return false
+	}
+	return true
+}
+
+func isNumericOrHexLabel(label string) bool {
+	return allDigitsPattern.MatchString(label) || hexLiteralPattern.MatchString(label)
+}
+
+func isPlainDestinationPath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "\\") {
+		return false
+	}
+	for seg := range strings.SplitSeq(path, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	lower := strings.ToLower(path)
+	return !strings.Contains(lower, "%2e") && !strings.Contains(lower, "%2f") && !strings.Contains(lower, "%5c")
+}
+
+func validateDestinationBase(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("base must not be empty")
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '\\' {
+			return fmt.Errorf("base must not contain whitespace, control characters, or backslashes")
+		}
+	}
+	rest, ok := strings.CutPrefix(raw, "https://")
+	if !ok {
+		return fmt.Errorf("base must start with https://")
+	}
+	if strings.ContainsAny(rest, "@?#") {
+		return fmt.Errorf("base must not contain userinfo, query, or fragment")
+	}
+	authority, pathSuffix, hasPath := strings.Cut(rest, "/")
+	if authority == "" {
+		return fmt.Errorf("base has an empty host")
+	}
+	if strings.Contains(authority, ":") {
+		return fmt.Errorf("base must not specify an explicit port")
+	}
+	if strings.HasSuffix(authority, ".") {
+		return fmt.Errorf("base must not have a trailing dot on the host")
+	}
+	for i := 0; i < len(authority); i++ {
+		if authority[i] >= 0x80 {
+			return fmt.Errorf("base host %q must contain only ASCII characters", authority)
+		}
+	}
+	host := strings.ToLower(authority)
+	if len(host) > 253 || strings.HasSuffix(host, ".") || !strings.Contains(host, ".") {
+		return fmt.Errorf("base must use a valid multi-label DNS hostname")
+	}
+	if net.ParseIP(host) != nil {
+		return fmt.Errorf("base must use a valid DNS hostname (no IP literals)")
+	}
+	labels := strings.Split(host, ".")
+	allNumeric := true
+	for _, label := range labels {
+		if !dnsLabelPattern.MatchString(label) {
+			return fmt.Errorf("base host %q contains invalid DNS label %q", host, label)
+		}
+		if !isNumericOrHexLabel(label) {
+			allNumeric = false
+		}
+	}
+	last := labels[len(labels)-1]
+	if isNumericOrHexLabel(last) || allNumeric {
+		return fmt.Errorf("base must use a valid DNS hostname (no IP literals)")
+	}
+	if hasPath && !isPlainDestinationPath("/"+pathSuffix) {
+		return fmt.Errorf("base path must not contain .. segments or escaped dot/slash sequences")
+	}
+	return nil
+}
+
+func validateDestinations(destinations map[string]DestinationOverride) error {
+	for name, dest := range destinations {
+		if !validDestinationName(name) {
+			return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("destinations.%s: invalid destination name (must match ^[a-z0-9-.]{1,32}$ with no leading/trailing dot or '..')", name))
+		}
+		if err := validateDestinationBase(dest.Base); err != nil {
+			return clierror.New("SW_CONFIG_VALIDATION_FAILED", fmt.Sprintf("destinations.%s.base %q: %s", name, dest.Base, err.Error()))
 		}
 	}
 	return nil

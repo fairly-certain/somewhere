@@ -608,16 +608,10 @@ pub(crate) async fn spawn(
         Err(_) => return Err(failed("hello was not answered".into(), HELLO).await),
     };
     let digest = installed.manifest.digest.to_string();
-    let mut served: Vec<String> = hello["capabilities"]
-        .as_array()
-        .map(|c| {
-            c.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    served.sort();
+    let served = match crate::upgrade_health::check_hello_shape_and_digest(&hello, installed) {
+        Ok(served) => served,
+        Err(msg) => return Err(failed(msg, HELLO).await),
+    };
     let mut provided: Vec<String> = installed
         .manifest
         .manifest

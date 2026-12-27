@@ -290,13 +290,9 @@ func readPrebuiltBundleSnapshot(dir string) (prebuiltBundleSnapshot, error) {
 	}
 	confPath := filepath.Join(dir, "sw-conform", "report.json")
 	if text, confErr := readRegularBundleFile(confPath); confErr == nil {
-		var report struct {
-			ExecutableSHA256 string `json:"executable_sha256"`
-		}
-		if json.Unmarshal(text, &report) == nil && report.ExecutableSHA256 == sum {
-			digest := sha256.Sum256(text)
+		if confDigest, vErr := verifyInstallConformanceReport(text, manifest.Bundle, genDigest, sum); vErr == nil {
 			snap.conformanceBytes = text
-			snap.conformanceDig = "sha256:" + hex.EncodeToString(digest[:])
+			snap.conformanceDig = confDigest
 		}
 	}
 	return snap, nil

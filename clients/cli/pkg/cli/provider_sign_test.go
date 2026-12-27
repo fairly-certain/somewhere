@@ -41,7 +41,11 @@ func prebuilt(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "acme-kind"), []byte("#!/bin/sh\n"), 0o700); err != nil { // #nosec G306 -- a test executable.
+	manifestText, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "acme-kind"), []byte(fakeBundleHelloScript(t, manifestText, "acme-kind")), 0o700); err != nil { // #nosec G306 -- a test executable.
 		t.Fatal(err)
 	}
 	return dir

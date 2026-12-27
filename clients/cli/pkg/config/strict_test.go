@@ -198,3 +198,94 @@ bundles:
 		}
 	}
 }
+
+func TestDestinationBaseRejectsNonASCIIHostnamesBeforeLowercasing(t *testing.T) {
+	for _, raw := range []string{
+		"https://\u212a.modal.run",
+		"https://\u0130.modal.run",
+		"https://caf\u00e9.modal.run",
+	} {
+		if err := validateDestinationBase(raw); err == nil {
+			t.Fatalf("expected non-ASCII destination base %q to be rejected", raw)
+		}
+	}
+}
+
+func TestDestinationsValidation(t *testing.T) {
+	validYAML := `
+destinations:
+  modal:
+    base: https://ws--forge-modal-bridge-api.modal.run
+  api.v2-eu:
+    base: https://api.example.com/v1
+`
+	resolved, _, err := resolveFile(t, validYAML)
+	if err != nil {
+		t.Fatalf("valid destinations rejected: %v", err)
+	}
+	if resolved.Config.Destinations["modal"].Base != "https://ws--forge-modal-bridge-api.modal.run" {
+		t.Fatalf("destinations.modal = %+v", resolved.Config.Destinations["modal"])
+	}
+	if resolved.Config.Destinations["api.v2-eu"].Base != "https://api.example.com/v1" {
+		t.Fatalf("destinations.api.v2-eu = %+v", resolved.Config.Destinations["api.v2-eu"])
+	}
+
+	// TOML parity: [destinations.<name>] with base = "https://..."
+	tomlPath := filepath.Join(t.TempDir(), "config.toml")
+	tomlBody := "[destinations.modal]\nbase = \"https://ws--sw-modal.modal.run\"\n"
+	if err := os.WriteFile(tomlPath, []byte(tomlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tomlResolved, err := Resolve(Options{GlobalPath: tomlPath, HomeDir: t.TempDir(), Username: "dev", LookupEnv: func(string) (string, bool) { return "", false }})
+	if err != nil {
+		t.Fatalf("valid TOML [destinations.modal] rejected: %v", err)
+	}
+	if got := tomlResolved.Config.Destinations["modal"].Base; got != "https://ws--sw-modal.modal.run" {
+		t.Fatalf("TOML destinations.modal.base = %q", got)
+	}
+
+	invalidCases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"uppercase name", "destinations:\n  Modal:\n    base: https://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"leading dot name", "destinations:\n  .modal:\n    base: https://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"trailing dot name", "destinations:\n  modal.:\n    base: https://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"double dot name", "destinations:\n  a..b:\n    base: https://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"too long name", "destinations:\n  " + strings.Repeat("a", 33) + ":\n    base: https://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"underscore name", "destinations:\n  my_dest:\n    base: https://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"http scheme", "destinations:\n  modal:\n    base: http://api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"explicit port 8443", "destinations:\n  modal:\n    base: https://api.example.com:8443/v1\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"explicit port 443", "destinations:\n  modal:\n    base: https://api.example.com:443\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"single label localhost", "destinations:\n  modal:\n    base: https://localhost\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"trailing dot host", "destinations:\n  modal:\n    base: https://api.example.com.\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"userinfo", "destinations:\n  modal:\n    base: https://user:pass@api.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"bare at", "destinations:\n  modal:\n    base: https://api.example.com/@me\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"query", "destinations:\n  modal:\n    base: https://api.example.com?a=1\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"empty query", "destinations:\n  modal:\n    base: https://api.example.com?\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"fragment", "destinations:\n  modal:\n    base: https://api.example.com#frag\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"whitespace", "destinations:\n  modal:\n    base: \"https://api.example.com/a b\"\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"dotdot path", "destinations:\n  modal:\n    base: https://api.example.com/../admin\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"escaped dot path", "destinations:\n  modal:\n    base: https://api.example.com/%2e%2e/admin\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"escaped slash path", "destinations:\n  modal:\n    base: https://api.example.com/a%2fb\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"escaped backslash path", "destinations:\n  modal:\n    base: https://api.example.com/a%5cb\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"ipv4", "destinations:\n  modal:\n    base: https://127.0.0.1\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"ipv6", "destinations:\n  modal:\n    base: https://[::1]\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"decimal ipv4", "destinations:\n  modal:\n    base: https://2130706433\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"hex ipv4", "destinations:\n  modal:\n    base: https://0x7f000001\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"octal ipv4", "destinations:\n  modal:\n    base: https://0177.0.0.1\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"short ipv4", "destinations:\n  modal:\n    base: https://127.1\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"invalid label", "destinations:\n  modal:\n    base: https://-bad.example.com\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"empty base", "destinations:\n  modal:\n    base: \"\"\n", "SW_CONFIG_VALIDATION_FAILED"},
+		{"unknown field", "destinations:\n  modal:\n    base: https://api.example.com\n    extra: 1\n", "SW_CONFIG_INVALID"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := resolveFile(t, tc.yaml)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("case %s: err = %v, want %s\nyaml:\n%s", tc.name, err, tc.want, tc.yaml)
+			}
+		})
+	}
+}

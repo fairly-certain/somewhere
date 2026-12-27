@@ -91,6 +91,16 @@ func (s *GitHubSource) DownloadComponents(ctx context.Context, release Release, 
 			seen[comp.Archive] = struct{}{}
 			args = append(args, "--pattern", comp.Archive)
 		}
+		for _, bundle := range plat.Bundles {
+			if bundle.Archive == "" {
+				continue
+			}
+			if _, dup := seen[bundle.Archive]; dup {
+				continue
+			}
+			seen[bundle.Archive] = struct{}{}
+			args = append(args, "--pattern", bundle.Archive)
+		}
 	}
 	if len(seen) == 0 {
 		return nil
