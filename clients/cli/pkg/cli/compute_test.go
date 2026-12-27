@@ -193,3 +193,194 @@ func TestComputeBriefDaemonMissingPrintsRefusal(t *testing.T) {
 		t.Fatalf("expected structured error JSON on stdout, got %q", out.String())
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestComputeBriefOwnerContextAndInaccessiblePools(t *testing.T) {
+	t.Run("inaccessible remote pool owned by another context", func(t *testing.T) {
+		brief := computeBrief{
+			Host: hostPressure{Band: "quiet", CPULoadRatio: 0.1, MemAvailableMiB: 16384},
+			Policy: briefPolicy{
+				AutoOffloadTiers:    []string{"included_pool"},
+				PaygRequiresApprove: true,
+			},
+			ActivePools: []briefPool{
+				{
+					Pool:         "local",
+					Kind:         "firecracker",
+					BillingModel: "local_free",
+					Residency:    "local",
+					AvailableMiB: 16384,
+				},
+				{
+					Pool:         "boat",
+					OwnerContext: "team-alpha",
+					Accessible:   boolPtr(false),
+					Kind:         "boat",
+					BillingModel: "included_pool",
+					Residency:    "us",
+					Running:      "0/10",
+				},
+			},
+			NextActions: []briefAction{
+				{Capability: "sw dev up --provider boat"},
+				{Capability: "compute.advise.v1"},
+			},
+		}
+		var buf bytes.Buffer
+		if err := renderComputeBriefTable(&buf, "", []computeBrief{brief}, "", nil, nil, "default", false); err != nil {
+			t.Fatalf("renderComputeBriefTable: %v", err)
+		}
+		got := buf.String()
+		for _, want := range []string{
+			"OWNER",
+			"team-alpha (inaccessible)",
+			"NOTE: pools owned by 'team-alpha' require --context team-alpha (or 'sw context use team-alpha')",
+			"sw --context team-alpha dev up --provider boat",
+			"compute.advise.v1 (requires --context team-alpha)",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("output missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("unbound non-default context with pool owned by another context", func(t *testing.T) {
+		brief := computeBrief{
+			Host: hostPressure{Band: "quiet", CPULoadRatio: 0.1, MemAvailableMiB: 16384},
+			Policy: briefPolicy{
+				AutoOffloadTiers:    []string{"included_pool"},
+				PaygRequiresApprove: true,
+			},
+			ActivePools: []briefPool{
+				{
+					Pool:         "boat",
+					OwnerContext: "team-beta",
+					Kind:         "boat",
+					BillingModel: "included_pool",
+				},
+			},
+			NextActions: []briefAction{
+				{Capability: "sw dev up --provider boat"},
+			},
+		}
+		var buf bytes.Buffer
+		if err := renderComputeBriefTable(&buf, "", []computeBrief{brief}, "", nil, nil, "team-alpha", true); err != nil {
+			t.Fatalf("renderComputeBriefTable: %v", err)
+		}
+		got := buf.String()
+		for _, want := range []string{
+			"CONTEXT: team-alpha (non-default context active in unbound repo; switch with 'sw context use default' if unintended)",
+			"team-beta",
+			"NOTE: pools owned by 'team-beta' require --context team-beta (or 'sw context use team-beta')",
+			"sw --context team-beta dev up --provider boat",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("output missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("mixed remote pools keep NEXT ACTIONS clean while noting inaccessible owner", func(t *testing.T) {
+		brief := computeBrief{
+			Host: hostPressure{Band: "quiet", CPULoadRatio: 0.1, MemAvailableMiB: 16384},
+			Policy: briefPolicy{
+				AutoOffloadTiers:    []string{"included_pool"},
+				PaygRequiresApprove: true,
+			},
+			ActivePools: []briefPool{
+				{
+					Pool:         "exe",
+					OwnerContext: "default",
+					Accessible:   boolPtr(true),
+					Kind:         "exe",
+					BillingModel: "included_pool",
+				},
+				{
+					Pool:         "boat",
+					OwnerContext: "team-alpha",
+					Accessible:   boolPtr(false),
+					Kind:         "boat",
+					BillingModel: "included_pool",
+				},
+			},
+			NextActions: []briefAction{
+				{Capability: "sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down"},
+				{Capability: "sw offload run"},
+			},
+		}
+		var buf bytes.Buffer
+		if err := renderComputeBriefTable(&buf, "", []computeBrief{brief}, "", nil, nil, "default", false); err != nil {
+			t.Fatalf("renderComputeBriefTable: %v", err)
+		}
+		got := buf.String()
+		for _, want := range []string{
+			"OWNER",
+			"team-alpha (inaccessible)",
+			"NOTE: pools owned by 'team-alpha' require --context team-alpha (or 'sw context use team-alpha')",
+			"NEXT ACTIONS: sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down, sw offload run",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("output missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "sw dev down --context") || strings.Contains(got, "--context team-alpha dev") {
+			t.Fatalf("mixed remote pools must not corrupt NEXT ACTIONS with inaccessible context:\n%s", got)
+		}
+	})
+
+	t.Run("all-inaccessible remote pools apply --context consistently across dev chain and offload", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			action string
+			want   string
+		}{
+			{
+				name:   "template chain",
+				action: "sw dev up --provider <instance> && sw dev run -- <cmd> && sw dev down",
+				want:   "sw --context team-alpha dev up --provider boat && sw --context team-alpha dev run -- <cmd> && sw --context team-alpha dev down",
+			},
+			{
+				name:   "daemon-enriched chain normalized",
+				action: "sw dev up --provider boat --context team-alpha && sw dev run -- <cmd> && sw dev down",
+				want:   "sw --context team-alpha dev up --provider boat && sw --context team-alpha dev run -- <cmd> && sw --context team-alpha dev down",
+			},
+			{
+				name:   "already prefixed chain not duplicated",
+				action: "sw --context team-alpha dev up --provider boat && sw --context team-alpha dev run -- <cmd> && sw --context team-alpha dev down",
+				want:   "sw --context team-alpha dev up --provider boat && sw --context team-alpha dev run -- <cmd> && sw --context team-alpha dev down",
+			},
+			{
+				name:   "offload run",
+				action: "sw offload run",
+				want:   "sw --context team-alpha offload run",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				brief := computeBrief{
+					Host:   hostPressure{Band: "quiet", CPULoadRatio: 0.1, MemAvailableMiB: 16384},
+					Policy: briefPolicy{AutoOffloadTiers: []string{"included_pool"}, PaygRequiresApprove: true},
+					ActivePools: []briefPool{
+						{
+							Pool:         "boat",
+							OwnerContext: "team-alpha",
+							Accessible:   boolPtr(false),
+							Kind:         "boat",
+							BillingModel: "included_pool",
+						},
+					},
+					NextActions: []briefAction{{Capability: tc.action}},
+				}
+				var buf bytes.Buffer
+				if err := renderComputeBriefTable(&buf, "", []computeBrief{brief}, "", nil, nil, "default", false); err != nil {
+					t.Fatalf("renderComputeBriefTable: %v", err)
+				}
+				got := buf.String()
+				wantLine := "NEXT ACTIONS: " + tc.want
+				if !strings.Contains(got, wantLine) {
+					t.Fatalf("output missing %q:\n%s", wantLine, got)
+				}
+			})
+		}
+	})
+}

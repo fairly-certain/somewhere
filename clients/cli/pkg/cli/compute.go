@@ -45,6 +45,8 @@ type briefProfile struct {
 type briefPool struct {
 	Pool                  string         `json:"pool" yaml:"pool"`
 	AccountScope          string         `json:"account_scope,omitempty" yaml:"account_scope,omitempty"`
+	OwnerContext          string         `json:"owner_context,omitempty" yaml:"owner_context,omitempty"`
+	Accessible            *bool          `json:"accessible,omitempty" yaml:"accessible,omitempty"`
 	Kind                  string         `json:"kind" yaml:"kind"`
 	BillingModel          string         `json:"billing_model" yaml:"billing_model"`
 	Residency             string         `json:"residency,omitempty" yaml:"residency,omitempty"`
@@ -260,24 +262,56 @@ func renderComputeBriefTable(
 			return err
 		}
 		if len(brief.ActivePools) > 0 {
+			hasOwner := false
+			for _, pool := range brief.ActivePools {
+				if strings.TrimSpace(pool.OwnerContext) != "" {
+					hasOwner = true
+					break
+				}
+			}
 			table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-			_, _ = fmt.Fprintln(table, "POOL\tKIND\tBILLING\tRESIDENCY\tCAPACITY/QUOTA\tALLOWANCE\tPROFILES")
+			if hasOwner {
+				_, _ = fmt.Fprintln(table, "POOL\tOWNER\tKIND\tBILLING\tRESIDENCY\tCAPACITY/QUOTA\tALLOWANCE\tPROFILES")
+			} else {
+				_, _ = fmt.Fprintln(table, "POOL\tKIND\tBILLING\tRESIDENCY\tCAPACITY/QUOTA\tALLOWANCE\tPROFILES")
+			}
 			for _, pool := range brief.ActivePools {
 				residency := pool.Residency
 				if residency == "" {
 					residency = "-"
 				}
-				_, _ = fmt.Fprintf(
-					table,
-					"%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					pool.Pool,
-					pool.Kind,
-					pool.BillingModel,
-					residency,
-					formatBriefPoolCapacity(pool),
-					formatBriefPoolAllowance(pool),
-					formatBriefProfiles(pool.Profiles),
-				)
+				if hasOwner {
+					owner := strings.TrimSpace(pool.OwnerContext)
+					if owner == "" {
+						owner = "-"
+					} else if pool.Accessible != nil && !*pool.Accessible {
+						owner += " (inaccessible)"
+					}
+					_, _ = fmt.Fprintf(
+						table,
+						"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+						pool.Pool,
+						owner,
+						pool.Kind,
+						pool.BillingModel,
+						residency,
+						formatBriefPoolCapacity(pool),
+						formatBriefPoolAllowance(pool),
+						formatBriefProfiles(pool.Profiles),
+					)
+				} else {
+					_, _ = fmt.Fprintf(
+						table,
+						"%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+						pool.Pool,
+						pool.Kind,
+						pool.BillingModel,
+						residency,
+						formatBriefPoolCapacity(pool),
+						formatBriefPoolAllowance(pool),
+						formatBriefProfiles(pool.Profiles),
+					)
+				}
 			}
 			if err := table.Flush(); err != nil {
 				return err
@@ -306,10 +340,17 @@ func renderComputeBriefTable(
 				return err
 			}
 		}
+		allRemoteInaccessible, crossCtxOwners, targetPool, targetOwner := computeBriefCrossContextOwners(brief, ctxName, unboundNonDefault)
+		for _, owner := range crossCtxOwners {
+			if _, err := fmt.Fprintf(w, "NOTE: pools owned by '%s' require --context %s (or 'sw context use %s')\n", owner, owner, owner); err != nil {
+				return err
+			}
+		}
 		if len(brief.NextActions) > 0 {
 			var parts []string
 			for _, action := range brief.NextActions {
-				parts = append(parts, action.Capability)
+				label := formatBriefNextAction(action.Capability, allRemoteInaccessible, crossCtxOwners, targetPool, targetOwner)
+				parts = append(parts, label)
 			}
 			if _, err := fmt.Fprintf(w, "NEXT ACTIONS: %s\n", strings.Join(parts, ", ")); err != nil {
 				return err
@@ -350,6 +391,110 @@ func renderComputeBriefTable(
 		return table.Flush()
 	}
 	return nil
+}
+
+func computeBriefCrossContextOwners(brief computeBrief, ctxName string, unboundNonDefault bool) (allRemoteInaccessible bool, owners []string, targetPool, targetOwner string) {
+	ctxName = strings.TrimSpace(ctxName)
+	remoteCount := 0
+	inaccessibleCount := 0
+	seen := make(map[string]struct{})
+	addOwner := func(owner string) {
+		owner = strings.TrimSpace(owner)
+		if owner == "" {
+			return
+		}
+		if _, ok := seen[owner]; ok {
+			return
+		}
+		seen[owner] = struct{}{}
+		owners = append(owners, owner)
+	}
+	for _, pool := range brief.ActivePools {
+		if pool.BillingModel == "local_free" {
+			continue
+		}
+		remoteCount++
+		owner := strings.TrimSpace(pool.OwnerContext)
+		inaccessible := (pool.Accessible != nil && !*pool.Accessible) ||
+			(pool.Accessible == nil && unboundNonDefault && owner != "" && owner != ctxName)
+		if inaccessible {
+			inaccessibleCount++
+			addOwner(owner)
+			if targetOwner == "" && owner != "" {
+				targetOwner = owner
+				targetPool = strings.TrimSpace(pool.Pool)
+			}
+		} else if unboundNonDefault && owner != "" && owner != ctxName {
+			addOwner(owner)
+		}
+	}
+	sort.Strings(owners)
+	return remoteCount > 0 && inaccessibleCount == remoteCount, owners, targetPool, targetOwner
+}
+
+func formatBriefNextAction(action string, allRemoteInaccessible bool, crossCtxOwners []string, targetPool, targetOwner string) string {
+	if !allRemoteInaccessible || len(crossCtxOwners) == 0 {
+		return action
+	}
+	owner := strings.TrimSpace(targetOwner)
+	if owner == "" {
+		owner = crossCtxOwners[0]
+	}
+	if strings.HasPrefix(strings.TrimSpace(action), "sw ") {
+		segments := strings.Split(action, " && ")
+		for i, seg := range segments {
+			segments[i] = prependSwContext(seg, owner, targetPool)
+		}
+		return strings.Join(segments, " && ")
+	}
+	if strings.Contains(action, "--context") {
+		return action
+	}
+	return fmt.Sprintf("%s (requires --context %s)", action, owner)
+}
+
+func prependSwContext(seg, owner, targetPool string) string {
+	seg = strings.TrimSpace(seg)
+	if !strings.HasPrefix(seg, "sw ") {
+		return seg
+	}
+	head, tail, hasTail := strings.Cut(seg, " -- ")
+	if strings.HasPrefix(head, "sw --context ") || strings.HasPrefix(head, "sw --context=") {
+		return seg
+	}
+	if targetPool != "" {
+		head = strings.Replace(head, "--provider <instance>", "--provider "+targetPool, 1)
+	}
+	if fields := strings.Fields(head); len(fields) >= 2 {
+		for i := 1; i < len(fields); i++ {
+			if fields[i] == "--context" && i+1 < len(fields) {
+				ctxVal := fields[i+1]
+				cleaned := make([]string, 0, len(fields)-2)
+				cleaned = append(cleaned, fields[1:i]...)
+				cleaned = append(cleaned, fields[i+2:]...)
+				rebuilt := "sw --context " + ctxVal + " " + strings.Join(cleaned, " ")
+				if hasTail {
+					return rebuilt + " -- " + tail
+				}
+				return rebuilt
+			}
+			if ctxVal, ok := strings.CutPrefix(fields[i], "--context="); ok && ctxVal != "" {
+				cleaned := make([]string, 0, len(fields)-1)
+				cleaned = append(cleaned, fields[1:i]...)
+				cleaned = append(cleaned, fields[i+1:]...)
+				rebuilt := "sw --context " + ctxVal + " " + strings.Join(cleaned, " ")
+				if hasTail {
+					return rebuilt + " -- " + tail
+				}
+				return rebuilt
+			}
+		}
+	}
+	rebuilt := "sw --context " + owner + " " + strings.TrimPrefix(head, "sw ")
+	if hasTail {
+		return rebuilt + " -- " + tail
+	}
+	return rebuilt
 }
 
 func formatBriefPoolCapacity(pool briefPool) string {

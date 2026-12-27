@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -401,6 +402,18 @@ func withRefusalOperation(err error, operation string) error {
 	return err
 }
 
+var (
+	operationIDTokenPattern = regexp.MustCompile(`\bop_[0-9A-HJKMNP-TV-Z]{26}\b`)
+	contextOwnerPattern     = regexp.MustCompile(`owned by context "([a-z][a-z0-9-]{0,62})"`)
+)
+
+func outcomeUnknownHint(opID string) string {
+	if opID != "" {
+		return fmt.Sprintf("Do not retry under a new key. Inspect the operation with 'sw operation follow %s', check pending ownership with 'sw ownership' (resolve with 'sw ownership resolve ...'), and refresh live machine state with 'sw machine list --fresh'.", opID)
+	}
+	return "Do not retry under a new key. Check pending ownership with 'sw ownership' (resolve with 'sw ownership resolve ...') and refresh live machine state with 'sw machine list --fresh'."
+}
+
 // asCLIError is the refusal as forge reports it: the daemon's reason as the code, its
 // message, Operation ID when known, and hint, with the refusal itself as the cause.
 func (e *daemonRefusal) asCLIError() *clierror.Error {
@@ -413,11 +426,36 @@ func (e *daemonRefusal) asCLIError() *clierror.Error {
 		}
 	}
 	out := clierror.New(code, e.detail.Message).WithCause(e)
-	if opID := e.operationID(); opID != "" {
+	isOutcomeUnknown := code == "SW_OUTCOME_UNKNOWN" || e.detail.Code == contract.ErrorCodeOutcomeUnknown
+	opID := e.operationID()
+	if opID == "" && isOutcomeUnknown {
+		if match := operationIDTokenPattern.FindString(e.detail.Message); match != "" {
+			opID = match
+		}
+	}
+	if opID != "" {
 		out = out.WithOperation(opID)
 	}
-	if e.detail.Hint != nil {
-		out = out.WithHint(*e.detail.Hint)
+	switch {
+	case isOutcomeUnknown:
+		out = out.WithHint(outcomeUnknownHint(opID))
+	case code == "SW_CONTEXT_BOUNDARY_VIOLATION":
+		hint := ""
+		if e.detail.Hint != nil {
+			hint = *e.detail.Hint
+		}
+		if !strings.Contains(hint, "--context") {
+			if m := contextOwnerPattern.FindStringSubmatch(e.detail.Message); len(m) == 2 {
+				hint = fmt.Sprintf("Re-run with --context %s (or switch with 'sw context use %s').", m[1], m[1])
+			}
+		}
+		if hint != "" {
+			out = out.WithHint(hint)
+		}
+	default:
+		if e.detail.Hint != nil {
+			out = out.WithHint(*e.detail.Hint)
+		}
 	}
 	return out
 }

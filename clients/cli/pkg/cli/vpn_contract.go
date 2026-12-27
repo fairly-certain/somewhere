@@ -80,7 +80,7 @@ func contractError(err error) contract.ErrorResponse {
 				code := cliErr.Code
 				detail.Reason = &code
 			}
-			if (detail.Hint == nil || *detail.Hint == "") && cliErr.Hint != "" {
+			if cliErr.Hint != "" {
 				hint := cliErr.Hint
 				detail.Hint = &hint
 			}

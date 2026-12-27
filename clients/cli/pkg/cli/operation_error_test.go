@@ -283,3 +283,209 @@ func TestStructuredErrorOmitsOperationWhenUnavailable(t *testing.T) {
 		t.Fatalf("unexpected operation field in YAML when no Operation ID exists:\n%s", out.String())
 	}
 }
+
+func TestDaemonRefusalActionableHints(t *testing.T) {
+	unknownReason := "SW_OUTCOME_UNKNOWN"
+	staleHint := "Reconcile via sw://views/ownership."
+	boundaryReason := "SW_CONTEXT_BOUNDARY_VIOLATION"
+	explicitContextHint := "Switch with --context custom-owner first."
+
+	assertStructuredHint := func(t *testing.T, err error, wantOp string, wantSubstrings []string) {
+		t.Helper()
+		for _, format := range []output.Format{output.JSON, output.YAML} {
+			var out bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&out)
+			_ = printRefusal(cmd, format, err)
+
+			var doc struct {
+				Operation string `json:"operation" yaml:"operation"`
+				Error     struct {
+					Hint string `json:"hint" yaml:"hint"`
+				} `json:"error" yaml:"error"`
+			}
+			var decErr error
+			if format == output.JSON {
+				decErr = json.Unmarshal(out.Bytes(), &doc)
+			} else {
+				decErr = yaml.Unmarshal(out.Bytes(), &doc)
+			}
+			if decErr != nil {
+				t.Fatalf("-o %s decode failed (%v):\n%s", format, decErr, out.String())
+			}
+			if wantOp != "" && doc.Operation != wantOp {
+				t.Fatalf("-o %s operation = %q, want %q\n%s", format, doc.Operation, wantOp, out.String())
+			}
+			for _, want := range wantSubstrings {
+				if !strings.Contains(doc.Error.Hint, want) {
+					t.Fatalf("-o %s error.hint %q missing %q", format, doc.Error.Hint, want)
+				}
+			}
+			if strings.Contains(doc.Error.Hint, "sw://views/ownership") {
+				t.Fatalf("-o %s error.hint leaked internal URI: %q", format, doc.Error.Hint)
+			}
+		}
+	}
+
+	t.Run("outcome unknown with explicit operation field", func(t *testing.T) {
+		opID := "op_01MAW1QKWT521J5JHC8PG7RD1S"
+		err := (&daemonRefusal{
+			operation: opID,
+			detail: contract.ErrorDetail{
+				Code:    contract.ErrorCodeOutcomeUnknown,
+				Reason:  &unknownReason,
+				Message: "provider response lost",
+				Hint:    &staleHint,
+			},
+		}).asCLIError()
+		if got := operationIDOf(err); got != opID {
+			t.Fatalf("operationIDOf = %q, want %q", got, opID)
+		}
+		wants := []string{
+			"sw operation follow " + opID,
+			"sw ownership",
+			"sw ownership resolve",
+			"sw machine list --fresh",
+		}
+		for _, want := range wants {
+			if !strings.Contains(err.Hint, want) {
+				t.Fatalf("hint %q missing %q", err.Hint, want)
+			}
+		}
+		if strings.Contains(err.Hint, "sw://views/ownership") {
+			t.Fatalf("hint must not contain raw internal URI: %q", err.Hint)
+		}
+		assertStructuredHint(t, err, opID, wants)
+	})
+
+	t.Run("outcome unknown extracts op ID from message", func(t *testing.T) {
+		opID := "op_01MAW1QKWT521J5JHC8PG7RD1T"
+		err := (&daemonRefusal{
+			detail: contract.ErrorDetail{
+				Code:    contract.ErrorCodeOutcomeUnknown,
+				Reason:  &unknownReason,
+				Message: "outcome unknown for " + opID + " after disconnect",
+				Hint:    &staleHint,
+			},
+		}).asCLIError()
+		if got := operationIDOf(err); got != opID {
+			t.Fatalf("operationIDOf = %q, want %q", got, opID)
+		}
+		if !strings.Contains(err.Hint, "sw operation follow "+opID) {
+			t.Fatalf("hint %q missing follow command for %s", err.Hint, opID)
+		}
+		assertStructuredHint(t, err, opID, []string{"sw operation follow " + opID, "sw ownership", "sw machine list --fresh"})
+	})
+
+	t.Run("composite outcome-unknown with child failed reason", func(t *testing.T) {
+		childReason := "SW_CHILD_FAILED"
+		opID := "op_01MAW1QKWT521J5JHC8PG7RD1V"
+		err := (&daemonRefusal{
+			detail: contract.ErrorDetail{
+				Code:    contract.ErrorCodeOutcomeUnknown,
+				Reason:  &childReason,
+				Message: "child failed leaving " + opID + " outcome unknown",
+				Hint:    &staleHint,
+			},
+		}).asCLIError()
+		if err.Code != childReason {
+			t.Fatalf("err.Code = %q, want %q", err.Code, childReason)
+		}
+		if got := operationIDOf(err); got != opID {
+			t.Fatalf("operationIDOf = %q, want %q", got, opID)
+		}
+		wants := []string{"sw operation follow " + opID, "sw ownership", "sw machine list --fresh"}
+		for _, want := range wants {
+			if !strings.Contains(err.Hint, want) {
+				t.Fatalf("plain hint %q missing %q", err.Hint, want)
+			}
+		}
+		if strings.Contains(err.Hint, "sw://views/ownership") {
+			t.Fatalf("plain hint leaked internal URI: %q", err.Hint)
+		}
+		assertStructuredHint(t, err, opID, wants)
+	})
+
+	t.Run("outcome unknown does not extract malformed operation IDs", func(t *testing.T) {
+		for _, msg := range []string{
+			"failed around op_X before commit",
+			"failed around op_01INVALIDILOU0000000000000 before commit",
+			"failed around op_01MAW1QKWT521J5JHC8PG7RD1 before commit",
+			"failed around op_01MAW1QKWT521J5JHC8PG7RD1S0 before commit",
+		} {
+			err := (&daemonRefusal{
+				detail: contract.ErrorDetail{
+					Code:    contract.ErrorCodeOutcomeUnknown,
+					Reason:  &unknownReason,
+					Message: msg,
+					Hint:    &staleHint,
+				},
+			}).asCLIError()
+			if got := operationIDOf(err); got != "" {
+				t.Fatalf("message %q extracted malformed operation ID %q, want empty", msg, got)
+			}
+			if strings.Contains(err.Hint, "sw operation follow") {
+				t.Fatalf("message %q should not emit follow command for malformed ID: %q", msg, err.Hint)
+			}
+		}
+	})
+
+	t.Run("outcome unknown without op ID", func(t *testing.T) {
+		err := (&daemonRefusal{
+			detail: contract.ErrorDetail{
+				Code:    contract.ErrorCodeOutcomeUnknown,
+				Reason:  &unknownReason,
+				Message: "provider response lost without operation id",
+				Hint:    &staleHint,
+			},
+		}).asCLIError()
+		if got := operationIDOf(err); got != "" {
+			t.Fatalf("expected empty operation ID, got %q", got)
+		}
+		if strings.Contains(err.Hint, "sw operation follow") {
+			t.Fatalf("hint should omit follow command when no op ID is known: %q", err.Hint)
+		}
+		wants := []string{"sw ownership", "sw ownership resolve", "sw machine list --fresh"}
+		for _, want := range wants {
+			if !strings.Contains(err.Hint, want) {
+				t.Fatalf("hint %q missing %q", err.Hint, want)
+			}
+		}
+		assertStructuredHint(t, err, "", wants)
+	})
+
+	t.Run("context boundary violation adds runnable --context hint", func(t *testing.T) {
+		err := (&daemonRefusal{
+			detail: contract.ErrorDetail{
+				Code:    contract.ErrorCodeDecisionDenied,
+				Reason:  &boundaryReason,
+				Message: `context "default" cannot access machine "boat/demo" owned by context "team-alpha"`,
+			},
+		}).asCLIError()
+		want := "Re-run with --context team-alpha (or switch with 'sw context use team-alpha')."
+		if err.Hint != want {
+			t.Fatalf("hint = %q, want %q", err.Hint, want)
+		}
+	})
+
+	t.Run("context boundary violation preserves hint already mentioning --context", func(t *testing.T) {
+		err := (&daemonRefusal{
+			detail: contract.ErrorDetail{
+				Code:    contract.ErrorCodeDecisionDenied,
+				Reason:  &boundaryReason,
+				Message: `context "default" cannot access machine "boat/demo" owned by context "team-alpha"`,
+				Hint:    &explicitContextHint,
+			},
+		}).asCLIError()
+		if err.Hint != explicitContextHint {
+			t.Fatalf("hint = %q, want preserved %q", err.Hint, explicitContextHint)
+		}
+	})
+}
+
+func TestOutcomeUnknownSuggestedMachineListFreshExecutes(t *testing.T) {
+	f := newFakeForged(t)
+	if _, _, err := f.run(t, "machine", "list", "--fresh"); err != nil {
+		t.Fatalf("suggested command `sw machine list --fresh` failed: %v", err)
+	}
+}
