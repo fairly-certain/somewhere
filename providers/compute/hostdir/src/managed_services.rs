@@ -14,10 +14,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 const HANDLE_FILE: &str = "state.json";
-const TERM_POLL_ITERS: usize = 100;
-const TERM_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const KILL_POLL_ITERS: usize = 40;
-const KILL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(target_os = "linux")]
+const TERM_WAIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const KILL_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ManagedServiceHandle {
@@ -280,25 +280,19 @@ fn field_value<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-fn wait_for_owned_exit(
-    pid: u32,
-    start_time: &str,
-    iters: usize,
-    interval: std::time::Duration,
-) -> bool {
-    for _ in 0..iters {
-        if !is_owned_alive(pid, start_time) {
-            return true;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(time): bounded teardown poll for verified managed host service exit"
-        )]
-        std::thread::sleep(interval);
-    }
-    !is_owned_alive(pid, start_time)
+#[cfg(target_os = "linux")]
+fn poll_pidfd(pidfd: &rustix::fd::OwnedFd, timeout: Duration) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let ts = Timespec {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    };
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    let _ = poll(&mut fds, Some(&ts));
 }
 
+#[cfg(target_os = "linux")]
 fn stop_setsid_handle(
     handle: &ManagedServiceHandle,
     current_boot: Option<&str>,
@@ -312,6 +306,13 @@ fn stop_setsid_handle(
     if handle.pid <= 1 || handle.start_time.is_empty() {
         return Ok(());
     }
+    let Some(raw_pid) = i32::try_from(handle.pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return Ok(());
+    };
+    let pidfd = rustix::process::pidfd_open(raw_pid, rustix::process::PidfdFlags::empty()).ok();
     if !is_owned_alive(handle.pid, &handle.start_time) {
         return Ok(());
     }
@@ -323,13 +324,10 @@ fn stop_setsid_handle(
         kill_group,
         rustix::process::Signal::TERM,
     );
-
-    if wait_for_owned_exit(
-        handle.pid,
-        &handle.start_time,
-        TERM_POLL_ITERS,
-        TERM_POLL_INTERVAL,
-    ) {
+    if let Some(fd) = pidfd.as_ref() {
+        poll_pidfd(fd, TERM_WAIT);
+    }
+    if !is_owned_alive(handle.pid, &handle.start_time) {
         return Ok(());
     }
 
@@ -339,19 +337,25 @@ fn stop_setsid_handle(
         kill_group,
         rustix::process::Signal::KILL,
     );
-    if wait_for_owned_exit(
-        handle.pid,
-        &handle.start_time,
-        KILL_POLL_ITERS,
-        KILL_POLL_INTERVAL,
-    ) {
-        Ok(())
-    } else {
+    if let Some(fd) = pidfd.as_ref() {
+        poll_pidfd(fd, KILL_WAIT);
+    }
+    if is_owned_alive(handle.pid, &handle.start_time) {
         Err(format!(
             "verified process pid={} (start_time={}) remained alive after SIGTERM and SIGKILL",
             handle.pid, handle.start_time
         ))
+    } else {
+        Ok(())
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_setsid_handle(
+    _handle: &ManagedServiceHandle,
+    _current_boot: Option<&str>,
+) -> Result<(), String> {
+    Ok(())
 }
 
 fn signal_owned(pid: u32, pgid: u32, kill_group: bool, signal: rustix::process::Signal) {
