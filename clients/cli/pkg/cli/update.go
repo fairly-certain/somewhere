@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/user"
+	"strings"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -19,10 +20,13 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 	var check, applyDaemon, stageOnly, waitForDrain, ifIdle bool
 	var requested, from, signers, channel, mirrorURL, staged, expectDigest string
 	command := &cobra.Command{
-		Use:         "update",
-		Short:       "Check for or install a verified Somewhere release",
-		Args:        cobra.NoArgs,
-		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		Use:   "update",
+		Short: "Check for or install a verified Somewhere release",
+		Args:  cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if from != "" && (check || requested != "") {
 				return clierror.New("SW_UPDATE_FLAGS_CONFLICT", "--from installs a local build and cannot be combined with --check or --version")
@@ -52,6 +56,9 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 				Channel: channel, MirrorURL: mirrorURL, StageOnly: stageOnly, WaitForDrain: waitForDrain, IfIdle: ifIdle,
 				Staged: staged, ExpectManifestDigest: expectDigest,
 			}
+			if from != "" {
+				opts.ReturnChannel = resolveDevReturnChannel(options.config.Updates.Channel)
+			}
 			if check {
 				var status updater.Status
 				var err error
@@ -72,7 +79,7 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 
 			var result updater.Result
 			var err error
-			if withOpts, ok := service.(UpdateWithOptionsService); ok && (applyDaemon || signers != "" || channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "") {
+			if withOpts, ok := service.(UpdateWithOptionsService); ok && (from != "" || applyDaemon || signers != "" || channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "") {
 				result, err = withOpts.InstallWithOptions(cmd.Context(), opts)
 			} else if channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "" {
 				return clierror.New("SW_UPDATE_INTERNAL", "this updater does not support update channels, mirrors, staging, staged activation, digest pins, draining or idle-aware apply")
@@ -106,6 +113,19 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 	return command
 }
 
+// resolveDevReturnChannel chooses the channel recorded in dev-override.json:
+// explicit stable/beta/canary from updates.channel, canary when local, or stable when unset.
+func resolveDevReturnChannel(configured string) string {
+	switch strings.TrimSpace(configured) {
+	case updater.ChannelStable, updater.ChannelBeta, updater.ChannelCanary:
+		return strings.TrimSpace(configured)
+	case updater.ChannelLocal:
+		return updater.ChannelCanary
+	default:
+		return updater.ChannelStable
+	}
+}
+
 // updateResultText is the one line forge update prints for a result in the table format.
 func updateResultText(result updater.Result) string {
 	text := fmt.Sprintf("Installed Somewhere %s at %s", result.Version, result.ActivePath)
@@ -115,6 +135,13 @@ func updateResultText(result updater.Result) string {
 	case result.Staged:
 		text = fmt.Sprintf("Staged Somewhere %s at %s. Run sw update to apply it.", result.Version, result.ReleaseDir)
 	}
+	if result.DevOverride != nil && result.DevOverride.Active {
+		ch := resolveDevReturnChannel(result.DevOverride.ReturnChannel)
+		text += fmt.Sprintf("\nDev override active (return channel: %s).", ch)
+	}
+	if result.ClearedDevOverride {
+		text += "\nCleared dev override."
+	}
 	if result.PendingPrivileged {
 		text += "\nA root-owned helper changed. Install it with: " + result.PrivilegedHint
 	}
@@ -123,11 +150,14 @@ func updateResultText(result updater.Result) string {
 
 func newUpdateFinalizePrivilegedCommand(options *globalOptions, service UpdateService) *cobra.Command {
 	return &cobra.Command{
-		Use:         "finalize-privileged",
-		Short:       "Install the root-owned helper a release changed, from the current release",
-		Long:        "Run with sudo after sw update reports a privileged helper change. It checks the helper in the current release against its release manifest, installs it atomically, reloads its service and clears the pending record.",
-		Args:        cobra.NoArgs,
-		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		Use:   "finalize-privileged",
+		Short: "Install the root-owned helper a release changed, from the current release",
+		Long:  "Run with sudo after sw update reports a privileged helper change. It checks the helper in the current release against its release manifest, installs it atomically, reloads its service and clears the pending record.",
+		Args:  cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			finalizer, ok := service.(UpdateFinalizeService)
 			if !ok {
@@ -159,10 +189,13 @@ func updateHomeDir() string {
 
 func newRollbackCommand(options *globalOptions, service UpdateService) *cobra.Command {
 	return &cobra.Command{
-		Use:         "rollback",
-		Short:       "Switch to the previously active installed version",
-		Args:        cobra.NoArgs,
-		Annotations: map[string]string{skipConfigAnnotation: "true"},
+		Use:   "rollback",
+		Short: "Switch to the previously active installed version",
+		Args:  cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			result, err := service.Rollback()
 			if err != nil {

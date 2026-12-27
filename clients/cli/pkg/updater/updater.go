@@ -16,6 +16,7 @@ import (
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
 )
 
 const (
@@ -73,6 +74,12 @@ type Result struct {
 	// PrivilegedHint is the command that installs it.
 	PendingPrivileged bool   `json:"pending_privileged,omitempty" yaml:"pending_privileged,omitempty"`
 	PrivilegedHint    string `json:"privileged_hint,omitempty" yaml:"privileged_hint,omitempty"`
+	// RestartedSiblings lists managed sibling units restarted after swd passed its health gate.
+	RestartedSiblings []string `json:"restarted_siblings,omitempty" yaml:"restarted_siblings,omitempty"`
+	// DevOverride is populated when activating a ChannelLocal build records dev-override.json.
+	DevOverride *DevOverride `json:"dev_override,omitempty" yaml:"dev_override,omitempty"`
+	// ClearedDevOverride is true when activating a non-local channel release cleared an existing dev-override.json.
+	ClearedDevOverride bool `json:"cleared_dev_override,omitempty" yaml:"cleared_dev_override,omitempty"`
 }
 
 // InstallOptions configures update execution.
@@ -98,6 +105,9 @@ type InstallOptions struct {
 	// ExpectManifestDigest refuses, before anything changes, a release whose canonical
 	// manifest digest is not this sha256:<hex>.
 	ExpectManifestDigest string `json:"expect_manifest_digest,omitempty" yaml:"expect_manifest_digest,omitempty"`
+	// ReturnChannel records which channel a local dev override should return to
+	// (defaults to "stable" when empty, or "canary" when "local").
+	ReturnChannel string `json:"return_channel,omitempty" yaml:"return_channel,omitempty"`
 }
 
 // Source resolves and downloads authenticated release assets.
@@ -146,6 +156,8 @@ type Manager struct {
 	ReconcileSupervisor func(context.Context, bool) (bool, error)
 	StopDaemon          func(context.Context) error
 	StartPreviousDaemon func(context.Context) error
+	// RestartSiblings overrides the default OS sibling-unit restarter after swd passes its health gate.
+	RestartSiblings func(context.Context) ([]SiblingRestartResult, error)
 	// Idle decides --if-idle; nil treats an attached terminal as an interactive session.
 	Idle IdleChecker
 	// DrainTimeout and DrainPoll bound --wait-for-drain (DefaultDrainTimeout, DefaultDrainPoll);
@@ -392,6 +404,7 @@ func (m *Manager) Rollback() (Result, error) {
 
 	// Stage 0 rollback: current -> releases/<cur> and previous -> releases/<prev> (or legacy versions/<prev>/...).
 	if hasCurrent {
+		fromChannel := m.releaseChannel(curTarget)
 		prevParts, _ := filepath.Rel(filepath.Clean(root), filepath.Clean(previousTarget))
 		if strings.HasPrefix(prevParts, "releases"+string(os.PathSeparator)) && !strings.HasSuffix(prevParts, string(os.PathSeparator)+"somewhere") && !strings.HasSuffix(prevParts, string(os.PathSeparator)+"forge") {
 			// Both current and previous point at releases/<ver>-<digest12> directories.
@@ -410,12 +423,16 @@ func (m *Manager) Rollback() (Result, error) {
 					return Result{}, errors.Join(err, restoreCur, restorePrev)
 				}
 			}
-			return Result{
+			res := Result{
 				Version:        versionFromTarget(previousTarget),
 				ActivePath:     active,
 				PreviousTarget: curTarget,
 				ReleaseDir:     previousTarget,
-			}, nil
+			}
+			if err := m.syncStateForRelease(previousTarget, fromChannel, &res); err != nil {
+				return Result{}, err
+			}
+			return res, nil
 		}
 
 		// Previous is a legacy versions/<ver>/<platform>/forge path while current is Stage 0.
@@ -431,16 +448,21 @@ func (m *Manager) Rollback() (Result, error) {
 			restorePrev := m.switchLink(previousTarget, prevLink)
 			return Result{}, errors.Join(err, restoreActive, restorePrev)
 		}
-		return Result{
+		res := Result{
 			Version:        versionFromTarget(previousTarget),
 			ActivePath:     active,
 			PreviousTarget: curTarget,
-		}, nil
+		}
+		if err := m.syncStateForLegacyTarget(previousTarget, &res); err != nil {
+			return Result{}, err
+		}
+		return res, nil
 	}
 
 	// Pure legacy rollback (versions/ to versions/), or rollback from legacy active to Stage 0 release.
 	prevRel, _ := filepath.Rel(filepath.Clean(root), filepath.Clean(previousTarget))
 	if strings.HasPrefix(prevRel, "releases"+string(os.PathSeparator)) && !strings.HasSuffix(prevRel, string(os.PathSeparator)+"somewhere") && !strings.HasSuffix(prevRel, string(os.PathSeparator)+"forge") {
+		fromChannel := version.ChannelOf(versionFromTarget(activeTarget))
 		if err := m.switchLink(activeTarget, prevLink); err != nil {
 			return Result{}, err
 		}
@@ -453,12 +475,16 @@ func (m *Manager) Rollback() (Result, error) {
 			restorePrev := m.switchLink(previousTarget, prevLink)
 			return Result{}, errors.Join(err, restorePrev)
 		}
-		return Result{
+		res := Result{
 			Version:        versionFromTarget(previousTarget),
 			ActivePath:     active,
 			PreviousTarget: activeTarget,
 			ReleaseDir:     previousTarget,
-		}, nil
+		}
+		if err := m.syncStateForRelease(previousTarget, fromChannel, &res); err != nil {
+			return Result{}, err
+		}
+		return res, nil
 	}
 
 	if err := m.switchLink(activeTarget, prevLink); err != nil {
@@ -468,7 +494,142 @@ func (m *Manager) Rollback() (Result, error) {
 		restoreErr := m.switchLink(previousTarget, prevLink)
 		return Result{}, errors.Join(err, restoreErr)
 	}
-	return Result{Version: versionFromTarget(previousTarget), ActivePath: active, PreviousTarget: activeTarget}, nil
+	res := Result{Version: versionFromTarget(previousTarget), ActivePath: active, PreviousTarget: activeTarget}
+	if err := m.syncStateForLegacyTarget(previousTarget, &res); err != nil {
+		return Result{}, err
+	}
+	return res, nil
+}
+
+func (m *Manager) releaseChannel(releaseDir string) string {
+	manifestPath := filepath.Join(releaseDir, ManifestFilename)
+	raw, err := readBoundedRegularFile(m.HomeDir, manifestPath, MaxManifestBytes)
+	if err != nil {
+		return ""
+	}
+	manifest, _, _, _, err := ParseReleaseManifest(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(manifest.Channel)
+}
+
+func (m *Manager) syncStateForLegacyTarget(targetPath string, result *Result) error {
+	cleared, err := m.clearDevOverride()
+	if err != nil {
+		return err
+	}
+	result.ClearedDevOverride = cleared
+
+	ver := versionFromTarget(targetPath)
+	channel := version.ChannelOf(ver)
+	installedAt := m.clock().Now().UTC().Format(time.RFC3339)
+	serviceUnit := daemonServiceUnit(m.HostOS)
+	var sha string
+	if digest, _, hErr := fileSHA256AndSize(targetPath); hErr == nil {
+		sha = normalizeSHA256Digest(digest)
+	}
+	if err := WriteComponentReceipt(m.HomeDir, ComponentReceipt{
+		SchemaVersion: ComponentReceiptSchemaVersion,
+		Component:     "somewhere",
+		Version:       ver,
+		Channel:       channel,
+		DevOverride:   false,
+		InstalledPath: m.activePath(),
+		BinarySHA256:  sha,
+		ServiceUnit:   serviceUnit,
+		InstalledAt:   installedAt,
+	}); err != nil {
+		return err
+	}
+	swdTarget := filepath.Join(filepath.Dir(targetPath), "swd")
+	if info, statErr := os.Stat(swdTarget); statErr == nil && info.Mode().IsRegular() {
+		swdSHA := ""
+		if digest, _, hErr := fileSHA256AndSize(swdTarget); hErr == nil {
+			swdSHA = normalizeSHA256Digest(digest)
+		}
+		if err := WriteComponentReceipt(m.HomeDir, ComponentReceipt{
+			SchemaVersion: ComponentReceiptSchemaVersion,
+			Component:     "swd",
+			Version:       ver,
+			Channel:       channel,
+			DevOverride:   false,
+			InstalledPath: swdTarget,
+			BinarySHA256:  swdSHA,
+			ServiceUnit:   serviceUnit,
+			InstalledAt:   installedAt,
+		}); err != nil {
+			return err
+		}
+		if unitPath, unitName := artifactCacheUnitInfo(m.HomeDir, m.HostOS); unitPath != "" {
+			if _, uErr := os.Stat(unitPath); uErr == nil {
+				if err := WriteComponentReceipt(m.HomeDir, ComponentReceipt{
+					SchemaVersion: ComponentReceiptSchemaVersion,
+					Component:     "sw-artifact-cache",
+					Version:       ver,
+					Channel:       channel,
+					DevOverride:   false,
+					InstalledPath: swdTarget,
+					BinarySHA256:  swdSHA,
+					ServiceUnit:   unitName,
+					InstalledAt:   installedAt,
+				}); err != nil {
+					return err
+				}
+			} else if err := RemoveComponentReceipt(m.HomeDir, "sw-artifact-cache"); err != nil {
+				return err
+			}
+		} else if err := RemoveComponentReceipt(m.HomeDir, "sw-artifact-cache"); err != nil {
+			return err
+		}
+	} else {
+		if err := RemoveComponentReceipt(m.HomeDir, "swd"); err != nil {
+			return err
+		}
+		if err := RemoveComponentReceipt(m.HomeDir, "sw-artifact-cache"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) syncStateForRelease(releaseDir, fromChannel string, result *Result) error {
+	manifestPath := filepath.Join(releaseDir, ManifestFilename)
+	raw, err := readBoundedRegularFile(m.HomeDir, manifestPath, MaxManifestBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return clierror.New("SW_UPDATE_INSTALL_FAILED", "cannot read rollback target release-manifest.json").WithCause(err)
+	}
+	manifest, _, digest, _, err := ParseReleaseManifest(raw)
+	if err != nil {
+		return err
+	}
+	in := transactionInput{
+		releaseVersion: manifest.Version,
+		manifest:       manifest,
+		manifestDigest: digest,
+	}
+	if manifest.Channel == ChannelLocal {
+		if existing, ok, readErr := readDevOverrideFileUnder(m.HomeDir, m.devOverridePath()); readErr == nil && ok && isValidReturnChannel(existing.ReturnChannel) {
+			in.returnChannel = existing.ReturnChannel
+		} else {
+			in.returnChannel = normalizeReturnChannel(fromChannel)
+		}
+		lease, err := m.writeDevOverride(in)
+		if err != nil {
+			return err
+		}
+		result.DevOverride = &lease
+	} else {
+		cleared, err := m.clearDevOverride()
+		if err != nil {
+			return err
+		}
+		result.ClearedDevOverride = cleared
+	}
+	return m.writeHostComponentReceipts(in, releaseDir)
 }
 
 func (m *Manager) validate() error {

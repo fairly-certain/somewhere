@@ -69,6 +69,7 @@ func isViewUnknownErr(err error) bool {
 func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var refresh bool
 	var allContexts bool
+	var versions bool
 	cmd := &cobra.Command{
 		Use:     "status",
 		Aliases: []string{"ps"},
@@ -79,6 +80,9 @@ func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 			optionalConfigAnnotation: "true",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if versions {
+				return runStatusVersions(cmd, options, daemon)
+			}
 			if allContexts && hasExplicitContextFlag(cmd, daemon) {
 				return printRefusal(cmd, options.format, clierror.New("SW_CONTEXT_CONFLICT", "--all-contexts and --context cannot be used together"))
 			}
@@ -102,6 +106,7 @@ func newStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "Ask swd to refresh inventory before reading status")
 	cmd.Flags().BoolVar(&allContexts, "all-contexts", false, "Show workspaces and issues across all configured workspace contexts")
+	cmd.Flags().BoolVar(&versions, "versions", false, "Show installed vs running component versions, dev overrides, and PATH shadows")
 	return cmd
 }
 

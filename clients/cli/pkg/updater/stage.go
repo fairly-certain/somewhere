@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
@@ -21,6 +23,7 @@ import (
 const (
 	StagedFilename            = "staged.json"
 	UpdateStateFilename       = "update-state.json"
+	DevOverrideFilename       = "dev-override.json"
 	PendingPrivilegedFilename = "pending-privileged.json"
 
 	// PrivilegedFinalizeHint is the command that installs a changed root-owned helper.
@@ -38,10 +41,25 @@ const (
 	DefaultDrainPoll    = 2 * time.Second
 
 	stateSchemaVersion  = 1
+	MaxStateFileBytes   = 64 * 1024
+	MaxManifestBytes    = 8 << 20
 	reasonDaemonPinned  = "SW_DAEMON_BUILD_PINNED"
 	reasonDrainTimeout  = "SW_UPDATE_DRAIN_TIMEOUT"
 	linuxMachinedTarget = "/usr/local/sbin/sw-machined"
 )
+
+// DevOverride is dev-override.json: the explicit lease written when a local dev build
+// is activated so config.toml's updates.channel is never mutated.
+type DevOverride struct {
+	SchemaVersion  int    `json:"schema_version" yaml:"schema_version"`
+	Active         bool   `json:"active" yaml:"active"`
+	Version        string `json:"version" yaml:"version"`
+	Commit         string `json:"commit" yaml:"commit"`
+	Dirty          bool   `json:"dirty,omitempty" yaml:"dirty,omitempty"`
+	ManifestDigest string `json:"manifest_digest,omitempty" yaml:"manifest_digest,omitempty"`
+	InstalledAt    string `json:"installed_at" yaml:"installed_at"`
+	ReturnChannel  string `json:"return_channel" yaml:"return_channel"`
+}
 
 // StagedRelease is staged.json: the verified release committed under releases/ that is not
 // the current one.
@@ -122,8 +140,205 @@ func (m *Manager) stagedPath() string { return filepath.Join(m.installRoot(), St
 func (m *Manager) updateStatePath() string {
 	return filepath.Join(m.installRoot(), UpdateStateFilename)
 }
+func (m *Manager) devOverridePath() string {
+	return filepath.Join(m.installRoot(), DevOverrideFilename)
+}
 func (m *Manager) pendingPrivilegedPath() string {
 	return filepath.Join(m.installRoot(), PendingPrivilegedFilename)
+}
+
+func normalizeReturnChannel(ch string) string {
+	switch strings.TrimSpace(ch) {
+	case ChannelStable, ChannelBeta, ChannelCanary:
+		return strings.TrimSpace(ch)
+	case ChannelLocal:
+		return ChannelCanary
+	default:
+		return ChannelStable
+	}
+}
+
+func isValidReturnChannel(ch string) bool {
+	switch ch {
+	case ChannelStable, ChannelBeta, ChannelCanary:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateNoSymlinkAncestors walks every managed path component strictly under homeDir
+// down to targetPath (inclusive) and refuses any symlink via os.Lstat.
+func validateNoSymlinkAncestors(homeDir, targetPath string) error {
+	cleanTarget := filepath.Clean(targetPath)
+	if homeDir == "" {
+		info, err := os.Lstat(cleanTarget)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink %s", cleanTarget)
+		}
+		return nil
+	}
+	cleanHome := filepath.Clean(homeDir)
+	rel, err := filepath.Rel(cleanHome, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("managed path %s escapes root %s", cleanTarget, cleanHome)
+	}
+	cur := cleanHome
+	for _, seg := range strings.Split(rel, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, statErr := os.Lstat(cur)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink %s", cur)
+		}
+	}
+	return nil
+}
+
+// readBoundedRegularFile validates that no managed ancestor under root is a symlink,
+// verifies path is a regular file no larger than maxBytes, and reads it with io.LimitReader.
+func readBoundedRegularFile(root, path string, maxBytes int64) ([]byte, error) {
+	cleanPath := filepath.Clean(path)
+	if err := validateNoSymlinkAncestors(root, cleanPath); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink %s", cleanPath)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular file %s", cleanPath)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds %d bytes", cleanPath, maxBytes)
+	}
+	f, err := openRegularNoFollow(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if maxBytes > 0 {
+		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("file %s exceeds %d bytes", cleanPath, maxBytes)
+		}
+		return data, nil
+	}
+	return io.ReadAll(f)
+}
+
+func (m *Manager) writeDevOverride(in transactionInput) (DevOverride, error) {
+	lease := DevOverride{
+		SchemaVersion:  stateSchemaVersion,
+		Active:         true,
+		Version:        in.releaseVersion,
+		Commit:         in.manifest.Commit,
+		ManifestDigest: in.manifestDigest,
+		InstalledAt:    m.clock().Now().UTC().Format(time.RFC3339),
+		ReturnChannel:  normalizeReturnChannel(in.returnChannel),
+	}
+	if err := m.writeJSON(m.devOverridePath(), lease); err != nil {
+		return DevOverride{}, clierror.New("SW_UPDATE_INSTALL_FAILED", "cannot record dev-override.json").WithCause(err)
+	}
+	return lease, nil
+}
+
+// clearDevOverride removes dev-override.json if present and reports whether it existed.
+func (m *Manager) clearDevOverride() (bool, error) {
+	err := os.Remove(m.devOverridePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, clierror.New("SW_UPDATE_INSTALL_FAILED", "cannot clear dev-override.json").WithCause(err)
+	}
+	return true, nil
+}
+
+func parseDevOverride(raw []byte) (DevOverride, error) {
+	var wire struct {
+		SchemaVersion  *int   `json:"schema_version"`
+		Active         *bool  `json:"active"`
+		Version        string `json:"version"`
+		Commit         string `json:"commit"`
+		Dirty          bool   `json:"dirty"`
+		ManifestDigest string `json:"manifest_digest"`
+		InstalledAt    string `json:"installed_at"`
+		ReturnChannel  string `json:"return_channel"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return DevOverride{}, fmt.Errorf("invalid dev-override.json: %w", err)
+	}
+	if wire.SchemaVersion == nil || *wire.SchemaVersion != stateSchemaVersion {
+		got := 0
+		if wire.SchemaVersion != nil {
+			got = *wire.SchemaVersion
+		}
+		return DevOverride{}, fmt.Errorf("dev-override.json has unsupported schema_version %d", got)
+	}
+	if wire.Active == nil {
+		return DevOverride{}, errors.New("dev-override.json missing required active field")
+	}
+	if *wire.Active {
+		if strings.TrimSpace(wire.Version) == "" {
+			return DevOverride{}, errors.New("dev-override.json active lease missing version")
+		}
+		if strings.TrimSpace(wire.Commit) == "" {
+			return DevOverride{}, errors.New("dev-override.json active lease missing commit")
+		}
+		if !isValidReturnChannel(wire.ReturnChannel) {
+			return DevOverride{}, fmt.Errorf("dev-override.json active lease has invalid return_channel %q", wire.ReturnChannel)
+		}
+	}
+	return DevOverride{
+		SchemaVersion:  *wire.SchemaVersion,
+		Active:         *wire.Active,
+		Version:        wire.Version,
+		Commit:         wire.Commit,
+		Dirty:          wire.Dirty,
+		ManifestDigest: wire.ManifestDigest,
+		InstalledAt:    wire.InstalledAt,
+		ReturnChannel:  wire.ReturnChannel,
+	}, nil
+}
+
+func readDevOverrideFile(path string) (DevOverride, bool, error) {
+	return readDevOverrideFileUnder("", path)
+}
+
+func readDevOverrideFileUnder(homeDir, path string) (DevOverride, bool, error) {
+	raw, err := readBoundedRegularFile(homeDir, path, MaxStateFileBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return DevOverride{}, false, nil
+	}
+	if err != nil {
+		return DevOverride{}, false, err
+	}
+	lease, err := parseDevOverride(raw)
+	if err != nil {
+		return DevOverride{}, false, err
+	}
+	return lease, true, nil
 }
 
 func (m *Manager) writeJSON(path string, value any) error {

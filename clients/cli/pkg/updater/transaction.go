@@ -79,6 +79,7 @@ type transactionInput struct {
 	stageOnly       bool
 	waitForDrain    bool
 	ifIdle          bool
+	returnChannel   string
 }
 
 func (m *Manager) clock() Clock {
@@ -284,7 +285,9 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 
 	// 6. If no daemon is managed and --apply-daemon was not requested (or no forged in release), we're done.
 	if !hasForged || (!in.applyDaemon && !daemonManaged) {
-		m.clearStaged()
+		if err := m.finalizeActivation(in, releaseDir, &result); err != nil {
+			return Result{}, err
+		}
 		return m.withPrivileged(result, releaseDir, in)
 	}
 
@@ -299,8 +302,55 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 		return m.autoRollback(ctx, snap, releaseDir, fromVersion, in.manifest.Version, in.manifestDigest, expectedBuild, beforeDaemon, stopped, err)
 	}
 
-	m.clearStaged()
+	// 9. Restart managed sibling units (e.g. sw-artifact-cache) executing from current/.
+	siblingResults, err := m.restartSiblings(ctx)
+	if err != nil {
+		msg := err.Error()
+		// current/ is already flipped and swd already passed its health gate; keep
+		// component receipts and dev-override.json consistent with the running release.
+		reconcileErr := m.reconcileActivationMetadata(in, releaseDir, &result)
+		m.recordState(in, StateError, nil, &UpdateStateError{Reason: siblingRestartFailedCode, Message: msg})
+		cause := err
+		if reconcileErr != nil {
+			cause = errors.Join(err, reconcileErr)
+		}
+		return Result{}, clierror.New(siblingRestartFailedCode, msg).WithCause(cause)
+	}
+	for _, sr := range siblingResults {
+		if sr.Action == "restarted" {
+			result.RestartedSiblings = append(result.RestartedSiblings, sr.Unit)
+		}
+	}
+
+	if err := m.finalizeActivation(in, releaseDir, &result); err != nil {
+		return Result{}, err
+	}
 	return m.withPrivileged(result, releaseDir, in)
+}
+
+func (m *Manager) reconcileActivationMetadata(in transactionInput, releaseDir string, result *Result) error {
+	if in.manifest.Channel == ChannelLocal {
+		lease, err := m.writeDevOverride(in)
+		if err != nil {
+			return err
+		}
+		result.DevOverride = &lease
+	} else {
+		cleared, err := m.clearDevOverride()
+		if err != nil {
+			return err
+		}
+		result.ClearedDevOverride = cleared
+	}
+	return m.writeHostComponentReceipts(in, releaseDir)
+}
+
+func (m *Manager) finalizeActivation(in transactionInput, releaseDir string, result *Result) error {
+	if err := m.reconcileActivationMetadata(in, releaseDir, result); err != nil {
+		return err
+	}
+	m.clearStaged()
+	return nil
 }
 
 func (m *Manager) preflightDaemonStore(ctx context.Context, stagedForged, storePath, fromVersion, toVersion, manifestDigest string, quiet bool) error {

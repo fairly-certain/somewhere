@@ -94,6 +94,7 @@ func (m *Manager) InstallLocalWithOptions(ctx context.Context, directory string,
 		stageOnly:      opts.StageOnly,
 		waitForDrain:   opts.WaitForDrain,
 		ifIdle:         opts.IfIdle,
+		returnChannel:  opts.ReturnChannel,
 	})
 }
 

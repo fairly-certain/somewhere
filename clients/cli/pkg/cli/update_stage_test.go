@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -110,6 +111,18 @@ func TestUpdateReportsStagedDeferredAndPendingPrivilegedReleases(t *testing.T) {
 			"Installed Somewhere v1.1.0 at /p\nA root-owned helper changed. Install it with: sudo somewhere update finalize-privileged\n",
 			"\"privileged_hint\": \"sudo somewhere update finalize-privileged\"",
 		},
+		"dev-override": {
+			updater.Result{Version: "dev-1", ActivePath: "/p", DevOverride: &updater.DevOverride{Active: true, ReturnChannel: updater.ChannelBeta}},
+			[]string{"update", "--from", "dist"},
+			"Installed Somewhere dev-1 at /p\nDev override active (return channel: beta).\n",
+			"\"return_channel\": \"beta\"",
+		},
+		"cleared-dev-override": {
+			updater.Result{Version: "v1.2.0", ActivePath: "/p", ClearedDevOverride: true},
+			[]string{"update", "--channel", "canary"},
+			"Installed Somewhere v1.2.0 at /p\nCleared dev override.\n",
+			"\"cleared_dev_override\": true",
+		},
 	} {
 		text, err := runUpdate(t, &stagedUpdater{result: c.result}, append(append([]string{}, c.args...), "--output", "table")...)
 		if err != nil || text != c.text {
@@ -120,8 +133,48 @@ func TestUpdateReportsStagedDeferredAndPendingPrivilegedReleases(t *testing.T) {
 			t.Errorf("%s json: %q, %v", name, out, err)
 		}
 		quiet, err := runUpdate(t, &stagedUpdater{result: c.result}, append(append([]string{}, c.args...), "--output", "quiet")...)
-		if err != nil || quiet != "v1.1.0\n" {
+		if err != nil || quiet != c.result.Version+"\n" {
 			t.Errorf("%s quiet: %q, %v", name, quiet, err)
+		}
+	}
+}
+
+func TestUpdateFromResolvesReturnChannelFromConfig(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfgPath := dir + "/config.yaml"
+	if err := os.WriteFile(cfgPath, []byte("updates:\n  channel: beta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	service := &stagedUpdater{result: updater.Result{Version: "dev-1", ActivePath: "/p"}}
+	if _, err := runUpdate(t, service, "--config", cfgPath, "update", "--from", "dist"); err != nil {
+		t.Fatalf("update --from with beta config: %v", err)
+	}
+	if service.opts.ReturnChannel != updater.ChannelBeta {
+		t.Fatalf("expected ReturnChannel=beta, got %q", service.opts.ReturnChannel)
+	}
+
+	if err := os.WriteFile(cfgPath, []byte("updates:\n  channel: local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runUpdate(t, service, "--config", cfgPath, "update", "--from", "dist"); err != nil {
+		t.Fatalf("update --from with local config: %v", err)
+	}
+	if service.opts.ReturnChannel != updater.ChannelCanary {
+		t.Fatalf("expected ReturnChannel=canary fallback for local, got %q", service.opts.ReturnChannel)
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", updater.ChannelStable},
+		{"local", updater.ChannelCanary},
+		{"beta", updater.ChannelBeta},
+		{"canary", updater.ChannelCanary},
+		{"stable", updater.ChannelStable},
+	} {
+		if got := resolveDevReturnChannel(tc.in); got != tc.want {
+			t.Fatalf("resolveDevReturnChannel(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
