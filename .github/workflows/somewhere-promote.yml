@@ -30,6 +30,7 @@ concurrency:
 jobs:
   promote:
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    environment: ${{ inputs.target_channel == 'stable' && 'release-stable' || '' }}
     permissions:
       contents: write
     env:

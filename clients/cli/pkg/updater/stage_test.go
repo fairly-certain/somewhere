@@ -181,7 +181,11 @@ func TestStageOnlyCommitsTheReleaseWithoutFlippingCurrent(t *testing.T) {
 		t.Fatalf("installed Docker bundle %+v, want signed executable digest %q: %v", install, want, err)
 	}
 	assertNoFile(t, f.mgr.stagedPath())
-	assertNoFile(t, f.mgr.updateStatePath())
+	var doneState UpdateState
+	readJSONFile(t, f.mgr.updateStatePath(), &doneState)
+	if doneState.State != StateCurrent || doneState.MinReleaseEpoch[ChannelStable] <= 0 {
+		t.Fatalf("update-state.json after activation = %+v", doneState)
+	}
 }
 
 func TestIfIdleDefersAnApplyWhileTheHostIsBusyAndAppliesWhenIdle(t *testing.T) {
@@ -255,7 +259,11 @@ func TestWaitForDrainAutoResumesTheUpdateOnceOperationsSettle(t *testing.T) {
 	}
 	assertLink(t, currentLink(f.mgr.installRoot()), result.ReleaseDir)
 	assertNoFile(t, f.mgr.stagedPath())
-	assertNoFile(t, f.mgr.updateStatePath())
+	var doneState UpdateState
+	readJSONFile(t, f.mgr.updateStatePath(), &doneState)
+	if doneState.State != StateCurrent || doneState.MinReleaseEpoch[ChannelStable] <= 0 {
+		t.Fatalf("update-state.json after drain apply = %+v", doneState)
+	}
 }
 
 func TestWaitForDrainTimesOutLeavingTheReleaseStaged(t *testing.T) {

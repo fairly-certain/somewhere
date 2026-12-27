@@ -18,7 +18,7 @@ import (
 )
 
 func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Command {
-	var check, applyDaemon, stageOnly, waitForDrain, ifIdle bool
+	var check, applyDaemon, stageOnly, waitForDrain, ifIdle, allowDowngrade bool
 	var requested, from, signers, channel, mirrorURL, staged, expectDigest string
 	command := &cobra.Command{
 		Use:   "update",
@@ -55,7 +55,7 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 			opts := updater.InstallOptions{
 				Version: requested, From: from, ApplyDaemon: applyDaemon, SignersPath: signers,
 				Channel: channel, MirrorURL: mirrorURL, StageOnly: stageOnly, WaitForDrain: waitForDrain, IfIdle: ifIdle,
-				Staged: staged, ExpectManifestDigest: expectDigest,
+				Staged: staged, ExpectManifestDigest: expectDigest, AllowDowngrade: allowDowngrade,
 			}
 			if len(options.config.Updates.AllowDevSigners) > 0 {
 				opts.AllowDevSigners = slices.Clone(options.config.Updates.AllowDevSigners)
@@ -86,10 +86,10 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 
 			var result updater.Result
 			var err error
-			if withOpts, ok := service.(UpdateWithOptionsService); ok && (from != "" || applyDaemon || signers != "" || channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "") {
+			if withOpts, ok := service.(UpdateWithOptionsService); ok && (from != "" || applyDaemon || signers != "" || channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "" || allowDowngrade) {
 				result, err = withOpts.InstallWithOptions(cmd.Context(), opts)
-			} else if channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "" {
-				return clierror.New("SW_UPDATE_INTERNAL", "this updater does not support update channels, mirrors, staging, staged activation, digest pins, draining or idle-aware apply")
+			} else if channel != "" || mirrorURL != "" || stageOnly || waitForDrain || ifIdle || staged != "" || expectDigest != "" || allowDowngrade {
+				return clierror.New("SW_UPDATE_INTERNAL", "this updater does not support update channels, mirrors, staging, staged activation, digest pins, draining, idle-aware apply or --allow-downgrade")
 			} else if from != "" {
 				result, err = service.InstallLocal(cmd.Context(), from)
 			} else {
@@ -116,6 +116,7 @@ func newUpdateCommand(options *globalOptions, service UpdateService) *cobra.Comm
 	command.Flags().StringVar(&staged, "staged", "", "Activate the release already committed at this releases/ directory, from its own signed manifest, without downloading")
 	command.Flags().StringVar(&expectDigest, "expect-manifest-digest", "", "Refuse, before changing anything, a release whose canonical manifest digest is not this sha256:<hex>")
 	command.Flags().StringVar(&mirrorURL, "mirror-url", "", "Read releases from this https:// mirror serving channels/<channel>.json instead of GitHub")
+	command.Flags().BoolVar(&allowDowngrade, "allow-downgrade", false, "Allow installing a release older than the recorded per-channel anti-rollback floor")
 	command.AddCommand(newUpdateFinalizePrivilegedCommand(options, service))
 	return command
 }
@@ -195,7 +196,8 @@ func updateHomeDir() string {
 }
 
 func newRollbackCommand(options *globalOptions, service UpdateService) *cobra.Command {
-	return &cobra.Command{
+	var allowDowngrade bool
+	command := &cobra.Command{
 		Use:   "rollback",
 		Short: "Switch to the previously active installed version",
 		Args:  cobra.NoArgs,
@@ -204,7 +206,15 @@ func newRollbackCommand(options *globalOptions, service UpdateService) *cobra.Co
 			optionalConfigAnnotation: "true",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := service.Rollback()
+			var result updater.Result
+			var err error
+			if withOpts, ok := service.(UpdateRollbackWithOptionsService); ok {
+				result, err = withOpts.RollbackWithOptions(updater.RollbackOptions{AllowDowngrade: allowDowngrade})
+			} else if allowDowngrade {
+				return clierror.New("SW_UPDATE_INTERNAL", "this updater does not support --allow-downgrade on rollback")
+			} else {
+				result, err = service.Rollback()
+			}
 			if err != nil {
 				return err
 			}
@@ -212,6 +222,8 @@ func newRollbackCommand(options *globalOptions, service UpdateService) *cobra.Co
 			return writeUpdateResult(cmd.OutOrStdout(), options.format, result, result.Version, "Rolled back to Somewhere "+result.Version)
 		},
 	}
+	command.Flags().BoolVar(&allowDowngrade, "allow-downgrade", false, "Allow rolling back below the recorded per-channel anti-rollback floor")
+	return command
 }
 
 // maybeRefreshGlobalSkillsAfterUpdate keeps ~/.agents/skills/sw-* matched to the newly

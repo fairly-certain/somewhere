@@ -110,6 +110,9 @@ type InstallOptions struct {
 	// ReturnChannel records which channel a local dev override should return to
 	// (defaults to "stable" when empty, or "canary" when "local").
 	ReturnChannel string `json:"return_channel,omitempty" yaml:"return_channel,omitempty"`
+	// AllowDowngrade permits installing a release whose epoch is below the recorded
+	// per-channel anti-rollback floor in update-state.json.
+	AllowDowngrade bool `json:"allow_downgrade,omitempty" yaml:"allow_downgrade,omitempty"`
 }
 
 // Source resolves and downloads authenticated release assets.
@@ -290,6 +293,9 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 	if err := checkPinned(verified, opts.ExpectManifestDigest, opts.Channel); err != nil {
 		return Result{}, err
 	}
+	if err := m.checkAntiRollback(verified.Manifest, opts.AllowDowngrade); err != nil {
+		return Result{}, err
+	}
 
 	if twoPhase {
 		if err := ms.DownloadComponents(ctx, release, verified.Manifest, temp); err != nil {
@@ -385,6 +391,7 @@ func (m *Manager) InstallWithOptions(ctx context.Context, opts InstallOptions) (
 		waitForDrain:    opts.WaitForDrain,
 		ifIdle:          opts.IfIdle,
 		returnChannel:   opts.ReturnChannel,
+		allowDowngrade:  opts.AllowDowngrade,
 	})
 }
 
@@ -435,7 +442,15 @@ func ReadDevOverride(home string) (DevOverride, bool, error) {
 }
 
 // Rollback swaps the active and previously active release/version links without downloading.
+// It enforces any recorded per-channel anti-rollback floor unless called via RollbackWithOptions
+// with AllowDowngrade=true.
 func (m *Manager) Rollback() (Result, error) {
+	return m.RollbackWithOptions(RollbackOptions{AllowDowngrade: false})
+}
+
+// RollbackWithOptions swaps the active and previously active release/version links without
+// downloading, enforcing the recorded per-channel anti-rollback floor unless opts.AllowDowngrade is true.
+func (m *Manager) RollbackWithOptions(opts RollbackOptions) (Result, error) {
 	if err := m.validateHost(); err != nil {
 		return Result{}, err
 	}
@@ -459,11 +474,47 @@ func (m *Manager) Rollback() (Result, error) {
 		return Result{}, err
 	}
 
+	// Stage 0 rollback: fail closed on missing/malformed manifest and check anti-rollback
+	// floor BEFORE flipping any symlink (current, previous, or active).
+	prevParts, _ := filepath.Rel(filepath.Clean(root), filepath.Clean(previousTarget))
+	prevIsStage0 := strings.HasPrefix(prevParts, "releases"+string(os.PathSeparator)) &&
+		!strings.HasSuffix(prevParts, string(os.PathSeparator)+"somewhere") &&
+		!strings.HasSuffix(prevParts, string(os.PathSeparator)+"forge")
+	var targetManifest *ReleaseManifest
+	if prevIsStage0 {
+		manifestPath := filepath.Join(previousTarget, ManifestFilename)
+		raw, readErr := readBoundedRegularFile(m.HomeDir, manifestPath, MaxManifestBytes)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return Result{}, clierror.New("SW_UPDATE_MANIFEST_MISSING", "rollback target release-manifest.json is missing").WithCause(readErr)
+			}
+			return Result{}, clierror.New("SW_UPDATE_MANIFEST_INVALID", "cannot read rollback target release-manifest.json").WithCause(readErr)
+		}
+		parsed, _, _, digest12, parseErr := ParseReleaseManifest(raw)
+		if parseErr != nil {
+			return Result{}, parseErr
+		}
+		wantDirName := parsed.Version + "-" + digest12
+		if filepath.Base(previousTarget) != wantDirName {
+			return Result{}, clierror.New(
+				"SW_UPDATE_INSTALLED_MISMATCH",
+				fmt.Sprintf("the rollback release directory %s does not name its manifest's version and digest (%s)", filepath.Base(previousTarget), wantDirName),
+			)
+		}
+		if err := m.checkAntiRollbackFloor(parsed, opts.AllowDowngrade); err != nil {
+			return Result{}, err
+		}
+		targetManifest = &parsed
+	} else {
+		if err := m.checkLegacyRollbackFloor(versionFromTarget(previousTarget), opts.AllowDowngrade); err != nil {
+			return Result{}, err
+		}
+	}
+
 	// Stage 0 rollback: current -> releases/<cur> and previous -> releases/<prev> (or legacy versions/<prev>/...).
 	if hasCurrent {
 		fromChannel := m.releaseChannel(curTarget)
-		prevParts, _ := filepath.Rel(filepath.Clean(root), filepath.Clean(previousTarget))
-		if strings.HasPrefix(prevParts, "releases"+string(os.PathSeparator)) && !strings.HasSuffix(prevParts, string(os.PathSeparator)+"somewhere") && !strings.HasSuffix(prevParts, string(os.PathSeparator)+"forge") {
+		if prevIsStage0 {
 			// Both current and previous point at releases/<ver>-<digest12> directories.
 			if err := m.switchLink(curTarget, prevLink); err != nil {
 				return Result{}, err
@@ -488,6 +539,11 @@ func (m *Manager) Rollback() (Result, error) {
 			}
 			if err := m.syncStateForRelease(previousTarget, fromChannel, &res); err != nil {
 				return Result{}, err
+			}
+			if targetManifest != nil {
+				if err := m.clearStagedAndUpdateFloor(*targetManifest, opts.AllowDowngrade); err != nil {
+					return Result{}, err
+				}
 			}
 			return res, nil
 		}
@@ -517,8 +573,7 @@ func (m *Manager) Rollback() (Result, error) {
 	}
 
 	// Pure legacy rollback (versions/ to versions/), or rollback from legacy active to Stage 0 release.
-	prevRel, _ := filepath.Rel(filepath.Clean(root), filepath.Clean(previousTarget))
-	if strings.HasPrefix(prevRel, "releases"+string(os.PathSeparator)) && !strings.HasSuffix(prevRel, string(os.PathSeparator)+"somewhere") && !strings.HasSuffix(prevRel, string(os.PathSeparator)+"forge") {
+	if prevIsStage0 {
 		fromChannel := version.ChannelOf(versionFromTarget(activeTarget))
 		if err := m.switchLink(activeTarget, prevLink); err != nil {
 			return Result{}, err
@@ -540,6 +595,11 @@ func (m *Manager) Rollback() (Result, error) {
 		}
 		if err := m.syncStateForRelease(previousTarget, fromChannel, &res); err != nil {
 			return Result{}, err
+		}
+		if targetManifest != nil {
+			if err := m.clearStagedAndUpdateFloor(*targetManifest, opts.AllowDowngrade); err != nil {
+				return Result{}, err
+			}
 		}
 		return res, nil
 	}

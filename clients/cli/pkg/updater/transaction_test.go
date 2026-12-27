@@ -378,8 +378,11 @@ func TestLegacyMigrationRollbackRoundTripAndNonCollidingCompanions(t *testing.T)
 		t.Fatalf("unmanaged sw-machined was modified: %q err=%v", gotMachined, err)
 	}
 
-	// Roll back to legacy v0.9.0, then roll back again to Stage 0 v1.0.0!
-	rb1, err := mgr.Rollback()
+	// Roll back to legacy v0.9.0 is blocked by the v1.0.0 stable floor unless --allow-downgrade is set.
+	if _, err := mgr.Rollback(); err == nil || !strings.Contains(err.Error(), "SW_UPDATE_ROLLBACK_BLOCKED") {
+		t.Fatalf("expected SW_UPDATE_ROLLBACK_BLOCKED for legacy rollback below floor, got %v", err)
+	}
+	rb1, err := mgr.RollbackWithOptions(RollbackOptions{AllowDowngrade: true})
 	if err != nil || rb1.Version != "v0.9.0" {
 		t.Fatalf("first rollback to legacy: %+v err=%v", rb1, err)
 	}

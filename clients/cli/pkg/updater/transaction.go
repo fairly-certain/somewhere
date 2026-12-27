@@ -80,6 +80,10 @@ type transactionInput struct {
 	waitForDrain    bool
 	ifIdle          bool
 	returnChannel   string
+	allowDowngrade  bool
+	txStart         time.Time
+	fromDigest      string
+	healthGateMS    int64
 }
 
 func (m *Manager) clock() Clock {
@@ -174,6 +178,11 @@ func (m *Manager) preflightDiskSpace(manifest ReleaseManifest, extraBytes int) e
 }
 
 func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (Result, error) {
+	if in.txStart.IsZero() {
+		in.txStart = m.clock().Now()
+	}
+	in.fromDigest = m.currentInstalledDigest()
+
 	// 1. Preflight disk space BEFORE staging release into installRoot.
 	if err := m.preflightDiskSpace(in.manifest, len(in.canonicalBytes)+len(in.sigBytes)); err != nil {
 		return Result{}, err
@@ -192,7 +201,9 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 
 	// 2b. --stage-only stops here: the release is verified and committed, nothing is current.
 	if in.stageOnly {
-		m.recordState(in, StateStaged, nil, nil)
+		if err := m.recordState(in, StateStaged, nil, nil); err != nil {
+			return Result{}, err
+		}
 		return m.withPrivileged(staged, releaseDir, in)
 	}
 
@@ -208,7 +219,9 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 			return Result{}, err
 		}
 		if reason != "" {
-			m.recordState(in, StateStaged, nil, nil)
+			if err := m.recordState(in, StateStaged, nil, nil); err != nil {
+				return Result{}, err
+			}
 			staged.Deferred, staged.DeferReason = true, reason
 			return m.withPrivileged(staged, releaseDir, in)
 		}
@@ -246,7 +259,9 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 		})
 		if err != nil {
 			if _, pinned := pinnedFailure(err); pinned {
-				m.recordState(in, StateError, extractPinnedOperations(err.Error()), &UpdateStateError{Reason: reasonDaemonPinned, Message: "Operations in flight pin the running forged build"})
+				if stateErr := m.recordState(in, StateError, extractPinnedOperations(err.Error()), &UpdateStateError{Reason: reasonDaemonPinned, Message: "Operations in flight pin the running forged build"}); stateErr != nil {
+					return Result{}, errors.Join(err, stateErr)
+				}
 			}
 			return Result{}, err
 		}
@@ -257,13 +272,17 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 				return Result{}, err
 			}
 			if reason != "" {
-				m.recordState(in, StateStaged, nil, nil)
+				if err := m.recordState(in, StateStaged, nil, nil); err != nil {
+					return Result{}, err
+				}
 				staged.Deferred, staged.DeferReason, staged.WaitedForDrain = true, reason, true
 				return m.withPrivileged(staged, releaseDir, in)
 			}
 		}
 	}
-	m.recordState(in, StateApplying, nil, nil)
+	if err := m.recordState(in, StateApplying, nil, nil); err != nil {
+		return Result{}, err
+	}
 
 	daemonManaged := m.isDaemonManaged(ctx)
 	var beforeDaemon *DaemonRunning
@@ -276,7 +295,9 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 	// 5. Flip `current`, `previous`, and `~/.local/bin/*` symlinks atomically.
 	result, snap, err := m.activateRelease(releaseDir, in.releaseVersion, in.manifest, in.applyDaemon, daemonManaged)
 	if err != nil {
-		m.recordState(in, StateError, nil, &UpdateStateError{Reason: "SW_UPDATE_ACTIVATE_FAILED", Message: err.Error()})
+		if stateErr := m.recordState(in, StateError, nil, &UpdateStateError{Reason: "SW_UPDATE_ACTIVATE_FAILED", Message: err.Error()}); stateErr != nil {
+			return Result{}, errors.Join(err, stateErr)
+		}
 		return Result{}, err
 	}
 	result.ManifestDigest = in.manifestDigest
@@ -295,12 +316,15 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 	// 7. Reconcile supervisors & give way.
 	stopped, err := m.reconcileAndGiveWay(ctx, in.applyDaemon, beforeDaemon)
 	if err != nil {
-		return m.autoRollback(ctx, snap, releaseDir, fromVersion, in.manifest.Version, in.manifestDigest, expectedBuild, beforeDaemon, stopped, err)
+		return m.autoRollback(ctx, snap, releaseDir, fromVersion, in, expectedBuild, beforeDaemon, stopped, err)
 	}
 
 	// 8. Health gate (15s default, injectable Clock).
-	if err := m.waitForDaemonHealth(ctx, beforeDaemon, expectedBuild); err != nil {
-		return m.autoRollback(ctx, snap, releaseDir, fromVersion, in.manifest.Version, in.manifestDigest, expectedBuild, beforeDaemon, stopped, err)
+	hgStart := m.clock().Now()
+	err = m.waitForDaemonHealth(ctx, beforeDaemon, expectedBuild)
+	in.healthGateMS = max(0, m.clock().Now().Sub(hgStart).Milliseconds())
+	if err != nil {
+		return m.autoRollback(ctx, snap, releaseDir, fromVersion, in, expectedBuild, beforeDaemon, stopped, err)
 	}
 
 	// 9. Restart managed sibling units (e.g. sw-artifact-cache) executing from current/.
@@ -308,13 +332,11 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 	if err != nil {
 		msg := err.Error()
 		// current/ is already flipped and swd already passed its health gate; keep
-		// component receipts and dev-override.json consistent with the running release.
+		// component receipts, dev-override.json, and anti-rollback floor consistent
+		// with the running release.
 		reconcileErr := m.reconcileActivationMetadata(in, releaseDir, &result)
-		m.recordState(in, StateError, nil, &UpdateStateError{Reason: siblingRestartFailedCode, Message: msg})
-		cause := err
-		if reconcileErr != nil {
-			cause = errors.Join(err, reconcileErr)
-		}
+		stateErr := m.recordState(in, StateError, nil, &UpdateStateError{Reason: siblingRestartFailedCode, Message: msg})
+		cause := errors.Join(err, reconcileErr, stateErr)
 		return Result{}, clierror.New(siblingRestartFailedCode, msg).WithCause(cause)
 	}
 	for _, sr := range siblingResults {
@@ -334,11 +356,8 @@ func (m *Manager) runHostTransaction(ctx context.Context, in transactionInput) (
 func (m *Manager) upgradeBundlesAndFinalize(ctx context.Context, releaseDir string, platRelease PlatformRelease, in transactionInput, result *Result) error {
 	if err := m.upgradeEnabledBundles(ctx, releaseDir, platRelease, in); err != nil {
 		reconcileErr := m.reconcileActivationMetadata(in, releaseDir, result)
-		m.recordState(in, StateError, nil, &UpdateStateError{Reason: "SW_UPDATE_BUNDLE_FAILED", Message: err.Error()})
-		cause := err
-		if reconcileErr != nil {
-			cause = errors.Join(err, reconcileErr)
-		}
+		stateErr := m.recordState(in, StateError, nil, &UpdateStateError{Reason: "SW_UPDATE_BUNDLE_FAILED", Message: err.Error()})
+		cause := errors.Join(err, reconcileErr, stateErr)
 		var coded *clierror.Error
 		if errors.As(err, &coded) {
 			return clierror.New(coded.Code, coded.Message).WithCause(cause)
@@ -349,27 +368,60 @@ func (m *Manager) upgradeBundlesAndFinalize(ctx context.Context, releaseDir stri
 }
 
 func (m *Manager) reconcileActivationMetadata(in transactionInput, releaseDir string, result *Result) error {
+	var errs []error
 	if in.manifest.Channel == ChannelLocal {
 		lease, err := m.writeDevOverride(in)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+		} else {
+			result.DevOverride = &lease
 		}
-		result.DevOverride = &lease
 	} else {
 		cleared, err := m.clearDevOverride()
 		if err != nil {
-			return err
+			errs = append(errs, err)
+		} else {
+			result.ClearedDevOverride = cleared
 		}
-		result.ClearedDevOverride = cleared
 	}
-	return m.writeHostComponentReceipts(in, releaseDir)
+	if err := m.writeHostComponentReceipts(in, releaseDir); err != nil {
+		errs = append(errs, err)
+	}
+	if err := m.advanceAndPersistFloor(in.manifest, in.allowDowngrade); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (m *Manager) finalizeActivation(in transactionInput, releaseDir string, result *Result) error {
 	if err := m.reconcileActivationMetadata(in, releaseDir, result); err != nil {
 		return err
 	}
-	m.clearStaged()
+	if err := m.clearStagedAndUpdateFloor(in.manifest, in.allowDowngrade); err != nil {
+		return err
+	}
+	now := m.clock().Now()
+	durationMS := int64(0)
+	if !in.txStart.IsZero() {
+		durationMS = max(0, now.Sub(in.txStart).Milliseconds())
+	}
+	if err := AppendUpgradeReceipt(m.HomeDir, UpgradeReceipt{
+		SchemaVersion: UpgradeReceiptSchemaVersion,
+		Timestamp:     now.UTC().Format(time.RFC3339),
+		HostOS:        m.HostOS,
+		HostArch:      m.HostArch,
+		FromVersion:   versionFromTarget(result.PreviousTarget),
+		ToVersion:     in.releaseVersion,
+		FromDigest:    in.fromDigest,
+		ToDigest:      in.manifestDigest,
+		Channel:       in.manifest.Channel,
+		DurationMS:    durationMS,
+		HealthGateMS:  in.healthGateMS,
+		RolledBack:    false,
+		Reason:        UpgradeReceiptReasonOK,
+	}); err != nil {
+		return clierror.New("SW_UPDATE_INSTALL_FAILED", "cannot append upgrade receipt").WithCause(err)
+	}
 	return nil
 }
 
@@ -556,7 +608,9 @@ func daemonHealthy(before, now *DaemonRunning, expectedBuild string) bool {
 	return now.succeeds(before)
 }
 
-func (m *Manager) autoRollback(ctx context.Context, snap linkSnapshot, stagedReleaseDir, fromVersion, toVersion, manifestDigest, failedBuild string, beforeDaemon *DaemonRunning, _ bool, cause error) (Result, error) {
+func (m *Manager) autoRollback(ctx context.Context, snap linkSnapshot, stagedReleaseDir, fromVersion string, in transactionInput, failedBuild string, beforeDaemon *DaemonRunning, _ bool, cause error) (Result, error) {
+	toVersion := in.manifest.Version
+	manifestDigest := in.manifestDigest
 	_ = m.stopDaemon(ctx)
 	restoreErr := m.restoreSnapshot(snap, stagedReleaseDir)
 	startErr := m.startPreviousDaemon(ctx)
@@ -575,31 +629,53 @@ func (m *Manager) autoRollback(ctx context.Context, snap linkSnapshot, stagedRel
 		}
 	}
 
+	now := m.clock().Now()
+	detail := errors.Join(cause, restoreErr, startErr).Error()
 	_ = appendUpgradeEvidence(m.HomeDir, UpgradeEvidence{
 		SchemaVersion:  EvidenceSchemaVersion,
 		Kind:           EvidenceKindRolled,
-		Timestamp:      m.clock().Now().UTC().Format(time.RFC3339),
+		Timestamp:      now.UTC().Format(time.RFC3339),
 		HostOS:         m.HostOS,
 		HostArch:       m.HostArch,
 		FromVersion:    fromVersion,
 		ToVersion:      toVersion,
 		ManifestDigest: manifestDigest,
-		ReasonCode:     "SW_UPDATE_HEALTH_GATE_FAILED",
+		ReasonCode:     UpgradeReceiptReasonHealthGateFailed,
 		Summary:        fmt.Sprintf("rolled back %s to %s after health gate failure", toVersion, fromVersion),
-		Detail:         errors.Join(cause, restoreErr, startErr).Error(),
+		Detail:         detail,
 		RollbackTarget: rollbackTarget,
 		RollbackOK:     rollbackOK,
 	})
-
-	combined := errors.Join(cause, restoreErr, startErr)
-	m.recordState(transactionInput{releaseVersion: toVersion, manifestDigest: manifestDigest}, StateRolledBack, nil, &UpdateStateError{
-		Reason: "SW_UPDATE_HEALTH_GATE_FAILED", Message: fmt.Sprintf("rolled back %s to %s", toVersion, fromVersion),
-	})
-	var coded *clierror.Error
-	if errors.As(cause, &coded) && coded.Code == "SW_UPDATE_HEALTH_GATE_FAILED" {
-		return Result{}, clierror.New("SW_UPDATE_HEALTH_GATE_FAILED", coded.Message).WithCause(combined)
+	durationMS := int64(0)
+	if !in.txStart.IsZero() {
+		durationMS = max(0, now.Sub(in.txStart).Milliseconds())
 	}
-	return Result{}, clierror.New("SW_UPDATE_HEALTH_GATE_FAILED", "host upgrade failed during daemon transition and rolled back").WithCause(combined)
+	receiptErr := AppendUpgradeReceipt(m.HomeDir, UpgradeReceipt{
+		SchemaVersion: UpgradeReceiptSchemaVersion,
+		Timestamp:     now.UTC().Format(time.RFC3339),
+		HostOS:        m.HostOS,
+		HostArch:      m.HostArch,
+		FromVersion:   fromVersion,
+		ToVersion:     toVersion,
+		FromDigest:    in.fromDigest,
+		ToDigest:      manifestDigest,
+		Channel:       in.manifest.Channel,
+		DurationMS:    durationMS,
+		HealthGateMS:  in.healthGateMS,
+		RolledBack:    true,
+		Reason:        UpgradeReceiptReasonHealthGateFailed,
+		Detail:        detail,
+		RollbackOK:    &rollbackOK,
+	})
+	stateErr := m.recordState(transactionInput{releaseVersion: toVersion, manifestDigest: manifestDigest}, StateRolledBack, nil, &UpdateStateError{
+		Reason: UpgradeReceiptReasonHealthGateFailed, Message: fmt.Sprintf("rolled back %s to %s", toVersion, fromVersion),
+	})
+	combined := errors.Join(cause, restoreErr, startErr, receiptErr, stateErr)
+	var coded *clierror.Error
+	if errors.As(cause, &coded) && coded.Code == UpgradeReceiptReasonHealthGateFailed {
+		return Result{}, clierror.New(UpgradeReceiptReasonHealthGateFailed, coded.Message).WithCause(combined)
+	}
+	return Result{}, clierror.New(UpgradeReceiptReasonHealthGateFailed, "host upgrade failed during daemon transition and rolled back").WithCause(combined)
 }
 
 func (m *Manager) probeDaemon(ctx context.Context) (*DaemonRunning, error) {

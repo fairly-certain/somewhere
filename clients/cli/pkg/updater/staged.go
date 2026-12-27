@@ -56,6 +56,9 @@ func (m *Manager) InstallStaged(ctx context.Context, opts InstallOptions) (Resul
 	if err := checkPinned(verified, opts.ExpectManifestDigest, opts.Channel); err != nil {
 		return Result{}, err
 	}
+	if err := m.checkAntiRollback(verified.Manifest, opts.AllowDowngrade); err != nil {
+		return Result{}, err
+	}
 	if opts.Version != "" && verified.Manifest.Version != opts.Version {
 		return Result{}, clierror.New("SW_UPDATE_MANIFEST_INVALID",
 			fmt.Sprintf("the staged release at %s is %s, not the requested %s", dir, verified.Manifest.Version, opts.Version))
@@ -86,6 +89,7 @@ func (m *Manager) InstallStaged(ctx context.Context, opts InstallOptions) (Resul
 		waitForDrain:    opts.WaitForDrain,
 		ifIdle:          opts.IfIdle,
 		returnChannel:   returnChannel,
+		allowDowngrade:  opts.AllowDowngrade,
 	})
 }
 

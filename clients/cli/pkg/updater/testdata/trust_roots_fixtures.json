@@ -1,0 +1,478 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "active_key_within_not_before_not_after",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "not_before": "2026-12-01T00:00:00Z",
+            "not_after": "2027-06-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "allow"
+    },
+    {
+      "name": "overlap_rotation_retiring_key_a_allowed",
+      "now": "2027-01-15T00:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "rotating",
+            "not_before": "2026-01-01T00:00:00Z",
+            "not_after": "2027-02-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          },
+          {
+            "key_id": "key-b",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "not_before": "2027-01-01T00:00:00Z",
+            "not_after": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "allow"
+    },
+    {
+      "name": "overlap_rotation_next_key_b_allowed",
+      "now": "2027-01-15T00:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "rotating",
+            "not_before": "2026-01-01T00:00:00Z",
+            "not_after": "2027-02-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          },
+          {
+            "key_id": "key-b",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "not_before": "2027-01-01T00:00:00Z",
+            "not_after": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgoJql9HpnWYAv+VX43C0qFKXJnS\nO+l/hkEn/5ODRVpPAAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEDa7HCFQlu0Pk7y+NLQM1u0wCgBVExu2FVWdClI1ahrzv1U6vLrhlP3TA\njTposEEUk6lwB8/wtRMlB1kuijymoA\n-----END SSH SIGNATURE-----\n",
+      "expected": "allow"
+    },
+    {
+      "name": "retiring_key_a_after_not_after_rejected",
+      "now": "2027-02-01T00:00:01Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "rotating",
+            "not_before": "2026-01-01T00:00:00Z",
+            "not_after": "2027-02-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          },
+          {
+            "key_id": "key-b",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "not_before": "2027-01-01T00:00:00Z",
+            "not_after": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_expired"
+    },
+    {
+      "name": "next_key_b_allowed_after_key_a_expires",
+      "now": "2027-02-01T00:00:01Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "rotating",
+            "not_before": "2026-01-01T00:00:00Z",
+            "not_after": "2027-02-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          },
+          {
+            "key_id": "key-b",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "not_before": "2027-01-01T00:00:00Z",
+            "not_after": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgoJql9HpnWYAv+VX43C0qFKXJnS\nO+l/hkEn/5ODRVpPAAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEDa7HCFQlu0Pk7y+NLQM1u0wCgBVExu2FVWdClI1ahrzv1U6vLrhlP3TA\njTposEEUk6lwB8/wtRMlB1kuijymoA\n-----END SSH SIGNATURE-----\n",
+      "expected": "allow"
+    },
+    {
+      "name": "next_key_b_before_not_before_rejected",
+      "now": "2026-12-31T23:59:59Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-b",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "not_before": "2027-01-01T00:00:00Z",
+            "not_after": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgoJql9HpnWYAv+VX43C0qFKXJnS\nO+l/hkEn/5ODRVpPAAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEDa7HCFQlu0Pk7y+NLQM1u0wCgBVExu2FVWdClI1ahrzv1U6vLrhlP3TA\njTposEEUk6lwB8/wtRMlB1kuijymoA\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_expired"
+    },
+    {
+      "name": "key_revoked_by_key_id",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [
+            "key-a"
+          ],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_revoked"
+    },
+    {
+      "name": "key_revoked_by_fingerprint_overrides_active_status",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": [
+            "SHA256:2HS8bJpYBy7bDfWIQN304coFKT0s6CVPABFLYq+IX5E"
+          ]
+        },
+        "signers": [
+          {
+            "key_id": "key-a-active",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_revoked"
+    },
+    {
+      "name": "duplicate_active_and_revoked_entry_rejected",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a-active",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          },
+          {
+            "key_id": "key-a-revoked",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "revoked",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_revoked"
+    },
+    {
+      "name": "unknown_signer_rejected",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgF8t5+ytBIPKx7GXkGY1uCLKOgT\n/rAeSkAIObheGAgM4AAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEAzs3KZKG0Q56smq5Ak87HgAFWcX+G5/eY3P+KaJozdSJfmBDCKWZ9qnY\nU/gwx0Q40aDtNWkpaUbfQzD/sFQW8M\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_unknown"
+    },
+    {
+      "name": "conflicting_valid_from_and_not_before",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "not_before": "2026-06-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_invalid_config"
+    },
+    {
+      "name": "conflicting_valid_until_and_not_after",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "not_after": "2029-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_invalid_config"
+    },
+    {
+      "name": "algorithm_not_in_supported_algorithms",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ml-dsa-65"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": []
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_invalid_config"
+    },
+    {
+      "name": "malformed_revoked_fingerprint",
+      "now": "2026-12-27T12:00:00Z",
+      "trust_roots": {
+        "schema_version": 1,
+        "namespace": "sw-release",
+        "supported_algorithms": [
+          "ssh-ed25519"
+        ],
+        "rotation_policy": {
+          "min_overlap_days": 30,
+          "revoked_key_ids": [],
+          "revoked_fingerprints": [
+            "SHA256:not-a-valid-fingerprint"
+          ]
+        },
+        "signers": [
+          {
+            "key_id": "key-a",
+            "principal": "release@fairlycertain.dev",
+            "algorithm": "ssh-ed25519",
+            "status": "active",
+            "valid_from": "2026-01-01T00:00:00Z",
+            "valid_until": "2028-01-01T00:00:00Z",
+            "allowed_signer": "release@fairlycertain.dev namespaces=\"sw-release\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINBKsjJ0K7SrOhNovUYV5ObQIkq3GgFrr4UgozLJd4c3"
+          }
+        ]
+      },
+      "manifest": "{\"build_date\":\"2026-12-27T12:00:00Z\",\"channel\":\"stable\",\"commit\":\"abcdef012345\",\"platforms\":{\"linux-amd64\":{\"components\":{\"sw-guestd\":{\"archive\":\"sw-guestd_linux_amd64.tar.gz\",\"archive_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"binary\":\"sw-guestd\",\"binary_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"privileged\":false,\"size\":1024}}}},\"protocols\":{\"bundle_rpc\":{\"max\":1,\"min\":1},\"daemon_api\":{\"max\":8,\"min\":8},\"federation\":{\"max\":1,\"min\":1},\"guest_control\":{\"max\":1,\"min\":1}},\"schema_version\":2,\"version\":\"v1.2.3\"}",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg0EqyMnQrtKs6E2i9RhXk5tAiSr\ncaAWuvhSCjMsl3hzcAAAAKc3ctcmVsZWFzZQAAAAAAAAAGc2hhMjU2AAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAEBZkemW0InoHs9qvlGtOikNH76ACEzo549RGNLiKrC8jEvbnlSnW0oWzY\nr3uoLl0tSRlpsGKeSrAI79hDT7FgkL\n-----END SSH SIGNATURE-----\n",
+      "expected": "reject_invalid_config"
+    }
+  ]
+}

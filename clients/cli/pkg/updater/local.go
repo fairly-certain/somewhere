@@ -167,6 +167,9 @@ func (m *Manager) installSignedLocal(ctx context.Context, directory, manifestPat
 	if err := checkPinned(verified, opts.ExpectManifestDigest, ""); err != nil {
 		return Result{}, err
 	}
+	if err := m.checkAntiRollback(verified.Manifest, opts.AllowDowngrade); err != nil {
+		return Result{}, err
+	}
 	hostPlatform := m.platform()
 	hostRelease, hasHost := verified.Manifest.Platforms[hostPlatform]
 	if !hasHost {
@@ -218,6 +221,7 @@ func (m *Manager) installSignedLocal(ctx context.Context, directory, manifestPat
 		waitForDrain:    opts.WaitForDrain,
 		ifIdle:          opts.IfIdle,
 		returnChannel:   opts.ReturnChannel,
+		allowDowngrade:  opts.AllowDowngrade,
 	})
 }
 

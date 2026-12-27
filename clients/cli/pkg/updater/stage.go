@@ -80,6 +80,7 @@ type UpdateState struct {
 	AvailableVersion string            `json:"available_version,omitempty" yaml:"available_version,omitempty"`
 	ManifestDigest   string            `json:"manifest_digest,omitempty" yaml:"manifest_digest,omitempty"`
 	PinnedOperations []string          `json:"pinned_operations,omitempty" yaml:"pinned_operations,omitempty"`
+	MinReleaseEpoch  map[string]int64  `json:"min_release_epoch,omitempty" yaml:"min_release_epoch,omitempty"`
 	Error            *UpdateStateError `json:"error,omitempty" yaml:"error,omitempty"`
 	UpdatedAt        string            `json:"updated_at" yaml:"updated_at"`
 }
@@ -367,20 +368,25 @@ func (m *Manager) writeStaged(in transactionInput, releaseDir string) error {
 	return nil
 }
 
-// recordState writes update-state.json for the release in; a failure to record never
-// fails the update it describes.
-func (m *Manager) recordState(in transactionInput, state string, pinned []string, reason *UpdateStateError) {
-	_ = m.writeJSON(m.updateStatePath(), UpdateState{
+// recordState writes update-state.json for the release in while preserving any recorded
+// min_release_epoch floors. Floor read errors fail closed without overwriting the file.
+func (m *Manager) recordState(in transactionInput, state string, pinned []string, reason *UpdateStateError) error {
+	floors, err := m.readUpdateStateFloors()
+	if err != nil {
+		return err
+	}
+	return m.writeUpdateState(UpdateState{
 		SchemaVersion: stateSchemaVersion, State: state, AvailableVersion: in.releaseVersion,
-		ManifestDigest: in.manifestDigest, PinnedOperations: pinned, Error: reason,
+		ManifestDigest: in.manifestDigest, PinnedOperations: pinned, MinReleaseEpoch: floors, Error: reason,
 		UpdatedAt: m.clock().Now().UTC().Format(time.RFC3339),
 	})
 }
 
-// clearStaged removes staged.json and update-state.json once a release is the current one.
+// clearStaged removes staged.json once a release is the current one, preserving any
+// recorded min_release_epoch floors in update-state.json (with state="current") or
+// removing update-state.json if no floors are recorded.
 func (m *Manager) clearStaged() {
-	_ = os.Remove(m.stagedPath())
-	_ = os.Remove(m.updateStatePath())
+	_ = m.clearStagedAndUpdateFloor(ReleaseManifest{}, false)
 }
 
 func pinnedFailure(err error) (*clierror.Error, bool) {
@@ -407,13 +413,19 @@ func (m *Manager) drainStore(ctx context.Context, in transactionInput, check fun
 			return waited, err
 		}
 		waited = true
-		m.recordState(in, StateWaitingForDrain, extractPinnedOperations(coded.Message), nil)
+		if recErr := m.recordState(in, StateWaitingForDrain, extractPinnedOperations(coded.Message), nil); recErr != nil {
+			return waited, recErr
+		}
 		if !clk.Now().Before(deadline) {
-			m.recordState(in, StateError, extractPinnedOperations(coded.Message), &UpdateStateError{
+			stateErr := m.recordState(in, StateError, extractPinnedOperations(coded.Message), &UpdateStateError{
 				Reason: reasonDrainTimeout, Message: fmt.Sprintf("Operations still pinned the running build after %s", m.drainTimeout()),
 			})
+			cause := err
+			if stateErr != nil {
+				cause = errors.Join(err, stateErr)
+			}
 			return waited, clierror.New(reasonDrainTimeout, fmt.Sprintf("Operations still pin the running swd build after %s", m.drainTimeout())).
-				WithHint("The release stays staged. Run sw update --wait-for-drain again once they finish, or abandon them (sw generations; sw operation abandon).").WithCause(err)
+				WithHint("The release stays staged. Run sw update --wait-for-drain again once they finish, or abandon them (sw generations; sw operation abandon).").WithCause(cause)
 		}
 		select {
 		case <-ctx.Done():

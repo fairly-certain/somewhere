@@ -2,8 +2,52 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"testing"
+
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/updater"
 )
+
+type allowDowngradeFakeUpdater struct {
+	fakeUpdater
+	gotInstall  updater.InstallOptions
+	gotRollback updater.RollbackOptions
+	rolledBack  bool
+}
+
+func (f *allowDowngradeFakeUpdater) InstallWithOptions(_ context.Context, opts updater.InstallOptions) (updater.Result, error) {
+	f.gotInstall = opts
+	return updater.Result{Version: "v0.9.0", ActivePath: "/tmp/forge"}, nil
+}
+
+func (f *allowDowngradeFakeUpdater) RollbackWithOptions(opts updater.RollbackOptions) (updater.Result, error) {
+	f.gotRollback = opts
+	f.rolledBack = true
+	return updater.Result{Version: "v0.9.0", ActivePath: "/tmp/forge"}, nil
+}
+
+func TestUpdateAndRollbackAllowDowngradeFlag(t *testing.T) {
+	svc := &allowDowngradeFakeUpdater{}
+	var stdout bytes.Buffer
+	cmd := NewRootCommand(Dependencies{Out: &stdout, ErrOut: &stdout, Updater: svc})
+	cmd.SetArgs([]string{"update", "--version", "v0.9.0", "--allow-downgrade"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("update --allow-downgrade: %v", err)
+	}
+	if !svc.gotInstall.AllowDowngrade {
+		t.Fatal("expected InstallOptions.AllowDowngrade=true")
+	}
+
+	stdout.Reset()
+	cmd = NewRootCommand(Dependencies{Out: &stdout, ErrOut: &stdout, Updater: svc})
+	cmd.SetArgs([]string{"rollback", "--allow-downgrade"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("rollback --allow-downgrade: %v", err)
+	}
+	if !svc.rolledBack || !svc.gotRollback.AllowDowngrade {
+		t.Fatalf("expected RollbackWithOptions(AllowDowngrade: true), got called=%v opts=%+v", svc.rolledBack, svc.gotRollback)
+	}
+}
 
 // TestUpdateAndRollbackOutputInEveryFormat pins what update --check, update,
 // update --from and rollback print as text, quiet, JSON and YAML.

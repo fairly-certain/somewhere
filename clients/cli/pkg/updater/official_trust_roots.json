@@ -6,7 +6,8 @@
   ],
   "rotation_policy": {
     "min_overlap_days": 30,
-    "revoked_key_ids": []
+    "revoked_key_ids": [],
+    "revoked_fingerprints": []
   },
   "signers": [
     {

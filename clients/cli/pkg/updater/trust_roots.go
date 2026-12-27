@@ -38,8 +38,9 @@ type TrustRootsConfig struct {
 
 // RotationPolicy defines overlap and revocation rules for release signing keys.
 type RotationPolicy struct {
-	MinOverlapDays int      `json:"min_overlap_days" yaml:"min_overlap_days"`
-	RevokedKeyIDs  []string `json:"revoked_key_ids" yaml:"revoked_key_ids"`
+	MinOverlapDays      int      `json:"min_overlap_days" yaml:"min_overlap_days"`
+	RevokedKeyIDs       []string `json:"revoked_key_ids" yaml:"revoked_key_ids"`
+	RevokedFingerprints []string `json:"revoked_fingerprints,omitempty" yaml:"revoked_fingerprints,omitempty"`
 }
 
 // TrustRootSigner represents one key entry in official_trust_roots.json.
@@ -50,6 +51,8 @@ type TrustRootSigner struct {
 	Status        string `json:"status" yaml:"status"` // "active" | "rotating" | "revoked"
 	ValidFrom     string `json:"valid_from" yaml:"valid_from"`
 	ValidUntil    string `json:"valid_until" yaml:"valid_until"`
+	NotBefore     string `json:"not_before,omitempty" yaml:"not_before,omitempty"`
+	NotAfter      string `json:"not_after,omitempty" yaml:"not_after,omitempty"`
 	AllowedSigner string `json:"allowed_signer" yaml:"allowed_signer"`
 }
 
@@ -357,6 +360,14 @@ func loadEvaluatedSignersForNamespace(opts VerifyManifestOptions, allowedRootNam
 			fmt.Sprintf("trust_roots namespace %q does not match %s", roots.Namespace, strings.Join(allowedRootNamespaces, " or ")),
 		)
 	}
+	for _, fp := range roots.RotationPolicy.RevokedFingerprints {
+		if err := ValidateDevSignerFingerprint(fp); err != nil {
+			return nil, 0, clierror.New(
+				"SW_UPDATE_TRUST_ROOTS_INVALID",
+				fmt.Sprintf("invalid revoked_fingerprints entry %q: %s", fp, err.Error()),
+			).WithCause(err)
+		}
+	}
 
 	var candidates []evaluatedSigner
 	configuredCount := 0
@@ -367,6 +378,10 @@ func loadEvaluatedSignersForNamespace(opts VerifyManifestOptions, allowedRootNam
 				"SW_UPDATE_TRUST_ROOTS_INVALID",
 				fmt.Sprintf("trust root %q declares unsupported algorithm %q", entry.KeyID, entry.Algorithm),
 			)
+		}
+		fromRaw, untilRaw, err := resolveSignerWindow(entry)
+		if err != nil {
+			return nil, 0, err
 		}
 		parsed := ParseAllowedSigners(entry.AllowedSigner, roots.Namespace)
 		if len(parsed) == 0 {
@@ -402,14 +417,20 @@ func loadEvaluatedSignersForNamespace(opts VerifyManifestOptions, allowedRootNam
 		if principal == "" {
 			principal = parsed[0].Principals[0]
 		}
-		revoked := entry.Status == "revoked" || slices.Contains(roots.RotationPolicy.RevokedKeyIDs, entry.KeyID)
+		keyFP := ssh.FingerprintSHA256(parsed[0].Key)
+		revokedByFP := slices.Contains(roots.RotationPolicy.RevokedFingerprints, keyFP)
+		revoked := entry.Status == "revoked" || slices.Contains(roots.RotationPolicy.RevokedKeyIDs, entry.KeyID) || revokedByFP
 		reason := ""
 		if revoked {
-			reason = fmt.Sprintf("key_id %s status=%s", entry.KeyID, entry.Status)
+			if revokedByFP {
+				reason = fmt.Sprintf("fingerprint %s is revoked", keyFP)
+			} else {
+				reason = fmt.Sprintf("key_id %s status=%s", entry.KeyID, entry.Status)
+			}
 		}
 		expired := false
 		if !revoked {
-			exp, expReason := signerOutsideWindow(entry.ValidFrom, entry.ValidUntil, now)
+			exp, expReason := signerOutsideWindow(fromRaw, untilRaw, now)
 			expired = exp
 			reason = expReason
 		}
@@ -441,16 +462,48 @@ func loadEvaluatedSignersForNamespace(opts VerifyManifestOptions, allowedRootNam
 						fmt.Sprintf("operator signer key algorithm %q in %s is not in supported_algorithms", parsed.Key.Type(), signersPath),
 					)
 				}
+				keyFP := ssh.FingerprintSHA256(parsed.Key)
+				revokedByFP := slices.Contains(roots.RotationPolicy.RevokedFingerprints, keyFP)
+				reason := ""
+				if revokedByFP {
+					reason = fmt.Sprintf("fingerprint %s is revoked", keyFP)
+				}
 				configuredCount++
 				candidates = append(candidates, evaluatedSigner{
 					principal: parsed.Principals[0],
 					key:       parsed.Key,
+					revoked:   revokedByFP,
+					reason:    reason,
 				})
 			}
 		}
 	}
 
 	return candidates, configuredCount, nil
+}
+
+func resolveSignerWindow(entry TrustRootSigner) (fromRaw, untilRaw string, err error) {
+	if entry.ValidFrom != "" && entry.NotBefore != "" && entry.ValidFrom != entry.NotBefore {
+		return "", "", clierror.New(
+			"SW_UPDATE_TRUST_ROOTS_INVALID",
+			fmt.Sprintf("trust root %q has conflicting valid_from %q and not_before %q", entry.KeyID, entry.ValidFrom, entry.NotBefore),
+		)
+	}
+	if entry.ValidUntil != "" && entry.NotAfter != "" && entry.ValidUntil != entry.NotAfter {
+		return "", "", clierror.New(
+			"SW_UPDATE_TRUST_ROOTS_INVALID",
+			fmt.Sprintf("trust root %q has conflicting valid_until %q and not_after %q", entry.KeyID, entry.ValidUntil, entry.NotAfter),
+		)
+	}
+	fromRaw = entry.ValidFrom
+	if fromRaw == "" {
+		fromRaw = entry.NotBefore
+	}
+	untilRaw = entry.ValidUntil
+	if untilRaw == "" {
+		untilRaw = entry.NotAfter
+	}
+	return fromRaw, untilRaw, nil
 }
 
 func signerOutsideWindow(validFromRaw, validUntilRaw string, now time.Time) (bool, string) {

@@ -28,6 +28,8 @@ struct TrustRootsConfig {
 struct RotationPolicy {
     #[serde(default)]
     revoked_key_ids: Vec<String>,
+    #[serde(default)]
+    revoked_fingerprints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,6 +46,10 @@ struct TrustRootSigner {
     valid_from: String,
     #[serde(default)]
     valid_until: String,
+    #[serde(default)]
+    not_before: String,
+    #[serde(default)]
+    not_after: String,
     #[serde(default)]
     allowed_signer: String,
 }
@@ -102,6 +108,9 @@ fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSig
             cfg.namespace, RELEASE_NAMESPACE
         ));
     }
+    for fp in &cfg.rotation_policy.revoked_fingerprints {
+        validate_sha256_fingerprint(fp)?;
+    }
     let mut out = Vec::new();
     for entry in cfg.signers {
         if let Some(ref declared) = entry.algorithm
@@ -114,6 +123,7 @@ fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSig
                 entry.key_id, declared
             ));
         }
+        let (from_raw, until_raw) = resolve_signer_window(&entry)?;
         let parsed_entries = parse_allowed_signers(&entry.allowed_signer);
         if parsed_entries.is_empty() {
             if !entry.allowed_signer.trim().is_empty() {
@@ -151,17 +161,24 @@ fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSig
                     entry.key_id, key_alg
                 ));
             }
+            let key_fp = parsed.key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+            let revoked_by_fp = cfg
+                .rotation_policy
+                .revoked_fingerprints
+                .iter()
+                .any(|fp| fp == &key_fp);
             let revoked = entry.status == "revoked"
-                || cfg.rotation_policy.revoked_key_ids.contains(&entry.key_id);
+                || cfg.rotation_policy.revoked_key_ids.contains(&entry.key_id)
+                || revoked_by_fp;
             let mut expired = false;
-            let mut reason = if revoked {
+            let mut reason = if revoked_by_fp {
+                format!("fingerprint {key_fp} is revoked")
+            } else if revoked {
                 format!("key_id {} status={}", entry.key_id, entry.status)
             } else {
                 String::new()
             };
-            if !revoked
-                && let Some(why) = outside_window(&entry.valid_from, &entry.valid_until, now)
-            {
+            if !revoked && let Some(why) = outside_window(from_raw, until_raw, now) {
                 expired = true;
                 reason = why;
             }
@@ -180,6 +197,74 @@ fn parse_trust_roots_json(text: &str, now: Timestamp) -> Result<Vec<EvaluatedSig
         }
     }
     Ok(out)
+}
+
+fn validate_sha256_fingerprint(fp: &str) -> Result<(), String> {
+    let encoded = fp
+        .strip_prefix("SHA256:")
+        .ok_or_else(|| format!("revoked_fingerprints entry {fp:?} must start with \"SHA256:\""))?;
+    let bytes = encoded.as_bytes();
+    if bytes.len() != 43 {
+        return Err(format!(
+            "revoked_fingerprints entry {fp:?} must contain 43 base64 characters after \"SHA256:\""
+        ));
+    }
+    let mut last_val = 0u8;
+    for &b in bytes {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => {
+                return Err(format!(
+                    "revoked_fingerprints entry {fp:?} contains invalid base64 character"
+                ));
+            }
+        };
+        last_val = val;
+    }
+    // 43 base64 characters carry 258 bits for a 256-bit digest; the final 2 bits must be zero
+    // to match strict unpadded base64 decoding.
+    if last_val & 0x03 != 0 {
+        return Err(format!(
+            "revoked_fingerprints entry {fp:?} is non-canonical base64"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_signer_window(entry: &TrustRootSigner) -> Result<(&str, &str), String> {
+    if !entry.valid_from.is_empty()
+        && !entry.not_before.is_empty()
+        && entry.valid_from != entry.not_before
+    {
+        return Err(format!(
+            "trust root {:?} has conflicting valid_from {:?} and not_before {:?}",
+            entry.key_id, entry.valid_from, entry.not_before
+        ));
+    }
+    if !entry.valid_until.is_empty()
+        && !entry.not_after.is_empty()
+        && entry.valid_until != entry.not_after
+    {
+        return Err(format!(
+            "trust root {:?} has conflicting valid_until {:?} and not_after {:?}",
+            entry.key_id, entry.valid_until, entry.not_after
+        ));
+    }
+    let from = if entry.valid_from.is_empty() {
+        entry.not_before.as_str()
+    } else {
+        entry.valid_from.as_str()
+    };
+    let until = if entry.valid_until.is_empty() {
+        entry.not_after.as_str()
+    } else {
+        entry.valid_until.as_str()
+    };
+    Ok((from, until))
 }
 
 fn outside_window(valid_from: &str, valid_until: &str, now: Timestamp) -> Option<String> {
@@ -267,3 +352,7 @@ fn split_options(text: &str) -> Option<(Vec<String>, &str)> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "trust_roots_fixture_tests.rs"]
+mod trust_roots_fixture_tests;
