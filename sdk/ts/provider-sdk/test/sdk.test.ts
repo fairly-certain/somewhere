@@ -29,6 +29,7 @@ import {
   writeManifest,
   type ComputeInstance,
 } from "../src/index.ts";
+import { destinationToManifest } from "../src/manifest.ts";
 
 describe("RFC 8785 canonical JSON and Forge digests", () => {
   test("matches every shared test vector in core/digest/testdata/digest-vectors.json", () => {
@@ -168,6 +169,44 @@ describe("manifest generation, verbs, and constraint checks", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("destinationToManifest emits allowed_hosts and configurable_base additively", () => {
+    expect(
+      destinationToManifest({
+        kind: "https",
+        name: "plain",
+        base: "https://api.example.test/",
+        account: "TOKEN",
+        credential: { kind: "bearer" },
+        allowedHosts: [],
+        configurableBase: false,
+      }),
+    ).toEqual({
+      name: "plain",
+      base: "https://api.example.test",
+      account: "TOKEN",
+      credential: "bearer",
+    });
+
+    expect(
+      destinationToManifest({
+        kind: "https",
+        name: "modal",
+        base: "https://forge-modal-bridge.modal.run",
+        account: "MODAL_BRIDGE_TOKEN",
+        credential: { kind: "bearer" },
+        allowedHosts: ["*.modal.run"],
+        configurableBase: true,
+      }),
+    ).toEqual({
+      name: "modal",
+      base: "https://forge-modal-bridge.modal.run",
+      account: "MODAL_BRIDGE_TOKEN",
+      credential: "bearer",
+      allowed_hosts: ["*.modal.run"],
+      configurable_base: true,
+    });
   });
 
   test("verb state admission and constraint checks refuse invalid actions", () => {

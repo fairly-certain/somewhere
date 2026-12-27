@@ -80,7 +80,7 @@ export async function startMockModal(certDir: string, port = 0, options?: MockMo
     const idemKey = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"] : undefined;
 
     if (method === "GET" && path === "/v1/health") {
-      return send(200, { ok: true, sandboxes: sandboxes.size });
+      return send(200, { ok: true, sandboxes: sandboxes.size, bridge_version: 2, protocol_version: 1 });
     }
     if (method === "GET" && path.startsWith("/v1/operations/")) {
       if (options?.disableOperationsLedger) return send(404, { detail: "not found" });

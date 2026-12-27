@@ -92,6 +92,8 @@ export type Destination =
       credential: Credential;
       methods?: string[];
       paths?: string[];
+      allowedHosts?: string[];
+      configurableBase?: boolean;
     };
 
 export type MachineState =

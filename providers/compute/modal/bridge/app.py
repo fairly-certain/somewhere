@@ -17,8 +17,10 @@ Deploy steps:
      (and save the same token as `MODAL_BRIDGE_TOKEN` in `~/.config/somewhere/secrets.env`)
   2. Deploy the bridge:
        modal deploy providers/compute/modal/bridge/app.py
-  3. Set `MODAL_BRIDGE_BASE` to the printed `https://<workspace>--forge-modal-bridge-api.modal.run`
-     URL when building/installing `providers/compute/modal`.
+  3. Configure the printed `https://<workspace>--forge-modal-bridge-api.modal.run`
+     URL in `~/.config/somewhere/config.toml`:
+       [destinations.modal]
+       base = "https://<workspace>--forge-modal-bridge-api.modal.run"
 """
 
 import base64
@@ -29,6 +31,9 @@ import uuid
 from typing import Any, Optional
 
 import modal
+
+BRIDGE_VERSION = 2
+PROTOCOL_VERSION = 1
 
 app = modal.App("forge-modal-bridge")
 bridge_image = modal.Image.debian_slim(python_version="3.12").pip_install("fastapi[standard]")
@@ -99,7 +104,12 @@ def api():
     @web.get("/v1/health")
     def health(authorization: str | None = Header(default=None)):
         require_auth(authorization)
-        return {"ok": True, "sandboxes": len(all_records())}
+        return {
+            "ok": True,
+            "sandboxes": len(all_records()),
+            "bridge_version": BRIDGE_VERSION,
+            "protocol_version": PROTOCOL_VERSION,
+        }
 
     @web.get("/v1/operations/{key}")
     def get_op(key: str, authorization: str | None = Header(default=None)):

@@ -19,7 +19,15 @@ import {
   type HttpResponse,
   type Net,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
-import { createModalProvider, estimateModalGpuHourlyRate, MODAL_GPU_RATES_USD_PER_HOUR, MODAL_TIERS } from "../src/provider.ts";
+import {
+  createModalProvider,
+  DEFAULT_MODAL_BRIDGE_BASE,
+  estimateModalGpuHourlyRate,
+  EXPECTED_PROTOCOL_VERSION,
+  MIN_BRIDGE_VERSION,
+  MODAL_GPU_RATES_USD_PER_HOUR,
+  MODAL_TIERS,
+} from "../src/provider.ts";
 import { startMockModal } from "./mock-modal.ts";
 
 describe("provider-modal manifest, bridge lifecycle, and economics", () => {
@@ -44,8 +52,160 @@ describe("provider-modal manifest, bridge lifecycle, and economics", () => {
         base: "https://example--forge-modal-bridge-api.modal.run",
         account: "MODAL_BRIDGE_TOKEN",
         credential: "bearer",
+        allowed_hosts: ["*.modal.run"],
+        configurable_base: true,
       },
     ]);
+  });
+
+  test("default manifest is immutable and ignores MODAL_BRIDGE_BASE env var", async () => {
+    const prevEnv = process.env.MODAL_BRIDGE_BASE;
+    try {
+      delete process.env.MODAL_BRIDGE_BASE;
+      const mUnset = createModalProvider().manifest();
+
+      process.env.MODAL_BRIDGE_BASE = "https://alice--forge-modal-bridge-api.modal.run";
+      const mAlice = createModalProvider().manifest();
+
+      process.env.MODAL_BRIDGE_BASE = "https://bob--forge-modal-bridge-api.modal.run";
+      const mBob = createModalProvider().manifest();
+
+      expect(mUnset.manifest).toEqual(mAlice.manifest);
+      expect(mUnset.manifest).toEqual(mBob.manifest);
+      expect(mUnset.digest).toBe(mAlice.digest);
+      expect(mUnset.digest).toBe(mBob.digest);
+      expect(mUnset.manifest.destinations).toEqual([
+        {
+          name: "modal",
+          base: DEFAULT_MODAL_BRIDGE_BASE,
+          account: "MODAL_BRIDGE_TOKEN",
+          credential: "bearer",
+          allowed_hosts: ["*.modal.run"],
+          configurable_base: true,
+        },
+      ]);
+
+      const noopNet = {
+        async http(): Promise<HttpResponse> {
+          throw new Error("unexpected network call");
+        },
+      } as unknown as Net;
+      const defaultInst = await createModalProvider().spec.configure(
+        {},
+        { instance: "modal-default", clock: { now: () => new Date(), isManual: () => false }, net: noopNet },
+      );
+      expect(
+        await defaultInst.accountIdentity!({
+          instance: "modal-default",
+          clock: { now: () => new Date(), isManual: () => false },
+          signal: new AbortController().signal,
+        }),
+      ).toBeUndefined();
+    } finally {
+      if (prevEnv === undefined) delete process.env.MODAL_BRIDGE_BASE;
+      else process.env.MODAL_BRIDGE_BASE = prevEnv;
+    }
+  });
+
+  test("checkReady enforces bridge_version handshake and emits config.toml fix hints", async () => {
+    const rawResp = (status: number, text: string): HttpResponse => ({
+      status,
+      headers: [["content-type", "application/json"]],
+      body: new TextEncoder().encode(text),
+      text: () => text,
+      json: <T>() => JSON.parse(text) as T,
+      header: (name: string) => (name.toLowerCase() === "content-type" ? "application/json" : undefined),
+    });
+
+    const configureWith = async (handler: () => Promise<HttpResponse>) => {
+      const app = createModalProvider();
+      return await app.spec.configure(
+        {},
+        {
+          instance: "modal-ready",
+          clock: { now: () => new Date(), isManual: () => false },
+          net: { http: handler } as unknown as Net,
+        },
+      );
+    };
+
+    expect(MIN_BRIDGE_VERSION).toBe(2);
+    expect(EXPECTED_PROTOCOL_VERSION).toBe(1);
+
+    const okFalse = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: false, sandboxes: 0, bridge_version: 2, protocol_version: 1 })),
+    );
+    const okFalseRes = await okFalse.checkReady!("api");
+    expect(okFalseRes.holds).toBe(false);
+    expect(okFalseRes.detail).toContain("ok=false");
+    expect(okFalseRes.fix).toContain("modal deploy providers/compute/modal/bridge/app.py");
+
+    const v2 = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: true, sandboxes: 0, bridge_version: 2, protocol_version: 1 })),
+    );
+    expect(await v2.checkReady!("api")).toEqual({
+      holds: true,
+      detail: "Modal bridge v2 reachable and authenticated",
+    });
+
+    const badProto = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: true, sandboxes: 0, bridge_version: 2, protocol_version: 2 })),
+    );
+    const badProtoRes = await badProto.checkReady!("api");
+    expect(badProtoRes.holds).toBe(false);
+    expect(badProtoRes.detail).toContain("SW_BRIDGE_OUTDATED");
+    expect(badProtoRes.detail).toContain("protocol_version 2");
+    expect(badProtoRes.fix).toContain("modal deploy providers/compute/modal/bridge/app.py");
+
+    const missingProto = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: true, sandboxes: 0, bridge_version: 2 })),
+    );
+    const missingProtoRes = await missingProto.checkReady!("api");
+    expect(missingProtoRes.holds).toBe(false);
+    expect(missingProtoRes.detail).toContain("SW_BRIDGE_OUTDATED");
+    expect(missingProtoRes.detail).toContain("protocol_version missing");
+    expect(missingProtoRes.fix).toContain("modal deploy providers/compute/modal/bridge/app.py");
+
+    const v1 = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: true, sandboxes: 0, bridge_version: 1, protocol_version: 1 })),
+    );
+    const v1Res = await v1.checkReady!("api");
+    expect(v1Res.holds).toBe(false);
+    expect(v1Res.detail).toContain("SW_BRIDGE_OUTDATED");
+    expect(v1Res.detail).toContain("v1");
+    expect(v1Res.detail).toContain("v2");
+    expect(v1Res.fix).toContain("modal deploy providers/compute/modal/bridge/app.py");
+
+    const legacy = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: true, sandboxes: 0 })),
+    );
+    const legacyRes = await legacy.checkReady!("api");
+    expect(legacyRes.holds).toBe(false);
+    expect(legacyRes.detail).toBe("SW_BRIDGE_OUTDATED: Modal bridge is v1, provider expects v2.");
+    expect(legacyRes.fix).toContain("modal deploy providers/compute/modal/bridge/app.py");
+
+    const nonInteger = await configureWith(async () =>
+      rawResp(200, JSON.stringify({ ok: true, sandboxes: 0, bridge_version: 1.5 })),
+    );
+    const nonIntRes = await nonInteger.checkReady!("api");
+    expect(nonIntRes.holds).toBe(false);
+    expect(nonIntRes.detail).toContain("SW_BRIDGE_OUTDATED");
+
+    const notFound = await configureWith(async () => rawResp(404, '{"detail":"not found"}'));
+    const notFoundRes = await notFound.checkReady!("api");
+    expect(notFoundRes.holds).toBe(false);
+    expect(notFoundRes.fix).toContain("[destinations.modal].base");
+    expect(notFoundRes.fix).toContain("~/.config/somewhere/config.toml");
+
+    const unreachable = await configureWith(async () => {
+      throw new Error("connection refused");
+    });
+    const unreachRes = await unreachable.checkReady!("api");
+    expect(unreachRes.holds).toBe(false);
+    expect(unreachRes.fix).toContain("[destinations.modal].base");
+    expect(unreachRes.fix).toContain("~/.config/somewhere/config.toml");
+    expect(unreachRes.fix).toContain("MODAL_BRIDGE_TOKEN");
+    expect(unreachRes.fix).not.toContain("MODAL_BRIDGE_BASE");
   });
 
   test("allocate -> start -> run (binary stdin + split stdout/stderr) -> stop -> capture -> restore -> economics", async () => {

@@ -13,7 +13,7 @@
     "@somewhere/provider-sdk": "file:../../../sdk/ts/provider-sdk"
   },
   "scripts": {
-    "build": "bun build --compile --env=MODAL_BRIDGE_BASE* --outfile target/release/sw-kind-modal src/index.ts",
+    "build": "bun build --compile --outfile target/release/sw-kind-modal src/index.ts",
     "test": "bun test"
   }
 }

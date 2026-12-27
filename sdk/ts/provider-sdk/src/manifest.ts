@@ -78,6 +78,12 @@ export function destinationToManifest(dest: Destination): JsonValue | undefined 
   if (dest.paths && dest.paths.length > 0) {
     out.paths = dest.paths;
   }
+  if (dest.allowedHosts && dest.allowedHosts.length > 0) {
+    out.allowed_hosts = [...dest.allowedHosts];
+  }
+  if (dest.configurableBase === true) {
+    out.configurable_base = true;
+  }
   return out;
 }
 

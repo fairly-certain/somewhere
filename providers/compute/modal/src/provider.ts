@@ -5,9 +5,6 @@
  * All outbound traffic travels through `forge-broker` over a single declared
  * HTTPS destination (`Authorization: Bearer <MODAL_BRIDGE_TOKEN>` added by the broker).
  */
-import { existsSync, readFileSync } from "node:fs";
-import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
 import {
   admitRestoreInto,
   admitVerb,
@@ -87,48 +84,9 @@ import {
   type TransitionReceipt,
 } from "../../../../sdk/ts/provider-sdk/src/index.ts";
 
-function resolveDefaultModalBridgeBase(): string {
-  const fromEnv = process.env.MODAL_BRIDGE_BASE?.trim();
-  if (fromEnv) return fromEnv.replace(/\/+$/, "");
-  const candidates = [join(dirname(process.execPath), "manifest.json")];
-  try {
-    const h = userInfo().homedir;
-    if (h) {
-      for (const root of [
-        join(h, ".local", "state", "somewhere", "bundles", "sw-kind-modal"),
-        join(h, "Library", "Application Support", "somewhere", "bundles", "sw-kind-modal"),
-      ]) {
-        try {
-          const cur = readFileSync(join(root, ".current"), "utf8").trim();
-          if (cur && !cur.includes("/") && !cur.includes("\\") && cur !== "." && cur !== "..") {
-            candidates.push(join(root, cur, "manifest.json"));
-          }
-        } catch {
-          // Ignore missing .current pointer.
-        }
-        candidates.push(join(root, "manifest.json"));
-      }
-      candidates.push(join(h, ".config", "somewhere", "bundles", "sw-kind-modal", "manifest.json"));
-    }
-  } catch {
-    // Ignore passwd lookup failures in minimal environments.
-  }
-  for (const manifestPath of candidates) {
-    try {
-      if (!existsSync(manifestPath)) continue;
-      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-        destinations?: Array<{ name?: string; base?: string }>;
-      };
-      const dest = parsed.destinations?.find((d) => d.name === "modal");
-      if (dest?.base) return dest.base.replace(/\/+$/, "");
-    } catch {
-      // Try next candidate.
-    }
-  }
-  return "https://forge-modal-bridge.modal.run";
-}
-
-export const DEFAULT_MODAL_BRIDGE_BASE = resolveDefaultModalBridgeBase();
+export const DEFAULT_MODAL_BRIDGE_BASE = "https://forge-modal-bridge.modal.run";
+export const MIN_BRIDGE_VERSION = 2;
+export const EXPECTED_PROTOCOL_VERSION = 1;
 const DESTINATION = "modal";
 const DEFAULT_TTL_SECONDS = 300;
 
@@ -275,6 +233,9 @@ function sandboxToResource(sb: ModalSandboxRecord, defaultMemMiB: number, expose
 function extractModalWorkspaceId(baseUrl: string): string | undefined {
   try {
     const parsed = new URL(baseUrl);
+    if (parsed.origin === new URL(DEFAULT_MODAL_BRIDGE_BASE).origin) {
+      return undefined;
+    }
     const host = parsed.hostname.toLowerCase();
     const sep = host.indexOf("--");
     if (sep > 0 && host.endsWith(".modal.run")) return host.slice(0, sep);
@@ -1219,13 +1180,63 @@ class ModalInstance implements ComputeInstance {
           fix: "Ensure MODAL_BRIDGE_TOKEN in ~/.config/somewhere/secrets.env matches the Modal forge-modal-bridge secret.",
         };
       }
+      if (res.status === 404) {
+        return {
+          holds: false,
+          detail: "Modal bridge /v1/health returned HTTP 404",
+          fix: "Check [destinations.modal].base in ~/.config/somewhere/config.toml and deploy providers/compute/modal/bridge/app.py.",
+        };
+      }
       if (res.status !== 200) return { holds: false, detail: `Modal bridge /v1/health returned HTTP ${res.status}` };
-      return { holds: true, detail: "Modal bridge reachable and authenticated" };
+      let payload: unknown;
+      try {
+        payload = res.json<unknown>();
+      } catch {
+        return {
+          holds: false,
+          detail: "Modal bridge /v1/health returned invalid JSON",
+          fix: "Check [destinations.modal].base in ~/.config/somewhere/config.toml and run `modal deploy providers/compute/modal/bridge/app.py`.",
+        };
+      }
+      const parsed =
+        payload && typeof payload === "object" && !Array.isArray(payload)
+          ? (payload as { ok?: unknown; bridge_version?: unknown; protocol_version?: unknown })
+          : undefined;
+      if (!parsed || parsed.ok !== true) {
+        return {
+          holds: false,
+          detail: "Modal bridge /v1/health reported ok=false.",
+          fix: "Inspect Modal app logs for forge-modal-bridge and redeploy with `modal deploy providers/compute/modal/bridge/app.py`.",
+        };
+      }
+      const rawVersion = parsed.bridge_version;
+      const isValidVersion =
+        typeof rawVersion === "number" && Number.isFinite(rawVersion) && Number.isInteger(rawVersion);
+      const gotVersion = isValidVersion ? rawVersion : 1;
+      if (!isValidVersion || rawVersion < MIN_BRIDGE_VERSION) {
+        return {
+          holds: false,
+          detail: `SW_BRIDGE_OUTDATED: Modal bridge is v${gotVersion}, provider expects v${MIN_BRIDGE_VERSION}.`,
+          fix: "Run `modal deploy providers/compute/modal/bridge/app.py` to upgrade your Modal bridge.",
+        };
+      }
+      const rawProto = parsed.protocol_version;
+      const isValidProto =
+        typeof rawProto === "number" && Number.isFinite(rawProto) && Number.isInteger(rawProto);
+      if (!isValidProto || rawProto !== EXPECTED_PROTOCOL_VERSION) {
+        const gotProto = rawProto === undefined ? "missing" : String(rawProto);
+        return {
+          holds: false,
+          detail: `SW_BRIDGE_OUTDATED: Modal bridge protocol_version ${gotProto} is incompatible (provider expects ${EXPECTED_PROTOCOL_VERSION}).`,
+          fix: "Run `modal deploy providers/compute/modal/bridge/app.py` to align your Modal bridge version.",
+        };
+      }
+      return { holds: true, detail: `Modal bridge v${gotVersion} reachable and authenticated` };
     } catch (err) {
       return {
         holds: false,
         detail: err instanceof Error ? err.message : String(err),
-        fix: "Deploy providers/compute/modal/bridge/app.py and set MODAL_BRIDGE_BASE / MODAL_BRIDGE_TOKEN.",
+        fix: "Deploy providers/compute/modal/bridge/app.py, set [destinations.modal].base in ~/.config/somewhere/config.toml, and set MODAL_BRIDGE_TOKEN in ~/.config/somewhere/secrets.env.",
       };
     }
   }
@@ -1261,7 +1272,17 @@ export function createModalProvider(options?: ModalProviderOptions): ComputeProv
     describe: {
       constraints: { architectures: ["amd64"], isolation: "container", persistence: "persistent", max_memory_mib: 65536, allocation: "allocate" },
       narrowing: { max_memory_mib: "/max_memory_mib" },
-      destinations: [{ kind: "https", name: DESTINATION, base, account: "MODAL_BRIDGE_TOKEN", credential: { kind: "bearer" } }],
+      destinations: [
+        {
+          kind: "https",
+          name: DESTINATION,
+          base,
+          allowedHosts: ["*.modal.run"],
+          configurableBase: true,
+          account: "MODAL_BRIDGE_TOKEN",
+          credential: { kind: "bearer" },
+        },
+      ],
       ready: ["api"],
       economics: true,
       fileTransfer: true,
