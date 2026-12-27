@@ -971,3 +971,95 @@ func TestDaemonRepairExplicitContext(t *testing.T) {
 		t.Fatalf("expected work bundles.lock to remain untouched, got %+v", workLock.Bundles)
 	}
 }
+
+func TestDaemonRepairSomewhereReceiptTracksSwWithoutServiceUnit(t *testing.T) {
+	t.Parallel()
+	setup, _ := newTestRepairHome(t, "linux")
+	platDir := filepath.Join(updater.InstallRoot(setup.home), "releases", "dev-20261227-abc12345", setup.platform())
+	if err := os.MkdirAll(platDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(platDir, "somewhere"), []byte("somewhere-binary-bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(platDir, "sw"), []byte("sw-binary-bytes-different"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(platDir, "swd"), []byte("swd-binary-bytes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relDir := filepath.Dir(platDir)
+	currentLink := filepath.Join(updater.InstallRoot(setup.home), "current")
+	if err := os.Symlink(relDir, currentLink); err != nil {
+		t.Fatal(err)
+	}
+	swSHA, err := sha256File(filepath.Join(platDir, "sw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	swLinkTarget := filepath.Join(currentLink, setup.platform(), "sw")
+
+	// Plant a legacy somewhere.json that wrongly recorded service_unit = swd.service.
+	if err := updater.WriteComponentReceipt(setup.home, updater.ComponentReceipt{
+		SchemaVersion: componentReceiptSchemaVersion,
+		Component:     "somewhere",
+		Version:       "dev-20261227-abc12345",
+		Commit:        "abc12345",
+		Channel:       "local",
+		DevOverride:   true,
+		InstalledPath: swLinkTarget,
+		BinarySHA256:  "sha256:" + swSHA,
+		ServiceUnit:   daemonServiceUnit,
+		InstalledAt:   "2026-12-27T18:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repair must clear service_unit on somewhere.json while preserving sw target and setting swd.service on swd.json.
+	if _, err := setup.repair(context.Background(), daemonRepairOptions{}); err != nil {
+		t.Fatalf("repair failed: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(updater.ComponentReceiptsDir(setup.home), "somewhere.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got updater.ComponentReceipt
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.InstalledPath != swLinkTarget || got.BinarySHA256 != "sha256:"+swSHA || got.ServiceUnit != "" {
+		t.Fatalf("unexpected repaired somewhere.json: %+v", got)
+	}
+
+	swdRaw, err := os.ReadFile(filepath.Join(updater.ComponentReceiptsDir(setup.home), "swd.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var swdGot updater.ComponentReceipt
+	if err := json.Unmarshal(swdRaw, &swdGot); err != nil {
+		t.Fatal(err)
+	}
+	if swdGot.ServiceUnit != daemonServiceUnit {
+		t.Fatalf("expected swd.json service_unit=%q, got %+v", daemonServiceUnit, swdGot)
+	}
+
+	// A follow-up dry-run must report receipt.somewhere and receipt.swd both ok (zero planned).
+	dry, err := setup.repair(context.Background(), daemonRepairOptions{dryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	for _, want := range []string{"receipt.somewhere", "receipt.swd"} {
+		found := false
+		for _, a := range dry.Actions {
+			if a.Component == want {
+				found = true
+				if a.Status != repairStatusOK {
+					t.Fatalf("expected %s ok on dry-run, got %+v", want, a)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("missing %s in dry-run actions: %+v", want, dry.Actions)
+		}
+	}
+}

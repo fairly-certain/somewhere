@@ -2157,7 +2157,17 @@ func (s daemonSetup) repairComponentReceipts(resolvedCurrent string, report *Dae
 	}
 
 	for _, comp := range []string{"somewhere", "swd"} {
-		linkTarget := currentBinaryLinkTarget(currentLink, resolvedCurrent, platform, comp)
+		linkTarget := ""
+		wantServiceUnit := serviceUnit
+		if comp == "somewhere" {
+			wantServiceUnit = ""
+			linkTarget = currentBinaryLinkTarget(currentLink, resolvedCurrent, platform, "sw")
+			if linkTarget == "" {
+				linkTarget = currentBinaryLinkTarget(currentLink, resolvedCurrent, platform, "somewhere")
+			}
+		} else {
+			linkTarget = currentBinaryLinkTarget(currentLink, resolvedCurrent, platform, comp)
+		}
 		if linkTarget == "" {
 			continue
 		}
@@ -2195,7 +2205,8 @@ func (s daemonSetup) repairComponentReceipts(resolvedCurrent string, report *Dae
 					existing.SchemaVersion == componentReceiptSchemaVersion &&
 					existing.Component == comp &&
 					strings.EqualFold(existing.BinarySHA256, wantSHA) &&
-					existing.InstalledPath == linkTarget {
+					existing.InstalledPath == linkTarget &&
+					existing.ServiceUnit == wantServiceUnit {
 					receiptOK = true
 				}
 			}
@@ -2227,7 +2238,7 @@ func (s daemonSetup) repairComponentReceipts(resolvedCurrent string, report *Dae
 			DevOverride:   existing.DevOverride,
 			InstalledPath: linkTarget,
 			BinarySHA256:  wantSHA,
-			ServiceUnit:   serviceUnit,
+			ServiceUnit:   wantServiceUnit,
 			InstalledAt:   opts.nowTime().UTC().Format(time.RFC3339),
 		}
 		if opts.dryRun {

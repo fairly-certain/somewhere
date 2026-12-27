@@ -195,7 +195,6 @@ func (m *Manager) writeHostComponentReceipts(in transactionInput, releaseDir str
 		DevOverride:   devOverride,
 		InstalledPath: filepath.Join(curLink, platform, swName),
 		BinarySHA256:  swSHA,
-		ServiceUnit:   serviceUnit,
 		InstalledAt:   installedAt,
 	}); err != nil {
 		return err
@@ -476,7 +475,6 @@ func ScanLocalVersions(opts ScanVersionsOptions) ([]ComponentVersionRow, error) 
 			r.Channel = currentManifest.Channel
 			r.InstalledPath = filepath.Join(currentLink(root), platKey, swName)
 			r.BinarySHA256 = componentManifestSHA(plat, swName, r.InstalledPath)
-			r.ServiceUnit = daemonServiceUnit(runtime.GOOS)
 			r.InstalledAt = currentManifest.BuildDate
 			r.Age = formatAge(currentManifest.BuildDate, now)
 			if currentManifest.Channel == ChannelLocal {

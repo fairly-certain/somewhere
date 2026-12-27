@@ -654,7 +654,6 @@ func (m *Manager) syncStateForLegacyTarget(targetPath string, result *Result) er
 		DevOverride:   false,
 		InstalledPath: m.activePath(),
 		BinarySHA256:  sha,
-		ServiceUnit:   serviceUnit,
 		InstalledAt:   installedAt,
 	}); err != nil {
 		return err

@@ -57,7 +57,7 @@ func TestDevOverrideLeaseWritePreserveAndClear(t *testing.T) {
 	if err := json.Unmarshal(recRaw, &rec); err != nil {
 		t.Fatalf("decode somewhere.json: %v", err)
 	}
-	if rec.SchemaVersion != 1 || !rec.DevOverride || rec.Channel != ChannelLocal || rec.ServiceUnit != daemonLaunchdLabel || !strings.HasPrefix(rec.BinarySHA256, "sha256:") {
+	if rec.SchemaVersion != 1 || !rec.DevOverride || rec.Channel != ChannelLocal || rec.ServiceUnit != "" || !strings.HasPrefix(rec.BinarySHA256, "sha256:") {
 		t.Fatalf("unexpected somewhere receipt: %+v", rec)
 	}
 
@@ -96,7 +96,7 @@ func TestDevOverrideLeaseWritePreserveAndClear(t *testing.T) {
 	if err := json.Unmarshal(swdRaw, &swdRec); err != nil {
 		t.Fatalf("decode swd.json: %v", err)
 	}
-	if swdRec.SchemaVersion != 1 || swdRec.Component != "swd" || swdRec.DevOverride || !strings.HasPrefix(swdRec.BinarySHA256, "sha256:") {
+	if swdRec.SchemaVersion != 1 || swdRec.Component != "swd" || swdRec.DevOverride || swdRec.ServiceUnit != daemonLaunchdLabel || !strings.HasPrefix(swdRec.BinarySHA256, "sha256:") {
 		t.Fatalf("unexpected swd receipt: %+v", swdRec)
 	}
 }
