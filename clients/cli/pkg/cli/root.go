@@ -126,6 +126,12 @@ type UpdateFinalizeService interface {
 	FinalizePrivileged(context.Context) (updater.Result, error)
 }
 
+// UpdateRollbackWithOptionsService is optionally implemented by UpdateService implementations
+// that accept rollback options such as --allow-downgrade.
+type UpdateRollbackWithOptionsService interface {
+	RollbackWithOptions(updater.RollbackOptions) (updater.Result, error)
+}
+
 type globalOptions struct {
 	configPath     string
 	contextName    string

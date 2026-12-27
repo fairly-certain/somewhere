@@ -26,12 +26,13 @@ Options:
   --trust-root <file>         OpenSSH allowed_signers file for SSHSIG verification
   --sig-namespace <ns>        OpenSSH signature namespace (default: sw-release)
   --skip-daemon               Skip running `somewhere admin daemon install`
+  --check-doctor              Run `somewhere doctor` after daemon install and fail if it fails
   -h, --help                  Show this help
 
 Environment variables:
   SOMEWHERE_INSTALL_ROOT, SOMEWHERE_BIN_DIR, SOMEWHERE_BASE_URL,
   SOMEWHERE_CHANNEL, SOMEWHERE_VERSION, SOMEWHERE_TRUST_ROOT,
-  SOMEWHERE_SIG_NAMESPACE, SOMEWHERE_SKIP_DAEMON
+  SOMEWHERE_SIG_NAMESPACE, SOMEWHERE_SKIP_DAEMON, SOMEWHERE_CHECK_DOCTOR
 EOF
 }
 
@@ -493,6 +494,43 @@ detect_sw_conflict() {
   return 1
 }
 
+# Returns (prints) the first executable `<bin_name>` on $PATH strictly before `<bin_dir>`
+# that would shadow `${bin_dir}/<bin_name>`. Ignores directories resolving to the same
+# canonical path as `<bin_dir>`.
+detect_path_shadow() {
+  _dps_name="$1"
+  _dps_bin_dir="$2"
+  _dps_norm_bin="$(canonical_dir "$_dps_bin_dir")"
+  [ -n "${PATH:-}" ] || return 1
+  _dps_rem="$PATH"
+  while :; do
+    case "$_dps_rem" in
+      *:*)
+        _dps_entry="${_dps_rem%%:*}"
+        _dps_rem="${_dps_rem#*:}"
+        _dps_more=1
+        ;;
+      *)
+        _dps_entry="$_dps_rem"
+        _dps_rem=""
+        _dps_more=0
+        ;;
+    esac
+    [ -n "$_dps_entry" ] || _dps_entry="."
+    _dps_norm_entry="$(canonical_dir "$_dps_entry")"
+    if [ "$_dps_norm_entry" = "$_dps_norm_bin" ]; then
+      return 1
+    fi
+    _dps_cand="${_dps_entry}/${_dps_name}"
+    if [ -x "$_dps_cand" ] && [ ! -d "$_dps_cand" ]; then
+      printf '%s\n' "$_dps_cand"
+      return 0
+    fi
+    [ "$_dps_more" -eq 1 ] || break
+  done
+  return 1
+}
+
 version_output_matches() {
   _vom_out="$1"
   _vom_ver="$2"
@@ -514,6 +552,7 @@ install_root="${SOMEWHERE_INSTALL_ROOT:-${HOME}/.local/share/somewhere}"
 trust_root="${SOMEWHERE_TRUST_ROOT:-}"
 sig_namespace="${SOMEWHERE_SIG_NAMESPACE:-$DEFAULT_SIG_NAMESPACE}"
 skip_daemon="${SOMEWHERE_SKIP_DAEMON:-0}"
+check_doctor="${SOMEWHERE_CHECK_DOCTOR:-0}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -582,6 +621,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --skip-daemon)
       skip_daemon=1
+      shift
+      ;;
+    --check-doctor)
+      check_doctor=1
       shift
       ;;
     -h|--help)
@@ -1035,13 +1078,42 @@ fi
 # Step 7: Optional daemon installation (`somewhere admin daemon install`).
 if [ "$skip_daemon" = "1" ]; then
   printf '  Daemon:    skipped (--skip-daemon); run '\''%s admin daemon install'\'' to start swd\n' "$somewhere_link"
+  if [ "$check_doctor" = "1" ]; then
+    printf '  Doctor:    skipped (--skip-daemon)\n'
+  fi
 elif [ -x "${current_link}/swd" ]; then
   daemon_rc=0
   "$somewhere_link" admin daemon install || daemon_rc=$?
   if [ "$daemon_rc" -ne 0 ]; then
     die "'${somewhere_link} admin daemon install' exited with status ${daemon_rc}; retry once your user service manager is available"
   fi
+  if [ "$check_doctor" = "1" ]; then
+    doctor_rc=0
+    "$somewhere_link" doctor || doctor_rc=$?
+    if [ "$doctor_rc" -ne 0 ]; then
+      die "'${somewhere_link} doctor' exited with status ${doctor_rc}; resolve the readiness checks above"
+    fi
+  else
+    if [ "$sw_linked" = "1" ]; then
+      printf '  Next:      run '\''sw doctor'\'' to verify host readiness\n'
+    else
+      printf '  Next:      run '\''somewhere doctor'\'' to verify host readiness\n'
+    fi
+  fi
 fi
+
+# Step 7b: PATH shadow warnings for `somewhere` and `swd` (earlier PATH entries).
+for _shadow_bin in somewhere swd; do
+  if [ "$_shadow_bin" = "swd" ] && [ ! -e "${bin_dir}/swd" ] && [ ! -x "${current_link}/swd" ]; then
+    continue
+  fi
+  _shadow_path="$(detect_path_shadow "$_shadow_bin" "$bin_dir" || true)"
+  if [ -n "$_shadow_path" ]; then
+    printf '\nWARNING: %s at %s precedes %s on your PATH and shadows the installed binary.\n' "$_shadow_bin" "$_shadow_path" "$bin_dir" >&2
+    printf 'Fix PATH ordering by placing %s earlier (this installer does not edit shell startup files):\n' "$bin_dir" >&2
+    printf '  export PATH="%s:%sPATH"\n' "$bin_dir" '$' >&2
+  fi
+done
 
 # Step 8: PATH hint (never mutates shell startup files).
 in_path=0

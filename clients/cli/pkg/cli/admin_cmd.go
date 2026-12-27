@@ -39,6 +39,7 @@ func newAdminCommand(options *globalOptions, deps Dependencies, daemon daemonPat
 		newAdminClaimCommand(options, daemon),
 		newUpdateCommand(options, deps.Updater),
 		newRollbackCommand(options, deps.Updater),
+		newAdminUninstallCommand(options),
 		newConfigCommand(options, deps.ResolveConfig),
 		newOperationCommand(options, daemon),
 		newViewCommand(options, daemon),

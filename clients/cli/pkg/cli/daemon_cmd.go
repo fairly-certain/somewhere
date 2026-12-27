@@ -13,6 +13,7 @@ import (
 func newDaemonCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command := &cobra.Command{Use: "daemon", Short: "Install and inspect swd, the Somewhere daemon, and enroll the daemons it knows", Args: cobra.NoArgs}
 	command.AddCommand(newDaemonInstallCommand(options), newDaemonStatusCommand(options), newDaemonUninstallCommand(options),
+		newDaemonRepairCommand(options),
 		newDaemonCompactCommand(options),
 		newDaemonEnrollCommand(options, daemon), newDaemonPeersCommand(options, daemon), newDaemonRevokeCommand(options, daemon))
 	return command

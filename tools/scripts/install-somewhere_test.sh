@@ -75,6 +75,12 @@ if [ "\${1:-}" = "admin" ] && [ "\${2:-}" = "daemon" ] && [ "\${3:-}" = "install
   fi
   exit \${SOMEWHERE_TEST_DAEMON_RC:-0}
 fi
+if [ "\${1:-}" = "doctor" ]; then
+  if [ -n "\${SOMEWHERE_TEST_DOCTOR_MARKER:-}" ]; then
+    printf '%s\n' '${version}' >"\$SOMEWHERE_TEST_DOCTOR_MARKER"
+  fi
+  exit \${SOMEWHERE_TEST_DOCTOR_RC:-0}
+fi
 exit 0
 EOF
   cat >"$build_dir/swd" <<EOF
@@ -702,6 +708,119 @@ if ! grep -Fq "./sw" "$case_trailing/err" \
   || ! grep -Fq "alias sw=somewhere" "$case_trailing/err"; then
   cat "$case_trailing/err" >&2
   fail "missing loud conflict notice for ./sw via trailing empty PATH segment"
+fi
+
+# 17. Canary channel resolution with canonical tag v0.1.0-canary.42.abcdef1 (mirror & GitHub API).
+mirror_canary="$test_root/mirror-canary"
+build_release_fixture "$mirror_canary" "v0.1.0-canary.42.abcdef1" "canary" "linux-amd64" "$keys_dir/release_key" "sw-release"
+case_canary="$test_root/case-canary-channel"
+mkdir -p "$case_canary/home"
+if ! HOME="$case_canary/home" \
+  PATH="$case_canary/bin:$case_linux/uname-bin:$clean_tools" \
+  sh "$installer" \
+    --channel canary \
+    --base-url "file://$mirror_canary" \
+    --trust-root "$trust_root" \
+    --install-root "$case_canary/root" \
+    --bin-dir "$case_canary/bin" \
+    --skip-daemon >"$case_canary/out" 2>"$case_canary/err"; then
+  cat "$case_canary/err" >&2
+  fail "canary channel install failed for v0.1.0-canary.42.abcdef1"
+fi
+if [ "$("$case_canary/bin/somewhere" --version)" != "somewhere v0.1.0-canary.42.abcdef1" ]; then
+  fail "canary somewhere binary returned wrong version"
+fi
+
+case_canary_pub="$test_root/case-canary-public"
+mkdir -p "$case_canary_pub/bin" "$case_canary_pub/home"
+cat >"$case_canary_pub/bin/curl" <<'EOF'
+#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+dest="$2"
+case "$3" in
+  'https://api.github.com/repos/fairly-certain/somewhere/releases?per_page=100&page=1')
+    printf '[{"tag_name":"v0.1.0-canary.42.abcdef1"}]' >"$dest" ;;
+  https://github.com/fairly-certain/somewhere/releases/download/v0.1.0-canary.42.abcdef1/*)
+    cp "$PUBLIC_FIXTURE/releases/v0.1.0-canary.42.abcdef1/${3##*/}" "$dest" ;;
+  *) exit 22 ;;
+esac
+EOF
+chmod 0755 "$case_canary_pub/bin/curl"
+if ! HOME="$case_canary_pub/home" PUBLIC_FIXTURE="$mirror_canary" \
+  PATH="$case_canary_pub/bin:$case_linux/uname-bin:$clean_tools" \
+  sh "$installer" --channel canary --trust-root "$trust_root" --skip-daemon >"$case_canary_pub/out" 2>"$case_canary_pub/err"; then
+  cat "$case_canary_pub/err" >&2
+  fail "public GitHub canary channel install failed for v0.1.0-canary.42.abcdef1"
+fi
+if [ "$("$case_canary_pub/home/.local/bin/somewhere" --version)" != "somewhere v0.1.0-canary.42.abcdef1" ]; then
+  fail "public canary binary returned wrong version"
+fi
+
+# 18. PATH shadow warnings when earlier PATH entry contains another `somewhere` or `swd`.
+case_shadow="$test_root/case-path-shadow"
+mkdir -p "$case_shadow/shadow-bin" "$case_shadow/bin" "$case_shadow/home"
+printf '#!/bin/sh\nexit 0\n' >"$case_shadow/shadow-bin/somewhere"
+printf '#!/bin/sh\nexit 0\n' >"$case_shadow/shadow-bin/swd"
+chmod 0755 "$case_shadow/shadow-bin/somewhere" "$case_shadow/shadow-bin/swd"
+if ! HOME="$case_shadow/home" \
+  PATH="$case_shadow/shadow-bin:$case_shadow/bin:$case_linux/uname-bin:$clean_tools" \
+  sh "$installer" \
+    --version v0.1.0 \
+    --base-url "file://$mirror_v010" \
+    --trust-root "$trust_root" \
+    --install-root "$case_shadow/root" \
+    --bin-dir "$case_shadow/bin" \
+    --skip-daemon >"$case_shadow/out" 2>"$case_shadow/err"; then
+  cat "$case_shadow/err" >&2
+  fail "install failed during PATH shadow test"
+fi
+if ! grep -Fq "WARNING: somewhere at $case_shadow/shadow-bin/somewhere" "$case_shadow/err"; then
+  cat "$case_shadow/err" >&2
+  fail "missing PATH shadow warning for somewhere"
+fi
+if ! grep -Fq "WARNING: swd at $case_shadow/shadow-bin/swd" "$case_shadow/err"; then
+  cat "$case_shadow/err" >&2
+  fail "missing PATH shadow warning for swd"
+fi
+
+# 19. Daemon install + --check-doctor (passing and failing closed).
+case_doctor_ok="$test_root/case-doctor-ok"
+mkdir -p "$case_doctor_ok/home"
+if ! HOME="$case_doctor_ok/home" \
+  SOMEWHERE_TEST_DAEMON_MARKER="$case_doctor_ok/daemon-installed" \
+  SOMEWHERE_TEST_DOCTOR_MARKER="$case_doctor_ok/doctor-ran" \
+  PATH="$case_doctor_ok/bin:$case_linux/uname-bin:$clean_tools" \
+  sh "$installer" \
+    --version v0.1.0 \
+    --base-url "file://$mirror_v010" \
+    --trust-root "$trust_root" \
+    --install-root "$case_doctor_ok/root" \
+    --bin-dir "$case_doctor_ok/bin" \
+    --check-doctor >"$case_doctor_ok/out" 2>"$case_doctor_ok/err"; then
+  cat "$case_doctor_ok/err" >&2
+  fail "--check-doctor install failed when doctor exited 0"
+fi
+if [ ! -f "$case_doctor_ok/daemon-installed" ] || [ ! -f "$case_doctor_ok/doctor-ran" ]; then
+  fail "--check-doctor did not run both daemon install and doctor"
+fi
+
+case_doctor_fail="$test_root/case-doctor-fail"
+mkdir -p "$case_doctor_fail/home"
+if HOME="$case_doctor_fail/home" \
+  SOMEWHERE_TEST_DOCTOR_RC=23 \
+  PATH="$case_doctor_fail/bin:$case_linux/uname-bin:$clean_tools" \
+  sh "$installer" \
+    --version v0.1.0 \
+    --base-url "file://$mirror_v010" \
+    --trust-root "$trust_root" \
+    --install-root "$case_doctor_fail/root" \
+    --bin-dir "$case_doctor_fail/bin" \
+    --check-doctor >"$case_doctor_fail/out" 2>"$case_doctor_fail/err"; then
+  fail "--check-doctor succeeded even though doctor exited 23"
+fi
+if ! grep -Fq "exited with status 23" "$case_doctor_fail/err"; then
+  cat "$case_doctor_fail/err" >&2
+  fail "missing doctor exit status in --check-doctor failure message"
 fi
 
 printf 'install-somewhere tests passed\n'
