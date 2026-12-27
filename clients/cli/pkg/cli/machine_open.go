@@ -352,6 +352,9 @@ func selectOpenTarget(cmd *cobra.Command, targets []repositorypicker.Repository)
 	if len(targets) == 0 {
 		return "", false, clierror.New("SW_MACHINE_OPEN_REPOSITORIES_MISSING", "machine contains no manifest repositories")
 	}
+	if isNonInteractiveCmd(cmd) || isNonTTYStdin(cmd.InOrStdin()) {
+		return "", false, clierror.New("SW_MACHINE_OPEN_SELECTION_REQUIRED", "repository selection requires an interactive terminal; pass a repository or --all")
+	}
 	reader := bufio.NewReader(cmd.InOrStdin())
 	filter := ""
 	for {

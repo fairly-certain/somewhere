@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -68,6 +69,27 @@ func TestVPNSetupNonInteractiveRefusesBeforeAccess(t *testing.T) {
 	cmd := v.setupCommand()
 	if err := cmd.RunE(cmd, nil); err == nil || !strings.Contains(err.Error(), "interactive") {
 		t.Fatalf("expected interactive guidance, got %v", err)
+	}
+}
+
+func TestVPNSetupNonTTYStdinFailsFastWithoutHanging(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	})
+	v := vpnOptions{options: &globalOptions{}}
+	cmd := v.setupCommand()
+	cmd.SetIn(pr)
+	err = cmd.RunE(cmd, nil)
+	if errorCode(err) != "SW_ARGUMENTS_INVALID" {
+		t.Fatalf("expected SW_ARGUMENTS_INVALID, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "Use sw vpn import with --otp-binding for scripted setup.") {
+		t.Fatalf("expected scripted setup hint, got %v", err)
 	}
 }
 

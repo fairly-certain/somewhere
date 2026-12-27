@@ -493,6 +493,9 @@ func renderPackageScripts(cmd *cobra.Command, format output.Format, target cliSc
 }
 
 func selectPackageScript(cmd *cobra.Command, scripts []scriptpicker.Script) (string, error) {
+	if isNonInteractiveCmd(cmd) || isNonTTYStdin(cmd.InOrStdin()) {
+		return "", clierror.New("SW_SCRIPT_SELECTION_REQUIRED", "script selection requires an interactive terminal; pass a script or --list")
+	}
 	reader := bufio.NewReader(cmd.InOrStdin())
 	filter := ""
 	for {

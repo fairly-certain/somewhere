@@ -37,7 +37,7 @@ func (g vpnGuide) confirm(label string) (bool, error) {
 func (v *vpnOptions) setupCommand() *cobra.Command {
 	return &cobra.Command{Use: "setup [profile-or-path]", Short: "Set up a VPN with manual codes or 1Password", Args: cobra.MaximumNArgs(1), Annotations: gatewayAnnotations,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if v.options.nonInteractive || structured(v.options.format) {
+			if v.options.nonInteractive || isNonInteractiveCmd(cmd) || isNonTTYStdin(cmd.InOrStdin()) || structured(v.options.format) {
 				return clierror.New("SW_ARGUMENTS_INVALID", "VPN setup needs interactive prompts").WithHint("Use sw vpn import with --otp-binding for scripted setup.")
 			}
 			g := vpnGuide{in: bufio.NewReader(cmd.InOrStdin()), out: cmd.ErrOrStderr(), secret: func(capName string, args map[string]any, dest any) error {

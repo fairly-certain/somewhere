@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 )
@@ -1137,4 +1140,251 @@ func TestGuestDestroyProbeHandlesReadOnlyTMPDIR(t *testing.T) {
 	if !parsed.WorkspaceAbsent {
 		t.Fatalf("expected workspace_absent=true for empty guest home, got %+v", parsed)
 	}
+}
+
+func TestMachineDestroyNonTTYStdinFailsFastWithoutHanging(t *testing.T) {
+	runWithPipe := func(t *testing.T, f *execFakeDaemon, args ...string) (string, error) {
+		t.Helper()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+		var stdout, stderr bytes.Buffer
+		root := NewRootCommand(Dependencies{
+			In:           pr,
+			Out:          &stdout,
+			ErrOut:       &stderr,
+			DaemonSocket: f.socket,
+			IntentDir:    f.intents,
+			ResolveConfig: func(config.Options) (config.Resolved, error) {
+				return config.Resolved{Config: config.Config{}}, nil
+			},
+			hostDiagCollect: func(context.Context) hostDiagFacts { return hostDiagFacts{} },
+		})
+		root.SetArgs(args)
+		err = root.Execute()
+		return stdout.String(), err
+	}
+
+	t.Run("with --force names --force --yes", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		f.rows = []viewMachine{{
+			Host: "local", Machine: "boat/vm-1", ProviderInstance: "boat", Observed: "stopped",
+			Fleet: f.rows[0].Fleet,
+		}}
+		f.rows[0].Fleet.Name = "vm-1"
+		f.rows[0].Fleet.Provider = "boat"
+		f.rows[0].Fleet.State = "stopped"
+
+		_, err := runWithPipe(t, f, "machine", "destroy", "vm-1", "--force")
+		if errorCode(err) != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED, got %v", err)
+		}
+		var typed *clierror.Error
+		if !errors.As(err, &typed) {
+			t.Fatalf("expected *clierror.Error, got %T", err)
+		}
+		if !strings.Contains(typed.Hint, "--force --yes") {
+			t.Fatalf("expected hint containing --force --yes, got %q", typed.Hint)
+		}
+		if f.deleteCalls != 0 {
+			t.Fatalf("expected 0 delete calls, got %d", f.deleteCalls)
+		}
+	})
+
+	t.Run("without --force names --yes and preserves --host", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			return 0, `{"repositories":[{"path":"services/api","present":true,"changed":0}]}`, "", nil
+		}
+
+		_, err := runWithPipe(t, f, "machine", "destroy", "int-9054", "--host", "lab")
+		if errorCode(err) != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED, got %v", err)
+		}
+		var typed *clierror.Error
+		if !errors.As(err, &typed) {
+			t.Fatalf("expected *clierror.Error, got %T", err)
+		}
+		if !strings.Contains(typed.Hint, "--host lab --yes") {
+			t.Fatalf("expected hint containing --host lab --yes, got %q", typed.Hint)
+		}
+		if strings.Contains(typed.Hint, "--force") {
+			t.Fatalf("did not expect --force in hint when --force was not set, got %q", typed.Hint)
+		}
+		if f.deleteCalls != 0 {
+			t.Fatalf("expected 0 delete calls, got %d", f.deleteCalls)
+		}
+	})
+}
+
+func TestMachineDestroyStoppedWithForceReportsSkippingInspection(t *testing.T) {
+	newStoppedFake := func(t *testing.T) *execFakeDaemon {
+		t.Helper()
+		f := startExecFakeDaemon(t)
+		row := viewMachine{
+			Host: "local", Machine: "boat/stopped-vm", ProviderInstance: "boat", Observed: "stopped",
+		}
+		row.Fleet.Name = "stopped-vm"
+		row.Fleet.Provider = "boat"
+		row.Fleet.State = "stopped"
+		f.rows = []viewMachine{row}
+		return f
+	}
+
+	t.Run("with --force", func(t *testing.T) {
+		f := newStoppedFake(t)
+		stdout, _, err := f.run("", "machine", "destroy", "stopped-vm", "--force", "--dry-run")
+		if err != nil {
+			t.Fatalf("unexpected error: %v\nstdout=%s", err, stdout)
+		}
+		want := "machine is stopped; skipping guest repository inspection because --force was specified"
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected %q in stdout, got:\n%s", want, stdout)
+		}
+		if strings.Contains(stdout, "or use --force") {
+			t.Fatalf("misleading 'or use --force' appeared when --force was already set:\n%s", stdout)
+		}
+	})
+
+	t.Run("without --force", func(t *testing.T) {
+		f := newStoppedFake(t)
+		stdout, _, err := f.run("", "machine", "destroy", "stopped-vm", "--dry-run")
+		if errorCode(err) != "SW_MACHINE_UNSAFE" {
+			t.Fatalf("expected SW_MACHINE_UNSAFE on stopped machine without --force, got err=%v\nstdout=%s", err, stdout)
+		}
+		want := "machine must be running to inspect its repositories; start it or use --force"
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected %q in stdout, got:\n%s", want, stdout)
+		}
+	})
+}
+
+func TestMachineDestroyUnsafeHintMentionsForceYes(t *testing.T) {
+	f := startExecFakeDaemon(t)
+	f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+		return 0, `{"repositories":[{"path":"services/api","present":true,"changed":1}]}`, "", nil
+	}
+	_, _, err := f.run("", "machine", "destroy", "int-9054")
+	var typed *clierror.Error
+	if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_UNSAFE" {
+		t.Fatalf("expected SW_MACHINE_UNSAFE, got %v", err)
+	}
+	if !strings.Contains(typed.Hint, "--force --yes") {
+		t.Fatalf("expected hint containing --force --yes, got %q", typed.Hint)
+	}
+}
+
+func TestMachineDestroyRerunHintPreservesContextTargetAndHost(t *testing.T) {
+	newRowFake := func(t *testing.T, observed string) *execFakeDaemon {
+		t.Helper()
+		f := startExecFakeDaemon(t)
+		row := viewMachine{
+			Host: "lab", Machine: "boat/int-9054", ProviderInstance: "boat", Observed: observed,
+		}
+		row.Fleet.Name = "int-9054"
+		row.Fleet.Provider = "boat"
+		row.Fleet.State = observed
+		f.rows = []viewMachine{row}
+		return f
+	}
+
+	t.Run("confirmation required with --context ops and --force", func(t *testing.T) {
+		f := newRowFake(t, "stopped")
+		_, _, err := f.run("", "--context", "ops", "machine", "destroy", "int-9054", "--force", "--non-interactive")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED, got %v", err)
+		}
+		want := "sw --context ops machine destroy boat/int-9054 --force --yes"
+		if !strings.Contains(typed.Hint, want) {
+			t.Fatalf("hint %q missing %q", typed.Hint, want)
+		}
+	})
+
+	t.Run("confirmation required with --context ops and --host", func(t *testing.T) {
+		f := newRowFake(t, "stopped")
+		_, _, err := f.run("", "--context", "ops", "machine", "destroy", "int-9054", "--host", "lab", "--force", "--non-interactive")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED, got %v", err)
+		}
+		want := "sw --context ops machine destroy boat/int-9054 --host lab --force --yes"
+		if !strings.Contains(typed.Hint, want) {
+			t.Fatalf("hint %q missing %q", typed.Hint, want)
+		}
+	})
+
+	t.Run("explicit --context default preserved", func(t *testing.T) {
+		f := newRowFake(t, "stopped")
+		_, _, err := f.run("", "--context", "default", "machine", "destroy", "int-9054", "--force", "--non-interactive")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED, got %v", err)
+		}
+		want := "sw --context default machine destroy boat/int-9054 --force --yes"
+		if !strings.Contains(typed.Hint, want) {
+			t.Fatalf("hint %q missing %q", typed.Hint, want)
+		}
+	})
+
+	t.Run("unsafe hint preserves --context, qualified target, and --host", func(t *testing.T) {
+		f := newRowFake(t, "running")
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			return 0, `{"repositories":[{"path":"services/api","present":true,"changed":1}]}`, "", nil
+		}
+		_, _, err := f.run("", "--context", "ops", "machine", "destroy", "int-9054", "--host", "lab", "--non-interactive")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_UNSAFE" {
+			t.Fatalf("expected SW_MACHINE_UNSAFE, got %v", err)
+		}
+		want := "sw --context ops machine destroy boat/int-9054 --host lab --force --yes"
+		if !strings.Contains(typed.Hint, want) {
+			t.Fatalf("hint %q missing %q", typed.Hint, want)
+		}
+	})
+
+	t.Run("unsafe hint on --dry-run preserves --dry-run without suggesting destructive --yes rerun", func(t *testing.T) {
+		f := newRowFake(t, "running")
+		f.execHandler = func(_ map[string]any) (int, string, string, *contract.ErrorDetail) {
+			return 0, `{"repositories":[{"path":"services/api","present":true,"changed":1}]}`, "", nil
+		}
+		_, _, err := f.run("", "--context", "ops", "machine", "destroy", "int-9054", "--host", "lab", "--dry-run")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_UNSAFE" {
+			t.Fatalf("expected SW_MACHINE_UNSAFE, got %v", err)
+		}
+		wantDryRun := "sw --context ops machine destroy boat/int-9054 --host lab --force --dry-run"
+		if !strings.Contains(typed.Hint, wantDryRun) {
+			t.Fatalf("hint %q missing %q", typed.Hint, wantDryRun)
+		}
+		destructiveCmd := "sw --context ops machine destroy boat/int-9054 --host lab --force --yes"
+		if strings.Contains(typed.Hint, destructiveCmd) {
+			t.Fatalf("dry-run hint must not suggest destructive copy-paste command %q, got %q", destructiveCmd, typed.Hint)
+		}
+	})
+
+	t.Run("falls back to row.Machine when ProviderInstance is empty", func(t *testing.T) {
+		f := startExecFakeDaemon(t)
+		row := viewMachine{
+			Host: "lab", Machine: "apple/int-9054", Observed: "stopped",
+		}
+		row.Fleet.Name = "int-9054"
+		row.Fleet.Provider = "apple"
+		row.Fleet.State = "stopped"
+		f.rows = []viewMachine{row}
+		_, _, err := f.run("", "--context", "ops", "machine", "destroy", "int-9054", "--force", "--non-interactive")
+		var typed *clierror.Error
+		if !errors.As(err, &typed) || typed.Code != "SW_MACHINE_CONFIRMATION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_CONFIRMATION_REQUIRED, got %v", err)
+		}
+		want := "sw --context ops machine destroy apple/int-9054 --force --yes"
+		if !strings.Contains(typed.Hint, want) {
+			t.Fatalf("hint %q missing %q", typed.Hint, want)
+		}
+	})
 }

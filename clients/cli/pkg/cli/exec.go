@@ -25,7 +25,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 			"Use --repo to select a manifest repository, --cwd for a guest path, --script to stream a local script file without quoting or size limits, " +
 			"or -t/--tty to attach an interactive terminal over /v1/terminal/{operation}. " +
 			"Supports -o json for structured output, --tail/--log-file/--max-bytes for bounded output, and -q/--quiet to suppress the stderr status banner when scripting. " +
-			"Piped input is read to its end and passed to the command. A pipe is waited for however slow it is, and sw says so on stderr after 2 seconds without input. A socket that a parent program left open and that sends nothing for 2 seconds counts as none. Run with --stdin none when the command takes no input. " +
+			"Piped input is read to its end and passed to the command. A pipe is waited for however slow it is, and sw says so on stderr after 2 seconds without input. A socket that a parent program left open and that sends nothing for 2 seconds counts as none. Run with --stdin none when the command takes no input (also accepted as a no-op with --script, which streams the script file and ignores host stdin). " +
 			"When starting a background daemon inside a guest, redirect stdio (</dev/null >/tmp/app.log 2>&1 &) so exec returns immediately. " +
 			"Never wakes a stopped machine; start it first with sw machine start (or wake).",
 		Args: cobra.MinimumNArgs(1),
@@ -218,7 +218,7 @@ func newExecCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command.Flags().BoolVarP(&interactive, "tty", "t", false, "Allocate an interactive PTY and attach over /v1/terminal/{operation}")
 	command.Flags().BoolVar(&cleanEnv, "clean-env", false, "Run with a minimal POSIX PATH instead of guest dev toolchains")
 	command.Flags().StringVar(&scriptPath, "script", "", "Stream a local script file into the guest without shell quoting or 4 KiB limits")
-	command.Flags().StringVar(&stdinMode, "stdin", execStdinAuto, "Piped input: auto (read to its end, except a socket silent for 2 seconds), wait (read to its end, whatever it is) or none (ignore it)")
+	command.Flags().StringVar(&stdinMode, "stdin", execStdinAuto, "Piped input: auto (read to its end, except a socket silent for 2 seconds), wait (read to its end, whatever it is) or none (ignore host stdin; valid as a no-op with --script)")
 	command.Flags().IntVar(&tailLines, "tail", 0, "Emit only the last N lines of stdout/stderr")
 	command.Flags().StringVar(&logFile, "log-file", "", "Write full stdout/stderr to this host file path")
 	command.Flags().IntVar(&maxBytes, "max-bytes", 0, "Spill output exceeding N bytes to a host log file and emit only the tail")

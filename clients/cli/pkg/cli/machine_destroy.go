@@ -482,11 +482,17 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 			localHost := localHostName(options.config)
 			skipProbe := destroyOptions.Force && destroyOptions.Yes && !planOnly && expectedPlanHash == "" && !destroyOptions.DryRun
 			progress.Phase(1, 2, "Analyzing workspace safety for "+args[0])
-			analysis, row, err := analyzeDaemonDestructionWithOptions(cmd.Context(), access, localHost, args[0], host, skipProbe)
+			analysis, row, err := analyzeDaemonDestructionWithOptions(cmd.Context(), access, localHost, args[0], host, skipProbe, destroyOptions.Force)
 			progress.Clear()
 			if err != nil {
 				return err
 			}
+			ctxClient := access.client
+			if strings.TrimSpace(ctxClient.contextName) == "" && strings.TrimSpace(access.contextName) != "" {
+				ctxClient.contextName = access.contextName
+			}
+			rerunCtx := hintContextFor(cmd, ctxClient)
+			rerunTarget := machineDestroyTarget(args[0], row)
 			if planOnly || expectedPlanHash != "" {
 				plan, replanCmd, planErr := buildMachineDestroyPlan(cmd, args[0], host, destroyOptions.Force, row, analysis)
 				if planErr != nil {
@@ -508,8 +514,15 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				case protectedErr != nil:
 					gateErr = protectedErr
 				case len(analysis.Issues) > 0 && !destroyOptions.Force:
+					var hint string
+					if destroyOptions.DryRun {
+						dryRunCmd := machineDestroyRerunCommandWithOptions(cmd, rerunCtx, rerunTarget, host, true, false, true)
+						hint = fmt.Sprintf("Dry-run detected safety issues. Preserve the reported work, re-run `%s` to preview with --force, or pass --force --yes only when you intend to delete the machine.", dryRunCmd)
+					} else {
+						hint = fmt.Sprintf("Preserve the reported work, or re-run with `%s` only after reviewing every issue.", machineDestroyRerunCommand(cmd, rerunCtx, rerunTarget, host, true))
+					}
 					gateErr = clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed").
-						WithHint("Preserve the reported work, or use --force only after reviewing every issue")
+						WithHint(hint)
 				case !destroyOptions.DryRun:
 					progress.Phase(2, 2, "Deleting machine "+analysis.Machine)
 					credsRemoved, delErr := deleteDaemonMachine(cmd.Context(), access, row, destroyOptions.Force)
@@ -533,13 +546,20 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 				return protectedErr
 			}
 			if len(analysis.Issues) > 0 && !destroyOptions.Force {
-				return clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed")
+				return clierror.New("SW_MACHINE_UNSAFE", "refusing to destroy machine because safety checks failed").
+					WithHint(fmt.Sprintf("Preserve the reported work, or re-run with `%s` only after reviewing every issue.", machineDestroyRerunCommand(cmd, rerunCtx, rerunTarget, host, true)))
 			}
 			if isNonInteractiveCmd(cmd) {
-				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable under --non-interactive; review the analysis and re-run with --yes")
+				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable under --non-interactive; review the analysis and re-run with --yes").
+					WithHint(machineDestroyRerunHint(cmd, rerunCtx, rerunTarget, host, destroyOptions.Force))
+			}
+			if isNonTTYStdin(cmd.InOrStdin()) {
+				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable because stdin is not a terminal; review the analysis and re-run with --yes").
+					WithHint(machineDestroyRerunHint(cmd, rerunCtx, rerunTarget, host, destroyOptions.Force))
 			}
 			if structured(options.format) {
-				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable with structured output; review the analysis and re-run with --yes")
+				return clierror.New("SW_MACHINE_CONFIRMATION_REQUIRED", "interactive confirmation is unavailable with structured output; review the analysis and re-run with --yes").
+					WithHint(machineDestroyRerunHint(cmd, rerunCtx, rerunTarget, host, destroyOptions.Force))
 			}
 			scanner := bufio.NewScanner(cmd.InOrStdin())
 			confirmed := false
@@ -582,6 +602,44 @@ func newMachineDestroy(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	command.Flags().StringVar(&applyPlan, "apply-plan", "", "Apply only if the current canonical plan hash matches this value (fails with SW_PLAN_DRIFT otherwise)")
 	command.Flags().StringVar(&host, "host", "", "Host the machine is on, as sw fleet names it, when its name is on more than one")
 	return command
+}
+
+func machineDestroyTarget(rawTarget string, row viewMachine) string {
+	if inst := strings.TrimSpace(row.ProviderInstance); inst != "" {
+		if name := strings.TrimSpace(row.Fleet.Name); name != "" {
+			return inst + "/" + name
+		}
+	}
+	return cmpOr(strings.TrimSpace(row.Machine), strings.TrimSpace(rawTarget))
+}
+
+func machineDestroyRerunCommand(cmd *cobra.Command, ctxName, target, host string, force bool) string {
+	return machineDestroyRerunCommandWithOptions(cmd, ctxName, target, host, force, true, false)
+}
+
+func machineDestroyRerunCommandWithOptions(cmd *cobra.Command, ctxName, target, host string, force, yes, dryRun bool) string {
+	parts := []string{cliBinaryName(cmd)}
+	if trimmedCtx := strings.TrimSpace(ctxName); trimmedCtx != "" {
+		parts = append(parts, "--context", shellQuoteArg(trimmedCtx))
+	}
+	parts = append(parts, "machine", "destroy", shellQuoteArg(strings.TrimSpace(target)))
+	if trimmedHost := strings.TrimSpace(host); trimmedHost != "" {
+		parts = append(parts, "--host", shellQuoteArg(trimmedHost))
+	}
+	if force {
+		parts = append(parts, "--force")
+	}
+	if yes {
+		parts = append(parts, "--yes")
+	}
+	if dryRun {
+		parts = append(parts, "--dry-run")
+	}
+	return strings.Join(parts, " ")
+}
+
+func machineDestroyRerunHint(cmd *cobra.Command, ctxName, target, host string, force bool) string {
+	return fmt.Sprintf("Review the analysis above and re-run with `%s`.", machineDestroyRerunCommand(cmd, ctxName, target, host, force))
 }
 
 func buildMachineDestroyPlan(
@@ -693,7 +751,7 @@ func resolveDestroyCheckoutRoots(ctx context.Context, access daemonAccess, row v
 	return out, nil
 }
 
-func analyzeDaemonDestructionWithOptions(ctx context.Context, access daemonAccess, localHost, target, host string, skipProbe bool) (cliDestructionAnalysis, viewMachine, error) {
+func analyzeDaemonDestructionWithOptions(ctx context.Context, access daemonAccess, localHost, target, host string, skipProbe, force bool) (cliDestructionAnalysis, viewMachine, error) {
 	bare := target
 	if _, after, ok := strings.Cut(target, "/"); ok {
 		bare = after
@@ -744,9 +802,13 @@ func analyzeDaemonDestructionWithOptions(ctx context.Context, access daemonAcces
 		return analysis, row, nil
 	}
 	if row.Observed != "running" {
+		detail := "machine must be running to inspect its repositories; start it or use --force"
+		if force {
+			detail = fmt.Sprintf("machine is %s; skipping guest repository inspection because --force was specified", cmpOr(row.Observed, "stopped"))
+		}
 		analysis.Issues = append(analysis.Issues, cliSafetyIssue{
 			Kind:   "not-running",
-			Detail: "machine must be running to inspect its repositories; start it or use --force",
+			Detail: detail,
 		})
 		analysis.Safe = false
 		return analysis, row, nil

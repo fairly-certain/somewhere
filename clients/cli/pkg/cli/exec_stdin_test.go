@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -267,11 +268,43 @@ func TestExecRefusesAnUnknownOrConflictingStdinMode(t *testing.T) {
 	for _, args := range [][]string{
 		{"exec", "9054", "--stdin", "maybe", "--", "cat"},
 		{"exec", "9054", "-t", "--stdin", "none", "--", "cat"},
+		{"exec", "9054", "-t", "--stdin", "wait", "--", "cat"},
 		{"exec", "9054", "--script", "x.sh", "--stdin", "wait"},
 	} {
 		if _, _, err := runExecWithStdin(t, f, strings.NewReader(""), args...); cliErrorCode(err) != "SW_EXEC_STDIN_INVALID" {
 			t.Errorf("%v: err=%v", args, err)
 		}
+	}
+}
+
+func TestExecStdinNoneWithScriptSucceedsWithoutReadingHostStdin(t *testing.T) {
+	f := startExecFakeDaemon(t)
+	scriptBody := "#!/bin/sh\necho from-script\n"
+	scriptPath := filepath.Join(t.TempDir(), "run.sh")
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	f.termFrames = func(_ string, inputs func() []contract.TerminalInput) []contract.TerminalFrame {
+		for _, in := range inputs() {
+			if in.DataBase64 != nil {
+				chunk, _ := base64.StdEncoding.DecodeString(*in.DataBase64)
+				got = append(got, chunk...)
+			}
+		}
+		status := 0
+		return []contract.TerminalFrame{{Kind: contract.TerminalFrameKindExit, Status: &status}}
+	}
+	idle, write := stdinPipe(t)
+	if _, err := write.WriteString("ignored-host-stdin"); err != nil {
+		t.Fatal(err)
+	}
+	// Writer intentionally stays open to prove --stdin none --script never waits on host stdin.
+	if _, _, err := runExecWithStdin(t, f, idle, "exec", "9054", "--stdin", "none", "--script", scriptPath); err != nil {
+		t.Fatalf("exec --stdin none --script failed: %v", err)
+	}
+	if string(got) != scriptBody {
+		t.Fatalf("streamed script = %q, want %q", string(got), scriptBody)
 	}
 }
 

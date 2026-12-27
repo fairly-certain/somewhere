@@ -2,12 +2,16 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/internal/dashboard"
+	"github.com/fairly-certain/somewhere/clients/cli/internal/tui/repositorypicker"
+	"github.com/fairly-certain/somewhere/clients/cli/internal/tui/scriptpicker"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/spf13/cobra"
 )
 
 func setupRunDaemon(t *testing.T, depMissing bool) (*execFakeDaemon, *[][]string) {
@@ -214,4 +218,37 @@ func TestCompletionOfASleepingMachineOffersStaticSuggestions(t *testing.T) {
 	if len(f.sent) != 0 {
 		t.Fatalf("completion on a stopped machine must not submit Intents: %+v", f.sent)
 	}
+}
+
+func TestSelectOpenAndScriptNonTTYStdinFailFastWithoutHanging(t *testing.T) {
+	newIdlePipeCmd := func(t *testing.T) *cobra.Command {
+		t.Helper()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		})
+		cmd := &cobra.Command{}
+		cmd.SetIn(pr)
+		return cmd
+	}
+
+	t.Run("selectOpenTarget", func(t *testing.T) {
+		cmd := newIdlePipeCmd(t)
+		_, _, err := selectOpenTarget(cmd, []repositorypicker.Repository{{Repository: "frontends/frontend"}})
+		if errorCode(err) != "SW_MACHINE_OPEN_SELECTION_REQUIRED" {
+			t.Fatalf("expected SW_MACHINE_OPEN_SELECTION_REQUIRED, got %v", err)
+		}
+	})
+
+	t.Run("selectPackageScript", func(t *testing.T) {
+		cmd := newIdlePipeCmd(t)
+		_, err := selectPackageScript(cmd, []scriptpicker.Script{{Name: "dev", Command: "vite"}})
+		if errorCode(err) != "SW_SCRIPT_SELECTION_REQUIRED" {
+			t.Fatalf("expected SW_SCRIPT_SELECTION_REQUIRED, got %v", err)
+		}
+	})
 }

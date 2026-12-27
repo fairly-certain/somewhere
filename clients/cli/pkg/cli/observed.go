@@ -291,6 +291,21 @@ func isNonInteractiveCmd(cmd *cobra.Command) bool {
 	return false
 }
 
+// isNonTTYStdin reports whether r is a real *os.File whose descriptor is not a terminal.
+// A nil reader is treated as os.Stdin. Non-*os.File readers (such as *strings.Reader or
+// *bytes.Buffer injected by unit tests) return false so in-memory confirmation tests continue
+// to work.
+func isNonTTYStdin(r io.Reader) bool {
+	if r == nil {
+		r = os.Stdin
+	}
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	return !term.IsTerminal(int(f.Fd()))
+}
+
 // openTerminal opens the controlling terminal to ask the person, false when there is none;
 // a test replaces it. Requires stdin to be a terminal and honors SOMEWHERE_NON_INTERACTIVE=1
 // so headless/piped callers never hang waiting on /dev/tty.

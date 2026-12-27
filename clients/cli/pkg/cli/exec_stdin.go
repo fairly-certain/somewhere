@@ -38,9 +38,19 @@ func validateExecStdinMode(mode string, interactive bool, scriptPath string) err
 	switch mode {
 	case execStdinAuto:
 		return nil
-	case execStdinWait, execStdinNone:
-		if interactive || scriptPath != "" {
-			return clierror.New("SW_EXEC_STDIN_INVALID", "--stdin cannot be combined with -t/--tty or --script, which use standard input themselves")
+	case execStdinNone:
+		if interactive {
+			return clierror.New("SW_EXEC_STDIN_INVALID", "--stdin none cannot be combined with -t/--tty, which uses interactive standard input")
+		}
+		// --stdin none with --script is a valid no-op: both ignore host standard input
+		// while --script streams the local script file.
+		return nil
+	case execStdinWait:
+		if interactive {
+			return clierror.New("SW_EXEC_STDIN_INVALID", "--stdin wait cannot be combined with -t/--tty, which uses interactive standard input")
+		}
+		if scriptPath != "" {
+			return clierror.New("SW_EXEC_STDIN_INVALID", "--stdin wait cannot be combined with --script, which streams the script file on standard input")
 		}
 		return nil
 	default:
