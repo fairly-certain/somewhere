@@ -8,15 +8,19 @@
 //! and `machine.proxy.uninstall.v1` remove the Apple LaunchAgent that served the old ports, and
 //! `forged --serve-apple-proxy` retires that agent when launchd still starts it.
 
+pub(crate) mod binding;
+mod binding_proxy;
 mod endpoints;
 pub(crate) mod grant;
 mod host;
+mod incarnation;
 mod ingress_runtime;
 mod known;
 mod legacy;
 mod machines;
 mod net;
 pub(crate) mod observed;
+mod peer_mux;
 pub(crate) mod persona;
 mod persona_auth;
 mod proxy;
@@ -25,8 +29,11 @@ mod serve;
 pub(crate) mod share;
 pub(crate) mod share_backend;
 pub(crate) mod share_proxy;
+mod tap;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_bindings;
 #[cfg(test)]
 mod tests_grant;
 #[cfg(test)]
@@ -44,6 +51,7 @@ mod tests_serve;
 #[cfg(test)]
 mod tests_share;
 mod upstream;
+mod witness;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -59,6 +67,7 @@ use sw_kernel::{
     Rate, Reason, Receipt, Recurrence, SchemaDoc, SourceBudget,
 };
 
+pub(crate) use binding::BindingManager;
 pub(crate) use grant::GrantManager;
 pub use ingress_runtime::InstancesRouteReader;
 pub(crate) use ingress_runtime::WebProxyIngress;

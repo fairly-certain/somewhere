@@ -75,6 +75,12 @@ pub const HOST_SETUP_CHECK_V1: &str = "host.setup.check.v1";
 pub const HOST_UPGRADE_V1: &str = "host.upgrade.v1";
 /// Attach an already-running loopback host listener to the local ingress mux proxy as an observed endpoint with zero kill authority.
 pub const INGRESS_ATTACH_V1: &str = "ingress.attach.v1";
+/// Create a directed, both-end-fenced local loopback binding to a running machine or observed service with optional incarnation pinning and redacted L7 tap summaries.
+pub const INGRESS_BIND_V1: &str = "ingress.bind.v1";
+/// List active directed service bindings and their incarnation/fan-in status.
+pub const INGRESS_BINDINGS_OBSERVE_V1: &str = "ingress.bindings.observe.v1";
+/// Recover persisted bindings, expire past-TTL listeners, refresh fan-in/incarnation status, and publish the bindings View.
+pub const INGRESS_BINDINGS_SWEEP_V1: &str = "ingress.bindings.sweep.v1";
 /// Detach an observed host listener route without killing or signaling its process.
 pub const INGRESS_DETACH_V1: &str = "ingress.detach.v1";
 /// Compensate an ingress.fork-share.v1 Operation by revoking its share and force-deleting its forked copy.
@@ -105,8 +111,12 @@ pub const INGRESS_REVOKE_V1: &str = "ingress.revoke.v1";
 pub const INGRESS_SHARE_V1: &str = "ingress.share.v1";
 /// Recurring background sweep that revokes expired or stale-Generation ingress shares and refreshes the shares View.
 pub const INGRESS_SHARES_SWEEP_V1: &str = "ingress.shares.sweep.v1";
+/// Release a directed service binding and close its local loopback listener.
+pub const INGRESS_UNBIND_V1: &str = "ingress.unbind.v1";
 /// Release a bare http://localhost:<port>/ pin.
 pub const INGRESS_UNPIN_V1: &str = "ingress.unpin.v1";
+/// Probe a bound or addressed service with a fresh nonce and produce an epistemic witness distinguishing Declared, Observed, IndependentlyConfirmed, and Unknown.
+pub const INGRESS_WITNESS_V1: &str = "ingress.witness.v1";
 /// Read one provider instance's machines into the machines View.
 pub const INVENTORY_OBSERVE_V1: &str = "inventory.observe.v1";
 /// Poll one provider instance's machines on an adaptive schedule into the machines View.
@@ -435,6 +445,9 @@ pub const ALL: &[&str] = &[
     HOST_SETUP_CHECK_V1,
     HOST_UPGRADE_V1,
     INGRESS_ATTACH_V1,
+    INGRESS_BIND_V1,
+    INGRESS_BINDINGS_OBSERVE_V1,
+    INGRESS_BINDINGS_SWEEP_V1,
     INGRESS_DETACH_V1,
     INGRESS_FORK_SHARE_UNDO_V1,
     INGRESS_FORK_SHARE_V1,
@@ -450,7 +463,9 @@ pub const ALL: &[&str] = &[
     INGRESS_REVOKE_V1,
     INGRESS_SHARE_V1,
     INGRESS_SHARES_SWEEP_V1,
+    INGRESS_UNBIND_V1,
     INGRESS_UNPIN_V1,
+    INGRESS_WITNESS_V1,
     INVENTORY_OBSERVE_V1,
     INVENTORY_POLL_V1,
     KERNEL_APPROVAL_SAVE_V1,

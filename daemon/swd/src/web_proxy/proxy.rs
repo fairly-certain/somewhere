@@ -100,6 +100,7 @@ pub struct WebProxy {
     pub(super) grants: OnceLock<Arc<super::grant::GrantManager>>,
     pub(super) personas: OnceLock<Arc<super::persona::PersonaManager>>,
     pub(super) observed: OnceLock<Arc<super::observed::ObservedStore>>,
+    pub(super) bindings: OnceLock<Arc<super::binding::BindingManager>>,
     pub(super) wake_secret: [u8; 32],
 }
 
@@ -144,6 +145,7 @@ impl WebProxy {
             grants: OnceLock::new(),
             personas: OnceLock::new(),
             observed: OnceLock::new(),
+            bindings: OnceLock::new(),
             wake_secret,
         }
     }
@@ -173,6 +175,10 @@ impl WebProxy {
 
     pub(crate) fn set_observed(&self, observed: Arc<super::observed::ObservedStore>) {
         let _ = self.observed.set(observed);
+    }
+
+    pub(crate) fn set_bindings(&self, bindings: Arc<super::binding::BindingManager>) {
+        let _ = self.bindings.set(bindings);
     }
 
     /// Configures a dedicated conflict-free loopback mux port and reserves it from direct-port

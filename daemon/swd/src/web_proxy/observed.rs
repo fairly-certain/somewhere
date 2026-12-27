@@ -36,12 +36,18 @@ pub(super) struct ObservedEndpoint {
 pub(crate) const OBSERVED_PROVIDER: &str = "_observed";
 
 impl ObservedEndpoint {
-    pub(super) fn to_service_endpoint(&self, authority: &str) -> ServiceEndpoint {
+    fn service_endpoint_with_incarnation(
+        &self,
+        authority: &str,
+        incarnation: Option<String>,
+    ) -> ServiceEndpoint {
+        let base_key = format!(
+            "{authority}/{OBSERVED_PROVIDER}/{}/{}",
+            self.machine, self.service
+        );
+        let key = super::endpoints::fold_key_with_incarnation(&base_key, incarnation.as_deref());
         ServiceEndpoint {
-            key: format!(
-                "{authority}/{OBSERVED_PROVIDER}/{}/{}",
-                self.machine, self.service
-            ),
+            key,
             authority: authority.to_owned(),
             provider_instance: OBSERVED_PROVIDER.into(),
             machine: self.machine.clone(),
@@ -53,10 +59,27 @@ impl ObservedEndpoint {
             host_rewrite: self.host_rewrite,
             state: "observed".into(),
             pinned_localhost: false,
-            incarnation: self.incarnation.clone(),
+            incarnation,
             exposure: Exposure::LocalOnly,
             observed: true,
+            mux_port: None,
         }
+    }
+
+    /// Converts this observed endpoint to a `ServiceEndpoint`, resolving live incarnation when
+    /// no explicit override was persisted. Safe to call outside `proxy.state()`.
+    pub(super) fn to_service_endpoint(&self, authority: &str) -> ServiceEndpoint {
+        let incarnation = self
+            .incarnation
+            .clone()
+            .or_else(|| super::incarnation::resolve_port_incarnation(self.port));
+        self.service_endpoint_with_incarnation(authority, incarnation)
+    }
+
+    /// Converts this observed endpoint using only its explicit persisted incarnation override
+    /// (zero `/proc` I/O; safe to call while `proxy.state()` is locked).
+    pub(super) fn to_service_endpoint_raw(&self, authority: &str) -> ServiceEndpoint {
+        self.service_endpoint_with_incarnation(authority, self.incarnation.clone())
     }
 }
 
@@ -201,6 +224,8 @@ impl ObservedStore {
             }
             None => None,
         };
+        // Persist only an explicit caller-supplied incarnation; auto-discovered PID tokens must
+        // refresh live on every snapshot, attach response, binding, and witness probe.
         let incarnation = match req.incarnation.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -255,6 +280,17 @@ impl ObservedStore {
         Ok(true)
     }
 
+    /// Returns a single attached observed endpoint, if present.
+    pub(super) fn get_endpoint(&self, machine: &str, service: &str) -> Option<ObservedEndpoint> {
+        let guard = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(&(machine.to_owned(), service.to_owned()))
+            .cloned()
+    }
+
     /// Returns all currently attached observed endpoints.
     #[cfg(test)]
     pub(super) fn list(&self) -> Vec<ObservedEndpoint> {
@@ -265,16 +301,22 @@ impl ObservedStore {
         guard.values().cloned().collect()
     }
 
-    /// Returns abstract `ServiceEndpoint` rows for `ingress_snapshot`.
-    pub(super) fn service_endpoints(&self, authority: &str) -> Vec<ServiceEndpoint> {
+    /// Returns abstract `ServiceEndpoint` rows with explicit incarnation overrides only (zero
+    /// `/proc` I/O; safe while `proxy.state()` is locked).
+    pub(super) fn service_endpoints_raw(&self, authority: &str) -> Vec<ServiceEndpoint> {
         let guard = self
             .endpoints
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         guard
             .values()
-            .map(|ep| ep.to_service_endpoint(authority))
+            .map(|ep| ep.to_service_endpoint_raw(authority))
             .collect()
+    }
+
+    /// Returns abstract `ServiceEndpoint` rows for `ingress_snapshot` and pin checks.
+    pub(super) fn service_endpoints(&self, authority: &str) -> Vec<ServiceEndpoint> {
+        self.service_endpoints_raw(authority)
     }
 
     /// Resolves a mux request against attached observed endpoints (exact realm match required).
@@ -303,5 +345,65 @@ impl ObservedStore {
             service: ep.service.clone(),
             incarnation: ep.incarnation.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_discovered_observed_incarnation_is_not_frozen_on_disk_and_refreshes_live() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ingress-observed.json");
+        let store = ObservedStore::new(Some(path.clone()));
+        let now = "2026-12-01T12:00:00Z".parse().unwrap();
+
+        let ep = store
+            .attach(
+                &AttachRequest {
+                    machine: "live-app".into(),
+                    service: "web".into(),
+                    port,
+                    host_rewrite: HostRewrite::Preserve,
+                    incarnation: None,
+                    realm: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(ep.incarnation.is_none());
+
+        // Disk file must not store a frozen discovered incarnation.
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            disk["endpoints"][0].get("incarnation").is_none(),
+            "unexpected frozen incarnation in disk state: {disk}"
+        );
+
+        // Raw snapshot stays None; live conversion discovers the running listener and folds key.
+        let raw = store.service_endpoints_raw("dmn_local");
+        assert_eq!(raw.len(), 1);
+        assert!(raw[0].incarnation.is_none());
+
+        let live = ep.to_service_endpoint("dmn_local");
+        let inc = live.incarnation.expect("live listener must resolve");
+        assert_eq!(
+            live.key,
+            format!("dmn_local/{OBSERVED_PROVIDER}/live-app/web#{inc}")
+        );
+
+        // Dropping the listener without reattaching clears the live incarnation immediately.
+        drop(listener);
+        let after = ep.to_service_endpoint("dmn_local");
+        assert!(after.incarnation.is_none());
+        assert_eq!(
+            after.key,
+            format!("dmn_local/{OBSERVED_PROVIDER}/live-app/web")
+        );
     }
 }

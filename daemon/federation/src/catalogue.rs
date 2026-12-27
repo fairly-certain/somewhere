@@ -48,6 +48,25 @@ pub const VIEWS: &[&str] = &[
 /// daemon carried to them.
 pub const DECISIONS: &str = "decisions";
 
+/// Resolved metadata for a replicated peer endpoint looked up by service name or port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEndpointResolution {
+    pub port: u16,
+    pub machine_generation: Option<String>,
+    pub host_rewrite: Option<String>,
+}
+
+fn trimmed_field(obj: &Value, key: &str) -> Option<String> {
+    let s = obj.get(key)?.as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn eq_ci(obj: &Value, key: &str, want: &str) -> bool {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case(want))
+}
+
 /// Whether a replicated authority is heard, as its own coverage entry says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
@@ -130,13 +149,7 @@ impl Heard {
     pub(crate) fn coverage(self, origin: &str, heartbeat: Option<Timestamp>) -> Coverage {
         let (status, freshness, complete, detail) = match self {
             Heard::Current => (CoverageStatus::Checked, Freshness::Current, true, None),
-            Heard::Syncing { detail } => (
-                CoverageStatus::Unavailable,
-                Freshness::Stale,
-                false,
-                Some(detail),
-            ),
-            Heard::Blocked { detail } => (
+            Heard::Syncing { detail } | Heard::Blocked { detail } => (
                 CoverageStatus::Unavailable,
                 Freshness::Stale,
                 false,
@@ -150,15 +163,11 @@ impl Heard {
                     "No heartbeat for {seconds} s; showing last known rows."
                 )),
             ),
-            Heard::Silent {
-                seconds: Some(seconds),
-            } => (
+            Heard::Silent { seconds: Some(s) } => (
                 CoverageStatus::Unavailable,
                 Freshness::Stale,
                 false,
-                Some(format!(
-                    "No heartbeat for {seconds} s; showing last known rows."
-                )),
+                Some(format!("No heartbeat for {s} s; showing last known rows.")),
             ),
             Heard::Silent { seconds: None } => (
                 CoverageStatus::Unavailable,
@@ -257,6 +266,62 @@ impl Federation {
         )
     }
 
+    fn scan_peer_endpoints(
+        &self,
+        owner: &str,
+        machine: &str,
+        service: Option<&str>,
+        port: Option<u16>,
+        realm: Option<&str>,
+    ) -> (Option<PeerEndpointResolution>, Option<String>) {
+        self.replicas.load();
+        let mut fallback: Option<String> = None;
+        let per_replica = self.replicas.each(|replica| {
+            if replica.origin != owner {
+                return None;
+            }
+            let (_, latest) = replica.fold().view("endpoints")?;
+            let (mut mgen, mut found) = (None, None);
+            for (_, row, _) in latest.rows(Timestamp::UNIX_EPOCH) {
+                let cur = &row.current;
+                if cur.get("machine").and_then(Value::as_str) != Some(machine) {
+                    continue;
+                }
+                let rgen = trimmed_field(cur, "machine_generation");
+                if mgen.is_none() {
+                    mgen.clone_from(&rgen);
+                }
+                if found.is_some() || !realm.is_none_or(|w| eq_ci(cur, "realm", w)) {
+                    continue;
+                }
+                let p = cur.get("port").and_then(Value::as_u64);
+                let svc_ok = service.is_some_and(|w| eq_ci(cur, "service", w));
+                let port_ok = port.is_some_and(|w| p == Some(u64::from(w)));
+                let Some(rp) = p.and_then(|v| u16::try_from(v).ok()).filter(|v| *v > 0) else {
+                    continue;
+                };
+                if svc_ok || port_ok {
+                    let host_rewrite = trimmed_field(cur, "host_rewrite")
+                        .map(|s| s.to_ascii_lowercase())
+                        .filter(|s| s == "localhost" || s == "preserve");
+                    found = Some(PeerEndpointResolution {
+                        port: rp,
+                        machine_generation: rgen,
+                        host_rewrite,
+                    });
+                }
+            }
+            Some((found, mgen))
+        });
+        for (found, mgen) in per_replica.into_iter().flatten() {
+            if found.is_some() {
+                return (found, mgen.or(fallback));
+            }
+            fallback = fallback.or(mgen);
+        }
+        (None, fallback)
+    }
+
     /// Looks up the replicated `machine_generation` for `(owner, machine, port)` from `owner`'s
     /// folded `endpoints` View so peer tunnel dials can fence against stale recreated VMs.
     pub fn peer_endpoint_generation(
@@ -265,47 +330,28 @@ impl Federation {
         machine: &str,
         port: u16,
     ) -> Option<String> {
-        self.replicas.load();
-        let mut fallback: Option<String> = None;
-        let matches = self.replicas.each(|replica| {
-            if replica.origin != owner {
-                return None;
-            }
-            let (_, latest) = replica.fold().view("endpoints")?;
-            let mut by_machine: Option<String> = None;
-            for (_, row, _) in latest.rows(Timestamp::UNIX_EPOCH) {
-                let row_machine = row.current.get("machine").and_then(Value::as_str)?;
-                if row_machine != machine {
-                    continue;
-                }
-                let generation = row
-                    .current
-                    .get("machine_generation")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|g| !g.is_empty())
-                    .map(str::to_owned);
-                let Some(gen_str) = generation else {
-                    continue;
-                };
-                if row.current.get("port").and_then(Value::as_u64) == Some(u64::from(port)) {
-                    return Some((true, gen_str));
-                }
-                if by_machine.is_none() {
-                    by_machine = Some(gen_str);
-                }
-            }
-            by_machine.map(|g| (false, g))
-        });
-        for item in matches.into_iter().flatten() {
-            if item.0 {
-                return Some(item.1);
-            }
-            if fallback.is_none() {
-                fallback = Some(item.1);
-            }
+        let (exact, fallback) = self.scan_peer_endpoints(owner, machine, None, Some(port), None);
+        exact.and_then(|r| r.machine_generation).or(fallback)
+    }
+
+    /// Resolves a replicated peer endpoint by service name (case-insensitive) or port,
+    /// optionally filtered by `realm`, falling back to machine-level `machine_generation`.
+    pub fn resolve_peer_endpoint(
+        &self,
+        owner: &str,
+        machine: &str,
+        service: Option<&str>,
+        port: Option<u16>,
+        realm: Option<&str>,
+    ) -> Option<PeerEndpointResolution> {
+        if service.is_none() && port.is_none() {
+            return None;
         }
-        fallback
+        let (exact, fallback) = self.scan_peer_endpoints(owner, machine, service, port, realm);
+        exact.map(|mut res| {
+            res.machine_generation = res.machine_generation.or(fallback);
+            res
+        })
     }
 
     /// Returns sorted distinct guest ports (`>= 1024`) currently advertised by running
@@ -316,26 +362,16 @@ impl Federation {
         let mut ports = std::collections::BTreeSet::new();
         let per_replica = self.replicas.each(|replica| {
             let (_, latest) = replica.fold().view("endpoints")?;
-            let mut found = Vec::new();
-            for (_, row, _) in latest.rows(Timestamp::UNIX_EPOCH) {
-                let running = row
-                    .current
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("running"));
-                if !running {
-                    continue;
-                }
-                if let Some(port) = row
-                    .current
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|p| *p >= 1024)
-                {
-                    found.push(port);
-                }
-            }
+            let found: Vec<u16> = latest
+                .rows(Timestamp::UNIX_EPOCH)
+                .into_iter()
+                .filter(|(_, row, _)| eq_ci(&row.current, "state", "running"))
+                .filter_map(|(_, row, _)| {
+                    u16::try_from(row.current.get("port")?.as_u64()?)
+                        .ok()
+                        .filter(|p| *p >= 1024)
+                })
+                .collect();
             Some(found)
         });
         for found in per_replica.into_iter().flatten() {

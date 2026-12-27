@@ -8,15 +8,11 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
-use sw_bundle::ingress_role::{IngressExposeRequest, IngressRevokeRequest, IngressScope};
 use sw_compute::Clock;
 use sw_family_ingress::{
-    ActiveShare, HostRewrite, IngressError, RevokeOutcome, ShareOutcome, ShareRequest, ShareScope,
-    SweepOutcome,
+    ActiveShare, IngressError, RevokeOutcome, ShareOutcome, ShareRequest, SweepOutcome,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -28,68 +24,12 @@ use super::proxy::WebProxy;
 pub(crate) use super::share_backend::{HostShareBackend, ShareBackend};
 use super::share_proxy::run_guarded_listener;
 
-const LISTENER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+#[path = "share_pending.rs"]
+mod pending;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct StoredShare {
-    pub(super) share_id: String,
-    pub(super) owner_attempt: String,
-    pub(super) machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) machine_generation: Option<String>,
-    pub(super) service: String,
-    pub(super) port: u16,
-    pub(super) provider: String,
-    pub(super) scope: ShareScope,
-    pub(super) url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) https_port: Option<u16>,
-    /// Guarded loopback port bound by `swd` for this share (persisted so restart recovery can
-    /// re-bind the same loopback target without leaving a zombie `502` on Tailscale Serve).
-    #[serde(default)]
-    pub(super) local_port: u16,
-    #[serde(default)]
-    pub(super) host_rewrite: HostRewrite,
-    pub(super) created_at: Timestamp,
-    pub(super) expires_at: Timestamp,
-    pub(super) block_dev_paths: bool,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct StoredSharesFile {
-    shares: Vec<StoredShare>,
-}
-
-struct LiveShare {
-    record: StoredShare,
-    local_addr: Option<SocketAddr>,
-    shutdown: Option<oneshot::Sender<oneshot::Sender<()>>>,
-}
-
-async fn stop_listener(
-    share_id: &str,
-    shutdown: Option<oneshot::Sender<oneshot::Sender<()>>>,
-) -> Option<String> {
-    let tx = shutdown?;
-    let (done_tx, done_rx) = oneshot::channel();
-    if tx.send(done_tx).is_err() {
-        return None;
-    }
-    match tokio::time::timeout(LISTENER_SHUTDOWN_TIMEOUT, done_rx).await {
-        Ok(Ok(())) => None,
-        Ok(Err(_)) => {
-            tracing::warn!(share_id, "web-proxy.share-listener-stopped-without-ack");
-            Some("guarded share listener exited before confirming shutdown".into())
-        }
-        Err(_) => {
-            tracing::warn!(share_id, "web-proxy.share-listener-shutdown-timeout");
-            Some(format!(
-                "guarded share listener did not confirm shutdown within {}s",
-                LISTENER_SHUTDOWN_TIMEOUT.as_secs()
-            ))
-        }
-    }
-}
+pub(crate) use pending::PendingRevocation;
+pub(super) use pending::StoredShare;
+use pending::{LiveShare, ShareState, build_expose_request, project_active_share, stop_listener};
 
 /// Manages active time-bounded, Generation-fenced, path-filtered ingress shares and durable
 /// recovery across `swd` restarts.
@@ -99,7 +39,8 @@ pub(crate) struct ShareManager {
     backend: Arc<dyn ShareBackend>,
     path: PathBuf,
     authority: String,
-    shares: Mutex<BTreeMap<String, LiveShare>>,
+    load_error: Option<String>,
+    state: Mutex<ShareState>,
     listeners: Mutex<JoinSet<()>>,
     next_seq: Mutex<u64>,
 }
@@ -122,60 +63,51 @@ impl ShareManager {
         path: PathBuf,
         authority: String,
     ) -> Self {
-        let mut initial = BTreeMap::new();
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(file) = serde_json::from_slice::<StoredSharesFile>(&bytes)
-        {
-            for record in file.shares {
-                initial.insert(
-                    record.share_id.clone(),
+        let (loaded_shares, initial_pending, load_error) = pending::load_shares_file(&path);
+        let initial_shares = loaded_shares
+            .into_iter()
+            .map(|(id, record)| {
+                (
+                    id,
                     LiveShare {
                         record,
                         local_addr: None,
                         shutdown: None,
                     },
-                );
-            }
-        }
+                )
+            })
+            .collect();
         Self {
             proxy,
             clock,
             backend,
             path,
             authority,
-            shares: Mutex::new(initial),
+            load_error,
+            state: Mutex::new(ShareState::new(initial_shares, initial_pending)),
             listeners: Mutex::new(JoinSet::new()),
             next_seq: Mutex::new(1),
         }
     }
 
-    fn lock_shares(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, LiveShare>> {
-        self.shares.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn save(&self, map: &BTreeMap<String, LiveShare>) -> Result<(), IngressError> {
-        if let Some(parent) = self.path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            tracing::warn!(path = %self.path.display(), error = %err, "web-proxy.shares-dir-failed");
+    fn ensure_loaded(&self) -> Result<(), IngressError> {
+        if let Some(err) = &self.load_error {
             return Err(IngressError::Failed(format!(
-                "cannot create shares directory {}: {err}",
-                parent.display()
+                "refusing to modify shares because existing state could not be loaded: {err}"
             )));
         }
-        let file = StoredSharesFile {
-            shares: map.values().map(|s| s.record.clone()).collect(),
-        };
-        let mut bytes = serde_json::to_vec_pretty(&file)
-            .map_err(|err| IngressError::Failed(format!("cannot encode shares state: {err}")))?;
-        bytes.push(b'\n');
-        sw_store::durable::replace(&self.path, &bytes).map_err(|err| {
-            tracing::warn!(path = %self.path.display(), error = %err, "web-proxy.shares-save-failed");
-            IngressError::Failed(format!(
-                "cannot save shares state to {}: {err}",
-                self.path.display()
-            ))
-        })
+        Ok(())
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ShareState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn save(&self, state: &ShareState) -> Result<(), IngressError> {
+        self.ensure_loaded()?;
+        let shares = state.shares.values().map(|s| s.record.clone()).collect();
+        let pending_revocations = state.pending_revocations.values().cloned().collect();
+        pending::save_shares_file(&self.path, shares, pending_revocations)
     }
 
     fn next_share_id(&self, now: Timestamp) -> String {
@@ -208,34 +140,12 @@ impl ShareManager {
 
     fn to_active(&self, s: &StoredShare, now: Timestamp) -> ActiveShare {
         let cold_cache = self.proxy.state().known.is_empty();
-        let stale = now >= s.expires_at
-            || (!cold_cache
-                && self
-                    .proxy
-                    .ingress_snapshot(&self.authority)
-                    .endpoints
-                    .iter()
-                    .find(|ep| ep.machine == s.machine && ep.port == s.port)
-                    .is_none_or(|ep| {
-                        ep.state != "running" || ep.machine_generation != s.machine_generation
-                    }));
-        ActiveShare {
-            key: format!("{}/{}", self.authority, s.share_id),
-            share_id: s.share_id.clone(),
-            authority: self.authority.clone(),
-            machine: s.machine.clone(),
-            machine_generation: s.machine_generation.clone(),
-            service: s.service.clone(),
-            port: s.port,
-            provider: s.provider.clone(),
-            scope: s.scope,
-            url: s.url.clone(),
-            https_port: s.https_port,
-            created_at: s.created_at,
-            expires_at: s.expires_at,
-            block_dev_paths: s.block_dev_paths,
-            stale,
-        }
+        let endpoints = if cold_cache {
+            Vec::new()
+        } else {
+            self.proxy.ingress_snapshot(&self.authority).endpoints
+        };
+        project_active_share(&self.authority, s, now, cold_cache, &endpoints)
     }
 
     fn active_rows(&self, map: &BTreeMap<String, LiveShare>, now: Timestamp) -> Vec<ActiveShare> {
@@ -246,7 +156,10 @@ impl ShareManager {
 
     #[cfg(test)]
     pub(crate) fn local_addr(&self, share_id: &str) -> Option<SocketAddr> {
-        self.lock_shares().get(share_id).and_then(|s| s.local_addr)
+        self.lock_state()
+            .shares
+            .get(share_id)
+            .and_then(|s| s.local_addr)
     }
 
     /// Creates a guarded loopback forwarder for `(machine, service/port)` and exposes it through
@@ -256,6 +169,7 @@ impl ShareManager {
         reader: Option<&dyn ReadRoutes>,
         req: ShareRequest,
     ) -> Result<ShareOutcome, IngressError> {
+        self.ensure_loaded()?;
         let endpoint = resolve_managed_endpoint(
             &self.proxy,
             &self.authority,
@@ -282,24 +196,54 @@ impl ShareManager {
             .local_addr()
             .map_err(|e| IngressError::Failed(format!("read guarded share addr: {e}")))?;
 
-        let expose_req = IngressExposeRequest {
-            share_id: share_id.clone(),
-            machine: endpoint.machine.clone(),
-            machine_generation: endpoint.machine_generation.clone(),
-            service: endpoint.service.clone(),
-            local_target_host: "127.0.0.1".into(),
-            local_target_port: local_addr.port(),
-            scope: match req.scope {
-                ShareScope::Tailnet => IngressScope::Tailnet,
-                ShareScope::Public => IngressScope::Public,
-            },
-            ttl_seconds: req.ttl_seconds,
-            https_port: None,
+        // Persist a write-ahead pending entry before external exposure so a crash or failed save
+        // cannot orphan an untracked external share. Claim in-flight to keep sweep away.
+        let write_ahead = PendingRevocation::write_ahead(
+            share_id.clone(),
+            req.provider.clone(),
+            req.attempt_key.clone(),
+            now,
+        );
+        let expose_token = {
+            let mut state = self.lock_state();
+            let token = state.claim_revoke(&share_id);
+            state
+                .pending_revocations
+                .insert(share_id.clone(), write_ahead);
+            if let Err(err) = self.save(&state) {
+                state.pending_revocations.remove(&share_id);
+                state.release_revoke(&share_id, token);
+                return Err(err);
+            }
+            token
         };
-        let exposure = self
+
+        let expose_req = build_expose_request(
+            share_id.clone(),
+            (
+                endpoint.machine.clone(),
+                endpoint.machine_generation.clone(),
+                endpoint.service.clone(),
+            ),
+            local_addr.port(),
+            req.scope,
+            req.ttl_seconds,
+            None,
+        );
+        let exposure = match self
             .backend
             .expose(&req.provider, &req.attempt_key, &expose_req)
-            .await?;
+            .await
+        {
+            Ok(exposure) => exposure,
+            Err(err) => {
+                let mut state = self.lock_state();
+                state.release_revoke(&share_id, expose_token);
+                state.pending_revocations.remove(&share_id);
+                let _ = self.save(&state);
+                return Err(err);
+            }
+        };
 
         let record = StoredShare {
             share_id: share_id.clone(),
@@ -324,9 +268,9 @@ impl ShareManager {
         };
 
         let shutdown_tx = self.spawn_listener(listener, record.clone());
-        let (active, rows, save_err) = {
-            let mut map = self.lock_shares();
-            map.insert(
+        let outcome = {
+            let mut state = self.lock_state();
+            state.shares.insert(
                 share_id.clone(),
                 LiveShare {
                     record: record.clone(),
@@ -334,79 +278,131 @@ impl ShareManager {
                     shutdown: Some(shutdown_tx),
                 },
             );
-            let save_err = self.save(&map).err();
-            let active = self.to_active(&record, now);
-            let rows = self.active_rows(&map, now);
-            (active, rows, save_err)
+            state.pending_revocations.remove(&share_id);
+            match self.save(&state) {
+                Ok(()) => {
+                    state.release_revoke(&share_id, expose_token);
+                    let active = self.to_active(&record, now);
+                    let rows = self.active_rows(&state.shares, now);
+                    Ok(ShareOutcome {
+                        share: active,
+                        rows,
+                    })
+                }
+                Err(save_err) => {
+                    let removed = state.shares.remove(&share_id);
+                    let comp_pending = PendingRevocation::from_stored(&record, now);
+                    state
+                        .pending_revocations
+                        .insert(share_id.clone(), comp_pending.clone());
+                    Err((save_err, removed.and_then(|l| l.shutdown), comp_pending))
+                }
+            }
         };
-        if let Some(err) = save_err {
-            tracing::error!(share_id = %share_id, %err, "web-proxy.share-persist-failed");
+        match outcome {
+            Ok(ok) => Ok(ok),
+            Err((save_err, shutdown, comp_pending)) => {
+                tracing::error!(share_id = %share_id, %save_err, "web-proxy.share-persist-failed");
+                let _ = stop_listener(&share_id, shutdown).await;
+                let revoke_res = self
+                    .backend
+                    .revoke(
+                        &comp_pending.provider,
+                        &comp_pending.owner_attempt,
+                        &comp_pending.revoke_request(),
+                    )
+                    .await;
+                let mut state = self.lock_state();
+                state.release_revoke(&share_id, expose_token);
+                match revoke_res {
+                    Ok(()) => {
+                        state.pending_revocations.remove(&share_id);
+                    }
+                    Err(ref err) => {
+                        tracing::warn!(share_id = %share_id, %err, "web-proxy.share-compensate-revoke-failed");
+                        if let Some(entry) = state.pending_revocations.get_mut(&share_id) {
+                            entry.record_failure(err.to_string());
+                        }
+                    }
+                }
+                let _ = self.save(&state);
+                Err(save_err)
+            }
         }
-        Ok(ShareOutcome {
-            share: active,
-            rows,
-        })
     }
 
-    /// Revokes an active share by ID, shutting down its guarded listener and tearing down the
-    /// external provider route.
+    /// Revokes an active share by ID, persisting a write-ahead pending revocation before tearing
+    /// down the local listener and external provider route.
     pub(crate) async fn revoke(&self, share_id: &str) -> Result<RevokeOutcome, IngressError> {
-        let (removed, save_err) = {
-            let mut map = self.lock_shares();
-            let entry = map.remove(share_id);
+        self.ensure_loaded()?;
+        let now = self.clock.now();
+        let (removed, pending, attempt_token, save_err) = {
+            let mut state = self.lock_state();
+            let entry = state.shares.remove(share_id);
+            let pending = entry
+                .as_ref()
+                .map(|live| PendingRevocation::from_stored(&live.record, now));
+            let token = pending.as_ref().map(|item| {
+                state
+                    .pending_revocations
+                    .insert(item.share_id.clone(), item.clone());
+                state.claim_revoke(&item.share_id)
+            });
             let save_err = if entry.is_some() {
-                self.save(&map).err()
+                self.save(&state).err()
             } else {
                 None
             };
-            (entry, save_err)
+            (entry, pending, token, save_err)
         };
-        let Some(mut live) = removed else {
+        let (Some(mut live), Some(pending), Some(attempt_token)) =
+            (removed, pending, attempt_token)
+        else {
             return Err(IngressError::ShareNotFound(share_id.to_owned()));
         };
         let shutdown_err = stop_listener(&live.record.share_id, live.shutdown.take()).await;
-        let revoke_req = IngressRevokeRequest {
-            share_id: live.record.share_id.clone(),
-            owner_attempt: live.record.owner_attempt.clone(),
-            https_port: live.record.https_port,
-        };
+        let revoke_req = pending.revoke_request();
         let mut errors = Vec::new();
         if let Some(err) = shutdown_err {
             errors.push(err);
         }
-        if let Err(err) = self
+        let revoke_res = self
             .backend
-            .revoke(
-                &live.record.provider,
-                &live.record.owner_attempt,
-                &revoke_req,
-            )
-            .await
-        {
-            tracing::warn!(
-                share_id = %live.record.share_id,
-                provider = %live.record.provider,
-                %err,
-                "web-proxy.share-external-revoke-failed"
-            );
-            errors.push(err.to_string());
-        }
+            .revoke(&pending.provider, &pending.owner_attempt, &revoke_req)
+            .await;
+        let rows = {
+            let mut state = self.lock_state();
+            state.release_revoke(&pending.share_id, attempt_token);
+            match revoke_res {
+                Ok(()) => {
+                    state.pending_revocations.remove(&pending.share_id);
+                }
+                Err(ref err) => {
+                    tracing::warn!(
+                        share_id = %pending.share_id,
+                        provider = %pending.provider,
+                        %err,
+                        "web-proxy.share-external-revoke-failed"
+                    );
+                    errors.push(err.to_string());
+                    // Never resurrect an entry already cleared from pending_revocations.
+                    if let Some(entry) = state.pending_revocations.get_mut(&pending.share_id) {
+                        entry.record_failure(err.to_string());
+                    }
+                }
+            }
+            if let Err(err) = self.save(&state) {
+                tracing::error!(share_id = %pending.share_id, %err, "web-proxy.share-pending-persist-failed");
+            }
+            self.active_rows(&state.shares, self.clock.now())
+        };
         if let Some(err) = save_err {
-            tracing::error!(
-                share_id = %live.record.share_id,
-                %err,
-                "web-proxy.share-revoke-persist-failed"
-            );
+            tracing::error!(share_id = %live.record.share_id, %err, "web-proxy.share-revoke-persist-failed");
             return Err(IngressError::Failed(format!(
                 "share {share_id} stopped locally but failed to persist revocation (restart may resurrect it): {err}"
             )));
         }
         let external_revoke_error = (!errors.is_empty()).then(|| errors.join("; "));
-        let now = self.clock.now();
-        let rows = {
-            let map = self.lock_shares();
-            self.active_rows(&map, now)
-        };
         Ok(RevokeOutcome {
             share_id: share_id.to_owned(),
             revoked: true,
@@ -420,8 +416,10 @@ impl ShareManager {
     /// the backend; if re-exposure fails, revokes the share so no zombie `502` remains active.
     async fn recover_reloaded(&self, now: Timestamp) -> Vec<String> {
         let pending: Vec<StoredShare> = {
-            let map = self.lock_shares();
-            map.values()
+            let state = self.lock_state();
+            state
+                .shares
+                .values()
                 .filter(|live| {
                     live.local_addr.is_none() && !self.to_active(&live.record, now).stale
                 })
@@ -453,20 +451,18 @@ impl ShareManager {
                         .duration_since(now)
                         .as_secs()
                         .clamp(60, 86_400) as u64;
-                    let expose_req = IngressExposeRequest {
-                        share_id: record.share_id.clone(),
-                        machine: record.machine.clone(),
-                        machine_generation: record.machine_generation.clone(),
-                        service: record.service.clone(),
-                        local_target_host: "127.0.0.1".into(),
-                        local_target_port: new_addr.port(),
-                        scope: match record.scope {
-                            ShareScope::Tailnet => IngressScope::Tailnet,
-                            ShareScope::Public => IngressScope::Public,
-                        },
-                        ttl_seconds: remaining_secs,
-                        https_port: record.https_port,
-                    };
+                    let expose_req = build_expose_request(
+                        record.share_id.clone(),
+                        (
+                            record.machine.clone(),
+                            record.machine_generation.clone(),
+                            record.service.clone(),
+                        ),
+                        new_addr.port(),
+                        record.scope,
+                        remaining_secs,
+                        record.https_port,
+                    );
                     match self
                         .backend
                         .expose(&record.provider, &record.owner_attempt, &expose_req)
@@ -491,13 +487,13 @@ impl ShareManager {
                 continue;
             };
             let shutdown_tx = self.spawn_listener(listener, record.clone());
-            let mut map = self.lock_shares();
+            let mut state = self.lock_state();
             let share_id = record.share_id.clone();
-            if let Some(entry) = map.get_mut(&share_id) {
+            if let Some(entry) = state.shares.get_mut(&share_id) {
                 entry.record = record;
                 entry.local_addr = Some(local_addr);
                 entry.shutdown = Some(shutdown_tx);
-                if let Err(err) = self.save(&map) {
+                if let Err(err) = self.save(&state) {
                     tracing::error!(share_id = %share_id, %err, "web-proxy.share-recover-persist-failed");
                 }
             }
@@ -505,14 +501,22 @@ impl ShareManager {
         failed_ids
     }
 
-    /// Sweeps expired, stale-Generation, or unrecoverable shares, recovers live persisted shares
-    /// after a `swd` restart, and returns the remaining active `shares` View rows.
+    /// Sweeps expired, stale-Generation, or unrecoverable shares, retries persisted pending
+    /// revocations, recovers live shares after restart, and returns remaining `shares` View rows.
     pub(crate) async fn sweep_expired(&self) -> SweepOutcome {
+        if let Some(err) = &self.load_error {
+            return SweepOutcome {
+                revoked_ids: Vec::new(),
+                external_revoke_errors: BTreeMap::from([("__load__".into(), err.clone())]),
+                rows: Vec::new(),
+            };
+        }
         let now = self.clock.now();
         let failed_recoveries = self.recover_reloaded(now).await;
-        let (to_revoke, save_err): (Vec<LiveShare>, Option<IngressError>) = {
-            let mut map = self.lock_shares();
-            let mut expired_ids: Vec<String> = map
+        let (to_revoke, pending_retry, save_err) = {
+            let mut state = self.lock_state();
+            let mut expired_ids: Vec<String> = state
+                .shares
                 .values()
                 .filter(|live| self.to_active(&live.record, now).stale)
                 .map(|live| live.record.share_id.clone())
@@ -524,19 +528,24 @@ impl ShareManager {
             }
             let mut removed = Vec::with_capacity(expired_ids.len());
             for id in expired_ids {
-                if let Some(live) = map.remove(&id) {
+                if let Some(live) = state.shares.remove(&id) {
+                    let pending = PendingRevocation::from_stored(&live.record, now);
+                    state
+                        .pending_revocations
+                        .insert(pending.share_id.clone(), pending);
                     removed.push(live);
                 }
             }
             let save_err = if !removed.is_empty() {
-                self.save(&map).err()
+                self.save(&state).err()
             } else {
                 None
             };
-            (removed, save_err)
+            let retry = state.claim_pending_retries();
+            (removed, retry, save_err)
         };
         let mut revoked_ids = Vec::with_capacity(to_revoke.len());
-        let mut external_revoke_errors = BTreeMap::new();
+        let mut external_revoke_errors: BTreeMap<String, String> = BTreeMap::new();
         if let Some(err) = save_err {
             tracing::error!(%err, "web-proxy.share-sweep-persist-failed");
             external_revoke_errors.insert(
@@ -545,45 +554,276 @@ impl ShareManager {
             );
         }
         for mut live in to_revoke {
-            let mut errors = Vec::new();
             if let Some(err) = stop_listener(&live.record.share_id, live.shutdown.take()).await {
-                errors.push(err);
-            }
-            let revoke_req = IngressRevokeRequest {
-                share_id: live.record.share_id.clone(),
-                owner_attempt: live.record.owner_attempt.clone(),
-                https_port: live.record.https_port,
-            };
-            if let Err(err) = self
-                .backend
-                .revoke(
-                    &live.record.provider,
-                    &live.record.owner_attempt,
-                    &revoke_req,
-                )
-                .await
-            {
-                tracing::warn!(
-                    share_id = %live.record.share_id,
-                    provider = %live.record.provider,
-                    %err,
-                    "web-proxy.share-external-revoke-failed"
-                );
-                errors.push(err.to_string());
-            }
-            if !errors.is_empty() {
-                external_revoke_errors.insert(live.record.share_id.clone(), errors.join("; "));
+                external_revoke_errors.insert(live.record.share_id.clone(), err);
             }
             revoked_ids.push(live.record.share_id);
         }
+        let mut outcomes = Vec::with_capacity(pending_retry.len());
+        for (item, token) in pending_retry {
+            let revoke_req = item.revoke_request();
+            let res = self
+                .backend
+                .revoke(&item.provider, &item.owner_attempt, &revoke_req)
+                .await;
+            if let Err(ref err) = res {
+                let msg = err.to_string();
+                tracing::warn!(
+                    share_id = %item.share_id,
+                    provider = %item.provider,
+                    %err,
+                    "web-proxy.share-external-revoke-failed"
+                );
+                external_revoke_errors
+                    .entry(item.share_id.clone())
+                    .and_modify(|existing| {
+                        existing.push_str("; ");
+                        existing.push_str(&msg);
+                    })
+                    .or_insert(msg);
+            }
+            outcomes.push((item.share_id, token, res.map_err(|e| e.to_string())));
+        }
         let rows = {
-            let map = self.lock_shares();
-            self.active_rows(&map, now)
+            let mut state = self.lock_state();
+            let changed = state.apply_revoke_outcomes(outcomes);
+            if changed && let Err(err) = self.save(&state) {
+                tracing::error!(%err, "web-proxy.share-pending-persist-failed");
+                external_revoke_errors
+                    .entry("__persist__".into())
+                    .or_insert_with(|| format!("failed to persist pending revocations: {err}"));
+            }
+            self.active_rows(&state.shares, now)
         };
         SweepOutcome {
             revoked_ids,
             external_revoke_errors,
             rows,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sw_bundle::ingress_role::{
+        IngressExposeRequest, IngressExposure, IngressRevokeRequest, IngressScope,
+    };
+    use sw_family_ingress::ShareScope;
+    use sw_kernel::EffectFuture;
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::web_proxy::tests::{LOCAL, files, machine_with_gen, world};
+
+    struct GatedBackend {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        revoke_calls: Arc<AtomicUsize>,
+        revoked_ids: Arc<Mutex<Vec<String>>>,
+        fail_revoke: bool,
+        sabotage_path_on_expose: Option<PathBuf>,
+    }
+
+    impl ShareBackend for GatedBackend {
+        fn expose<'a>(
+            &'a self,
+            provider: &'a str,
+            attempt_key: &'a str,
+            request: &'a IngressExposeRequest,
+        ) -> EffectFuture<'a, Result<IngressExposure, IngressError>> {
+            let exposure = IngressExposure {
+                share_id: request.share_id.clone(),
+                owner_attempt: attempt_key.to_owned(),
+                kind: provider.to_owned(),
+                url: "https://node.tailnet.ts.net:8449/".into(),
+                https_port: Some(8449),
+                scope: IngressScope::Tailnet,
+                detail: None,
+            };
+            let sabotage = self.sabotage_path_on_expose.clone();
+            Box::pin(async move {
+                if let Some(path) = sabotage {
+                    let _ = std::fs::remove_file(&path);
+                    std::fs::create_dir_all(&path).unwrap();
+                }
+                Ok(exposure)
+            })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _provider: &'a str,
+            _attempt_key: &'a str,
+            request: &'a IngressRevokeRequest,
+        ) -> EffectFuture<'a, Result<(), IngressError>> {
+            self.revoke_calls.fetch_add(1, Ordering::SeqCst);
+            self.revoked_ids
+                .lock()
+                .unwrap()
+                .push(request.share_id.clone());
+            let started = self.started.clone();
+            let release = self.release.clone();
+            let fail = self.fail_revoke;
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                if fail {
+                    Err(IngressError::ProviderUnavailable("late failure".into()))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    fn make_backend(
+        fail_revoke: bool,
+        sabotage_path_on_expose: Option<PathBuf>,
+    ) -> Arc<GatedBackend> {
+        Arc::new(GatedBackend {
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            revoke_calls: Arc::new(AtomicUsize::new(0)),
+            revoked_ids: Arc::new(Mutex::new(Vec::new())),
+            fail_revoke,
+            sabotage_path_on_expose,
+        })
+    }
+
+    fn share_req(machine: &str, attempt: &str) -> ShareRequest {
+        ShareRequest {
+            attempt_key: attempt.into(),
+            machine: machine.into(),
+            service: Some("web".into()),
+            port: None,
+            provider: "tailscale-serve".into(),
+            scope: ShareScope::Tailnet,
+            ttl_seconds: 600,
+            block_dev_paths: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_shares_file_fails_closed_and_sweep_does_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ingress-shares.json");
+        let corrupt = "{not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let (base, _fake, clock) = world(
+            vec![machine_with_gen("int-c", LOCAL, true, "res-c:1")],
+            false,
+        );
+        let proxy = Arc::new(base.with_loopback_guests());
+        let backend = make_backend(false, None);
+        let mgr = ShareManager::new(proxy, clock, backend, path.clone(), "dmn_local".into());
+
+        let share_err = mgr
+            .share(None, share_req("int-c", "op_c:0"))
+            .await
+            .expect_err("share must fail closed on corrupt store");
+        assert!(
+            share_err.to_string().contains("ingress-shares.json"),
+            "{share_err}"
+        );
+
+        let revoke_err = mgr
+            .revoke("shr_1")
+            .await
+            .expect_err("revoke must fail closed on corrupt store");
+        assert!(
+            revoke_err.to_string().contains("ingress-shares.json"),
+            "{revoke_err}"
+        );
+
+        let swept = mgr.sweep_expired().await;
+        assert!(
+            swept
+                .external_revoke_errors
+                .get("__load__")
+                .is_some_and(|e| e.contains("ingress-shares.json")),
+            "{swept:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+    }
+
+    #[tokio::test]
+    async fn concurrent_revoke_and_sweep_deduplicates_in_flight_and_prevents_resurrection() {
+        let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest_port = guest_listener.local_addr().unwrap().port();
+        let (base, _fake, clock) = world(
+            vec![machine_with_gen("int-r", LOCAL, true, "res-r:1")],
+            false,
+        );
+        let proxy = Arc::new(base.with_loopback_guests());
+        let reader = files(&[("int-r", Ok(format!("web {guest_port}")))]);
+        proxy.refresh(&reader, false).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ingress-shares.json");
+        let backend = make_backend(true, None);
+        let mgr = Arc::new(ShareManager::new(
+            proxy,
+            clock,
+            backend.clone(),
+            path,
+            "dmn_local".into(),
+        ));
+        let shared = mgr
+            .share(Some(&reader), share_req("int-r", "op_r:0"))
+            .await
+            .unwrap();
+        let share_id = shared.share.share_id;
+
+        let started_fut = backend.started.notified();
+        let mgr_rev = mgr.clone();
+        let id_rev = share_id.clone();
+        let revoke_task = tokio::spawn(async move { mgr_rev.revoke(&id_rev).await });
+        started_fut.await;
+
+        // While revoke is in-flight, sweep must skip the claimed share_id.
+        let swept = mgr.sweep_expired().await;
+        assert!(swept.external_revoke_errors.is_empty(), "{swept:?}");
+        assert_eq!(backend.revoke_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate external completion removing the pending entry before the late failure lands.
+        mgr.lock_state().pending_revocations.remove(&share_id);
+        backend.release.notify_waiters();
+        let _ = revoke_task.await.unwrap().unwrap();
+
+        // Late failure must NOT resurrect the removed entry.
+        assert!(
+            !mgr.lock_state().pending_revocations.contains_key(&share_id),
+            "late revoke failure resurrected cleared pending_revocations entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn share_persistence_failure_compensates_external_exposure_and_returns_err() {
+        let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest_port = guest_listener.local_addr().unwrap().port();
+        let (base, _fake, clock) = world(
+            vec![machine_with_gen("int-p", LOCAL, true, "res-p:1")],
+            false,
+        );
+        let proxy = Arc::new(base.with_loopback_guests());
+        let reader = files(&[("int-p", Ok(format!("web {guest_port}")))]);
+        proxy.refresh(&reader, false).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ingress-shares.json");
+        let backend = make_backend(false, Some(path.clone()));
+        backend.release.notify_one();
+        let mgr = ShareManager::new(proxy, clock, backend.clone(), path, "dmn_local".into());
+
+        let err = mgr
+            .share(Some(&reader), share_req("int-p", "op_p:0"))
+            .await
+            .expect_err("share must return Err when final persist fails");
+        assert!(err.to_string().contains("ingress-shares.json"), "{err}");
+        assert_eq!(backend.revoke_calls.load(Ordering::SeqCst), 1);
+        assert!(mgr.lock_state().shares.is_empty());
     }
 }

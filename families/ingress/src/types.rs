@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sw_kernel_types::EffectFuture;
 
+use crate::binding_types::{
+    BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome, ServiceWitness,
+    UnbindOutcome, UnbindRequest, WitnessRequest,
+};
 use crate::failure::IngressError;
 
 /// How the ingress proxy forwards `Host` (and matching `Origin` / `Location`) headers upstream.
@@ -79,6 +83,9 @@ pub struct ServiceEndpoint {
     pub service: String,
     /// Guest TCP port (1024..=65535).
     pub port: u16,
+    /// Local loopback mux port hosting this endpoint, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_port: Option<u16>,
     /// Transport protocol (`http`, `https`, `ws`, `tcp`).
     pub protocol: String,
     /// Optional upstream `Host` rewrite mode.
@@ -564,6 +571,53 @@ pub trait IngressRuntime: Send + Sync {
         Box::pin(async {
             Err(IngressError::PersonaUnavailable(
                 "dev SSO personas are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Creates or refreshes a directed both-end-fenced service binding.
+    fn bind(&self, _request: BindRequest) -> EffectFuture<'_, Result<BindOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "directed service bindings are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Releases an active directed service binding by ID.
+    fn unbind(
+        &self,
+        _request: UnbindRequest,
+    ) -> EffectFuture<'_, Result<UnbindOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "directed service bindings are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Observes active directed service bindings.
+    fn observe_bindings(&self) -> EffectFuture<'_, Result<BindingsSnapshot, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "directed service bindings are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Sweeps expired or stale directed service bindings and returns current rows.
+    fn sweep_bindings(&self) -> EffectFuture<'_, Result<BindingsSweepOutcome, IngressError>> {
+        Box::pin(async { Ok(BindingsSweepOutcome::default()) })
+    }
+
+    /// Probes a bound or addressed service and emits an epistemic witness.
+    fn witness(
+        &self,
+        _request: WitnessRequest,
+    ) -> EffectFuture<'_, Result<ServiceWitness, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "service witness probing is not enabled on this daemon".into(),
             ))
         })
     }

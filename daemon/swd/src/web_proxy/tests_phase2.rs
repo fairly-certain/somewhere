@@ -9,18 +9,41 @@ use sw_kernel::EffectFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use super::routes::HostRewrite;
 use super::tests::{LOCAL, files, machine, through, through_mux, world};
-use super::upstream::{BoxStream, CloudResolver, CloudTarget, PeerDialer, WakeController};
+use super::upstream::{
+    BoxStream, CloudResolver, CloudTarget, PeerDialer, PeerEndpointTarget, WakeController,
+};
 
 type DialCall = (String, String, u16, Option<String>);
 
-struct FakePeerDialer {
+pub(super) struct FakePeerDialer {
     peer_label: String,
     owner_id: String,
     backend_port: u16,
     expected_generation: Option<String>,
     peer_ports: Mutex<Vec<u16>>,
-    calls: Mutex<Vec<DialCall>>,
+    pub(super) named: Vec<(String, String, PeerEndpointTarget)>,
+    pub(super) calls: Mutex<Vec<DialCall>>,
+}
+
+impl FakePeerDialer {
+    pub(super) fn new(
+        peer_label: &str,
+        owner_id: &str,
+        backend_port: u16,
+        expected_generation: Option<&str>,
+    ) -> Self {
+        Self {
+            peer_label: peer_label.into(),
+            owner_id: owner_id.into(),
+            backend_port,
+            expected_generation: expected_generation.map(str::to_owned),
+            peer_ports: Mutex::new(Vec::new()),
+            named: Vec::new(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl PeerDialer for FakePeerDialer {
@@ -34,6 +57,32 @@ impl PeerDialer for FakePeerDialer {
         (owner == self.owner_id)
             .then(|| self.expected_generation.clone())
             .flatten()
+    }
+
+    fn resolve_endpoint(
+        &self,
+        owner: &str,
+        machine: &str,
+        service: Option<&str>,
+        port: Option<u16>,
+        _realm: Option<&str>,
+    ) -> Option<PeerEndpointTarget> {
+        if owner != self.owner_id {
+            return None;
+        }
+        if let Some(svc) = service {
+            return self
+                .named
+                .iter()
+                .find(|(m, s, _)| m == machine && s.eq_ignore_ascii_case(svc))
+                .map(|(_, _, t)| t.clone());
+        }
+        let guest_port = port?;
+        Some(PeerEndpointTarget {
+            port: guest_port,
+            machine_generation: self.endpoint_generation(owner, machine, guest_port),
+            host_rewrite: HostRewrite::Preserve,
+        })
     }
 
     fn peer_endpoint_ports(&self) -> Vec<u16> {
@@ -93,7 +142,7 @@ impl WakeController for FakeWakeController {
     }
 }
 
-async fn raw_http(at: std::net::SocketAddr, req: &str) -> String {
+pub(super) async fn raw_http(at: std::net::SocketAddr, req: &str) -> String {
     let mut stream = TcpStream::connect(at).await.unwrap();
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut out = String::new();
@@ -101,45 +150,44 @@ async fn raw_http(at: std::net::SocketAddr, req: &str) -> String {
     out
 }
 
-#[tokio::test]
-async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
-    // Remote peer's guest server emits a broad Set-Cookie domain to verify cookie stripping.
-    let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let remote_port = remote_listener.local_addr().unwrap().port();
+pub(super) async fn spawn_echo(cookie: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let extra = if cookie {
+        "Set-Cookie: sid=remote123; Domain=.sw.localhost; Path=/\r\n"
+    } else {
+        ""
+    };
     tokio::spawn(async move {
-        while let Ok((mut s, _)) = remote_listener.accept().await {
+        while let Ok((mut s, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
+                let mut buf = [0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let host = req
-                    .lines()
-                    .find_map(|l| l.strip_prefix("host:").or_else(|| l.strip_prefix("Host:")))
-                    .unwrap_or("")
-                    .trim();
-                let body = format!("PEER_OK host={host}");
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: sid=remote123; Domain=.sw.localhost; Path=/\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{head}",
+                    head.len()
                 );
                 let _ = s.write_all(resp.as_bytes()).await;
             });
         }
     });
+    port
+}
 
-    let dialer = Arc::new(FakePeerDialer {
-        peer_label: "linux-ws".into(),
-        owner_id: "dmn_linux".into(),
-        backend_port: remote_port,
-        expected_generation: Some("res_fc_int-remote:42".into()),
-        peer_ports: Mutex::new(Vec::new()),
-        calls: Mutex::new(Vec::new()),
-    });
+#[tokio::test]
+async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
+    let remote_port = spawn_echo(true).await;
+    let dialer = Arc::new(FakePeerDialer::new(
+        "linux-ws",
+        "dmn_linux",
+        remote_port,
+        Some("res_fc_int-remote:42"),
+    ));
     let (base, _, _) = world(Vec::new(), false);
     let proxy = Arc::new(base.with_loopback_guests());
     proxy.attach_peer_dialer(dialer.clone());
 
-    // 1. Direct `<machine>.<peer>.sw.localhost:<port>` routes through PeerDialer & strips broad cookie.
     let reply = through(proxy.clone(), remote_port, |at| async move {
         raw_http(
             at,
@@ -149,13 +197,11 @@ async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
     })
     .await;
     assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
-    assert!(reply.contains("PEER_OK"), "{reply}");
     assert!(
         !reply.to_ascii_lowercase().contains("domain=.sw.localhost"),
-        "broad cookie domain must be stripped on peer tunnel responses: {reply}"
+        "{reply}"
     );
 
-    // 2. Conflict-free mux `<port>--<machine>.<peer>.sw.localhost:<mux>` routes through PeerDialer.
     let mux_reply = through_mux(proxy, |at| async move {
         let mux_port = at.port();
         raw_http(
@@ -166,48 +212,22 @@ async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
     })
     .await;
     assert!(mux_reply.starts_with("HTTP/1.1 200 OK"), "{mux_reply}");
-    assert!(mux_reply.contains("PEER_OK"), "{mux_reply}");
 
-    let calls = dialer.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(
-        calls[0],
-        (
-            "dmn_linux".into(),
-            "int-remote".into(),
-            remote_port,
-            Some("res_fc_int-remote:42".into()),
-        )
+    let expected = (
+        "dmn_linux".into(),
+        "int-remote".into(),
+        remote_port,
+        Some("res_fc_int-remote:42".into()),
     );
     assert_eq!(
-        calls[1],
-        (
-            "dmn_linux".into(),
-            "int-remote".into(),
-            remote_port,
-            Some("res_fc_int-remote:42".into()),
-        )
+        *dialer.calls.lock().unwrap(),
+        vec![expected.clone(), expected]
     );
 }
 
 #[tokio::test]
 async fn unknown_peer_or_realm_fails_closed_instead_of_routing_to_local_machine() {
-    let guest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guest_port = guest_listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = guest_listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nLOCAL",
-                    )
-                    .await;
-            });
-        }
-    });
-
+    let guest_port = spawn_echo(false).await;
     let (base, _, _) = world(vec![machine("int-9709", LOCAL, true)], false);
     let proxy = Arc::new(base.with_loopback_guests());
     proxy
@@ -217,94 +237,49 @@ async fn unknown_peer_or_realm_fails_closed_instead_of_routing_to_local_machine(
         )
         .await;
 
-    // 1. Canonical 1-label local host works.
     let ok = through(proxy.clone(), guest_port, |at| async move {
-        raw_http(
-            at,
-            &format!("GET / HTTP/1.1\r\nHost: int-9709.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n"),
-        )
-        .await
-    })
-    .await;
+        raw_http(at, &format!("GET / HTTP/1.1\r\nHost: int-9709.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n")).await
+    }).await;
     assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
 
-    // 2. Unknown 2-label `<machine>.<unknown-peer>.sw.localhost` MUST fail closed (404), NOT hit local VM!
-    let unknown_2 = through(proxy.clone(), guest_port, |at| async move {
-        raw_http(
-            at,
-            &format!("GET / HTTP/1.1\r\nHost: int-9709.no-such-peer.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n"),
-        )
-        .await
-    })
-    .await;
-    assert!(
-        unknown_2.starts_with("HTTP/1.1 404 Not Found"),
-        "2-label unknown peer/realm must fail closed with 404, got: {unknown_2}"
-    );
+    for host in [
+        "int-9709.no-such-peer.sw.localhost",
+        "int-9709.no-such-peer.acme.sw.localhost",
+    ] {
+        let resp = through(proxy.clone(), guest_port, |at| async move {
+            raw_http(
+                at,
+                &format!(
+                    "GET / HTTP/1.1\r\nHost: {host}:{guest_port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await
+        })
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "{host}: {resp}");
+    }
 
-    // 3. Unknown 3-label `<machine>.<unknown-peer>.<realm>.sw.localhost` MUST fail closed (404), NOT hit local VM!
-    let unknown_3 = through(proxy.clone(), guest_port, |at| async move {
-        raw_http(
-            at,
-            &format!("GET / HTTP/1.1\r\nHost: int-9709.no-such-peer.acme.sw.localhost:{guest_port}\r\nConnection: close\r\n\r\n"),
-        )
-        .await
-    })
-    .await;
-    assert!(
-        unknown_3.starts_with("HTTP/1.1 404 Not Found"),
-        "3-label unknown peer must fail closed with 404, got: {unknown_3}"
-    );
-
-    // 4. Mux with unknown peer/realm MUST also fail closed (404)!
     let unknown_mux = through_mux(proxy, |at| async move {
-        let mux_port = at.port();
-        raw_http(
-            at,
-            &format!("GET / HTTP/1.1\r\nHost: web--int-9709.no-such-peer.sw.localhost:{mux_port}\r\nConnection: close\r\n\r\n"),
-        )
-        .await
-    })
-    .await;
+        let mux = at.port();
+        raw_http(at, &format!("GET / HTTP/1.1\r\nHost: web--int-9709.no-such-peer.sw.localhost:{mux}\r\nConnection: close\r\n\r\n")).await
+    }).await;
     assert!(
         unknown_mux.starts_with("HTTP/1.1 404 Not Found"),
-        "mux unknown peer/realm must fail closed with 404, got: {unknown_mux}"
+        "{unknown_mux}"
     );
 }
 
-/// The peer-tunnel and cloud paths skip the local auth pipeline, so the strip must not live
-/// only there: a client could otherwise hand a peer's guest or a cloud sandbox a forged
-/// `X-Somewhere-*` identity, or leak a grant credential to it.
 #[tokio::test]
 async fn peer_and_cloud_upstreams_never_see_client_identity_headers_or_grant_credentials() {
-    // One upstream for both paths: it answers with the request head it received.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
-                    head.len()
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
+    let port = spawn_echo(false).await;
     let (base, _, _) = world(Vec::new(), false);
     let proxy = Arc::new(base.with_loopback_guests());
-    proxy.attach_peer_dialer(Arc::new(FakePeerDialer {
-        peer_label: "linux-ws".into(),
-        owner_id: "dmn_linux".into(),
-        backend_port: port,
-        expected_generation: None,
-        peer_ports: Mutex::new(Vec::new()),
-        calls: Mutex::new(Vec::new()),
-    }));
+    proxy.attach_peer_dialer(Arc::new(FakePeerDialer::new(
+        "linux-ws",
+        "dmn_linux",
+        port,
+        None,
+    )));
     proxy.attach_cloud_resolver(Arc::new(FakeCloudResolver {
         machine: "boat-box".into(),
         target: CloudTarget {
@@ -590,14 +565,14 @@ async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines()
     let direct_port = probe.local_addr().unwrap().port();
     drop(probe);
 
-    let dialer = Arc::new(FakePeerDialer {
-        peer_label: "actuallymaybe-linux".into(),
-        owner_id: "dmn_linux".into(),
+    let mut dialer_inner = FakePeerDialer::new(
+        "actuallymaybe-linux",
+        "dmn_linux",
         backend_port,
-        expected_generation: Some("res_fc_int-9758:1".into()),
-        peer_ports: Mutex::new(vec![direct_port]),
-        calls: Mutex::new(Vec::new()),
-    });
+        Some("res_fc_int-9758:1"),
+    );
+    dialer_inner.peer_ports = Mutex::new(vec![direct_port]);
+    let dialer = Arc::new(dialer_inner);
 
     // Zero local machines, serving enabled: attach BEFORE entering serve_while (matching
     // composition-root startup) and verify serve() proactively binds & serves peer ports.
@@ -655,14 +630,9 @@ async fn peer_endpoint_ports_auto_bind_route_and_unbind_without_local_machines()
 
 #[test]
 fn attach_peer_dialer_and_sync_peer_ports_do_not_panic_outside_tokio_runtime() {
-    let dialer = Arc::new(FakePeerDialer {
-        peer_label: "actuallymaybe-linux".into(),
-        owner_id: "dmn_linux".into(),
-        backend_port: 9,
-        expected_generation: None,
-        peer_ports: Mutex::new(vec![30000]),
-        calls: Mutex::new(Vec::new()),
-    });
+    let mut dialer_inner = FakePeerDialer::new("actuallymaybe-linux", "dmn_linux", 9, None);
+    dialer_inner.peer_ports = Mutex::new(vec![30000]);
+    let dialer = Arc::new(dialer_inner);
     let (base, _, _) = world(Vec::new(), true);
     let proxy = Arc::new(base.with_loopback_guests());
     proxy.attach_peer_dialer(dialer);

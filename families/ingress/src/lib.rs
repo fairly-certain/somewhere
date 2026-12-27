@@ -10,6 +10,8 @@
 )]
 
 mod attach_verbs;
+pub mod binding_types;
+pub mod binding_verbs;
 pub mod failure;
 pub mod fork_share;
 pub mod grant_verbs;
@@ -32,6 +34,14 @@ use sw_kernel_types::{
 };
 use sw_verb::{Invalid, Options, Verb, complete, declare};
 
+pub use binding_types::{
+    BindOutcome, BindRequest, BindingMode, BindingStatus, BindingsSnapshot, BindingsSweepOutcome,
+    EpistemicStatus, IncarnationTransition, ServiceBinding, ServiceWitness, TapSummary,
+    UnbindOutcome, UnbindRequest, WitnessRequest,
+};
+pub use binding_verbs::{
+    BINDINGS_VIEW, DEFAULT_BINDING_TTL_SECONDS, MAX_BINDING_TTL_SECONDS, MIN_BINDING_TTL_SECONDS,
+};
 pub use failure::{
     IngressError,
     reason::{self, CLASSES, HINTS},
@@ -78,6 +88,11 @@ pub const GRANTS_SWEEP: &str = grant_verbs::GrantsSweep::NAME;
 pub const PERSONAS_OBSERVE: &str = persona_verbs::ObservePersonas::NAME;
 pub const PERSONA_SET: &str = persona_verbs::PersonaSet::NAME;
 pub const PERSONA_CLEAR: &str = persona_verbs::PersonaClear::NAME;
+pub const BIND: &str = binding_verbs::Bind::NAME;
+pub const UNBIND: &str = binding_verbs::Unbind::NAME;
+pub const BINDINGS_OBSERVE: &str = binding_verbs::ObserveBindings::NAME;
+pub const BINDINGS_SWEEP: &str = binding_verbs::BindingsSweep::NAME;
+pub const WITNESS: &str = binding_verbs::Witness::NAME;
 pub const VIEW: &str = "endpoints";
 pub const SHARES_VIEW: &str = "shares";
 pub const GRANTS_VIEW: &str = "grants";
@@ -468,7 +483,8 @@ fn register_inner(
             },
         ))?);
         register_grants(composer, settings, runtime.clone())?;
-        persona_verbs::register_personas(composer, runtime)?;
+        persona_verbs::register_personas(composer, runtime.clone())?;
+        binding_verbs::register_bindings(composer, settings, runtime)?;
     }
     if settings.follow {
         composer.at_start(StartRead {
@@ -690,6 +706,7 @@ mod tests {
                         realm: None,
                         service: service.clone(),
                         port: *port,
+                        mux_port: None,
                         protocol: "http".into(),
                         host_rewrite: HostRewrite::Preserve,
                         state: if m.running { "running" } else { "stopped" }.into(),

@@ -102,17 +102,25 @@ pub(crate) fn register(
     let observed_store = Arc::new(crate::web_proxy::ObservedStore::new(Some(
         paths.state.join("ingress-observed.json"),
     )));
+    let binding_manager = Arc::new(crate::web_proxy::BindingManager::new(
+        web_proxy.clone(),
+        clock.clone(),
+        paths.state.join("ingress-bindings.json"),
+        ingress_authority.clone(),
+    ));
     web_proxy.set_shares(share_manager.clone());
     web_proxy.set_personas(persona_manager.clone());
     web_proxy.set_grants(grant_manager.clone());
     web_proxy.set_observed(observed_store.clone());
+    web_proxy.set_bindings(binding_manager.clone());
     let ingress_runtime = Arc::new(
         crate::web_proxy::WebProxyIngress::new(web_proxy.clone(), ingress_authority)
             .with_reader(route_reader)
             .with_shares(share_manager)
             .with_grants(grant_manager)
             .with_personas(persona_manager)
-            .with_observed(observed_store),
+            .with_observed(observed_store)
+            .with_bindings(binding_manager),
     );
     sw_family_ingress::register_with_personas(
         composer,

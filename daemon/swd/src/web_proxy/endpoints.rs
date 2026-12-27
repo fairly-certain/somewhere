@@ -1,13 +1,17 @@
 //! Endpoint snapshot building and managed-endpoint selection helpers shared across
 //! `ingress_runtime`, `share`, and `grant`.
 
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
 use sw_family_ingress::{
-    Exposure, IngressError, IngressSnapshot, PortConflict, PortPin, ServiceEndpoint,
+    Exposure, HostRewrite, IngressError, IngressSnapshot, PortConflict, PortPin, ServiceEndpoint,
 };
 
 use super::known::{Slot, State};
 use super::machines::ReadRoutes;
-use super::proxy::WebProxy;
+use super::proxy::{MuxTarget, Refusal, WebProxy};
+use super::routes;
 
 /// Stable fold key for a managed endpoint, fencing recreates by including `machine_generation`
 /// when present.
@@ -23,6 +27,71 @@ pub(super) fn managed_endpoint_key(
             format!("{authority}/{provider_instance}/{machine}@{generation}/{service}")
         }
         None => format!("{authority}/{provider_instance}/{machine}/{service}"),
+    }
+}
+
+/// Idempotently appends (or replaces) the `#<incarnation>` fold suffix on an endpoint key.
+pub(super) fn fold_key_with_incarnation(key: &str, incarnation: Option<&str>) -> String {
+    let base = key.split_once('#').map_or(key, |(b, _)| b);
+    match incarnation.filter(|s| !s.is_empty()) {
+        Some(inc) => format!("{base}#{inc}"),
+        None => base.to_owned(),
+    }
+}
+
+/// Metadata collected under `proxy.state()` lock so live incarnation probing runs strictly
+/// outside the mutex.
+pub(super) type IncarnationCandidates = BTreeMap<String, bool>;
+
+/// Collects `allow_loopback` keyed by managed endpoint fold key while `state` is locked.
+pub(super) fn collect_incarnation_candidates(
+    state: &State,
+    authority: &str,
+) -> IncarnationCandidates {
+    let mut out = BTreeMap::new();
+    for ((_provider, machine), known) in &state.known {
+        for route in known.routes.iter().flatten() {
+            let key = managed_endpoint_key(
+                authority,
+                &known.provider_instance,
+                machine,
+                known.generation.as_deref(),
+                &route.name,
+            );
+            out.insert(key, known.allow_loopback);
+        }
+    }
+    out
+}
+
+/// Populates `ServiceEndpoint::incarnation` after `proxy.state()` has been dropped so `/proc`
+/// inspection never blocks state readers. Skips non-loopback VMs so a host listener sharing the
+/// same port number never stamps an unrelated incarnation onto a guest VM endpoint.
+pub(super) fn populate_incarnations(
+    endpoints: &mut [ServiceEndpoint],
+    candidates: &IncarnationCandidates,
+) {
+    for ep in endpoints {
+        let base_key = ep.key.split_once('#').map_or(ep.key.as_str(), |(b, _)| b);
+        let allow_loopback = if ep.observed {
+            true
+        } else {
+            candidates.get(base_key).copied().unwrap_or(false)
+        };
+        if !allow_loopback {
+            continue;
+        }
+        if let Some(inc) = super::incarnation::resolve_local_incarnation(
+            &ep.machine,
+            &ep.service,
+            ep.port,
+            true,
+            ep.incarnation.as_deref(),
+            None,
+        ) {
+            ep.key = fold_key_with_incarnation(&ep.key, Some(&inc));
+            ep.incarnation = Some(inc);
+        }
     }
 }
 
@@ -86,11 +155,19 @@ pub(super) fn build_ingress_snapshot(
                 incarnation: None,
                 exposure: Exposure::LocalOnly,
                 observed: false,
+                mux_port,
             });
         }
     }
     if let Some(observed) = proxy.observed.get() {
-        endpoints.extend(observed.service_endpoints(authority));
+        endpoints.extend(observed.service_endpoints_raw(authority));
+    }
+    // Stamp the bound mux port on every local endpoint (including observed ones) without
+    // re-locking `proxy.state()`.
+    for ep in &mut endpoints {
+        if ep.authority == authority {
+            ep.mux_port = mux_port;
+        }
     }
     let ports = state
         .slots
@@ -239,4 +316,79 @@ pub(super) fn select_managed_endpoint(
         machine: machine.to_owned(),
         port: port.unwrap_or(0),
     })
+}
+
+impl WebProxy {
+    /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
+    /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
+    /// Machine-backed routes take priority over observed host listeners so an observed attach
+    /// cannot hijack a managed machine's name or declared route.
+    pub(crate) async fn resolve_mux(
+        &self,
+        name: &str,
+        target: &MuxTarget,
+        realm: Option<&str>,
+    ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
+        let (machine_err, is_ambiguous) = match self.resolve_running_in_realm(name, realm).await {
+            Ok(address) => {
+                let state = self.state();
+                let known = match state.find_known(name) {
+                    Ok(Some(k)) => k,
+                    Ok(None) => {
+                        return Err(Refusal::Unavailable(format!(
+                            "the routes {name} declares are not read yet; reload in 30 seconds"
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let Some(routes) = known.routes.as_ref() else {
+                    return Err(Refusal::Unavailable(format!(
+                        "the routes {name} declares are not read yet; reload in 30 seconds"
+                    )));
+                };
+                let found = match target {
+                    MuxTarget::Port(port) => {
+                        routes.iter().find(|r| r.port == *port).ok_or_else(|| {
+                            Refusal::Undeclared(format!(
+                                "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
+                                routes::GUEST_PATH
+                            ))
+                        })
+                    }
+                    MuxTarget::Service(service) => {
+                        routes.iter().find(|r| r.name == *service).ok_or_else(|| {
+                            Refusal::Undeclared(format!(
+                                "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
+                                routes::GUEST_PATH
+                            ))
+                        })
+                    }
+                };
+                match found {
+                    Ok(route) => {
+                        return Ok((
+                            SocketAddr::new(address, route.port),
+                            route.port,
+                            route.host_rewrite,
+                        ));
+                    }
+                    Err(err) => (err, false),
+                }
+            }
+            Err(err) => {
+                let ambiguous = !name.contains('/') && self.state().duplicates.contains(name);
+                (err, ambiguous)
+            }
+        };
+        if !is_ambiguous
+            && matches!(machine_err, Refusal::NotFound(_) | Refusal::Undeclared(_))
+            && let Some(obs) = self
+                .observed
+                .get()
+                .and_then(|s| s.resolve_mux(name, realm, target))
+        {
+            return Ok((obs.addr, obs.port, obs.host_rewrite));
+        }
+        Err(machine_err)
+    }
 }

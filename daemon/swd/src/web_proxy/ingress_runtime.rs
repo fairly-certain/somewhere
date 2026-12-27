@@ -12,10 +12,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sw_compute::OperationContext;
 use sw_family_ingress::{
-    AttachOutcome, AttachRequest, DetachOutcome, DetachRequest, GrantOutcome, GrantRequest,
-    GrantRevokeOutcome, GrantSweepOutcome, IngressError, IngressRuntime, IngressSnapshot,
-    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome,
-    PortPin, RevokeOutcome, ShareOutcome, ShareRequest, SweepOutcome, UnpinOutcome,
+    AttachOutcome, AttachRequest, BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome,
+    DetachOutcome, DetachRequest, GrantOutcome, GrantRequest, GrantRevokeOutcome,
+    GrantSweepOutcome, IngressError, IngressRuntime, IngressSnapshot, PersonaClearOutcome,
+    PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome, PortPin, RevokeOutcome,
+    ServiceWitness, ShareOutcome, ShareRequest, SweepOutcome, UnbindOutcome, UnbindRequest,
+    UnpinOutcome, WitnessRequest,
 };
 use sw_kernel::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
@@ -24,8 +26,8 @@ use sw_kernel::{
 
 use super::endpoints::{build_ingress_snapshot, has_observed_endpoint};
 use super::machines::{Instances, ReadRoutes};
-use super::proxy::{MuxTarget, Refusal, WebProxy};
-use super::routes::{self, HostRewrite};
+use super::proxy::{Refusal, WebProxy};
+use super::routes::HostRewrite;
 
 /// One active bare `localhost:<port>` pin bound to a machine's resource Generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,85 +311,16 @@ impl WebProxy {
         Ok((pin.machine, addr, rewrite))
     }
 
-    /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
-    /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
-    /// Machine-backed routes take priority over observed host listeners so an observed attach
-    /// cannot hijack a managed machine's name or declared route.
-    pub(crate) async fn resolve_mux(
-        &self,
-        name: &str,
-        target: &MuxTarget,
-        realm: Option<&str>,
-    ) -> Result<(SocketAddr, u16, HostRewrite), Refusal> {
-        let (machine_err, is_ambiguous) = match self.resolve_running_in_realm(name, realm).await {
-            Ok(address) => {
-                let state = self.state();
-                let known = match state.find_known(name) {
-                    Ok(Some(k)) => k,
-                    Ok(None) => {
-                        return Err(Refusal::Unavailable(format!(
-                            "the routes {name} declares are not read yet; reload in 30 seconds"
-                        )));
-                    }
-                    Err(err) => return Err(err),
-                };
-                let Some(routes) = known.routes.as_ref() else {
-                    return Err(Refusal::Unavailable(format!(
-                        "the routes {name} declares are not read yet; reload in 30 seconds"
-                    )));
-                };
-                let found = match target {
-                    MuxTarget::Port(port) => {
-                        routes.iter().find(|r| r.port == *port).ok_or_else(|| {
-                            Refusal::Undeclared(format!(
-                                "{name} declares no service on port {port}; add \"<service> {port}\" to ~/{} inside the machine",
-                                routes::GUEST_PATH
-                            ))
-                        })
-                    }
-                    MuxTarget::Service(service) => {
-                        routes.iter().find(|r| r.name == *service).ok_or_else(|| {
-                            Refusal::Undeclared(format!(
-                                "{name} declares no service named {service}; add \"{service} <port>\" to ~/{} inside the machine",
-                                routes::GUEST_PATH
-                            ))
-                        })
-                    }
-                };
-                match found {
-                    Ok(route) => {
-                        return Ok((
-                            SocketAddr::new(address, route.port),
-                            route.port,
-                            route.host_rewrite,
-                        ));
-                    }
-                    Err(err) => (err, false),
-                }
-            }
-            Err(err) => {
-                let ambiguous = !name.contains('/') && self.state().duplicates.contains(name);
-                (err, ambiguous)
-            }
-        };
-        if !is_ambiguous
-            && matches!(machine_err, Refusal::NotFound(_) | Refusal::Undeclared(_))
-            && let Some(obs) = self
-                .observed
-                .get()
-                .and_then(|s| s.resolve_mux(name, realm, target))
-        {
-            return Ok((obs.addr, obs.port, obs.host_rewrite));
-        }
-        Err(machine_err)
-    }
-
     /// Produces an abstract `IngressSnapshot` (zero hardcoded `.localhost` URL strings) for
     /// `ingress.observe.v1` and the `endpoints` View.
     pub(crate) fn ingress_snapshot(&self, authority: &str) -> IngressSnapshot {
         self.sync_peer_ports();
         let state = self.state();
-        build_ingress_snapshot(self, &state, authority)
+        let candidates = super::endpoints::collect_incarnation_candidates(&state, authority);
+        let mut snap = build_ingress_snapshot(self, &state, authority);
+        drop(state);
+        super::endpoints::populate_incarnations(&mut snap.endpoints, &candidates);
+        snap
     }
 }
 
@@ -401,6 +334,7 @@ pub(crate) struct WebProxyIngress {
     grants: Option<Arc<super::grant::GrantManager>>,
     personas: Option<Arc<super::persona::PersonaManager>>,
     observed: Option<Arc<super::observed::ObservedStore>>,
+    bindings: Option<Arc<super::binding::BindingManager>>,
 }
 
 impl WebProxyIngress {
@@ -413,6 +347,7 @@ impl WebProxyIngress {
             grants: None,
             personas: None,
             observed: None,
+            bindings: None,
         }
     }
 
@@ -438,6 +373,11 @@ impl WebProxyIngress {
 
     pub(crate) fn with_observed(mut self, observed: Arc<super::observed::ObservedStore>) -> Self {
         self.observed = Some(observed);
+        self
+    }
+
+    pub(crate) fn with_bindings(mut self, bindings: Arc<super::binding::BindingManager>) -> Self {
+        self.bindings = Some(bindings);
         self
     }
 }
@@ -614,6 +554,60 @@ impl IngressRuntime for WebProxyIngress {
                 ));
             };
             Ok(personas.clear(&machine))
+        })
+    }
+
+    fn bind(&self, request: BindRequest) -> EffectFuture<'_, Result<BindOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(bindings) = self.bindings.as_ref() else {
+                return Err(IngressError::Unavailable(
+                    "directed service bindings disabled".into(),
+                ));
+            };
+            bindings
+                .bind(self.reader.as_deref().map(|r| r as _), request)
+                .await
+        })
+    }
+    fn unbind(&self, req: UnbindRequest) -> EffectFuture<'_, Result<UnbindOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(bindings) = self.bindings.as_ref() else {
+                return Err(IngressError::BindingNotFound(req.binding_id));
+            };
+            bindings.unbind(&req.binding_id).await
+        })
+    }
+    fn observe_bindings(&self) -> EffectFuture<'_, Result<BindingsSnapshot, IngressError>> {
+        Box::pin(async move {
+            Ok(self.bindings.as_ref().map_or_else(
+                || BindingsSnapshot {
+                    authority: self.authority.clone(),
+                    rows: Vec::new(),
+                },
+                |b| b.observe(),
+            ))
+        })
+    }
+    fn sweep_bindings(&self) -> EffectFuture<'_, Result<BindingsSweepOutcome, IngressError>> {
+        Box::pin(async move {
+            match self.bindings.as_ref() {
+                Some(b) => Ok(b.sweep_expired().await),
+                None => Ok(BindingsSweepOutcome::default()),
+            }
+        })
+    }
+    fn witness(
+        &self,
+        req: WitnessRequest,
+    ) -> EffectFuture<'_, Result<ServiceWitness, IngressError>> {
+        Box::pin(async move {
+            super::witness::probe_witness(
+                &self.proxy,
+                self.bindings.as_ref(),
+                self.proxy.clock().as_ref(),
+                req,
+            )
+            .await
         })
     }
 }

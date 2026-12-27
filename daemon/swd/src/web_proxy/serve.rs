@@ -29,6 +29,7 @@ use super::host::{
     strip_hop_by_hop, upgrading,
 };
 use super::ingress_runtime::PinResolution;
+use super::peer_mux::{handle_peer_request, resolve_peer_target};
 use super::persona_auth::strip_grant_query_from_uri;
 use super::persona_auth::{apply_proxy_auth, strip_trusted_headers};
 use super::proxy::{Change, MuxTarget, Refusal, WebProxy};
@@ -202,7 +203,7 @@ impl WebProxy {
 }
 
 /// A plain-text answer.
-fn answer(status: StatusCode, text: impl Into<String>) -> Response<Body> {
+pub(super) fn answer(status: StatusCode, text: impl Into<String>) -> Response<Body> {
     let mut response = Response::new(Body::from(format!("{}\n", text.into())));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -215,19 +216,6 @@ fn answer(status: StatusCode, text: impl Into<String>) -> Response<Body> {
         HeaderValue::from_static("nosniff"),
     );
     response
-}
-
-/// Resolves a peer label when the parsed host names an enrolled Tailnet peer (either explicit
-/// 3-label `<machine>.<peer>.<realm>.sw.localhost` or 2-label `<machine>.<peer>.sw.localhost`).
-async fn resolve_peer_target(proxy: &WebProxy, parsed: &ParsedHost) -> Option<(String, String)> {
-    let dialer = proxy.peer_dialer.get()?;
-    if let Some(peer) = parsed.peer.as_deref() {
-        return dialer.resolve_peer(peer).await;
-    }
-    if let Some(candidate) = parsed.realm.as_deref() {
-        return dialer.resolve_peer(candidate).await;
-    }
-    None
 }
 
 /// Answers one request: refuses it, or forwards it to the local VM, enrolled Tailnet peer,
@@ -306,67 +294,18 @@ async fn handle(
 
     // Enrolled Tailnet peer tunnel path (`<machine>.<peer>[.<realm>].sw.localhost`).
     if !bare_pin && let Some((owner_id, _peer_label)) = resolve_peer_target(proxy, &parsed).await {
-        let Some(guest_port) = requested_port else {
-            return answer(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "peer mux URLs require a numeric port selector: http://<port>--{}.{}.sw.localhost:{}/",
-                    parsed.machine,
-                    parsed
-                        .peer
-                        .as_deref()
-                        .or(parsed.realm.as_deref())
-                        .unwrap_or("peer"),
-                    mode.log_port()
-                ),
-            );
-        };
-        let Some(dialer) = proxy.peer_dialer.get() else {
-            return answer(StatusCode::BAD_GATEWAY, "peer tunnel dialer unavailable");
-        };
-        let expected_gen = dialer.endpoint_generation(&owner_id, &parsed.machine, guest_port);
-        let stream = match dialer
-            .dial_peer(
-                &owner_id,
-                &parsed.machine,
-                guest_port,
-                None,
-                expected_gen.as_deref(),
-            )
-            .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                return answer(
-                    StatusCode::BAD_GATEWAY,
-                    format!(
-                        "peer tunnel to {}:{guest_port} failed: {err}",
-                        parsed.machine
-                    ),
-                );
-            }
-        };
-        return match forward_stream(
+        return handle_peer_request(
+            proxy,
+            &owner_id,
+            &parsed,
+            requested_port,
+            mux_target.as_ref(),
             request,
             &host,
-            &parsed,
-            guest_port,
-            HostRewrite::Preserve,
             peer,
-            stream,
             pool,
         )
-        .await
-        {
-            Ok(response) => response,
-            Err(failure) => answer(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "{} over peer tunnel on port {guest_port} failed: {}",
-                    parsed.machine, failure.message
-                ),
-            ),
-        };
+        .await;
     }
 
     // Explicit 3-label `<machine>.<peer>.<realm>.sw.localhost` must NEVER silently fall through

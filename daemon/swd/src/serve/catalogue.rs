@@ -190,6 +190,39 @@ pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {
         index: None,
         partition: Default::default(),
     };
+    let bindings = ViewDecl {
+        fold: FoldSpec {
+            view: sw_family_ingress::BINDINGS_VIEW.into(),
+            key: "/key".into(),
+            replace: true,
+            stale_seconds: Some(90),
+            unavailable_seconds: Some(300),
+        },
+        capability: CapabilityName::new(sw_family_ingress::BINDINGS_OBSERVE)
+            .map_err(composition_error)?,
+        rows: "/rows".into(),
+        updates: vec![
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::BINDINGS_SWEEP)
+                    .map_err(composition_error)?,
+                "/rows",
+            ),
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::BIND).map_err(composition_error)?,
+                "/rows",
+            ),
+            ViewUpdate::whole(
+                CapabilityName::new(sw_family_ingress::UNBIND).map_err(composition_error)?,
+                "/rows",
+            ),
+        ],
+        resources: None,
+        completeness: None,
+        source: None,
+        dynamic: None,
+        index: None,
+        partition: Default::default(),
+    };
     Ok(vec![
         sw_family_machines::view().map_err(composition_error)?,
         sw_family_claims::view().map_err(composition_error)?,
@@ -200,5 +233,6 @@ pub(super) fn views() -> Result<Vec<ViewDecl>, SwdError> {
         shares,
         grants,
         personas,
+        bindings,
     ])
 }

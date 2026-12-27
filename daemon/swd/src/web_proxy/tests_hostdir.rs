@@ -201,7 +201,7 @@ async fn attach_routes_observed_host_listener_and_detach_leaves_process_alive() 
     assert!(attached.endpoint.observed);
     assert_eq!(
         attached.endpoint.key,
-        format!("dmn_local/{OBSERVED_PROVIDER}/tmux-app/web")
+        format!("dmn_local/{OBSERVED_PROVIDER}/tmux-app/web#inc-1")
     );
     assert_eq!(attached.endpoint.provider_instance, OBSERVED_PROVIDER);
     assert_eq!(attached.endpoint.state, "observed");

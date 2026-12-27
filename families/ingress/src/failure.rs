@@ -37,13 +37,22 @@ pub mod reason {
             SW_INGRESS_GRANT_NOT_FOUND: permanent => "Read the grants View to see active grant IDs.",
             /// The requested dev SSO persona is not configured or not permitted for this caller.
             SW_INGRESS_PERSONA_UNAVAILABLE: permanent => "Define the persona in personas.yaml beside config.toml and retry ingress.grant.v1 (with agent_allowed: true for agent grants) or omit persona.",
+            /// The request named an unknown binding ID.
+            SW_BINDING_NOT_FOUND: permanent => "Read the bindings View to see active binding IDs.",
+            /// A pinned binding observed a different target service incarnation.
+            SW_BINDING_INCARNATION_MISMATCH: permanent => "The target service restarted with a different incarnation; run ingress.bind.v1 <machine> <service> --mode pin to re-pin, or use --mode follow.",
+            /// A binding's fenced consumer machine generation no longer matches.
+            SW_BINDING_CONSUMER_MISMATCH: permanent => "The consumer machine generation changed; create a fresh binding for the new consumer generation.",
+            /// A binding request carried invalid arguments (service label, port, TTL, or target).
+            SW_BINDING_INVALID: permanent => "Check machine, service (matching [a-z][a-z0-9-]{0,30} without \"--\"), port (1024-65535), and ttl_seconds (60-86400), then retry ingress.bind.v1.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.
             SW_INGRESS_FAILED: transient => "Read the readiness View and retry the ingress Operation.",
         }
     }
 
     pub use table::{
-        CLASSES, HINTS, SW_INGRESS_FAILED, SW_INGRESS_GRANT_NOT_FOUND,
+        CLASSES, HINTS, SW_BINDING_CONSUMER_MISMATCH, SW_BINDING_INCARNATION_MISMATCH,
+        SW_BINDING_INVALID, SW_BINDING_NOT_FOUND, SW_INGRESS_FAILED, SW_INGRESS_GRANT_NOT_FOUND,
         SW_INGRESS_GRANT_UNSUPPORTED, SW_INGRESS_MACHINE_NOT_FOUND, SW_INGRESS_MACHINE_NOT_RUNNING,
         SW_INGRESS_PERSONA_UNAVAILABLE, SW_INGRESS_PIN_STALE, SW_INGRESS_PIN_UNSUPPORTED,
         SW_INGRESS_PORT_INVALID, SW_INGRESS_PORT_PINNED, SW_INGRESS_PROVIDER_UNAVAILABLE,
@@ -90,6 +99,26 @@ pub enum IngressError {
     ProviderUnavailable(String),
     #[error("the local ingress proxy is not serving: {0}")]
     Unavailable(String),
+    #[error("no active service binding with id {0}")]
+    BindingNotFound(String),
+    #[error(
+        "binding incarnation mismatch for {binding_id}: pinned {pinned:?}, observed {observed:?}"
+    )]
+    BindingIncarnationMismatch {
+        binding_id: String,
+        pinned: Option<String>,
+        observed: Option<String>,
+    },
+    #[error(
+        "binding consumer mismatch for {binding_id}: expected generation {expected:?}, observed {observed:?}"
+    )]
+    BindingConsumerMismatch {
+        binding_id: String,
+        expected: Option<String>,
+        observed: Option<String>,
+    },
+    #[error("invalid service binding: {0}")]
+    BindingInvalid(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -125,6 +154,14 @@ impl From<IngressError> for EffectError {
             IngressError::PersonaUnavailable(_) => (reason::SW_INGRESS_PERSONA_UNAVAILABLE, false),
             IngressError::ProviderUnavailable(_) => (reason::SW_INGRESS_PROVIDER_UNAVAILABLE, true),
             IngressError::Unavailable(_) => (reason::SW_INGRESS_UNAVAILABLE, true),
+            IngressError::BindingNotFound(_) => (reason::SW_BINDING_NOT_FOUND, false),
+            IngressError::BindingIncarnationMismatch { .. } => {
+                (reason::SW_BINDING_INCARNATION_MISMATCH, false)
+            }
+            IngressError::BindingConsumerMismatch { .. } => {
+                (reason::SW_BINDING_CONSUMER_MISMATCH, false)
+            }
+            IngressError::BindingInvalid(_) => (reason::SW_BINDING_INVALID, false),
             IngressError::Failed(_) => (reason::SW_INGRESS_FAILED, true),
         };
         Self {

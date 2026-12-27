@@ -9,6 +9,30 @@
   },
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"consumer_generation\":{\"type\":[\"string\",\"null\"]},\"consumer_scope\":{\"type\":[\"string\",\"null\"]},\"fixture_ref\":{\"type\":[\"string\",\"null\"]},\"listen_port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"machine\":{\"minLength\":1,\"type\":\"string\"},\"mode\":{\"oneOf\":[{\"const\":\"pin\",\"type\":\"string\"},{\"const\":\"follow\",\"type\":\"string\"}]},\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"service\":{\"minLength\":1,\"type\":\"string\"},\"tap\":{\"type\":\"boolean\"},\"ttl_seconds\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"wiretap_session_id\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"machine\",\"service\"],\"type\":\"object\"}",
+    "input_digest": "sha256:b9a8bf7709d8e309464f10033a358d3272aa1d133a8d414a0c7b139680819f94",
+    "name": "ingress.bind.v1",
+    "output": "{\"properties\":{\"binding\":{\"type\":\"object\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:d9d5a72d53e8efd1f3b12a8f6ea09bcfb532dbf729533aa6a8105018b2e1a353"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "ingress.bindings.observe.v1",
+    "output": "{\"properties\":{\"authority\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:88f22465493272a859789942bd55f7b0d16a2422b5bac964bba123f452ab2529"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"type\":\"object\"}",
+    "input_digest": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
+    "name": "ingress.bindings.sweep.v1",
+    "output": "{\"properties\":{\"expired_ids\":{\"type\":\"array\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:f54d93fd90f95944c591593590317cce18c6a3911092ddfd12f25c2b0bd88935"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"machine\":{\"minLength\":1,\"type\":\"string\"},\"service\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"machine\",\"service\"],\"type\":\"object\"}",
     "input_digest": "sha256:ceec31260314d9ff97e33c0313771f345d8b26db37b51db33aca502c566dce80",
     "name": "ingress.detach.v1",
@@ -129,10 +153,26 @@
   },
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"binding_id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"binding_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:1f709e0d682f4698670642a47fee7f18976809e8c8aac0a63557265a98a44e23",
+    "name": "ingress.unbind.v1",
+    "output": "{\"properties\":{\"binding_id\":{\"type\":\"string\"},\"rows\":{\"type\":\"array\"},\"unbound\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:58c6a1f4163d7636a6ac69b27537fecc0ca4620bae88e3fd1c829ed4dfad9482"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"port\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"port\"],\"type\":\"object\"}",
     "input_digest": "sha256:6754eee6f7b5ec43b5ea89bd6f61c5a70bc707f2edabe94a86ff911fcd8f89d6",
     "name": "ingress.unpin.v1",
     "output": "{\"properties\":{\"port\":{\"type\":\"integer\"},\"previous_machine\":{\"type\":\"string\"},\"removed\":{\"type\":\"boolean\"}},\"type\":\"object\"}",
     "output_digest": "sha256:92b08c14d2fa3d18db0d0a6b2ece61eb299201b7ff1d7bab2a413de0f7539d0a"
+  },
+  {
+    "class": "repeatable_read",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"binding_id\":{\"type\":[\"string\",\"null\"]},\"expected_revision\":{\"type\":[\"string\",\"null\"]},\"fixture_ref\":{\"type\":[\"string\",\"null\"]},\"machine\":{\"type\":[\"string\",\"null\"]},\"probe\":{\"type\":[\"boolean\",\"null\"]},\"probe_path\":{\"type\":[\"string\",\"null\"]},\"service\":{\"type\":[\"string\",\"null\"]},\"wiretap_session_id\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "input_digest": "sha256:6c689e8d90acc47f0720cad739cbf68adcacf59d313aa88476e88b8fc37b6adf",
+    "name": "ingress.witness.v1",
+    "output": "{\"properties\":{\"binding_id\":{\"type\":[\"string\",\"null\"]},\"consumer_count\":{\"default\":0,\"format\":\"uint\",\"minimum\":0,\"type\":\"integer\"},\"consumer_scope\":{\"type\":[\"string\",\"null\"]},\"echoed_nonce\":{\"type\":[\"string\",\"null\"]},\"epistemic_status\":{\"oneOf\":[{\"const\":\"declared\",\"type\":\"string\"},{\"const\":\"observed\",\"type\":\"string\"},{\"const\":\"independently_confirmed\",\"type\":\"string\"},{\"const\":\"unknown\",\"type\":\"string\"}]},\"expected_revision\":{\"type\":[\"string\",\"null\"]},\"fixture_match\":{\"type\":[\"boolean\",\"null\"]},\"fixture_ref\":{\"type\":[\"string\",\"null\"]},\"incarnation_match\":{\"type\":[\"boolean\",\"null\"]},\"mode\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"pin\",\"type\":\"string\"},{\"const\":\"follow\",\"type\":\"string\"}]},{\"type\":\"null\"}]},\"observed_at\":{\"type\":\"string\"},\"observed_incarnation\":{\"type\":[\"string\",\"null\"]},\"pinned_incarnation\":{\"type\":[\"string\",\"null\"]},\"probe_status\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":[\"integer\",\"null\"]},\"reason\":{\"type\":\"string\"},\"request_nonce\":{\"type\":\"string\"},\"responding_fixture_ref\":{\"type\":[\"string\",\"null\"]},\"responding_revision\":{\"type\":[\"string\",\"null\"]},\"revision_match\":{\"type\":[\"boolean\",\"null\"]},\"shared_target\":{\"default\":false,\"type\":\"boolean\"},\"source\":{\"type\":\"string\"},\"tap_recent\":{\"default\":[],\"items\":{\"properties\":{\"at\":{\"type\":\"string\"},\"latency_ms\":{\"format\":\"uint64\",\"minimum\":0,\"type\":\"integer\"},\"method\":{\"type\":\"string\"},\"observed_incarnation\":{\"type\":[\"string\",\"null\"]},\"path\":{\"type\":\"string\"},\"query_keys\":{\"default\":[],\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"request_nonce\":{\"type\":\"string\"},\"status\":{\"format\":\"uint16\",\"maximum\":65535,\"minimum\":0,\"type\":\"integer\"},\"upgrade\":{\"default\":false,\"type\":\"boolean\"},\"witness_nonce\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"},\"type\":\"array\"},\"target_endpoint\":{\"type\":[\"string\",\"null\"]},\"wiretap_session_id\":{\"type\":[\"string\",\"null\"]}},\"type\":\"object\"}",
+    "output_digest": "sha256:15036076d9d8c5cac36676c51ffa5b32ca1862f55e64f443e2ba74568e260917"
   }
 ]

@@ -385,3 +385,158 @@ fn corrupt_observed_store_refuses_attach_and_detach_without_overwriting() {
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
 }
+
+#[tokio::test]
+async fn failed_share_revoke_persists_pending_queue_and_retries_after_restart() {
+    use sw_bundle::ingress_role::{IngressExposeRequest, IngressExposure, IngressRevokeRequest};
+
+    struct SucceedingRevokeBackend {
+        revoked: std::sync::Mutex<Vec<String>>,
+    }
+    impl super::share::ShareBackend for SucceedingRevokeBackend {
+        fn expose<'a>(
+            &'a self,
+            provider: &'a str,
+            attempt_key: &'a str,
+            request: &'a IngressExposeRequest,
+        ) -> EffectFuture<'a, Result<IngressExposure, IngressError>> {
+            let exposure = IngressExposure {
+                share_id: request.share_id.clone(),
+                owner_attempt: attempt_key.to_owned(),
+                kind: provider.to_owned(),
+                url: "https://node.tailnet.ts.net:8445/".into(),
+                https_port: Some(8445),
+                scope: sw_bundle::ingress_role::IngressScope::Tailnet,
+                detail: None,
+            };
+            Box::pin(async move { Ok(exposure) })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _provider: &'a str,
+            _attempt_key: &'a str,
+            request: &'a IngressRevokeRequest,
+        ) -> EffectFuture<'a, Result<(), IngressError>> {
+            self.revoked.lock().unwrap().push(request.share_id.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let guest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = guest_listener.local_addr().unwrap().port();
+    let (base, _fake, clock) = world(
+        vec![machine_with_gen("int-q", LOCAL, true, "res-q:1")],
+        false,
+    );
+    let proxy = Arc::new(base.with_loopback_guests());
+    let reader = files(&[("int-q", Ok(format!("web {guest_port}")))]);
+    proxy.refresh(&reader, false).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("ingress-shares.json");
+    let mgr1 = ShareManager::new(
+        proxy.clone(),
+        clock.clone(),
+        Arc::new(FailingRevokeBackend),
+        store_path.clone(),
+        "dmn_local".into(),
+    );
+    let shared = mgr1
+        .share(
+            Some(&reader),
+            ShareRequest {
+                attempt_key: "op_q:0".into(),
+                machine: "int-q".into(),
+                service: Some("web".into()),
+                port: None,
+                provider: "tailscale-serve".into(),
+                scope: ShareScope::Tailnet,
+                ttl_seconds: 600,
+                block_dev_paths: true,
+            },
+        )
+        .await
+        .unwrap();
+    let share_id = shared.share.share_id;
+
+    let outcome = mgr1.revoke(&share_id).await.unwrap();
+    assert!(outcome.revoked);
+    assert!(outcome.external_revoke_error.is_some());
+
+    // Pending revocation MUST be persisted to disk with incremented attempts and last_error.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert!(saved["shares"].as_array().unwrap().is_empty());
+    let pending = saved["pending_revocations"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["share_id"], share_id);
+    assert_eq!(pending[0]["attempts"], 1);
+    assert!(
+        pending[0]["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("tailscale serve off failed"))
+    );
+
+    // Simulate swd restart with a fresh ShareManager and a succeeding backend.
+    let backend2 = Arc::new(SucceedingRevokeBackend {
+        revoked: std::sync::Mutex::new(Vec::new()),
+    });
+    let mgr2 = ShareManager::new(
+        proxy,
+        clock,
+        backend2.clone(),
+        store_path.clone(),
+        "dmn_local".into(),
+    );
+    let swept = mgr2.sweep_expired().await;
+    assert!(swept.external_revoke_errors.is_empty(), "{swept:?}");
+    assert_eq!(*backend2.revoked.lock().unwrap(), vec![share_id]);
+
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    assert!(
+        after
+            .get("pending_revocations")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "pending_revocations must be cleared after successful retry: {after}"
+    );
+}
+
+#[test]
+fn endpoint_fold_keys_distinguish_incarnations_on_same_generation_idempotently() {
+    use sw_family_ingress::{Exposure, ServiceEndpoint};
+
+    let base_key = "dmn_local/hostdir/app@res-hd:2/web";
+    let make_ep = |inc: &str| ServiceEndpoint {
+        key: base_key.into(),
+        authority: "dmn_local".into(),
+        provider_instance: "hostdir".into(),
+        machine: "app".into(),
+        machine_generation: Some("res-hd:2".into()),
+        realm: None,
+        service: "web".into(),
+        port: 3000,
+        protocol: "http".into(),
+        host_rewrite: HostRewrite::Preserve,
+        state: "running".into(),
+        pinned_localhost: false,
+        incarnation: Some(inc.into()),
+        exposure: Exposure::LocalOnly,
+        observed: false,
+        mux_port: Some(7480),
+    };
+    let candidates = std::collections::BTreeMap::from([(base_key.to_owned(), true)]);
+    let mut snap_a = vec![make_ep("boot:pid:10:100")];
+    let mut snap_b = vec![make_ep("boot:pid:20:200")];
+    super::endpoints::populate_incarnations(&mut snap_a, &candidates);
+    super::endpoints::populate_incarnations(&mut snap_b, &candidates);
+    assert_eq!(snap_a[0].key, format!("{base_key}#boot:pid:10:100"));
+    assert_eq!(snap_b[0].key, format!("{base_key}#boot:pid:20:200"));
+    assert_ne!(snap_a[0].key, snap_b[0].key);
+
+    // Calling populate_incarnations again is idempotent (no double `#inc#inc` suffix).
+    super::endpoints::populate_incarnations(&mut snap_a, &candidates);
+    assert_eq!(snap_a[0].key, format!("{base_key}#boot:pid:10:100"));
+}

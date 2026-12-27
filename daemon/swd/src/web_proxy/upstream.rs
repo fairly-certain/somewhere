@@ -17,12 +17,12 @@ use sha2::{Digest as _, Sha256};
 use sw_compute::Clock;
 use sw_core::DaemonSlot;
 use sw_family_machines::PreviewUrlSlot;
-use sw_federation::Federation;
 use sw_kernel::{CapabilityName, DaemonIdentity, EffectFuture, Intent, IntentKey, Principal};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::host::{ParsedHost, strip_broad_cookie_domains};
 use super::proxy::{Change, Slot, State, WebProxy, bind};
+use super::routes::HostRewrite;
 
 impl WebProxy {
     pub(crate) fn attach_peer_dialer(&self, dialer: Arc<dyn PeerDialer>) {
@@ -130,6 +130,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> DuplexStream for T {}
 /// Type-erased bidirectional byte stream for local TCP sockets and upgraded Tailnet tunnels.
 pub(crate) type BoxStream = Pin<Box<dyn DuplexStream>>;
 
+pub(crate) use super::peer_mux::{FederationPeerDialer, PeerEndpointTarget};
+
 /// Dials an enrolled Tailnet peer's guest TCP port through `GET /v1/peers/tunnel`.
 pub(crate) trait PeerDialer: Send + Sync {
     /// Resolves a DNS label (e.g. `linux-ws`) to `(owner_daemon_id, normalized_label)`.
@@ -139,6 +141,23 @@ pub(crate) trait PeerDialer: Send + Sync {
     /// replicated `endpoints` View so peer tunnels fence against stale recreated VMs.
     fn endpoint_generation(&self, _owner: &str, _machine: &str, _port: u16) -> Option<String> {
         None
+    }
+
+    /// Resolves a replicated peer endpoint by service name or port and optional realm.
+    fn resolve_endpoint(
+        &self,
+        owner: &str,
+        machine: &str,
+        _service: Option<&str>,
+        port: Option<u16>,
+        _realm: Option<&str>,
+    ) -> Option<PeerEndpointTarget> {
+        let guest_port = port?;
+        Some(PeerEndpointTarget {
+            port: guest_port,
+            machine_generation: self.endpoint_generation(owner, machine, guest_port),
+            host_rewrite: HostRewrite::Preserve,
+        })
     }
 
     /// Returns the guest ports (`>= 1024`) currently advertised by running replicated peer
@@ -156,52 +175,6 @@ pub(crate) trait PeerDialer: Send + Sync {
         instance: Option<&str>,
         generation: Option<&str>,
     ) -> EffectFuture<'_, Result<BoxStream, String>>;
-}
-
-/// Production [`PeerDialer`] backed by [`Federation`].
-pub(crate) struct FederationPeerDialer(pub(crate) Arc<Federation>);
-
-impl PeerDialer for FederationPeerDialer {
-    fn resolve_peer(&self, label: &str) -> EffectFuture<'_, Option<(String, String)>> {
-        let label = label.to_owned();
-        Box::pin(async move { self.0.resolve_enrolled_peer_label(&label).await })
-    }
-
-    fn endpoint_generation(&self, owner: &str, machine: &str, port: u16) -> Option<String> {
-        self.0.peer_endpoint_generation(owner, machine, port)
-    }
-
-    fn peer_endpoint_ports(&self) -> Vec<u16> {
-        self.0.peer_endpoint_ports()
-    }
-
-    fn dial_peer(
-        &self,
-        owner: &str,
-        machine: &str,
-        port: u16,
-        instance: Option<&str>,
-        generation: Option<&str>,
-    ) -> EffectFuture<'_, Result<BoxStream, String>> {
-        let owner = owner.to_owned();
-        let machine = machine.to_owned();
-        let instance = instance.map(str::to_owned);
-        let generation = generation.map(str::to_owned);
-        Box::pin(async move {
-            let upgraded = self
-                .0
-                .open_peer_tunnel_checked(
-                    &owner,
-                    &machine,
-                    port,
-                    instance.as_deref(),
-                    generation.as_deref(),
-                )
-                .await
-                .map_err(|e| e.message)?;
-            Ok(Box::pin(upgraded) as BoxStream)
-        })
-    }
 }
 
 /// Resolved upstream target for a cloud sandbox HTTP(S) preview fronted by `WebProxy`.
