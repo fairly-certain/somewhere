@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [avrea-macos-26-8-vcpu, coreload-lite-4vcpu-8gb]
+        runner: [avrea-macos-26-8-vcpu, avrea-ubuntu-24.04-2-vcpu]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
