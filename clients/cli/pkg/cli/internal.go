@@ -52,6 +52,9 @@ func newInternalCommand() *cobra.Command {
 	command.AddCommand(newInternalWriteReleaseManifest())
 	command.AddCommand(newInternalVerifyReleaseManifest())
 	command.AddCommand(newInternalPromoteReleaseManifest())
+	command.AddCommand(newInternalWriteSuiteCatalog())
+	command.AddCommand(newInternalVerifySuiteCatalog())
+	command.AddCommand(newInternalPromoteSuiteCatalog())
 	return command
 }
 

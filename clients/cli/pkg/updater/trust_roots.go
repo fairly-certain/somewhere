@@ -291,7 +291,11 @@ type evaluatedSigner struct {
 }
 
 func verifySignerAndKey(canonical []byte, parsedSig *ParsedSSHSig, opts VerifyManifestOptions, now time.Time) (string, error) {
-	candidates, configuredCount, err := loadEvaluatedSigners(opts, now)
+	return verifySignerAndKeyForNamespace(canonical, parsedSig, opts, []string{ReleaseNamespace}, ReleaseNamespace, now)
+}
+
+func verifySignerAndKeyForNamespace(canonical []byte, parsedSig *ParsedSSHSig, opts VerifyManifestOptions, allowedRootNamespaces []string, operatorNamespace string, now time.Time) (string, error) {
+	candidates, configuredCount, err := loadEvaluatedSignersForNamespace(opts, allowedRootNamespaces, operatorNamespace, now)
 	if err != nil {
 		return "", err
 	}
@@ -326,6 +330,10 @@ func verifySignerAndKey(canonical []byte, parsedSig *ParsedSSHSig, opts VerifyMa
 }
 
 func loadEvaluatedSigners(opts VerifyManifestOptions, now time.Time) ([]evaluatedSigner, int, error) {
+	return loadEvaluatedSignersForNamespace(opts, []string{ReleaseNamespace}, ReleaseNamespace, now)
+}
+
+func loadEvaluatedSignersForNamespace(opts VerifyManifestOptions, allowedRootNamespaces []string, operatorNamespace string, now time.Time) ([]evaluatedSigner, int, error) {
 	var roots TrustRootsConfig
 	if opts.TrustRoots != nil {
 		roots = *opts.TrustRoots
@@ -343,10 +351,10 @@ func loadEvaluatedSigners(opts VerifyManifestOptions, now time.Time) ([]evaluate
 			fmt.Sprintf("unsupported trust_roots schema_version %d (expected 1)", roots.SchemaVersion),
 		)
 	}
-	if roots.Namespace != ReleaseNamespace {
+	if !slices.Contains(allowedRootNamespaces, roots.Namespace) {
 		return nil, 0, clierror.New(
 			"SW_UPDATE_TRUST_ROOTS_INVALID",
-			fmt.Sprintf("trust_roots namespace %q does not match %q", roots.Namespace, ReleaseNamespace),
+			fmt.Sprintf("trust_roots namespace %q does not match %s", roots.Namespace, strings.Join(allowedRootNamespaces, " or ")),
 		)
 	}
 
@@ -360,7 +368,7 @@ func loadEvaluatedSigners(opts VerifyManifestOptions, now time.Time) ([]evaluate
 				fmt.Sprintf("trust root %q declares unsupported algorithm %q", entry.KeyID, entry.Algorithm),
 			)
 		}
-		parsed := ParseAllowedSigners(entry.AllowedSigner, ReleaseNamespace)
+		parsed := ParseAllowedSigners(entry.AllowedSigner, roots.Namespace)
 		if len(parsed) == 0 {
 			if strings.TrimSpace(entry.AllowedSigner) != "" {
 				return nil, 0, clierror.New(
@@ -426,7 +434,7 @@ func loadEvaluatedSigners(opts VerifyManifestOptions, now time.Time) ([]evaluate
 				return nil, 0, clierror.New("SW_UPDATE_TRUST_ROOTS_UNCONFIGURED", fmt.Sprintf("cannot read release signers file %s", signersPath)).WithCause(err)
 			}
 		} else {
-			for _, parsed := range ParseAllowedSigners(string(data), ReleaseNamespace) {
+			for _, parsed := range ParseAllowedSigners(string(data), operatorNamespace) {
 				if len(roots.SupportedAlgorithms) > 0 && !slices.Contains(roots.SupportedAlgorithms, parsed.Key.Type()) {
 					return nil, 0, clierror.New(
 						"SW_UPDATE_TRUST_ROOTS_INVALID",

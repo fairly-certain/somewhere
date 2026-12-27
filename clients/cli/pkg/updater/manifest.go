@@ -907,6 +907,64 @@ func verifyPromotionAssets(manifest ReleaseManifest, dir string) error {
 				return clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("binary verification failed for %s: the archive holds a different binary than the manifest records", label))
 			}
 		}
+		bundles := manifest.Platforms[platform].Bundles
+		bundleIDs := make([]string, 0, len(bundles))
+		for id := range bundles {
+			bundleIDs = append(bundleIDs, id)
+		}
+		sort.Strings(bundleIDs)
+		for _, id := range bundleIDs {
+			bundle := bundles[id]
+			label := platform + "/bundle/" + id
+			if !plainFileName(bundle.Archive) {
+				return clierror.New("SW_UPDATE_PROMOTE_INVALID", fmt.Sprintf("bundle %s names no valid archive to promote", label))
+			}
+			wantHex := strings.TrimPrefix(bundle.ArchiveSHA256, "sha256:")
+			if !isValidSHA256Hex(wantHex) {
+				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s has invalid archive_sha256 %q", label, bundle.ArchiveSHA256))
+			}
+			if bundle.Size <= 0 || bundle.Size > maxBundleArchiveBytes {
+				return clierror.New("SW_UPDATE_MANIFEST_INVALID", fmt.Sprintf("bundle %s has invalid size %d", label, bundle.Size))
+			}
+			archivePath := filepath.Join(dir, bundle.Archive)
+			f, err := openRegularNoFollow(archivePath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return clierror.New("SW_UPDATE_ASSET_MISSING", fmt.Sprintf("release asset %s is missing", bundle.Archive)).WithCause(err)
+				}
+				return clierror.New("SW_UPDATE_PROMOTE_INVALID", fmt.Sprintf("bundle archive %s cannot be opened safely", bundle.Archive)).WithCause(err)
+			}
+			verifyErr := verifyOpenBundleArchive(f, bundle.Size, wantHex, label)
+			_ = f.Close()
+			if verifyErr != nil {
+				return verifyErr
+			}
+		}
+	}
+	return nil
+}
+
+func verifyOpenBundleArchive(f *os.File, expectedSize int64, wantHex, label string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return clierror.New("SW_UPDATE_PROMOTE_INVALID", fmt.Sprintf("cannot stat bundle archive for %s", label)).WithCause(err)
+	}
+	if !info.Mode().IsRegular() {
+		return clierror.New("SW_UPDATE_PROMOTE_INVALID", fmt.Sprintf("bundle archive for %s is not a regular file", label))
+	}
+	if info.Size() != expectedSize {
+		return clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("size verification failed for %s: got %d bytes, want %d bytes", label, info.Size(), expectedSize))
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, expectedSize+1))
+	if err != nil {
+		return clierror.New("SW_UPDATE_PROMOTE_INVALID", fmt.Sprintf("cannot hash bundle archive for %s", label)).WithCause(err)
+	}
+	if n != expectedSize {
+		return clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("size verification failed for %s: read %d bytes, want %d bytes", label, n, expectedSize))
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != wantHex {
+		return clierror.New("SW_UPDATE_CHECKSUM_MISMATCH", fmt.Sprintf("checksum verification failed for %s: got %s, want %s", label, got, wantHex))
 	}
 	return nil
 }

@@ -248,6 +248,12 @@ func fileSHA256AndSizeBounded(path string, expectedSize int64) (string, int64, e
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
+// ReadRegularNoFollowBounded reads a regular, non-symlink file up to maxBytes
+// through a single no-follow file descriptor.
+func ReadRegularNoFollowBounded(path string, maxBytes int64) ([]byte, error) {
+	return readRegularNoFollowBounded(path, maxBytes)
+}
+
 func readRegularNoFollowBounded(path string, maxBytes int64) ([]byte, error) {
 	f, err := openRegularNoFollow(filepath.Clean(path))
 	if err != nil {
