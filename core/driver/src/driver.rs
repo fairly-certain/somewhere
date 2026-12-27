@@ -239,6 +239,7 @@ pub fn start(
         views: seams.views,
         paged_views: Mutex::default(),
         view_flight: Arc::default(),
+        refresh_seq: std::sync::atomic::AtomicU64::new(1),
     });
     let driver = Driver {
         kernel,

@@ -270,12 +270,12 @@ async fn api_events(State(state): State<Arc<UiState>>) -> Response {
         .into_response()
 }
 
-fn next_ui_key(prefix: &str, provided: Option<&str>) -> Result<IntentKey, Refusal> {
+fn next_ui_key(prefix: &str, epoch: u64, provided: Option<&str>) -> Result<IntentKey, Refusal> {
     let raw = match provided.map(str::trim).filter(|s| !s.is_empty()) {
         Some(key) => key.to_owned(),
         None => {
             let seq = UI_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
-            format!("ui-{prefix}-{seq}")
+            format!("ui-{prefix}-{epoch}-{seq}")
         }
     };
     IntentKey::new(raw).map_err(|e| {
@@ -305,7 +305,8 @@ async fn submit_ui_capability(
             );
         }
     };
-    let intent_key = match next_ui_key(prefix, key) {
+    let epoch = state.transport.daemon.info().epoch.get();
+    let intent_key = match next_ui_key(prefix, epoch, key) {
         Ok(k) => k,
         Err(r) => return errors::raw(errors::status_of(&r), &r),
     };

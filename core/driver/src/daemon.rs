@@ -162,6 +162,7 @@ pub(crate) struct Shared {
     pub(crate) views: Vec<sw_kernel::ViewDecl>,
     pub(crate) paged_views: Mutex<crate::catalogue::PagedCache>,
     pub(crate) view_flight: Arc<crate::singleflight::Singleflight>,
+    pub(crate) refresh_seq: std::sync::atomic::AtomicU64,
 }
 
 /// The typed entry points. Clones share one driver.
