@@ -109,6 +109,8 @@ import {
 export const DEFAULT_BOAT_BASE = "https://boat.dev/api/v1";
 const DESTINATION = "boat";
 const DEFAULT_TTL_SECONDS = 7200;
+const MIN_TTL_SECONDS = 60;
+const MAX_TTL_SECONDS = 2_592_000;
 
 export const INLINE_STDIN_MAX_BYTES = 48 * 1024;
 export const STAGE_STDIN_CHUNK_BYTES = 48 * 1024;
@@ -576,14 +578,21 @@ class BoatInstance implements ComputeInstance {
   }
 
   private resolveTtlSeconds(cx: EffectContext, leaseUntil?: string): number {
+    const clamp = (seconds: number): number => Math.min(MAX_TTL_SECONDS, Math.max(MIN_TTL_SECONDS, seconds));
     if (leaseUntil) {
       const parsed = Date.parse(leaseUntil);
       if (Number.isFinite(parsed)) {
         const nowMs = this.clock ? this.clock.now().getTime() : Date.now();
-        return Math.max(60, Math.ceil((parsed - nowMs) / 1000));
+        return clamp(Math.ceil((parsed - nowMs) / 1000));
       }
     }
-    return Math.max(60, Math.round(cx.ttlSeconds ?? this.defaultTtlSeconds));
+    const candidate =
+      typeof cx.ttlSeconds === "number" && Number.isFinite(cx.ttlSeconds)
+        ? cx.ttlSeconds
+        : Number.isFinite(this.defaultTtlSeconds)
+          ? this.defaultTtlSeconds
+          : DEFAULT_TTL_SECONDS;
+    return clamp(Math.round(candidate));
   }
 
   private async listSandboxes(
@@ -669,6 +678,7 @@ class BoatInstance implements ComputeInstance {
     name: string,
     signal?: AbortSignal,
     isWrite = false,
+    action: Action = "checkpoint",
   ): Promise<{ found: true; snapshot: BoatSavedSnapshot } | { found: false }> {
     const res = await this.net.http(DESTINATION, { method: "GET", path: `/saved-snapshots/${encodeURIComponent(name)}`, signal });
     if (res.status === 401) throw new Refusal(Reason.SW_PROVIDER_CREDENTIALS_EXPIRED, "boat.dev rejected the bearer token (401 unauthorized)");
@@ -678,25 +688,30 @@ class BoatInstance implements ComputeInstance {
       throw new Error(body.message ?? body.error ?? `HTTP ${res.status}`);
     }
     const snap = unwrapSavedSnapshot(
-      parseUpstreamJson<unknown>(res, { provider: "boat", action: "checkpoint", resource: name, isWrite }),
+      parseUpstreamJson<unknown>(res, { provider: "boat", action, resource: name, isWrite }),
     );
     return snap ? { found: true, snapshot: snap } : { found: false };
   }
 
-  private async waitForSavedSnapshot(name: string, initial: BoatSavedSnapshot, signal?: AbortSignal): Promise<BoatSavedSnapshot> {
+  private async waitForSavedSnapshot(
+    name: string,
+    initial: BoatSavedSnapshot,
+    signal?: AbortSignal,
+    action: Action = "checkpoint",
+  ): Promise<BoatSavedSnapshot> {
     let snap = initial;
     const deadline = Date.now() + SAVED_SNAPSHOT_WAIT_MS;
     while (snap.status === "saving") {
       if (Date.now() >= deadline) {
-        throw new OutcomeUnknown("checkpoint", `saved snapshot ${name} is still saving after ${SAVED_SNAPSHOT_WAIT_MS / 1000}s`);
+        throw new OutcomeUnknown(action, `saved snapshot ${name} is still saving after ${SAVED_SNAPSHOT_WAIT_MS / 1000}s`);
       }
       await sleepAbortable(SAVED_SNAPSHOT_POLL_MS, signal);
-      const got = await this.getSavedSnapshot(name, signal, true);
-      if (!got.found) throw new OutcomeUnknown("checkpoint", `saved snapshot ${name} disappeared while saving`);
+      const got = await this.getSavedSnapshot(name, signal, true, action);
+      if (!got.found) throw new OutcomeUnknown(action, `saved snapshot ${name} disappeared while saving`);
       snap = got.snapshot;
     }
     if (snap.status === "failed") {
-      throw new Refusal(Reason.SW_PROVIDER_FAILED, snap.error ?? `saved snapshot ${name} failed`).withAction("checkpoint").withResource(name);
+      throw new Refusal(Reason.SW_PROVIDER_FAILED, snap.error ?? `saved snapshot ${name} failed`).withAction(action).withResource(name);
     }
     return snap;
   }
@@ -1257,8 +1272,9 @@ class BoatInstance implements ComputeInstance {
     if (!(isForceStop && standing.kind === "listed" && standing.state.kind === "moving")) {
       admitVerb(action, target.resource, standing);
     }
-    if (found && target.generation !== undefined && found.generation !== target.generation) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found.generation}, not ${target.generation}`)
+    const foundGen = found ? (found.generation ?? 1) : undefined;
+    if (found && target.generation !== undefined && foundGen !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${foundGen}, not ${target.generation}`)
         .withAction(action)
         .withResource(target.resource);
     }
@@ -1694,8 +1710,9 @@ class BoatInstance implements ComputeInstance {
     const sandboxes = await orUnknown("checkpoint", async () => (await this.listSandboxes(cx.signal)).sandboxes);
     const found = sandboxes.find((sb) => sb.name === target.resource);
     admitVerb("capture", target.resource, found ? { kind: "listed", state: mapBoatState(found.state) } : { kind: "unlisted" });
-    if (found && target.generation !== undefined && found.generation !== target.generation) {
-      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${found.generation}, not ${target.generation}`)
+    const foundGen = found ? (found.generation ?? 1) : undefined;
+    if (found && target.generation !== undefined && foundGen !== target.generation) {
+      throw new Refusal(Reason.SW_PROVIDER_TARGET_CHANGED, `${target.resource} is at generation ${foundGen}, not ${target.generation}`)
         .withAction("checkpoint")
         .withResource(target.resource);
     }
@@ -1754,13 +1771,13 @@ class BoatInstance implements ComputeInstance {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance holds no snapshot ${request.capture}`).withAction("restore").withResource(request.capture);
     }
     const [snapInfo, sandboxes] = await orUnknown("restore", async () => [
-      await this.getSavedSnapshot(request.capture, cx.signal),
+      await this.getSavedSnapshot(request.capture, cx.signal, false, "restore"),
       (await this.listSandboxes(cx.signal)).sandboxes,
     ] as const);
     if (!snapInfo.found || snapInfo.snapshot.status === "failed") {
       throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, `the instance holds no snapshot ${request.capture}`).withAction("restore").withResource(request.capture);
     }
-    if (snapInfo.snapshot.status === "saving") await this.waitForSavedSnapshot(request.capture, snapInfo.snapshot, cx.signal);
+    if (snapInfo.snapshot.status === "saving") await this.waitForSavedSnapshot(request.capture, snapInfo.snapshot, cx.signal, "restore");
 
     if ("new" in request.into) {
       const targetName = request.into.new.name;
@@ -1819,6 +1836,14 @@ class BoatInstance implements ComputeInstance {
       }
       if (res.status === 404) {
         throw new Refusal(Reason.SW_PROVIDER_TARGET_ABSENT, errBody.message ?? `snapshot ${request.capture} absent`).withAction("restore").withResource(request.capture);
+      }
+      if (res.status === 429) {
+        throw rateLimitedRefusal(startLimitMessage(errBody.message, targetName), { action: "restore", resource: targetName });
+      }
+      if (res.status === 402) {
+        throw new Refusal(Reason.SW_PROVIDER_FAILED, errBody.message ?? `boat.dev credit/allowance required (HTTP 402) while restoring ${targetName}`)
+          .withAction("restore")
+          .withResource(targetName);
       }
       throw new Refusal(Reason.SW_PROVIDER_FAILED, errBody.message ?? `restore ${request.capture} failed with HTTP ${res.status}`).withAction("restore");
     }
@@ -2035,7 +2060,37 @@ class BoatInstance implements ComputeInstance {
         });
       }
       case "capture": {
-        const snap = unwrapSavedSnapshot(op.response)!;
+        const opSnap = unwrapSavedSnapshot(op.response);
+        if (!opSnap) {
+          return FoundResult.unknown(`boat.dev capture record under key ${cx.key} did not contain a saved snapshot`);
+        }
+        const opStatus = (opSnap.status ?? "").toLowerCase();
+        if (opStatus === "failed" || opStatus === "error") {
+          return FoundResult.absent(`boat.dev saved snapshot ${opSnap.name} failed: ${opSnap.error ?? opSnap.status}`);
+        }
+        let snap = opSnap;
+        if (opStatus !== "ready") {
+          let got: Awaited<ReturnType<BoatInstance["getSavedSnapshot"]>>;
+          try {
+            got = await this.getSavedSnapshot(opSnap.name, cx.signal, false, "checkpoint");
+          } catch {
+            return FoundResult.unknown(`could not inspect boat.dev saved snapshot ${opSnap.name}`);
+          }
+          if (!got.found) {
+            return FoundResult.absent(`boat.dev holds no saved snapshot ${opSnap.name}`);
+          }
+          const st = (got.snapshot.status ?? "").toLowerCase();
+          if (st === "saving" || st === "pending" || st === "creating") {
+            return FoundResult.unknown(`boat.dev saved snapshot ${opSnap.name} is still ${got.snapshot.status}`);
+          }
+          if (st === "failed" || st === "error") {
+            return FoundResult.absent(`boat.dev saved snapshot ${opSnap.name} failed: ${got.snapshot.error ?? got.snapshot.status}`);
+          }
+          if (st !== "ready") {
+            return FoundResult.unknown(`boat.dev saved snapshot ${opSnap.name} has status ${got.snapshot.status ?? "missing"}`);
+          }
+          snap = got.snapshot;
+        }
         const targetName = snap.sandbox_name ?? attempted.request.resource;
         const resource = await this.resolveCaptureResource(targetName, snap.sourceSandboxId ?? snap.sandbox_id ?? targetName, 0, cx.signal);
         return FoundResult.completedCaptured({
@@ -2226,7 +2281,7 @@ export function createBoatProvider(options?: BoatProviderOptions): ComputeProvid
       additionalProperties: false,
       properties: {
         size: { type: "string", enum: ["small", "default", "large", "xlarge"] },
-        ttl_seconds: { type: "integer", minimum: 60, maximum: 2592000 },
+        ttl_seconds: { type: "integer", minimum: MIN_TTL_SECONDS, maximum: MAX_TTL_SECONDS },
         region: { type: "string", minLength: 1 },
         max_memory_mib: { type: "integer", minimum: 512, maximum: 65536 },
         from: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,62}$" },

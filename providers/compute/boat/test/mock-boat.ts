@@ -74,6 +74,14 @@ export interface RunningMockBoat {
   token: string;
   caPath: string;
   seedSandbox(seed: { id?: string; name: string; state?: Sandbox["state"]; labels?: Record<string, string> }): void;
+  seedSavedSnapshot(seed: {
+    name: string;
+    status?: SavedSnapshot["status"];
+    sourceSandboxId?: string;
+    sandbox_name?: string;
+    type?: string;
+    files?: Record<string, string>;
+  }): void;
   getSandbox(nameOrId: string): Sandbox | undefined;
   /** Every request received, as `METHOD /path`, with its idempotency key and parsed body when present. */
   requests(): Array<{ method: string; path: string; key?: string; body?: unknown }>;
@@ -641,6 +649,19 @@ export async function startMockBoat(dir: string, port = 0, options?: MockBoatOpt
         labels: { ...(seed.labels ?? {}) },
         created_at: new Date().toISOString(),
         files: {},
+      });
+    },
+    seedSavedSnapshot(seed) {
+      revision++;
+      savedSnapshots.set(seed.name, {
+        name: seed.name,
+        status: seed.status ?? "ready",
+        sourceSandboxId: seed.sourceSandboxId ?? "bx_preseeded",
+        sandbox_name: seed.sandbox_name ?? "preseeded-box",
+        snapshotId: `00000000-0000-4000-8000-${String(nextSnapNum++).padStart(12, "0")}`,
+        type: seed.type ?? "large",
+        createdAt: new Date().toISOString(),
+        files: { ...(seed.files ?? {}) },
       });
     },
     getSandbox(nameOrId) {
