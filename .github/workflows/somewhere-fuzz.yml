@@ -122,7 +122,7 @@ jobs:
             tools/go.sum
           # Read-only mutants job; never downloads somewhere-net.
           cache: true
-      - run: cargo install --locked cargo-nextest --version 0.9.152
+      - run: cargo install --locked cargo-nextest --version 0.9.154
       - name: Mutants of sw-kernel
         run: make mutants-kernel MUTANTS_JOBS=2 MUTANTS_JOBSERVER_TASKS=4
       - name: Keep the report and the missed mutants

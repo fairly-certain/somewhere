@@ -1,7 +1,7 @@
 # Agent Hints: `somewhere`
 
 - **Ownership:** Org-neutral platform (`sw`/`swd`); org-specific setups, QA, and packs live out-of-tree in Bundle Protocol 2 packs. Respect `tools/internal/lane/lanes.toml`.
-- **Worktrees & landing:** Work in a worktree (`make worktree-add LANE=<lane> NAME=<name>`) and land with `make land BRANCH=<branch>`. Never use `--no-verify`.
+- **Worktrees & landing:** Single-writer work commits and pushes directly to `main` without `make land`. For concurrent writers, use a worktree (`make worktree-add LANE=<lane> NAME=<name>`) and optionally land with `make land BRANCH=<branch>`. Never use `--no-verify`.
 - **Check tiers:** `make check` while iterating, `make smoke` before committing, `make targeted` once per finished feature (no full gates without permission). Docs-only: `make doc-links spellcheck`.
 - **TMPDIR:** Prefix `TMPDIR=/tmp` for `smoke`, `eval-quick`, or `swd-harness` from nested temp dirs (Unix socket limit: 103 bytes).
 - **Desktop UI QA:** `uv run --no-project --python 3.14 tools/scripts/boat-desktop-qa.py smoke --app <somewhere-desktop|plugged-in-desktop> --instance <provider> --local-src <dir>` (default `boat`; cold builds take 3–5 min, run async).
