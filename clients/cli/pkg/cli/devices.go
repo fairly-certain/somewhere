@@ -481,16 +481,6 @@ func formatPermissionGapNames(gaps []osPermissionGap) string {
 	return strings.Join(parts, ", ")
 }
 
-// missingPermissions lists each required OS permission not granted, as name=state, sorted by name.
-func missingPermissions(perms map[string]any) []string {
-	req, _ := classifyOSPermissions(perms)
-	out := make([]string, 0, len(req))
-	for _, g := range req {
-		out = append(out, g.Name+"="+g.Status)
-	}
-	return out
-}
-
 func yesNo(v bool) string {
 	if v {
 		return "yes"
