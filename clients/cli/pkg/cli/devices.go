@@ -226,8 +226,17 @@ func writeDevicesStatus(out io.Writer, status devicesStatus) error {
 	fmt.Fprintf(&b, "Local: %s (%s/%s) readiness=%s agent=%s draining=%s tailscale=%s\n",
 		orDash(local.Daemon), orDash(local.OS), orDash(local.FormFactor), orDash(local.Readiness), agent, yesNo(local.Draining), tailscale)
 	fmt.Fprintf(&b, "  Reported sources: %s\n", formatDeviceSources(local.Sources))
-	if missing := missingPermissions(local.OSPermissions); len(missing) > 0 {
-		fmt.Fprintf(&b, "  Missing OS permissions: %s\n", strings.Join(missing, ", "))
+	reqMissing, optMissing := classifyOSPermissions(local.OSPermissions)
+	if len(reqMissing) > 0 {
+		fmt.Fprintf(&b, "  Missing OS permissions: %s\n", formatPermissionGapSummary(reqMissing))
+		for _, gap := range reqMissing {
+			if gap.Detail != "" {
+				fmt.Fprintf(&b, "    - %s: %s\n", cmpOr(gap.Title, gap.Name), gap.Detail)
+			}
+		}
+	}
+	if len(optMissing) > 0 {
+		fmt.Fprintf(&b, "  Optional OS permissions not granted: %s\n", formatPermissionGapNames(optMissing))
 	}
 	if local.Error != "" {
 		fmt.Fprintf(&b, "  Agent error: %s\n", local.Error)
@@ -276,8 +285,17 @@ func writeDevicesStatus(out io.Writer, status devicesStatus) error {
 				fmt.Fprintf(&b, "\n%s is unreachable: %s\n", name, p.Error)
 			}
 		}
-		if missing := missingPermissions(p.OSPermissions); len(missing) > 0 {
-			fmt.Fprintf(&b, "\n%s is missing OS permissions: %s\n", name, strings.Join(missing, ", "))
+		reqMissing, optMissing := classifyOSPermissions(p.OSPermissions)
+		if len(reqMissing) > 0 {
+			fmt.Fprintf(&b, "\n%s is missing OS permissions: %s\n", name, formatPermissionGapSummary(reqMissing))
+			for _, gap := range reqMissing {
+				if gap.Detail != "" {
+					fmt.Fprintf(&b, "  - %s: %s\n", cmpOr(gap.Title, gap.Name), gap.Detail)
+				}
+			}
+		}
+		if len(optMissing) > 0 {
+			fmt.Fprintf(&b, "\n%s optional OS permissions not granted: %s\n", name, formatPermissionGapNames(optMissing))
 		}
 		hints := peerHints(p)
 		if len(hints) == 0 {
@@ -322,25 +340,155 @@ func peerHints(p devicesPeer) []devicesRemediation {
 	return hints
 }
 
-// missingPermissions lists each OS permission not granted, as name=state, sorted by name.
-func missingPermissions(perms map[string]any) []string {
-	var missing []string
-	for name, raw := range perms {
-		switch v := raw.(type) {
-		case string:
-			switch strings.ToLower(strings.TrimSpace(v)) {
-			case "granted", "not_required", "not_applicable":
+// osPermissionGap describes one non-granted OS permission parsed from either the structured
+// PermissionReport (`entries: [...]`) or a legacy flat `name -> status` map.
+type osPermissionGap struct {
+	Name             string
+	Title            string
+	Status           string
+	Detail           string
+	ResponsibleApp   string
+	RequiresRelaunch bool
+	Optional         bool
+}
+
+func isPermissionSatisfied(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "granted", "not_required", "not_applicable":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOptionalOSPermission(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "full_disk_access":
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyOSPermissions extracts missing required and optional OS permissions from either
+// the structured PermissionReport object (`entries: [...]`, `responsible_app`, `os_label`,
+// `app_bundle_path`) or a legacy flat map (`{"screen_recording": "denied"}`).
+func classifyOSPermissions(perms map[string]any) (required []osPermissionGap, optional []osPermissionGap) {
+	if len(perms) == 0 {
+		return nil, nil
+	}
+	responsibleApp, _ := perms["responsible_app"].(string)
+	if rawEntries, hasEntries := perms["entries"]; hasEntries {
+		entries, ok := rawEntries.([]any)
+		if !ok {
+			return nil, nil
+		}
+		for _, item := range entries {
+			entry, ok := item.(map[string]any)
+			if !ok {
 				continue
 			}
-			missing = append(missing, name+"="+v)
+			kind, _ := entry["kind"].(string)
+			status, _ := entry["status"].(string)
+			if strings.TrimSpace(kind) == "" || isPermissionSatisfied(status) {
+				continue
+			}
+			title, _ := entry["display_title"].(string)
+			detail, _ := entry["detail"].(string)
+			relaunch, _ := entry["requires_relaunch"].(bool)
+			gap := osPermissionGap{
+				Name:             kind,
+				Title:            title,
+				Status:           status,
+				Detail:           detail,
+				ResponsibleApp:   responsibleApp,
+				RequiresRelaunch: relaunch,
+				Optional:         isOptionalOSPermission(kind),
+			}
+			if gap.Optional {
+				optional = append(optional, gap)
+			} else {
+				required = append(required, gap)
+			}
+		}
+		sort.Slice(required, func(i, j int) bool { return required[i].Name < required[j].Name })
+		sort.Slice(optional, func(i, j int) bool { return optional[i].Name < optional[j].Name })
+		return required, optional
+	}
+
+	// Legacy flat map format (`{"accessibility": "granted", "screen_recording": "denied"}`).
+	for name, raw := range perms {
+		switch name {
+		case "os_label", "responsible_app", "app_bundle_path":
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if isPermissionSatisfied(v) {
+				continue
+			}
+			gap := osPermissionGap{
+				Name:     name,
+				Status:   v,
+				Optional: isOptionalOSPermission(name),
+			}
+			if gap.Optional {
+				optional = append(optional, gap)
+			} else {
+				required = append(required, gap)
+			}
 		case bool:
 			if !v {
-				missing = append(missing, name+"=denied")
+				gap := osPermissionGap{
+					Name:     name,
+					Status:   "denied",
+					Optional: isOptionalOSPermission(name),
+				}
+				if gap.Optional {
+					optional = append(optional, gap)
+				} else {
+					required = append(required, gap)
+				}
 			}
 		}
 	}
-	sort.Strings(missing)
-	return missing
+	sort.Slice(required, func(i, j int) bool { return required[i].Name < required[j].Name })
+	sort.Slice(optional, func(i, j int) bool { return optional[i].Name < optional[j].Name })
+	return required, optional
+}
+
+func formatPermissionGapSummary(gaps []osPermissionGap) string {
+	parts := make([]string, 0, len(gaps))
+	app := ""
+	for _, g := range gaps {
+		parts = append(parts, g.Name+"="+g.Status)
+		if app == "" && g.ResponsibleApp != "" {
+			app = g.ResponsibleApp
+		}
+	}
+	summary := strings.Join(parts, ", ")
+	if app != "" {
+		return summary + " (for " + app + ")"
+	}
+	return summary
+}
+
+func formatPermissionGapNames(gaps []osPermissionGap) string {
+	parts := make([]string, 0, len(gaps))
+	for _, g := range gaps {
+		parts = append(parts, g.Name)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// missingPermissions lists each required OS permission not granted, as name=state, sorted by name.
+func missingPermissions(perms map[string]any) []string {
+	req, _ := classifyOSPermissions(perms)
+	out := make([]string, 0, len(req))
+	for _, g := range req {
+		out = append(out, g.Name+"="+g.Status)
+	}
+	return out
 }
 
 func yesNo(v bool) string {

@@ -340,3 +340,153 @@ func TestDevicesStatusHumanDistinguishesReachablePeerWithStoppedAgent(t *testing
 		t.Errorf("reachable peer with stopped agent must not be printed as unreachable:\n%s", stdout)
 	}
 }
+
+func TestDevicesStatusHumanParsesStructuredPermissionReportWithoutMetadataFalseAlarms(t *testing.T) {
+	fixture := `{
+  "contract_version": 9,
+  "scope": "diagnostics:read",
+  "delegated": false,
+  "policy": { "allow_router_portmapping_hints": false },
+  "local": {
+    "daemon": "dmn_mac", "draining": false, "agent_running": true,
+    "readiness": "ready", "os": "macos", "form_factor": "desktop", "roles": ["input_source"],
+    "os_permissions": {
+      "app_bundle_path": "/Applications/Plugged-In Agent.app",
+      "os_label": "macOS 27.3 (Privacy & Security)",
+      "responsible_app": "Plugged-In Agent.app",
+      "entries": [
+        {"kind": "accessibility", "display_title": "Device Control and Data Access (Accessibility)", "status": "granted", "detail": "Granted"},
+        {"kind": "screen_recording", "display_title": "Screen & System Audio Recording", "status": "granted", "detail": "Granted"},
+        {"kind": "full_disk_access", "display_title": "Full Disk Access", "status": "missing", "detail": "Optional for now"}
+      ]
+    },
+    "tailscale": { "reachable": true, "backend_state": "Running", "health_warnings": [] }
+  },
+  "peers": [
+    {
+      "daemon": "dmn_linux", "display_name": "actuallymaybe-linux", "reachable": true, "draining": false,
+      "agent_running": true, "readiness": "ready", "os": "linux", "form_factor": "desktop", "roles": ["input_sink"],
+      "os_permissions": {
+        "app_bundle_path": null,
+        "os_label": "Linux (Wayland Portals + uinput/VA-API)",
+        "responsible_app": "plugged-in-agent",
+        "entries": [
+          {"kind": "accessibility", "status": "granted"},
+          {"kind": "screen_recording", "status": "granted"},
+          {"kind": "full_disk_access", "status": "not_applicable"}
+        ]
+      },
+      "network_path": { "kind": "tailscale_direct" }, "network_path_kind": "tailscale_direct", "remediation_hints": []
+    }
+  ]
+}`
+	f := newFakeForged(t)
+	serveDevicesStatus(f, http.StatusOK, fixture)
+	stdout, stderr, err := runCLIWithFake(t, f, nil, "devices", "status")
+	if err != nil {
+		t.Fatalf("sw devices status: %v\nstderr: %s", err, stderr)
+	}
+	for _, forbidden := range []string{
+		"Missing OS permissions:",
+		"missing OS permissions:",
+		"app_bundle_path=",
+		"os_label=",
+		"responsible_app=",
+	} {
+		if strings.Contains(stdout, forbidden) {
+			t.Errorf("output must not contain %q:\n%s", forbidden, stdout)
+		}
+	}
+	if !strings.Contains(stdout, "Optional OS permissions not granted: full_disk_access") {
+		t.Errorf("expected optional full_disk_access note, got:\n%s", stdout)
+	}
+}
+
+func TestDevicesStatusHumanSurfacesRequiredStructuredPermissionWithRemediation(t *testing.T) {
+	fixture := `{
+  "contract_version": 9,
+  "scope": "diagnostics:read",
+  "delegated": false,
+  "policy": { "allow_router_portmapping_hints": false },
+  "local": {
+    "daemon": "dmn_mac", "draining": false, "agent_running": true,
+    "readiness": "needs_consent", "os": "macos", "form_factor": "desktop", "roles": ["screen_source"],
+    "os_permissions": {
+      "app_bundle_path": "/Applications/Plugged-In Agent.app",
+      "os_label": "macOS 27.3 (Privacy & Security)",
+      "responsible_app": "Plugged-In Agent.app",
+      "entries": [
+        {"kind": "accessibility", "display_title": "Accessibility", "status": "granted"},
+        {"kind": "screen_recording", "display_title": "Screen & System Audio Recording", "status": "missing", "detail": "Enable Plugged-In Agent.app in System Settings -> Privacy & Security -> Screen & System Audio Recording, then click Relaunch."}
+      ]
+    },
+    "tailscale": { "reachable": true, "backend_state": "Running", "health_warnings": [] }
+  },
+  "peers": []
+}`
+	f := newFakeForged(t)
+	serveDevicesStatus(f, http.StatusOK, fixture)
+	stdout, stderr, err := runCLIWithFake(t, f, nil, "devices", "status")
+	if err != nil {
+		t.Fatalf("sw devices status: %v\nstderr: %s", err, stderr)
+	}
+	for _, want := range []string{
+		"Missing OS permissions: screen_recording=missing (for Plugged-In Agent.app)",
+		"Screen & System Audio Recording: Enable Plugged-In Agent.app in System Settings",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("output lacks %q:\n%s", want, stdout)
+		}
+	}
+}
+
+func TestEvaluateDoctorDeviceSeatChecks(t *testing.T) {
+	// 1. Agent stopped -> warn with actionable fix mentioning agent.log & codesign.
+	stopped := evaluateDoctorDeviceSeatChecks(devicesLocal{
+		AgentRunning: false,
+		Error:        "Plugged-In Agent is not running",
+	})
+	if len(stopped) != 1 || stopped[0].Level != "warn" || stopped[0].Subject != "seat" {
+		t.Fatalf("stopped checks = %+v, want 1 warn", stopped)
+	}
+	if !strings.Contains(stopped[0].Fix, "code-signature") {
+		t.Errorf("stopped fix should mention code-signature troubleshooting: %q", stopped[0].Fix)
+	}
+
+	// 2. Agent running, required permission missing -> warn with fix.
+	missingReq := evaluateDoctorDeviceSeatChecks(devicesLocal{
+		AgentRunning: true,
+		OSPermissions: map[string]any{
+			"responsible_app": "Plugged-In Agent.app",
+			"entries": []any{
+				map[string]any{"kind": "accessibility", "display_title": "Accessibility", "status": "missing", "detail": "Enable Plugged-In Agent.app in Privacy & Security."},
+				map[string]any{"kind": "screen_recording", "display_title": "Screen Recording", "status": "granted"},
+			},
+		},
+	})
+	if len(missingReq) != 1 || missingReq[0].Level != "warn" || missingReq[0].Name != "os-permissions" {
+		t.Fatalf("missingReq checks = %+v, want 1 os-permissions warn", missingReq)
+	}
+	if !strings.Contains(missingReq[0].Message, "Plugged-In Agent.app") || !strings.Contains(missingReq[0].Fix, "Privacy & Security") {
+		t.Errorf("unexpected missingReq check: %+v", missingReq[0])
+	}
+
+	// 3. Agent running, required permissions granted, optional full_disk_access missing -> ok.
+	healthy := evaluateDoctorDeviceSeatChecks(devicesLocal{
+		AgentRunning: true,
+		OSPermissions: map[string]any{
+			"responsible_app": "Plugged-In Agent.app",
+			"entries": []any{
+				map[string]any{"kind": "accessibility", "status": "granted"},
+				map[string]any{"kind": "screen_recording", "status": "granted"},
+				map[string]any{"kind": "full_disk_access", "status": "missing"},
+			},
+		},
+	})
+	if len(healthy) != 1 || healthy[0].Level != "ok" {
+		t.Fatalf("healthy checks = %+v, want 1 ok", healthy)
+	}
+	if !strings.Contains(healthy[0].Message, "full_disk_access") {
+		t.Errorf("healthy message should note optional full_disk_access: %q", healthy[0].Message)
+	}
+}

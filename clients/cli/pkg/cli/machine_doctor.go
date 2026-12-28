@@ -111,13 +111,14 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		readinessErr error
 		moduleChecks []cliHostCheck
 		modulesErr   error
+		seatChecks   []cliHostCheck
 		view         machinesView
 		machinesErr  error
 		awsStatuses  []awsStatus
 		awsErr       error
 		wg           sync.WaitGroup
 	)
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		result.NetworkSetup = doctorNetworkSetup(ctx, access.client)
@@ -129,6 +130,10 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 	go func() {
 		defer wg.Done()
 		moduleChecks, modulesErr = doctorModuleChecks(ctx, access)
+	}()
+	go func() {
+		defer wg.Done()
+		seatChecks = doctorDeviceSeatChecks(ctx, access)
 	}()
 	go func() {
 		defer wg.Done()
@@ -155,6 +160,9 @@ func collectDaemonDoctor(ctx context.Context, access daemonAccess, localHost, ho
 		result.HostChecks = append(result.HostChecks, moduleChecks...)
 	} else if !isViewUnknownErr(modulesErr) && !isDaemonNotInstalledErr(modulesErr) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("modules view unavailable: %v", refusedAt(modulesErr)))
+	}
+	if len(seatChecks) > 0 {
+		result.HostChecks = append(result.HostChecks, seatChecks...)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		if check, ok := doctorAgentSkillsCheck(home); ok {
@@ -322,6 +330,77 @@ func appendMissingHostDiagChecks(existing, fallback []cliHostCheck) []cliHostChe
 		existing = append(existing, c)
 	}
 	return existing
+}
+
+// doctorDeviceSeatChecks inspects local Plugged-In Agent health and OS permissions from
+// GET /v1/devices/status so `sw doctor` alerts proactively when the seat agent is stopped,
+// rejecting swd (e.g. code-signing mismatch), or missing required OS privacy permissions.
+// Older daemons without /v1/devices/status are skipped cleanly.
+func doctorDeviceSeatChecks(ctx context.Context, access daemonAccess) []cliHostCheck {
+	var status devicesStatus
+	if _, err := access.client.do(ctx, http.MethodGet, devicesStatusPath, nil, &status); err != nil {
+		return nil
+	}
+	return evaluateDoctorDeviceSeatChecks(status.Local)
+}
+
+func evaluateDoctorDeviceSeatChecks(local devicesLocal) []cliHostCheck {
+	if !local.AgentRunning {
+		msg := "local Plugged-In Agent is not running"
+		if local.Error != "" {
+			msg = fmt.Sprintf("local Plugged-In Agent unavailable: %s", local.Error)
+		}
+		fix := "Start Plugged-In Agent.app (or plugged-in-agent.socket on Linux). If it is already running, check ~/Library/Logs/plugged-in/agent.log for seat.sock code-signature mismatches and run `sw devices status`."
+		return []cliHostCheck{{
+			Subject: "seat",
+			Name:    "plugged-in-agent",
+			Level:   "warn",
+			Message: msg,
+			Fix:     fix,
+		}}
+	}
+
+	reqMissing, optMissing := classifyOSPermissions(local.OSPermissions)
+	if len(reqMissing) > 0 {
+		names := make([]string, 0, len(reqMissing))
+		details := make([]string, 0, len(reqMissing))
+		app := ""
+		for _, gap := range reqMissing {
+			names = append(names, cmpOr(gap.Title, gap.Name))
+			if gap.Detail != "" {
+				details = append(details, gap.Detail)
+			}
+			if app == "" && gap.ResponsibleApp != "" {
+				app = gap.ResponsibleApp
+			}
+		}
+		msg := fmt.Sprintf("Plugged-In Agent is running, but missing required OS permissions: %s", strings.Join(names, ", "))
+		if app != "" {
+			msg = fmt.Sprintf("Plugged-In Agent (%s) is missing required OS permissions: %s", app, strings.Join(names, ", "))
+		}
+		fix := strings.Join(details, " ")
+		if fix == "" {
+			fix = "Grant the missing permissions in OS Privacy & Security settings, then run `sw devices status`."
+		}
+		return []cliHostCheck{{
+			Subject: "seat",
+			Name:    "os-permissions",
+			Level:   "warn",
+			Message: msg,
+			Fix:     fix,
+		}}
+	}
+
+	msg := "Plugged-In Agent running and required OS permissions granted."
+	if len(optMissing) > 0 {
+		msg = fmt.Sprintf("Plugged-In Agent running and required OS permissions granted (optional not granted: %s).", formatPermissionGapNames(optMissing))
+	}
+	return []cliHostCheck{{
+		Subject: "seat",
+		Name:    "plugged-in-agent",
+		Level:   "ok",
+		Message: msg,
+	}}
 }
 
 func doctorReadinessChecks(ctx context.Context, access daemonAccess) ([]cliHostCheck, error) {
