@@ -333,7 +333,10 @@ func newIngressStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.
 }
 
 func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
-	var refresh bool
+	var (
+		refresh bool
+		asJSON  bool
+	)
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls", "endpoints"},
@@ -345,9 +348,10 @@ func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			streamsAnnotation:        "true",
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			format := effectiveIngressFormat(options.format, asJSON)
 			view, err := observe(cmd, daemon, viewEndpoints, refresh)
 			if err != nil {
-				return printRefusal(cmd, options.format, err)
+				return printRefusal(cmd, format, err)
 			}
 			rows, err := values[ingressServiceEndpoint](view)
 			if err != nil {
@@ -355,12 +359,13 @@ func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			}
 			localAuthority := localHostName(options.config)
 			peerLabels := loadEnrolledPeerLabels(cmd, daemon)
-			return printObserved(cmd, options.format, view, func(w io.Writer) error {
+			return printObserved(cmd, format, view, func(w io.Writer) error {
 				return renderIngressEndpointsTable(w, rows, 0, localAuthority, peerLabels)
 			})
 		},
 	}
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "Trigger swd's recurring ingress observer before reading the endpoints View")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit JSON output")
 	return cmd
 }
 

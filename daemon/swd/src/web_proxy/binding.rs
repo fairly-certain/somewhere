@@ -27,7 +27,7 @@ use super::routes;
 pub(super) use super::tap::StoredBinding;
 use super::tap::{
     LiveBinding, TapRing, is_live_binding, load_bindings, project_rows, resolve_incarnation,
-    save_bindings, stop_listener, validate_bind_ports,
+    resolve_incarnation_with_hint, save_bindings, stop_listener, validate_bind_ports,
 };
 
 const MAX_TRANSITIONS: usize = 16;
@@ -243,8 +243,13 @@ impl BindingManager {
                         record.machine, record.service
                     ))
                 })?;
-            let incarnation =
-                resolve_incarnation(&ep.machine, &ep.service, ep.port, ep.incarnation.as_deref());
+            let incarnation = resolve_incarnation_with_hint(
+                &ep.machine,
+                &ep.service,
+                ep.port,
+                ep.incarnation.as_deref(),
+                record.pinned_incarnation.as_deref(),
+            );
             return Ok(ResolvedTarget {
                 addr: SocketAddr::from(([127, 0, 0, 1], ep.port)),
                 target_port: ep.port,
@@ -287,8 +292,14 @@ impl BindingManager {
             TargetFailure::Stopped(format!("target machine {} has no address", record.machine))
         })?;
         let incarnation = if listed.allow_loopback {
-            resolve_incarnation(&listed.name, &record.service, record.target_port, None)
-                .or_else(|| listed.generation.clone())
+            resolve_incarnation_with_hint(
+                &listed.name,
+                &record.service,
+                record.target_port,
+                None,
+                record.pinned_incarnation.as_deref(),
+            )
+            .or_else(|| listed.generation.clone())
         } else {
             listed.generation.clone()
         };

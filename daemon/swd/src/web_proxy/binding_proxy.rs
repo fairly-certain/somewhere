@@ -33,6 +33,7 @@ pub(super) const HEADER_BINDING: &str = "x-somewhere-binding";
 pub(super) const HEADER_CONSUMER: &str = "x-somewhere-consumer";
 pub(super) const HEADER_NONCE: &str = "x-somewhere-nonce";
 pub(super) const HEADER_WITNESS_NONCE: &str = "x-somewhere-witness-nonce";
+pub(super) const HEADER_EDGE_DIAGNOSTIC: &str = "x-somewhere-edge-diagnostic";
 
 fn is_valid_witness_nonce(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("wit_") else {
@@ -122,6 +123,9 @@ fn diagnostic(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if let Ok(val) = HeaderValue::from_str(reason) {
+        response.headers_mut().insert(HEADER_EDGE_DIAGNOSTIC, val);
+    }
     response
 }
 
@@ -207,6 +211,7 @@ async fn handle_binding_request(
     req.headers_mut().remove(HEADER_CONSUMER);
     req.headers_mut().remove(HEADER_NONCE);
     req.headers_mut().remove(HEADER_WITNESS_NONCE);
+    req.headers_mut().remove(HEADER_EDGE_DIAGNOSTIC);
 
     let Some(record) = bindings.get_stored(&binding_id) else {
         return diagnostic(
@@ -340,8 +345,11 @@ async fn handle_binding_request(
             {
                 bindings.update_incarnation_mismatch(&binding_id, observed_incarnation.clone());
                 let msg = format!(
-                    "target {}/{} incarnation mismatch: pinned {:?}, observed {:?}",
-                    record.machine, record.service, record.pinned_incarnation, observed_incarnation
+                    "target {}/{} incarnation mismatch: pinned {}, observed {}",
+                    record.machine,
+                    record.service,
+                    record.pinned_incarnation.as_deref().unwrap_or("none"),
+                    observed_incarnation.as_deref().unwrap_or("none"),
                 );
                 return diagnostic(
                     StatusCode::GONE,
@@ -450,7 +458,10 @@ async fn handle_binding_request(
     )
     .await
     {
-        Ok(r) => r,
+        Ok(mut r) => {
+            r.headers_mut().remove(HEADER_EDGE_DIAGNOSTIC);
+            r
+        }
         Err(e) => diagnostic(
             StatusCode::BAD_GATEWAY,
             &accept_snapshot,

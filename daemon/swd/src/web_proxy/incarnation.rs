@@ -27,6 +27,28 @@ pub(super) fn resolve_local_incarnation(
     explicit: Option<&str>,
     service_state_dir: Option<&Path>,
 ) -> Option<String> {
+    resolve_local_incarnation_with_hint(
+        machine,
+        service,
+        port,
+        allow_loopback,
+        explicit,
+        service_state_dir,
+        None,
+    )
+}
+
+/// Like [`resolve_local_incarnation`], with an optional pinned `<boot_id>:pid:<pid>:<start_time>`
+/// hint verified directly against `/proc/<pid>/*` and `/proc/net/tcp{,6}` (zero staleness window).
+pub(super) fn resolve_local_incarnation_with_hint(
+    machine: &str,
+    service: &str,
+    port: u16,
+    allow_loopback: bool,
+    explicit: Option<&str>,
+    service_state_dir: Option<&Path>,
+    hint_incarnation: Option<&str>,
+) -> Option<String> {
     if let Some(value) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(value.to_owned());
     }
@@ -36,6 +58,14 @@ pub(super) fn resolve_local_incarnation(
     {
         return Some(inc);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(hint) = hint_incarnation.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(verified) = verify_hint_port_incarnation(port, hint)
+    {
+        return Some(verified);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = hint_incarnation;
     resolve_port_incarnation(port)
 }
 
@@ -91,27 +121,77 @@ fn choose_listener_pids(
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_port_listeners(port: u16) -> (PortListenerMatch, BTreeMap<u32, String>) {
-    let mut alive_starts = BTreeMap::new();
-    if port == 0 {
-        return (PortListenerMatch::Absent, alive_starts);
-    }
-    let mut loopback_inodes = BTreeSet::new();
-    let mut wildcard_inodes = BTreeSet::new();
+fn collect_port_inodes(port: u16) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let (mut loopback, mut wildcard) = (BTreeSet::new(), BTreeSet::new());
     for (table, ipv6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
         if let Ok(content) = std::fs::read_to_string(table) {
             for (tier, inode) in parse_listening_inodes_tiered(&content, port, ipv6) {
                 match tier {
-                    AddrTier::Loopback => {
-                        loopback_inodes.insert(inode);
-                    }
-                    AddrTier::Wildcard => {
-                        wildcard_inodes.insert(inode);
-                    }
-                }
+                    AddrTier::Loopback => loopback.insert(inode),
+                    AddrTier::Wildcard => wildcard.insert(inode),
+                };
             }
         }
     }
+    (loopback, wildcard)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_hint_pid_incarnation(hint: &str) -> Option<(&str, u32, &str)> {
+    let (boot_id, rest) = hint.split_once(":pid:")?;
+    let (pid_str, start_time) = rest.split_once(':')?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    if boot_id.is_empty() || pid == 0 || start_time.is_empty() || start_time.contains(':') {
+        return None;
+    }
+    Some((boot_id, pid, start_time))
+}
+
+#[cfg(target_os = "linux")]
+fn pid_owns_all_active_tier(pid: u32, loopback: &BTreeSet<u64>, wildcard: &BTreeSet<u64>) -> bool {
+    let active = if !loopback.is_empty() {
+        loopback
+    } else if !wildcard.is_empty() {
+        wildcard
+    } else {
+        return false;
+    };
+    let targets: BTreeMap<String, u64> = active
+        .iter()
+        .map(|inode| (format!("socket:[{inode}]"), *inode))
+        .collect();
+    let owned: BTreeSet<u64> = pid_owned_inodes(pid, &targets).into_iter().collect();
+    owned.len() == active.len()
+}
+
+#[cfg(target_os = "linux")]
+fn verify_hint_port_incarnation(port: u16, hint: &str) -> Option<String> {
+    let (boot_id, pid, start_time) = parse_hint_pid_incarnation(hint)?;
+    if port == 0
+        || read_boot_id().as_deref() != Some(boot_id)
+        || read_alive_proc_start_time(pid).as_deref() != Some(start_time)
+    {
+        return None;
+    }
+    let (loopback, wildcard) = collect_port_inodes(port);
+    pid_owns_all_active_tier(pid, &loopback, &wildcard).then(|| hint.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_port_listeners(port: u16) -> (PortListenerMatch, BTreeMap<u32, String>) {
+    if port == 0 {
+        return (PortListenerMatch::Absent, BTreeMap::new());
+    }
+    let (loopback_inodes, wildcard_inodes) = collect_port_inodes(port);
+    resolve_port_listeners_from_inodes(&loopback_inodes, &wildcard_inodes)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_port_listeners_from_inodes(
+    loopback_inodes: &BTreeSet<u64>,
+    wildcard_inodes: &BTreeSet<u64>,
+) -> (PortListenerMatch, BTreeMap<u32, String>) {
+    let mut alive_starts = BTreeMap::new();
     if loopback_inodes.is_empty() && wildcard_inodes.is_empty() {
         return (PortListenerMatch::Absent, alive_starts);
     }
@@ -141,7 +221,7 @@ fn resolve_port_listeners(port: u16) -> (PortListenerMatch, BTreeMap<u32, String
             inode_owners.entry(inode).or_default().push(pid);
         }
     }
-    let chosen = choose_listener_pids(&loopback_inodes, &wildcard_inodes, &inode_owners);
+    let chosen = choose_listener_pids(loopback_inodes, wildcard_inodes, &inode_owners);
     (chosen, alive_starts)
 }
 
@@ -202,6 +282,28 @@ fn current_uid() -> Option<u32> {
     std::env::var("UID").ok()?.parse::<u32>().ok()
 }
 
+#[cfg(target_os = "linux")]
+struct PortProbeCache(
+    Option<(BTreeSet<u64>, BTreeSet<u64>)>,
+    Option<PortListenerMatch>,
+);
+
+#[cfg(target_os = "linux")]
+impl PortProbeCache {
+    fn corroborates(&mut self, expected_port: u16, managed_pid: u32) -> bool {
+        let (lo, wc) = self
+            .0
+            .get_or_insert_with(|| collect_port_inodes(expected_port));
+        if (lo.is_empty() && wc.is_empty()) || pid_owns_all_active_tier(managed_pid, lo, wc) {
+            return true;
+        }
+        let listeners = self
+            .1
+            .get_or_insert_with(|| resolve_port_listeners_from_inodes(lo, wc).0);
+        is_pid_corroborated(managed_pid, listeners, read_proc_ppid)
+    }
+}
+
 fn resolve_managed_state_incarnation(
     machine: &str,
     service: &str,
@@ -220,13 +322,13 @@ fn resolve_managed_state_incarnation(
         }
     };
     #[cfg(target_os = "linux")]
-    let live_listeners = (expected_port > 0).then(|| resolve_port_listeners(expected_port).0);
+    let mut live_cache = PortProbeCache(None, None);
     #[cfg(not(target_os = "linux"))]
-    let live_listeners = None::<()>;
+    let mut live_cache = ();
 
     let direct_name = format!("host:{machine}:{service}");
     let direct_path = base.join(&direct_name).join("state.json");
-    if let Some(inc) = read_state_json_incarnation(&direct_path, expected_port, &live_listeners) {
+    if let Some(inc) = read_state_json_incarnation(&direct_path, expected_port, &mut live_cache) {
         return Some(inc);
     }
     let suffix = format!(":{direct_name}");
@@ -244,7 +346,7 @@ fn resolve_managed_state_incarnation(
     {
         let mut matched = BTreeSet::new();
         for path in ctx_paths {
-            if let Some(inc) = read_state_json_incarnation(&path, expected_port, &live_listeners) {
+            if let Some(inc) = read_state_json_incarnation(&path, expected_port, &mut live_cache) {
                 matched.insert(inc);
             }
         }
@@ -257,7 +359,7 @@ fn resolve_managed_state_incarnation(
     #[cfg(not(any(target_os = "linux", test)))]
     {
         for path in ctx_paths {
-            if let Some(inc) = read_state_json_incarnation(&path, expected_port, &live_listeners) {
+            if let Some(inc) = read_state_json_incarnation(&path, expected_port, &mut live_cache) {
                 return Some(inc);
             }
         }
@@ -268,12 +370,9 @@ fn resolve_managed_state_incarnation(
 #[cfg(target_os = "linux")]
 fn is_pid_corroborated(
     managed_pid: u32,
-    live_listeners: &Option<PortListenerMatch>,
+    matched: &PortListenerMatch,
     mut read_ppid: impl FnMut(u32) -> Option<u32>,
 ) -> bool {
-    let Some(matched) = live_listeners else {
-        return true;
-    };
     match matched {
         PortListenerMatch::Absent => true,
         PortListenerMatch::Ambiguous => false,
@@ -313,7 +412,7 @@ fn is_same_or_ancestor(
 fn read_state_json_incarnation(
     path: &Path,
     expected_port: u16,
-    live_listeners: &Option<PortListenerMatch>,
+    live_cache: &mut PortProbeCache,
 ) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -361,7 +460,7 @@ fn read_state_json_incarnation(
     if actual != start_time {
         return None;
     }
-    if expected_port > 0 && !is_pid_corroborated(pid, live_listeners, read_proc_ppid) {
+    if expected_port > 0 && !live_cache.corroborates(expected_port, pid) {
         return None;
     }
     Some(format!("{current_boot}:{invocation_id}"))
@@ -371,7 +470,7 @@ fn read_state_json_incarnation(
 fn read_state_json_incarnation(
     path: &Path,
     expected_port: u16,
-    _live_listeners: &Option<()>,
+    _live_cache: &mut (),
 ) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -406,9 +505,18 @@ fn read_state_json_incarnation(
 
 #[cfg(target_os = "linux")]
 fn read_boot_id() -> Option<String> {
+    static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(id) = BOOT_ID.get() {
+        return Some(id.clone());
+    }
     let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    if trimmed.is_empty() {
+        return None;
+    }
+    let owned = trimmed.to_owned();
+    let _ = BOOT_ID.set(owned.clone());
+    Some(owned)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -464,16 +572,9 @@ fn parse_listening_inodes_tiered(content: &str, port: u16, ipv6: bool) -> Vec<(A
     let mut inodes = Vec::new();
     for line in content.lines() {
         let mut cols = line.split_whitespace();
-        let Some(_sl) = cols.next() else {
-            continue;
-        };
-        let Some(local_addr) = cols.next() else {
-            continue;
-        };
-        let Some(_rem_addr) = cols.next() else {
-            continue;
-        };
-        let Some(state) = cols.next() else {
+        let (Some(_), Some(local_addr), Some(_), Some(state)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
             continue;
         };
         if !state.eq_ignore_ascii_case("0A") {
@@ -482,20 +583,14 @@ fn parse_listening_inodes_tiered(content: &str, port: u16, ipv6: bool) -> Vec<(A
         let Some((ip_hex, port_hex)) = local_addr.rsplit_once(':') else {
             continue;
         };
-        let Ok(parsed_port) = u16::from_str_radix(port_hex, 16) else {
-            continue;
-        };
-        if parsed_port != port {
+        if u16::from_str_radix(port_hex, 16).ok() != Some(port) {
             continue;
         }
         let Some(tier) = classify_proc_addr(ip_hex, ipv6) else {
             continue;
         };
         // After state (col 3): tx/rx (4), tr/tm (5), retrnsmt (6), uid (7), timeout (8), inode (9).
-        let Some(inode_str) = cols.nth(5) else {
-            continue;
-        };
-        if let Ok(inode) = inode_str.parse::<u64>()
+        if let Some(inode) = cols.nth(5).and_then(|s| s.parse::<u64>().ok())
             && inode > 0
         {
             inodes.push((tier, inode));
@@ -830,5 +925,151 @@ mod tests {
 
         drop(listener);
         assert_eq!(resolve_port_incarnation(port), None);
+    }
+
+    #[test]
+    fn parses_hint_pid_incarnation_strictly() {
+        assert_eq!(
+            parse_hint_pid_incarnation("boot-1:pid:1234:98765"),
+            Some(("boot-1", 1234, "98765"))
+        );
+        for bad in [
+            "",
+            "boot-1:inv-42",
+            ":pid:1234:98765",
+            "boot-1:pid:0:98765",
+            "boot-1:pid:abc:98765",
+            "boot-1:pid:1234:",
+            "boot-1:pid:1234:98:76",
+        ] {
+            assert_eq!(parse_hint_pid_incarnation(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hint_fast_path_verifies_live_detects_drop_restart_and_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let my_pid = std::process::id();
+        let boot_id = read_boot_id().unwrap();
+        let start_time = read_alive_proc_start_time(my_pid).unwrap();
+        let hint = format!("{boot_id}:pid:{my_pid}:{start_time}");
+
+        // Fast path matches live listener directly.
+        assert_eq!(
+            verify_hint_port_incarnation(port, &hint),
+            Some(hint.clone())
+        );
+        assert_eq!(
+            resolve_local_incarnation_with_hint(
+                "unmanaged",
+                "api",
+                port,
+                true,
+                None,
+                Some(dir.path()),
+                Some(&hint),
+            ),
+            Some(hint.clone())
+        );
+
+        // Wrong boot_id, start_time, or PID immediately miss the fast path.
+        assert_eq!(
+            verify_hint_port_incarnation(port, &format!("other-boot:pid:{my_pid}:{start_time}")),
+            None
+        );
+        assert_eq!(
+            verify_hint_port_incarnation(port, &format!("{boot_id}:pid:{my_pid}:1")),
+            None
+        );
+        assert_eq!(
+            verify_hint_port_incarnation(port, &format!("{boot_id}:pid:1:{start_time}")),
+            None
+        );
+
+        // Extra unowned inode in active tier (e.g., SO_REUSEPORT peer) fails fast path.
+        let (loopback, wildcard) = collect_port_inodes(port);
+        assert!(pid_owns_all_active_tier(my_pid, &loopback, &wildcard));
+        let mut ambiguous_loopback = loopback.clone();
+        ambiguous_loopback.insert(u64::MAX - 1);
+        assert!(!pid_owns_all_active_tier(
+            my_pid,
+            &ambiguous_loopback,
+            &wildcard
+        ));
+
+        // Dropping the listener immediately invalidates the hint with zero staleness.
+        drop(listener);
+        assert_eq!(verify_hint_port_incarnation(port, &hint), None);
+        assert_eq!(
+            resolve_local_incarnation_with_hint(
+                "unmanaged",
+                "api",
+                port,
+                true,
+                None,
+                Some(dir.path()),
+                Some(&hint),
+            ),
+            None
+        );
+
+        // Rebinding same port to a new socket with a stale hint detects live socket cleanly.
+        let listener2 = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let stale_hint = format!("{boot_id}:pid:{my_pid}:1");
+        assert_eq!(verify_hint_port_incarnation(port, &stale_hint), None);
+        assert_eq!(
+            resolve_local_incarnation_with_hint(
+                "unmanaged",
+                "api",
+                port,
+                true,
+                None,
+                Some(dir.path()),
+                Some(&stale_hint),
+            ),
+            Some(hint.clone())
+        );
+
+        // Managed state.json still takes precedence over a :pid: hint on the same port.
+        let svc_dir = dir.path().join("host:managed:api");
+        std::fs::create_dir_all(&svc_dir).unwrap();
+        sw_store::durable::replace(
+            &svc_dir.join("state.json"),
+            serde_json::json!({
+                "state": "running",
+                "invocation_id": "inv-priority",
+                "boot_id": boot_id,
+                "pid": my_pid,
+                "start_time": start_time,
+                "port": port,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_local_incarnation_with_hint(
+                "managed",
+                "api",
+                port,
+                true,
+                None,
+                Some(dir.path()),
+                Some(&hint),
+            ),
+            Some(format!("{boot_id}:inv-priority"))
+        );
+
+        // Fast path and full scan stay consistent on a steady-state live listener.
+        assert_eq!(
+            verify_hint_port_incarnation(port, &hint),
+            Some(hint.clone())
+        );
+        assert_eq!(resolve_port_incarnation(port), Some(hint));
+
+        drop(listener2);
     }
 }

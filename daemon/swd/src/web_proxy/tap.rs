@@ -63,7 +63,19 @@ pub(super) fn resolve_incarnation(
     port: u16,
     explicit: Option<&str>,
 ) -> Option<String> {
-    super::incarnation::resolve_local_incarnation(machine, service, port, true, explicit, None)
+    resolve_incarnation_with_hint(machine, service, port, explicit, None)
+}
+
+pub(super) fn resolve_incarnation_with_hint(
+    machine: &str,
+    service: &str,
+    port: u16,
+    explicit: Option<&str>,
+    hint: Option<&str>,
+) -> Option<String> {
+    super::incarnation::resolve_local_incarnation_with_hint(
+        machine, service, port, true, explicit, None, hint,
+    )
 }
 
 /// Bounded FIFO ring of redacted [`TapSummary`] entries kept strictly in RAM.

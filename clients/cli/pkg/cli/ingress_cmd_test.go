@@ -197,6 +197,23 @@ func TestIngressListProjectsLocalEndpointsAndBlanksRemoteAuthorities(t *testing.
 	if !strings.Contains(stdout, "(remote: remote-mac)") {
 		t.Fatalf("remote endpoint should show owning authority:\n%s", stdout)
 	}
+
+	jsonOut, _, err := f.run(nil, "ingress", "list", "--json")
+	if err != nil {
+		t.Fatalf("ingress list --json failed: %v", err)
+	}
+	var envelope struct {
+		View string `json:"view"`
+		Rows []struct {
+			Current ingressServiceEndpoint `json:"current"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &envelope); err != nil {
+		t.Fatalf("ingress list --json emitted invalid JSON: %v\n%s", err, jsonOut)
+	}
+	if envelope.View != "endpoints" || len(envelope.Rows) != 2 || envelope.Rows[0].Current.Machine != "int-1" || envelope.Rows[1].Current.Machine != "int-2" {
+		t.Fatalf("unexpected ingress list --json payload: %+v\nraw:\n%s", envelope, jsonOut)
+	}
 }
 
 func TestIngressPinAndUnpinCommands(t *testing.T) {
