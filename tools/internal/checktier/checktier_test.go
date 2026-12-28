@@ -701,7 +701,7 @@ func TestTypeScriptChangesArePlacedAndRunBunTest(t *testing.T) {
 	noLock.Exists = func(p string) bool { return p != "bun.lock" }
 	noLockPlan := Choose(Smoke, noLock)
 	hasNot(t, noLockPlan, "bun install --frozen-lockfile --offline")
-	has(t, noLockPlan, "bun test providers/compute/boat/test sdk/ts/alchemy/test")
+	has(t, noLockPlan, "bun test --parallel --timeout 15000 providers/compute/boat/test sdk/ts/alchemy/test")
 
 	// Routing for clients/ts/, root package.json / bun.lock, and evals/fixtures/gwr-two-branch/.
 	for _, tc := range []struct {
@@ -741,7 +741,7 @@ func TestTypeScriptChangesArePlacedAndRunBunTest(t *testing.T) {
 				t.Errorf("%v should be placed, got: %s", tc.changed, line)
 			}
 		}
-		has(t, p, "bun install --frozen-lockfile --offline", "bun test "+strings.Join(tc.want, " "))
+		has(t, p, "bun install --frozen-lockfile --offline", "bun test --parallel --timeout 15000 "+strings.Join(tc.want, " "))
 	}
 }
 

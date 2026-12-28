@@ -990,13 +990,13 @@ func typescript(b planner, in Inputs, c change) {
 		})
 	}
 	if len(testDirs) > 0 {
-		b.say("TypeScript: %s changed: bun test over %s, about 1 s", listed(files), listed(testDirs))
+		b.say("TypeScript: %s changed: bun test --parallel over %s", listed(files), listed(testDirs))
 		b.add(Step{
 			Group:      First,
 			Chain:      chain,
 			Concurrent: true,
 			Why:        "TypeScript tests for the changed SDKs, providers and blueprints",
-			Args:       append([]string{in.Tools.Bun, "test"}, testDirs...),
+			Args:       append([]string{in.Tools.Bun, "test", "--parallel", "--timeout", "15000"}, testDirs...),
 		})
 	}
 	for _, pkgDir := range typecheckDirs {
