@@ -183,6 +183,16 @@ pub(crate) async fn run_services(
     op: &OperationContext,
     request: &LifecycleRequest,
 ) -> Result<StageReport, ProviderError> {
+    if request.no_credentials {
+        let mut result = Map::new();
+        result.insert("machine".into(), json!(request.machine));
+        result.insert("action".into(), json!("created-without-credentials"));
+        return Ok(StageReport {
+            stage: Stage::Services,
+            ran: false,
+            result,
+        });
+    }
     let branch = GuestProfile::branch_of(request);
     let phase = if request.repair { "repair" } else { "ticket" };
     let (script, bundle_sha256) =
@@ -330,6 +340,18 @@ pub(crate) async fn lookup_provenance(
     request: &LifecycleRequest,
     stage: Stage,
 ) -> Result<StageLookup, ProviderError> {
+    if request.no_credentials {
+        let mut result = Map::new();
+        result.insert("machine".into(), json!(request.machine));
+        result.insert("action".into(), json!("created-without-credentials"));
+        return Ok(StageLookup::InPlace {
+            report: StageReport {
+                stage,
+                ran: false,
+                result,
+            },
+        });
+    }
     let branch = GuestProfile::branch_of(request);
     let remote = format!("{}/{PROVENANCE_GUEST_PATH}", profile.guest_home());
     let Some(bytes) = guest_io::read_file(executor, op, &request.machine, &remote).await? else {

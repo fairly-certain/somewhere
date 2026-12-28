@@ -526,6 +526,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn firecracker_services_skip_cleanly_when_no_credentials_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let fake = FakeGuest::new();
+        let verbs = test_verbs(&fake);
+        let profile = test_profile(dir.path().to_path_buf(), clock.clone());
+        let mut req = test_request();
+        req.no_credentials = true;
+        let op = test_op(&clock);
+        *fake.inherited_recipe.lock().unwrap() = InheritedRecipe::Present("a".repeat(64));
+
+        let lookup = lookup_stage(&verbs, &profile, &op.lookup(), &req, Stage::Services)
+            .await
+            .unwrap();
+        assert!(matches!(
+            lookup,
+            StageLookup::InPlace { ref report }
+                if !report.ran && report.result["action"] == json!("created-without-credentials")
+        ));
+
+        let report = run_stage(&verbs, &profile, &op, &req, Stage::Services)
+            .await
+            .unwrap();
+        assert!(!report.ran);
+        assert_eq!(
+            report.result["action"],
+            json!("created-without-credentials")
+        );
+        assert!(
+            fake.calls.lock().unwrap().is_empty(),
+            "no guest provision.sh calls should run when no_credentials is true"
+        );
+    }
+
+    #[tokio::test]
     async fn firecracker_services_propagate_inherited_recipe_transport_failure() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
