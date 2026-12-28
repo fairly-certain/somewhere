@@ -291,6 +291,22 @@ impl ObservedStore {
             .cloned()
     }
 
+    /// Returns true when an attached observed listener matches `(machine, port)`.
+    /// Accepts either a bare machine name or an `_observed/<machine>` qualified name.
+    pub(super) fn has_port(&self, machine: &str, port: u16) -> bool {
+        let bare = machine
+            .split_once('/')
+            .and_then(|(provider, name)| (provider == OBSERVED_PROVIDER).then_some(name))
+            .unwrap_or(machine);
+        let guard = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .values()
+            .any(|ep| ep.machine == bare && ep.port == port)
+    }
+
     /// Returns all currently attached observed endpoints.
     #[cfg(test)]
     pub(super) fn list(&self) -> Vec<ObservedEndpoint> {

@@ -219,7 +219,7 @@ fn read_command(fallback: Option<&str>) -> Vec<String> {
 
 /// Reads a host-local per-enrolment routes file directly from disk without following symlinks,
 /// rejecting non-regular files, and bounding reads to [`routes::MAX_FILE_BYTES`].
-fn read_local_routes_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+pub(super) fn read_local_routes_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
 
     let mut options = std::fs::OpenOptions::new();

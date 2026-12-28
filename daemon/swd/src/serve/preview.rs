@@ -10,18 +10,21 @@
 //!    - For public/tokenized cloud previews on the peer (e.g. Boat), return the peer's resolved
 //!      URL + ephemeral `launch_url` directly to the local browser.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use jiff::Timestamp;
 use sw_family_machines::PreviewUrlSlot;
 use sw_federation::{Federation, PeerPreviewAnswer, PeerPreviewBackend};
-use sw_kernel::{DaemonId, DaemonIdentity, EffectError, EffectFuture};
+use sw_kernel::{Code, DaemonId, DaemonIdentity, EffectError, EffectFuture, Reason};
 use sw_transport::{PreviewUrlAnswer, PreviewUrls};
 
 use crate::web_proxy::WebProxy;
 
 #[derive(Debug)]
-struct Backend(Arc<PreviewUrlSlot>);
+struct Backend {
+    slot: Arc<PreviewUrlSlot>,
+    web_proxy: Weak<WebProxy>,
+}
 
 impl PeerPreviewBackend for Backend {
     fn resolve_preview(
@@ -34,7 +37,7 @@ impl PeerPreviewBackend for Backend {
     ) -> EffectFuture<'_, Result<PeerPreviewAnswer, EffectError>> {
         Box::pin(async move {
             let resolved = self
-                .0
+                .slot
                 .resolve(&machine, port, instance.as_deref(), daemon, now)
                 .await?;
             let r = resolved.result;
@@ -64,8 +67,18 @@ impl PeerPreviewBackend for Backend {
         now: Timestamp,
     ) -> EffectFuture<'_, Result<(String, u16), EffectError>> {
         Box::pin(async move {
-            self.0
-                .resolve_tcp_target_checked(
+            let Some(web_proxy) = self.web_proxy.upgrade() else {
+                return Err(EffectError {
+                    code: Code::AuthorityUnavailable,
+                    reason: Reason::new("SW_INGRESS_UNAVAILABLE"),
+                    message: "local web proxy is no longer running".into(),
+                    retryable: false,
+                    chain: Vec::new(),
+                });
+            };
+            web_proxy
+                .resolve_peer_tcp_target(
+                    &self.slot,
                     &machine,
                     port,
                     instance.as_deref(),
@@ -251,7 +264,10 @@ pub(super) fn adapter(
     federation: Arc<Federation>,
     web_proxy: Arc<WebProxy>,
 ) -> Arc<dyn PreviewUrls> {
-    federation.set_preview_backend(Arc::new(Backend(slot.clone())));
+    federation.set_preview_backend(Arc::new(Backend {
+        slot: slot.clone(),
+        web_proxy: Arc::downgrade(&web_proxy),
+    }));
     Arc::new(Adapter {
         slot,
         federation,

@@ -15,7 +15,7 @@ use super::upstream::{
     BoxStream, CloudResolver, CloudTarget, PeerDialer, PeerEndpointTarget, WakeController,
 };
 
-type DialCall = (String, String, u16, Option<String>);
+type DialCall = (String, String, u16, Option<String>, Option<String>);
 
 pub(super) struct FakePeerDialer {
     peer_label: String,
@@ -24,6 +24,7 @@ pub(super) struct FakePeerDialer {
     expected_generation: Option<String>,
     peer_ports: Mutex<Vec<u16>>,
     pub(super) named: Vec<(String, String, PeerEndpointTarget)>,
+    pub(super) numeric: Vec<(String, u16, PeerEndpointTarget)>,
     pub(super) calls: Mutex<Vec<DialCall>>,
 }
 
@@ -41,6 +42,7 @@ impl FakePeerDialer {
             expected_generation: expected_generation.map(str::to_owned),
             peer_ports: Mutex::new(Vec::new()),
             named: Vec::new(),
+            numeric: Vec::new(),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -78,8 +80,16 @@ impl PeerDialer for FakePeerDialer {
                 .map(|(_, _, t)| t.clone());
         }
         let guest_port = port?;
+        if let Some((_, _, target)) = self
+            .numeric
+            .iter()
+            .find(|(m, p, _)| m == machine && *p == guest_port)
+        {
+            return Some(target.clone());
+        }
         Some(PeerEndpointTarget {
             port: guest_port,
+            provider_instance: None,
             machine_generation: self.endpoint_generation(owner, machine, guest_port),
             host_rewrite: HostRewrite::Preserve,
         })
@@ -94,13 +104,14 @@ impl PeerDialer for FakePeerDialer {
         owner: &str,
         machine: &str,
         port: u16,
-        _instance: Option<&str>,
+        instance: Option<&str>,
         generation: Option<&str>,
     ) -> EffectFuture<'_, Result<BoxStream, String>> {
         self.calls.lock().unwrap().push((
             owner.to_owned(),
             machine.to_owned(),
             port,
+            instance.map(str::to_owned),
             generation.map(str::to_owned),
         ));
         let backend_port = self.backend_port;
@@ -217,6 +228,7 @@ async fn peer_tunnel_routes_sw_localhost_and_mux_hosts_with_cookie_guard() {
         "dmn_linux".into(),
         "int-remote".into(),
         remote_port,
+        None,
         Some("res_fc_int-remote:42".into()),
     );
     assert_eq!(

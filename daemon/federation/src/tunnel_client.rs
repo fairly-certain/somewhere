@@ -201,6 +201,26 @@ impl Federation {
         machine: &str,
         expected: &str,
     ) -> Result<(), EffectError> {
+        self.verify_machine_generation_in_instance(machine, None, expected)
+            .await
+    }
+
+    /// Scoped variant of [`Self::verify_machine_generation`] filtering `machines` View rows by
+    /// `provider_instance` when `instance` is provided and refusing pinned `_observed` requests.
+    pub(crate) async fn verify_machine_generation_in_instance(
+        &self,
+        machine: &str,
+        instance: Option<&str>,
+        expected: &str,
+    ) -> Result<(), EffectError> {
+        let want_instance = instance.map(str::trim).filter(|s| !s.is_empty());
+        if want_instance == Some("_observed") && !expected.trim().is_empty() {
+            return Err(peers::failed(
+                Code::Failed,
+                Reason::new("SW_INGRESS_PIN_STALE"),
+                format!("observed endpoint {machine} does not carry a machine generation"),
+            ));
+        }
         let Ok(daemon) = self.daemon() else {
             return Ok(());
         };
@@ -222,33 +242,59 @@ impl Federation {
         else {
             return Ok(());
         };
-        let bare = machine.rsplit_once('/').map_or(machine, |(_, name)| name);
-        for row in &page.rows {
-            let cur = row.get("current").unwrap_or(row);
-            let row_machine = cur.get("machine").and_then(|v| v.as_str()).unwrap_or("");
-            let row_bare = row_machine
-                .rsplit_once('/')
-                .map_or(row_machine, |(_, name)| name);
-            if row_machine != machine && row_bare != bare {
-                continue;
-            }
-            if let (Some(id), Some(gen_num)) = (
-                cur.pointer("/resource/id").and_then(|v| v.as_str()),
-                cur.pointer("/resource/generation").and_then(|v| v.as_i64()),
-            ) {
-                let actual = format!("{id}:{gen_num}");
-                if actual != expected {
-                    return Err(peers::failed(
-                        Code::Failed,
-                        Reason::new("SW_INGRESS_PIN_STALE"),
-                        format!("{machine} is at generation {actual}, not requested {expected}"),
-                    ));
-                }
-                return Ok(());
-            }
-        }
-        Ok(())
+        check_machine_generation_rows(&page.rows, machine, want_instance, expected)
     }
+}
+
+fn check_machine_generation_rows(
+    rows: &[serde_json::Value],
+    machine: &str,
+    want_instance: Option<&str>,
+    expected: &str,
+) -> Result<(), EffectError> {
+    if want_instance == Some("_observed") && !expected.trim().is_empty() {
+        return Err(peers::failed(
+            Code::Failed,
+            Reason::new("SW_INGRESS_PIN_STALE"),
+            format!("observed endpoint {machine} does not carry a machine generation"),
+        ));
+    }
+    let bare = machine.rsplit_once('/').map_or(machine, |(_, name)| name);
+    for row in rows {
+        let cur = row.get("current").unwrap_or(row);
+        if let Some(want) = want_instance
+            && let Some(row_inst) = cur
+                .get("provider_instance")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && row_inst != want
+        {
+            continue;
+        }
+        let row_machine = cur.get("machine").and_then(|v| v.as_str()).unwrap_or("");
+        let row_bare = row_machine
+            .rsplit_once('/')
+            .map_or(row_machine, |(_, name)| name);
+        if row_machine != machine && row_bare != bare {
+            continue;
+        }
+        if let (Some(id), Some(gen_num)) = (
+            cur.pointer("/resource/id").and_then(|v| v.as_str()),
+            cur.pointer("/resource/generation").and_then(|v| v.as_i64()),
+        ) {
+            let actual = format!("{id}:{gen_num}");
+            if actual != expected {
+                return Err(peers::failed(
+                    Code::Failed,
+                    Reason::new("SW_INGRESS_PIN_STALE"),
+                    format!("{machine} is at generation {actual}, not requested {expected}"),
+                ));
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 impl PeerClient {
@@ -386,5 +432,56 @@ impl PeerClient {
             body: upgraded,
             identity,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn verify_machine_generation_scopes_by_instance_and_rejects_pinned_observed() {
+        let rows = vec![
+            json!({
+                "current": {
+                    "machine": "firecracker/app",
+                    "provider_instance": "local",
+                    "resource": { "id": "res_local", "generation": 1 }
+                }
+            }),
+            json!({
+                "current": {
+                    "machine": "hostdir/app",
+                    "provider_instance": "hostdir",
+                    "resource": { "id": "res_hostdir", "generation": 4 }
+                }
+            }),
+            json!({
+                "current": {
+                    "machine": "legacy/only",
+                    "resource": { "id": "res_legacy", "generation": 2 }
+                }
+            }),
+        ];
+
+        assert!(
+            check_machine_generation_rows(&rows, "app", Some("hostdir"), "res_hostdir:4").is_ok()
+        );
+        let stale = check_machine_generation_rows(&rows, "app", Some("hostdir"), "res_local:1")
+            .unwrap_err();
+        assert_eq!(stale.reason.as_str(), "SW_INGRESS_PIN_STALE");
+
+        let obs_err =
+            check_machine_generation_rows(&rows, "app", Some("_observed"), "res_hostdir:4")
+                .unwrap_err();
+        assert_eq!(obs_err.reason.as_str(), "SW_INGRESS_PIN_STALE");
+        assert!(check_machine_generation_rows(&rows, "app", Some("_observed"), "").is_ok());
+
+        // Rows missing provider_instance still fence when matched by machine name.
+        let legacy_stale =
+            check_machine_generation_rows(&rows, "only", Some("hostdir"), "res_legacy:9")
+                .unwrap_err();
+        assert_eq!(legacy_stale.reason.as_str(), "SW_INGRESS_PIN_STALE");
     }
 }

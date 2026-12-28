@@ -319,6 +319,117 @@ pub(super) fn select_managed_endpoint(
 }
 
 impl WebProxy {
+    /// Returns true when an attached observed host listener matches `(machine, port)`.
+    pub(crate) fn has_observed_port(&self, machine: &str, port: u16) -> bool {
+        self.observed
+            .get()
+            .is_some_and(|store| store.has_port(machine, port))
+    }
+
+    /// Verifies that a peer tunnel to an `allow_loopback` (`Isolation::Process` / `hostdir`)
+    /// machine targets an explicitly declared route port. Checks cached `known.routes` first
+    /// when the cached identity matches `listed`, falling back to a safe `O_NOFOLLOW` read of
+    /// `listed.routes_file` when cold, stale, or missing the requested port. Fails closed when
+    /// the machine is unlisted, stopped, non-`allow_loopback`, or does not declare `port`.
+    pub(crate) async fn verify_host_tunnel_port(
+        &self,
+        lookup: &str,
+        port: u16,
+    ) -> Result<(), String> {
+        let listed = self
+            .listed(lookup)
+            .await
+            .map_err(|e| format!("cannot verify host tunnel routes for {lookup}: {e:?}"))?;
+        let Some(listed) = listed else {
+            return Err(format!(
+                "{lookup} is not listed by the local web proxy to verify declared routes"
+            ));
+        };
+        if !listed.allow_loopback {
+            return Err(format!("{lookup} is not a host-loopback process instance"));
+        }
+        if !listed.running {
+            return Err(format!("{lookup} is {}, not running", listed.state));
+        }
+        let cached_has_port = {
+            let state = self.state();
+            state
+                .known
+                .get(&(listed.provider_instance.clone(), listed.name.clone()))
+                .filter(|k| !k.identity_changed(&listed))
+                .and_then(|k| k.routes.as_ref())
+                .is_some_and(|rs| rs.iter().any(|r| r.port == port))
+        };
+        if cached_has_port {
+            return Ok(());
+        }
+        let bytes = match listed.routes_file.as_deref() {
+            Some(path) => super::machines::read_local_routes_file(path)?,
+            None => Vec::new(),
+        };
+        let (parsed, _problems) = routes::parse(&bytes);
+        if parsed.iter().any(|r| r.port == port) {
+            return Ok(());
+        }
+        Err(format!(
+            "{lookup} declares no service on port {port}; add \"<service> {port}\" to its routes file"
+        ))
+    }
+
+    /// Shared implementation of `PeerPreviewBackend::resolve_tcp_target`: enforces
+    /// generation/port guards for `_observed` endpoints and requires an explicitly declared
+    /// route (cached `known.routes` or `O_NOFOLLOW` `read_local_routes_file`) for
+    /// `Isolation::Process` (`hostdir`) targets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_peer_tcp_target(
+        &self,
+        slot: &sw_family_machines::PreviewUrlSlot,
+        machine: &str,
+        port: u16,
+        instance: Option<&str>,
+        generation: Option<&str>,
+        daemon: sw_kernel::DaemonIdentity,
+        now: jiff::Timestamp,
+    ) -> Result<(String, u16), sw_kernel::EffectError> {
+        let trimmed_instance = instance.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_instance == Some(super::observed::OBSERVED_PROVIDER) {
+            if generation.is_some_and(|g| !g.trim().is_empty()) {
+                return Err(crate::error::err_failed(
+                    sw_kernel::Reason::new("SW_INGRESS_PIN_STALE"),
+                    format!(
+                        "observed endpoint {machine} does not carry a machine generation; refusing pinned tunnel request"
+                    ),
+                ));
+            }
+            if port == 0 || !self.has_observed_port(machine, port) {
+                return Err(crate::error::err_failed(
+                    sw_kernel::Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
+                    format!("observed endpoint {machine} has no attached listener on port {port}"),
+                ));
+            }
+            return Ok(("127.0.0.1".to_owned(), port));
+        }
+        let (host, resolved_port) = slot
+            .resolve_tcp_target_checked(machine, port, trimmed_instance, generation, daemon, now)
+            .await?;
+        if slot.is_process_target(machine, trimmed_instance) {
+            let bare = machine.rsplit_once('/').map_or(machine, |(_, name)| name);
+            let lookup = match trimmed_instance {
+                Some(inst) => format!("{inst}/{bare}"),
+                None => machine.to_owned(),
+            };
+            self.verify_host_tunnel_port(&lookup, resolved_port)
+                .await
+                .map_err(|msg| {
+                    crate::error::err_failed(
+                        sw_kernel::Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
+                        msg,
+                    )
+                })?;
+        }
+        Ok((host, resolved_port))
+    }
+
     /// Where a mux request for `name` and `target` (service name or guest port) goes. It never
     /// starts a machine and returns `(target_addr, guest_port, host_rewrite)`.
     /// Machine-backed routes take priority over observed host listeners so an observed attach

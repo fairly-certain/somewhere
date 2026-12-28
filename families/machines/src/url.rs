@@ -137,6 +137,15 @@ impl PreviewUrlSlot {
         resolve_with_instances(instances, machine, port, instance, &op).await
     }
 
+    /// True when `(machine, instance)` targets an `Isolation::Process` provider (e.g. `hostdir`),
+    /// whose loopback TCP targets must be checked against the machine's declared routes.
+    pub fn is_process_target(&self, machine: &str, instance: Option<&str>) -> bool {
+        self.instances
+            .get()
+            .and_then(|instances| instances.target(machine, instance).ok())
+            .is_some_and(|(_, served, _)| served.isolation == sw_compute::Isolation::Process)
+    }
+
     /// Resolves a running local/host-routable machine's raw TCP target `(ip, port)` for
     /// federated Tailnet tunneling (`GET /v1/peers/tunnel`), without Generation fencing.
     pub async fn resolve_tcp_target(
@@ -352,13 +361,13 @@ async fn resolve_with_instances(
                     None => format!("http://{bare}:{port}/"),
                 }
             };
-            (
-                host_url,
-                false,
-                None,
-                "direct",
-                parsed_ip.map(|ip| (ip.to_string(), port)),
-            )
+            let tcp_target = parsed_ip
+                .filter(|ip| {
+                    served.isolation == sw_compute::Isolation::Process
+                        || !ip.to_canonical().is_loopback()
+                })
+                .map(|ip| (ip.to_string(), port));
+            (host_url, false, None, "direct", tcp_target)
         }
         None => (
             format!("http://{}.sw.localhost:{port}/", name.name),
@@ -822,5 +831,81 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.result.url, "http://203.0.113.10:5173/");
         assert_eq!(resolved.tcp_target, Some(("203.0.113.10".to_owned(), 5173)));
+    }
+
+    #[tokio::test]
+    async fn non_process_provider_never_exposes_loopback_tcp_target_but_process_does() {
+        let now = test_ts();
+        let daemon = DaemonIdentity::alone(sw_kernel_types::DaemonId::from_parts(now, 1));
+        for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let slot = make_slot(
+                "docker",
+                "docker-local",
+                vec![running_resource("box-lb", Some(addr))],
+                None,
+            );
+            assert!(!slot.is_process_target("docker/box-lb", Some("docker-local")));
+            let resolved = slot
+                .resolve(
+                    "docker/box-lb",
+                    8080,
+                    Some("docker-local"),
+                    daemon.clone(),
+                    now,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resolved.tcp_target, None,
+                "non-Process provider must not expose loopback target for {addr}"
+            );
+        }
+
+        let id = InstanceId::new("hostdir").unwrap();
+        let mut by_id = BTreeMap::new();
+        by_id.insert(
+            id.clone(),
+            Served {
+                emulator_path: None,
+                kind: ProviderKind::new("hostdir").unwrap(),
+                class: ProviderClass::EvidenceOnly,
+                isolation: sw_compute::Isolation::Process,
+                inventory: Some(Arc::new(StaticInventory(vec![running_resource(
+                    "fe-1",
+                    Some("127.0.0.1"),
+                )]))),
+                lifecycle: None,
+                provisioning: Provisioning::None,
+                ready: None,
+                guest: None,
+                idleness: Idleness::Reported,
+                captures: None,
+                executor: None,
+                file_transfer: None,
+                preview: None,
+                channel: false,
+                restores: None,
+                data_locality: None,
+                cost: None,
+                economics: None,
+            },
+        );
+        let instances = Arc::new(Instances::new(
+            id,
+            "linux".into(),
+            by_id,
+            sw_compose::FamilyDaemonSlot::default(),
+            Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
+            &crate::GuestUpgradeOptions::default(),
+            None,
+        ));
+        let slot = PreviewUrlSlot::new();
+        slot.bind(instances);
+        assert!(slot.is_process_target("hostdir/fe-1", Some("hostdir")));
+        let resolved = slot
+            .resolve("fe-1", 47247, Some("hostdir"), daemon, now)
+            .await
+            .unwrap();
+        assert_eq!(resolved.tcp_target, Some(("127.0.0.1".to_owned(), 47247)));
     }
 }

@@ -280,7 +280,9 @@ async fn handle_peer_tunnel(
         Err(err) => return refusal_response(err),
     };
     if let Some(expected) = generation.as_deref()
-        && let Err(err) = fed.verify_machine_generation(&machine, expected).await
+        && let Err(err) = fed
+            .verify_machine_generation_in_instance(&machine, instance.as_deref(), expected)
+            .await
     {
         return refusal_response(err);
     }

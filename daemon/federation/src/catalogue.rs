@@ -52,6 +52,7 @@ pub const DECISIONS: &str = "decisions";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerEndpointResolution {
     pub port: u16,
+    pub provider_instance: Option<String>,
     pub machine_generation: Option<String>,
     pub host_rewrite: Option<String>,
 }
@@ -287,8 +288,9 @@ impl Federation {
                 if cur.get("machine").and_then(Value::as_str) != Some(machine) {
                     continue;
                 }
+                let rinst = trimmed_field(cur, "provider_instance");
                 let rgen = trimmed_field(cur, "machine_generation");
-                if mgen.is_none() {
+                if mgen.is_none() && rinst.as_deref() != Some("_observed") {
                     mgen.clone_from(&rgen);
                 }
                 if found.is_some() || !realm.is_none_or(|w| eq_ci(cur, "realm", w)) {
@@ -306,6 +308,7 @@ impl Federation {
                         .filter(|s| s == "localhost" || s == "preserve");
                     found = Some(PeerEndpointResolution {
                         port: rp,
+                        provider_instance: rinst,
                         machine_generation: rgen,
                         host_rewrite,
                     });
@@ -349,7 +352,9 @@ impl Federation {
         }
         let (exact, fallback) = self.scan_peer_endpoints(owner, machine, service, port, realm);
         exact.map(|mut res| {
-            res.machine_generation = res.machine_generation.or(fallback);
+            if res.provider_instance.as_deref() != Some("_observed") {
+                res.machine_generation = res.machine_generation.or(fallback);
+            }
             res
         })
     }
@@ -662,5 +667,164 @@ impl Relayed {
 impl OutputReader for Relayed {
     fn read<'a>(&'a self, machine: &'a str, request: &'a OutputRequest) -> OutputFuture<'a> {
         Box::pin(self.batch(machine, request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listener::Listener;
+    use crate::wire::{Frame, Page, SnapshotPage};
+    use sw_kernel::replica::ReplicaFold;
+    use sw_kernel::{CapabilityName, FoldSpec, RegistryBuilder, ViewDecl};
+
+    #[test]
+    fn resolve_peer_endpoint_carries_provider_instance_and_keeps_observed_unpinned() {
+        let origin = "dmn_01M6G4SN3EDVQ0Q013B4DM0001";
+        let me = "dmn_01M6G4SN3EDVQ0Q013B4DM0002";
+        let op = "op_01M6G4SN3EDVQ0Q013B49P0001";
+        let cap = "ingress.observe.v1";
+        let endpoints_decl = ViewDecl::new(
+            FoldSpec {
+                view: "endpoints".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            CapabilityName::new(cap).unwrap(),
+            "/endpoints",
+        );
+        let empty = ReplicaFold::new([endpoints_decl.clone()]);
+        let fed = Federation::new(
+            sw_core::Composer::new().daemon(),
+            None,
+            Listener::off(),
+            None,
+            vec![endpoints_decl],
+        );
+        let registry = RegistryBuilder::new(1).build().unwrap();
+        let at = "2026-12-28T23:00:00Z";
+        let mk_frame = |seq: u64, kind: &str, extra: Value| {
+            let mut val = json!({"seq": seq, "operation": op, "kind": kind, "at": at});
+            if let (Some(o), Some(a)) = (val.as_object_mut(), extra.as_object()) {
+                o.extend(a.clone());
+            }
+            let entry = sw_kernel::Entry::from_json(val).unwrap();
+            Frame {
+                origin: origin.into(),
+                epoch: 1,
+                seq: entry.seq.get(),
+                operation: entry.operation,
+                capability: CapabilityName::new(cap).unwrap(),
+                resource: None,
+                tombstone: None,
+                entry,
+            }
+        };
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let frames = vec![
+            mk_frame(
+                1,
+                "accepted",
+                json!({
+                    "decision": "dec_01M6G4SN3EDVQ0Q013B4DMDYM3",
+                    "principal": origin,
+                    "key": "endpoints-1",
+                    "capability": cap,
+                    "payload_digest": digest
+                }),
+            ),
+            mk_frame(
+                2,
+                "intent",
+                json!({"effect": "repeatable_read", "arguments": {}, "parent": null}),
+            ),
+            mk_frame(
+                3,
+                "effect_begun",
+                json!({"provider": "hostdir", "worker": "w1", "restart": 0}),
+            ),
+            mk_frame(
+                4,
+                "result",
+                json!({
+                    "state": "succeeded",
+                    "artifacts": [],
+                    "endpoints": [
+                        {
+                            "key": format!("{origin}/hostdir/reh-fe-master/web"),
+                            "machine": "reh-fe-master",
+                            "provider_instance": "hostdir",
+                            "machine_generation": "res_host:3",
+                            "service": "web",
+                            "port": 47247,
+                            "host_rewrite": "localhost",
+                            "state": "running",
+                        },
+                        {
+                            "key": format!("{origin}/_observed/reh-fe-master/obs"),
+                            "machine": "reh-fe-master",
+                            "provider_instance": "_observed",
+                            "service": "obs",
+                            "port": 48000,
+                            "host_rewrite": "preserve",
+                            "state": "observed",
+                        }
+                    ]
+                }),
+            ),
+        ];
+        let blank = SnapshotPage {
+            origin: origin.into(),
+            epoch: 1,
+            build: "dev".into(),
+            seq: 0,
+            offset: 0,
+            next: 0,
+            total: 0,
+            generations: Vec::new(),
+            views: Vec::new(),
+            frames: Vec::new(),
+            artifacts: Vec::new(),
+        };
+        fed.replicas
+            .apply_snapshot_for_test(origin, blank, &empty, me, "daemon.heartbeat.v1");
+        let page = Page {
+            origin: origin.into(),
+            epoch: 1,
+            build: "dev".into(),
+            after: 0,
+            through: 4,
+            last: 4,
+            frames,
+            artifacts: Vec::new(),
+        };
+        fed.replicas
+            .apply_page_for_test(origin, &page, &registry, me, "daemon.heartbeat.v1");
+
+        let by_name = fed
+            .resolve_peer_endpoint(origin, "reh-fe-master", Some("web"), None, None)
+            .expect("hostdir endpoint by service");
+        assert_eq!(by_name.port, 47247);
+        assert_eq!(by_name.provider_instance.as_deref(), Some("hostdir"));
+        assert_eq!(by_name.machine_generation.as_deref(), Some("res_host:3"));
+        assert_eq!(by_name.host_rewrite.as_deref(), Some("localhost"));
+
+        let by_port = fed
+            .resolve_peer_endpoint(origin, "reh-fe-master", None, Some(47247), None)
+            .expect("hostdir endpoint by port");
+        assert_eq!(by_port.provider_instance.as_deref(), Some("hostdir"));
+        assert_eq!(by_port.machine_generation.as_deref(), Some("res_host:3"));
+
+        let obs = fed
+            .resolve_peer_endpoint(origin, "reh-fe-master", Some("obs"), None, None)
+            .expect("observed endpoint");
+        assert_eq!(obs.port, 48000);
+        assert_eq!(obs.provider_instance.as_deref(), Some("_observed"));
+        assert_eq!(
+            obs.machine_generation, None,
+            "observed endpoint must not inherit managed machine_generation fallback"
+        );
     }
 }

@@ -155,6 +155,7 @@ pub(crate) trait PeerDialer: Send + Sync {
         let guest_port = port?;
         Some(PeerEndpointTarget {
             port: guest_port,
+            provider_instance: None,
             machine_generation: self.endpoint_generation(owner, machine, guest_port),
             host_rewrite: HostRewrite::Preserve,
         })
