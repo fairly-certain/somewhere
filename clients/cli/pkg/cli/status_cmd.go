@@ -405,17 +405,21 @@ const (
 	statusClaimPageRows    = 200
 )
 
-// readStatusServiceClaims fetches bounded, filtered claims pages only for machines
-// present in status (prioritizing running workspaces) instead of scanning the entire
-// unbounded claims View. Queries both `resource=<instance>/<machine>&type=serves`
-// (for scoped slot claims emitted by ensure.rs) and `subject=<machine>` (for legacy
-// bare-subject claims), deduplicating returned rows.
+// readStatusServiceClaims fetches bounded, filtered claims pages for machines
+// present in status (prioritizing running workspaces) instead of scanning the
+// entire unbounded claims View. It prefers scoped `resource=<instance>/<machine>&type=serves`
+// queries alongside `subject=<machine>` queries so unrelated machines cannot crowd out
+// results; when talking to an older swd that rejects `resource` on the claims View with
+// SW_REQUEST_QUERY, it falls back once to a bounded `type=serves` page filtered locally
+// and reports a warning if that legacy page is truncated.
 func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []viewMachine) (viewRead, error) {
 	if len(rows) == 0 {
 		return viewRead{}, nil
 	}
 	seenMachines := make(map[string]bool, len(rows))
 	seenQueries := make(map[string]bool, len(rows)*2)
+	allowedQualified := make(map[string]bool, len(rows)*2)
+	allowedBareNoProv := make(map[string]bool, len(rows))
 	var queries []map[string]string
 	addQuery := func(args map[string]string) {
 		key := args["resource"] + "\x00" + args["type"] + "\x00" + args["subject"]
@@ -425,6 +429,7 @@ func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []vi
 		seenQueries[key] = true
 		queries = append(queries, args)
 	}
+
 	// Prioritize running machines first so stopped archives cannot crowd out active ones.
 	for _, wantRunning := range []bool{true, false} {
 		for _, r := range rows {
@@ -441,6 +446,7 @@ func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []vi
 				continue
 			}
 			seenMachines[machineKey] = true
+			registerStatusMachineClaimMatch(r, machine, prov, allowedQualified, allowedBareNoProv)
 			if prov != "" && !strings.HasPrefix(strings.ToLower(machine), strings.ToLower(prov)+"/") {
 				addQuery(map[string]string{
 					"resource": prov + "/" + machine,
@@ -461,13 +467,14 @@ func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []vi
 			break
 		}
 	}
-	if len(queries) == 0 {
+	if len(seenMachines) == 0 {
 		return viewRead{}, nil
 	}
 
 	type claimBatch struct {
-		rows []json.RawMessage
-		err  error
+		rows          []json.RawMessage
+		err           error
+		resourceQuery bool
 	}
 	results := make([]claimBatch, len(queries))
 	sem := make(chan struct{}, 6)
@@ -479,34 +486,160 @@ func readStatusServiceClaims(ctx context.Context, client daemonClient, rows []vi
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			page, err := client.viewPageWithArgs(ctx, viewClaims, q, statusClaimPageRows)
-			results[idx] = claimBatch{rows: page.Rows, err: err}
+			results[idx] = claimBatch{
+				rows:          page.Rows,
+				err:           err,
+				resourceQuery: q["resource"] != "",
+			}
 		}(i, args)
 	}
 	wg.Wait()
 
 	var combined viewRead
 	var firstErr error
+	needsLegacyServesFallback := false
 	seenRows := make(map[string]bool)
+	appendRow := func(raw json.RawMessage) {
+		dedupeKey := statusClaimDedupeKey(raw)
+		if seenRows[dedupeKey] {
+			return
+		}
+		seenRows[dedupeKey] = true
+		combined.Rows = append(combined.Rows, raw)
+	}
 	for _, res := range results {
 		if res.err != nil {
+			if res.resourceQuery && isUnsupportedClaimsResourceQuery(res.err) {
+				needsLegacyServesFallback = true
+				continue
+			}
 			if firstErr == nil {
 				firstErr = res.err
 			}
 			continue
 		}
 		for _, raw := range res.rows {
-			dedupeKey := statusClaimDedupeKey(raw)
-			if seenRows[dedupeKey] {
-				continue
+			appendRow(raw)
+		}
+	}
+	if needsLegacyServesFallback {
+		page, err := client.viewPageWithArgs(ctx, viewClaims, map[string]string{"type": "serves"}, statusClaimPageRows)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
-			seenRows[dedupeKey] = true
-			combined.Rows = append(combined.Rows, raw)
+		} else {
+			for _, raw := range page.Rows {
+				if claimMatchesStatusMachines(raw, allowedQualified, allowedBareNoProv) {
+					appendRow(raw)
+				}
+			}
+			if (page.OmittedRows > 0 || page.OmittedBytes > 0) && firstErr == nil {
+				firstErr = fmt.Errorf("legacy claims fallback truncated (%d rows omitted); upgrade swd to support scoped resource queries", page.OmittedRows)
+			}
 		}
 	}
 	if len(combined.Rows) == 0 && firstErr != nil {
 		return viewRead{}, firstErr
 	}
 	return combined, firstErr
+}
+
+func isUnsupportedClaimsResourceQuery(err error) bool {
+	if err == nil {
+		return false
+	}
+	var refusal *daemonRefusal
+	if errors.As(err, &refusal) {
+		return refusal.reason() == "SW_REQUEST_QUERY" && strings.Contains(strings.ToLower(refusal.Error()), "resource")
+	}
+	var cliErr *clierror.Error
+	if errors.As(err, &cliErr) {
+		return cliErr.Code == "SW_REQUEST_QUERY" && strings.Contains(strings.ToLower(cliErr.Message), "resource")
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SW_REQUEST_QUERY") && strings.Contains(strings.ToLower(msg), "resource")
+}
+
+func stripClaimGen(s string) string {
+	s = strings.TrimSpace(s)
+	if base, _, hasGen := strings.Cut(s, "@"); hasGen {
+		return strings.TrimSpace(base)
+	}
+	return s
+}
+
+func registerStatusMachineClaimMatch(r viewMachine, machine, prov string, allowedQualified, allowedBareNoProv map[string]bool) {
+	lowerMachine := strings.ToLower(machine)
+	if prov != "" {
+		lowerProv := strings.ToLower(prov)
+		if strings.Contains(machine, "/") {
+			allowedQualified[lowerMachine] = true
+		}
+		if !strings.HasPrefix(lowerMachine, lowerProv+"/") {
+			allowedQualified[lowerProv+"/"+lowerMachine] = true
+		}
+		if _, bare, hasSlash := strings.Cut(lowerMachine, "/"); hasSlash && strings.TrimSpace(bare) != "" {
+			allowedQualified[lowerProv+"/"+strings.TrimSpace(bare)] = true
+		}
+		if fleetName := strings.ToLower(strings.TrimSpace(r.Fleet.Name)); fleetName != "" {
+			allowedQualified[lowerProv+"/"+fleetName] = true
+		}
+		return
+	}
+	allowedQualified[lowerMachine] = true
+	if !strings.Contains(machine, "/") {
+		allowedBareNoProv[lowerMachine] = true
+	}
+}
+
+func claimMatchesStatusMachines(raw json.RawMessage, allowedQualified, allowedBareNoProv map[string]bool) bool {
+	var row struct {
+		Subject  string `json:"subject"`
+		Resource string `json:"resource"`
+		Current  *struct {
+			Subject  string `json:"subject"`
+			Resource string `json:"resource"`
+		} `json:"current"`
+	}
+	if json.Unmarshal(raw, &row) != nil {
+		return false
+	}
+	subj, res := row.Subject, row.Resource
+	if row.Current != nil {
+		subj = cmpOr(row.Current.Subject, subj)
+		res = cmpOr(row.Current.Resource, res)
+	}
+	subj = strings.TrimSpace(subj)
+	res = strings.TrimSpace(res)
+	if res != "" {
+		resLower := strings.ToLower(res)
+		resBase := strings.ToLower(stripClaimGen(res))
+		if allowedQualified[resLower] || allowedQualified[resBase] || allowedBareNoProv[resBase] {
+			return true
+		}
+	}
+	if subj != "" {
+		subjLower := strings.ToLower(subj)
+		if allowedQualified[subjLower] || allowedBareNoProv[subjLower] {
+			return true
+		}
+		if base, _, hasSlot := strings.Cut(subj, "/slot/"); hasSlot {
+			baseLower := strings.ToLower(strings.TrimRight(stripClaimGen(base), "/"))
+			if allowedQualified[baseLower] || allowedBareNoProv[baseLower] {
+				return true
+			}
+		}
+		if prov, machine, _, ok := parseServesSlotSubject(subj); ok {
+			if prov != "" && allowedQualified[strings.ToLower(prov+"/"+machine)] {
+				return true
+			}
+			if prov == "" && allowedBareNoProv[strings.ToLower(machine)] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func statusClaimDedupeKey(raw json.RawMessage) string {

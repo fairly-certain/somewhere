@@ -115,7 +115,7 @@ func TestStatusDoesNotMergeDistinctProvidersOrAuthoritiesAndNeverFabricatesMuxPo
 	}
 }
 
-func TestStatusFetchesScopedServesClaimsViaResourceAndTypeFilter(t *testing.T) {
+func TestStatusFetchesScopedServesClaimsViaTypeFilter(t *testing.T) {
 	f := startTwelveVerbFakeDaemon(t)
 	localName := localHostName(config.Config{})
 	f.views["machines"] = []map[string]any{
@@ -150,32 +150,68 @@ func TestStatusFetchesScopedServesClaimsViaResourceAndTypeFilter(t *testing.T) {
 				},
 			},
 		},
+		{
+			"current": map[string]any{
+				"key":      "boat/other/slot/host:other:worker#serves",
+				"subject":  "boat/other/slot/host:other:worker",
+				"resource": "boat/other",
+				"type":     "serves",
+				"owner":    "workstation",
+				"object": map[string]any{
+					"kind":  "value",
+					"value": map[string]any{"state": "running", "port": 9090},
+				},
+			},
+		},
 	}
 
-	var sawResourceFilter bool
+	// Exact claims View allowlist from already-deployed swd (186fae51 / 80e12674),
+	// intentionally omitting "resource" to prove sw status stays backward-compatible.
+	legacyClaimsAllowlist := map[string]bool{
+		"_context": true, "active_only": true, "all_contexts": true, "bytes": true,
+		"cached": true, "claim_type": true, "context": true, "cursor": true,
+		"freshness": true, "id": true, "key": true, "max_age": true,
+		"object": true, "offset": true, "predicate": true, "principal": true,
+		"refresh": true, "rows": true, "state": true, "status": true,
+		"subject": true, "type": true, "wait": true,
+	}
+
+	var sawResourceAttempt bool
+	var sawTypeServesFallback bool
+	omittedRows := 0
 	f.viewPage = func(name string, r *http.Request) map[string]any {
 		if name != "claims" {
 			return nil
 		}
 		q := r.URL.Query()
+		if q.Has("resource") {
+			sawResourceAttempt = true
+		}
+		for k := range q {
+			if !legacyClaimsAllowlist[k] {
+				return map[string]any{
+					"error": map[string]any{
+						"code":    "failed",
+						"reason":  "SW_REQUEST_QUERY",
+						"message": "unknown query argument for the claims View: " + k,
+					},
+				}
+			}
+		}
 		subj := q.Get("subject")
-		res := q.Get("resource")
 		typ := q.Get("type")
-		if subj == "" && res == "" {
+		if subj == "" && typ == "" {
 			return map[string]any{
 				"error": map[string]any{"code": "failed", "reason": "SW_VIEW_BAD_QUERY", "message": "unscoped claims query rejected"},
 			}
 		}
-		if res == "hostdir/fe-a" && typ == "serves" {
-			sawResourceFilter = true
+		if typ == "serves" {
+			sawTypeServesFallback = true
 		}
 		var matched []map[string]any
 		for _, row := range storedClaims {
 			cur := row["current"].(map[string]any)
 			if subj != "" && !strings.EqualFold(cur["subject"].(string), subj) {
-				continue
-			}
-			if res != "" && cur["resource"].(string) != res {
 				continue
 			}
 			if typ != "" && cur["type"].(string) != typ {
@@ -189,7 +225,7 @@ func TestStatusFetchesScopedServesClaimsViaResourceAndTypeFilter(t *testing.T) {
 			"cursor":           f.authority + ":1:4",
 			"coverage":         []any{},
 			"rows":             matched,
-			"omissions":        map[string]any{"rows": 0},
+			"omissions":        map[string]any{"rows": omittedRows, "bytes": 0},
 		}
 	}
 
@@ -197,15 +233,43 @@ func TestStatusFetchesScopedServesClaimsViaResourceAndTypeFilter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sw status -o json failed: %v", err)
 	}
-	if !sawResourceFilter {
-		t.Fatal("expected sw status to query /v1/views/claims with resource=hostdir/fe-a&type=serves")
+	if !sawResourceAttempt {
+		t.Fatal("expected sw status to attempt scoped resource=hostdir/fe-a&type=serves query first")
+	}
+	if !sawTypeServesFallback {
+		t.Fatal("expected sw status to fall back to type=serves when legacy daemon rejects resource")
 	}
 	var report statusReport
 	if err := json.Unmarshal([]byte(jsonOut), &report); err != nil {
 		t.Fatalf("invalid status JSON: %v\n%s", err, jsonOut)
 	}
+	for _, w := range report.Warnings {
+		if strings.Contains(w, "claims") || strings.Contains(w, "SW_REQUEST_QUERY") {
+			t.Fatalf("unexpected claims warning: %q (all warnings: %v)", w, report.Warnings)
+		}
+	}
 	if len(report.Services) != 1 || report.Services[0].Machine != "fe-a" || report.Services[0].Service != "api" || report.Services[0].Provider != "hostdir" || report.Services[0].Port != 8080 {
-		t.Fatalf("expected scoped serves claim in sw status services, got: %+v", report.Services)
+		t.Fatalf("expected only scoped serves claim for hostdir/fe-a in sw status services, got: %+v", report.Services)
+	}
+
+	// Verify legacy fallback surfaces an explicit truncation warning when omissions.rows > 0.
+	omittedRows = 12
+	truncOut, _, err := f.run(nil, "status", "-o", "json")
+	if err != nil {
+		t.Fatalf("sw status -o json (truncated fallback) failed: %v", err)
+	}
+	var truncReport statusReport
+	if err := json.Unmarshal([]byte(truncOut), &truncReport); err != nil {
+		t.Fatalf("invalid truncated status JSON: %v\n%s", err, truncOut)
+	}
+	sawTruncWarning := false
+	for _, w := range truncReport.Warnings {
+		if strings.Contains(w, "truncated") && strings.Contains(w, "12 rows omitted") {
+			sawTruncWarning = true
+		}
+	}
+	if !sawTruncWarning {
+		t.Fatalf("expected truncation warning when legacy fallback omits rows, got: %v", truncReport.Warnings)
 	}
 }
 

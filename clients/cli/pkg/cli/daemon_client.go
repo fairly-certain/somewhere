@@ -926,9 +926,11 @@ func (c daemonClient) invalidateCapabilitySchema(capability, rejectedDigest stri
 
 // viewRead is a whole View: its log position, its coverage and every row.
 type viewRead struct {
-	Cursor   string
-	Coverage []contract.CoverageEntry
-	Rows     []json.RawMessage
+	Cursor       string
+	Coverage     []contract.CoverageEntry
+	Rows         []json.RawMessage
+	OmittedRows  int
+	OmittedBytes int
 }
 
 // maxViewReads is how many times a View read starts again because the log moved between
@@ -966,17 +968,23 @@ func (c daemonClient) viewPageWithArgs(ctx context.Context, name string, args ma
 		query.Set(k, v)
 	}
 	var page struct {
-		Cursor   string                   `json:"cursor"`
-		Coverage []contract.CoverageEntry `json:"coverage"`
-		Rows     []json.RawMessage        `json:"rows"`
+		Cursor    string                   `json:"cursor"`
+		Coverage  []contract.CoverageEntry `json:"coverage"`
+		Rows      []json.RawMessage        `json:"rows"`
+		Omissions struct {
+			Rows  int `json:"rows"`
+			Bytes int `json:"bytes"`
+		} `json:"omissions"`
 	}
 	if _, err := c.do(ctx, http.MethodGet, "/v1/views/"+url.PathEscape(name)+"?"+query.Encode(), nil, &page); err != nil {
 		return viewRead{}, err
 	}
 	return viewRead{
-		Cursor:   page.Cursor,
-		Coverage: page.Coverage,
-		Rows:     page.Rows,
+		Cursor:       page.Cursor,
+		Coverage:     page.Coverage,
+		Rows:         page.Rows,
+		OmittedRows:  page.Omissions.Rows,
+		OmittedBytes: page.Omissions.Bytes,
 	}, nil
 }
 

@@ -246,6 +246,7 @@ fn view_specific_args(view: &str) -> &'static [&'static str] {
             "key",
             "id",
             "subject",
+            "resource",
             "type",
             "claim_type",
             "predicate",
@@ -445,5 +446,19 @@ pub(crate) fn parse_cursor_offset(cursor: Option<&sw_contract::Cursor>) -> Resul
                 "{e}: a View reads on from the omissions' continuation of the page before, cursor+offset"
             ),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::view_specific_args;
+
+    #[test]
+    fn claims_view_allows_resource_and_type_filters() {
+        let allowed = view_specific_args("claims");
+        assert!(allowed.contains(&"resource"));
+        assert!(allowed.contains(&"type"));
+        assert!(allowed.contains(&"subject"));
+        assert!(!allowed.contains(&"bogus"));
     }
 }
