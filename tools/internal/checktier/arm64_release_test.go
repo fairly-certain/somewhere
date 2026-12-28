@@ -52,7 +52,7 @@ func TestReleaseARM64NativeBuild(t *testing.T) {
 		build := workflow.Jobs["build"]
 		var arm int
 		for _, row := range build.Strategy.Matrix.Include {
-			if row.Goos == "linux" && row.Goarch == "arm64" && strings.HasSuffix(row.Runner, "-ubuntu-2404-arm") {
+			if row.Goos == "linux" && row.Goarch == "arm64" && (strings.HasSuffix(row.Runner, "-ubuntu-2404-arm") || strings.Contains(row.Runner, "-ubuntu-24.04-arm")) {
 				arm++
 			}
 		}
