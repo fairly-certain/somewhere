@@ -71,6 +71,8 @@ type ingressBindResult struct {
 	Rows    []ingressBinding `json:"rows,omitempty" yaml:"rows,omitempty"`
 }
 
+type ingressRebindResult = ingressBindResult
+
 type ingressUnbindResult struct {
 	BindingID string           `json:"binding_id" yaml:"binding_id"`
 	Unbound   bool             `json:"unbound" yaml:"unbound"`
@@ -254,6 +256,81 @@ func newIngressBindCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 	cmd.Flags().BoolVar(&tap, "tap", false, "Capture redacted request tap summaries for this binding")
 	cmd.Flags().StringVar(&fixtureRef, "fixture-ref", "", "Optional fixture reference associated with this binding")
 	cmd.Flags().StringVar(&wiretapSession, "wiretap-session", "", "Optional wiretap session identifier")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit JSON output")
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
+func newIngressRebindCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		expectedIncarnation string
+		mode                string
+		tap                 bool
+		ttlSeconds          int
+		asJSON              bool
+		key                 string
+		noWait              bool
+	)
+	cmd := &cobra.Command{
+		Use:   "rebind <binding-id>",
+		Short: "Atomically rebind an existing ingress binding in place",
+		Args:  cobra.ExactArgs(1),
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			format := effectiveIngressFormat(options.format, asJSON)
+			bindingID := strings.TrimSpace(args[0])
+			if bindingID == "" {
+				return printRefusal(cmd, format, clierror.New("SW_INTENT_ARGUMENTS", "binding-id must not be empty"))
+			}
+			arguments := map[string]any{
+				"binding_id": bindingID,
+			}
+			if v := strings.TrimSpace(expectedIncarnation); v != "" {
+				arguments["expected_incarnation"] = v
+			}
+			if cmd.Flags().Changed("mode") {
+				normMode := strings.ToLower(strings.TrimSpace(mode))
+				if normMode != "pin" && normMode != "follow" {
+					return printRefusal(cmd, format, clierror.New("SW_INTENT_ARGUMENTS", fmt.Sprintf("invalid --mode %q: must be \"pin\" or \"follow\"", mode)))
+				}
+				arguments["mode"] = normMode
+			}
+			if cmd.Flags().Changed("tap") {
+				arguments["tap"] = tap
+			}
+			if cmd.Flags().Changed("ttl") {
+				if ttlSeconds < minBindingTTLSeconds || ttlSeconds > maxBindingTTLSeconds {
+					return printRefusal(cmd, format, clierror.New("SW_INGRESS_TTL_INVALID", fmt.Sprintf("--ttl %d must be between %d and %d seconds", ttlSeconds, minBindingTTLSeconds, maxBindingTTLSeconds)))
+				}
+				arguments["ttl_seconds"] = ttlSeconds
+			}
+
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capability.IngressRebindV1, key, noWait, arguments)
+			if err != nil || done {
+				return err
+			}
+			var res ingressRebindResult
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
+				return printRefusal(cmd, format, fmt.Errorf("decode ingress rebind result: %w", err))
+			}
+			if res.Binding == nil || strings.TrimSpace(res.Binding.BindingID) == "" || strings.TrimSpace(res.Binding.ListenURL) == "" {
+				return printRefusal(cmd, format, clierror.New("SW_INGRESS_INVALID_RESPONSE", "ingress.rebind.v1 returned malformed binding (missing binding_id or listen_url)"))
+			}
+			if structured(format) {
+				return encodeOutput(cmd.OutOrStdout(), format, res)
+			}
+			return renderIngressBind(cmd.OutOrStdout(), *res.Binding)
+		},
+	}
+	cmd.Flags().StringVar(&expectedIncarnation, "expected-incarnation", "", "Require current target incarnation to match before rebinding")
+	cmd.Flags().StringVar(&mode, "mode", "", "Optional mode switch: follow or pin")
+	cmd.Flags().BoolVar(&tap, "tap", false, "Toggle redacted request tap summaries (--tap=false to disable)")
+	cmd.Flags().IntVar(&ttlSeconds, "ttl", 0, "Optional new TTL in seconds (60..86400)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit JSON output")
 	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")

@@ -15,6 +15,7 @@ func registerIngressBindCapabilities(t *testing.T, f *twelveVerbFakeDaemon) {
 	t.Helper()
 	for _, capName := range []string{
 		capability.IngressBindV1,
+		capability.IngressRebindV1,
 		capability.IngressUnbindV1,
 		capability.IngressBindingsObserveV1,
 		capability.IngressWitnessV1,
@@ -336,5 +337,96 @@ func TestIngressWitnessBindingNotFoundHint(t *testing.T) {
 	}
 	if envelope.Error.Reason != "SW_BINDING_NOT_FOUND" || envelope.Error.Hint != wantHint {
 		t.Fatalf("unexpected --json error payload: %+v\nraw:\n%s", envelope, jsonOut)
+	}
+}
+
+func TestIngressRebindCommand(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	registerIngressBindCapabilities(t, f)
+
+	f.opResult = map[string]any{
+		"binding": map[string]any{
+			"binding_id":           "bnd_1",
+			"machine":              "backend-1",
+			"service":              "api",
+			"listen_port":          9080,
+			"listen_url":           "http://127.0.0.1:9080/",
+			"mode":                 "follow",
+			"pinned_incarnation":   "inc-v2",
+			"observed_incarnation": "inc-v2",
+			"status":               "active",
+		},
+		"rows": []map[string]any{},
+	}
+
+	out, _, err := f.run(
+		nil,
+		"ingress", "rebind", "bnd_1",
+		"--expected-incarnation", "inc-v2",
+		"--mode", "follow",
+		"--tap=false",
+		"--ttl", "7200",
+	)
+	if err != nil {
+		t.Fatalf("ingress rebind failed: %v", err)
+	}
+	if len(f.submitted) != 1 || f.submitted[0].Capability != capability.IngressRebindV1 {
+		t.Fatalf("expected ingress.rebind.v1, got %+v", f.submitted)
+	}
+	args := f.submitted[0].Arguments
+	if args["binding_id"] != "bnd_1" ||
+		args["expected_incarnation"] != "inc-v2" ||
+		args["mode"] != "follow" ||
+		args["tap"] != false ||
+		args["ttl_seconds"] != float64(7200) {
+		t.Fatalf("unexpected rebind args: %+v", args)
+	}
+	for _, want := range []string{"bnd_1", "http://127.0.0.1:9080/", "follow", "inc-v2"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rebind output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Omitting optional flags must not send them in arguments.
+	if _, _, err := f.run(nil, "ingress", "rebind", "bnd_1"); err != nil {
+		t.Fatalf("minimal ingress rebind failed: %v", err)
+	}
+	minArgs := f.submitted[1].Arguments
+	if len(minArgs) != 1 || minArgs["binding_id"] != "bnd_1" {
+		t.Fatalf("expected only binding_id in minimal rebind args, got %+v", minArgs)
+	}
+
+	// --tap sets tap=true and --json decodes ingressRebindResult.
+	jsonOut, _, err := f.run(nil, "ingress", "rebind", "bnd_1", "--tap", "--json")
+	if err != nil {
+		t.Fatalf("ingress rebind --tap --json failed: %v", err)
+	}
+	if f.submitted[2].Arguments["tap"] != true {
+		t.Fatalf("expected tap=true, got %+v", f.submitted[2].Arguments)
+	}
+	var decoded ingressRebindResult
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("invalid rebind JSON: %v\n%s", err, jsonOut)
+	}
+	if decoded.Binding == nil || decoded.Binding.BindingID != "bnd_1" {
+		t.Fatalf("unexpected rebind JSON payload: %+v", decoded)
+	}
+
+	// Validation errors.
+	for _, badArgs := range [][]string{
+		{"ingress", "rebind", "   "},
+		{"ingress", "rebind", "bnd_1", "--mode", "sticky"},
+		{"ingress", "rebind", "bnd_1", "--ttl", "30"},
+		{"ingress", "rebind", "bnd_1", "--ttl", "90000"},
+	} {
+		if _, _, err := f.run(nil, badArgs...); err == nil {
+			t.Fatalf("expected validation error for %v", badArgs)
+		}
+	}
+
+	// Malformed response missing binding_id or listen_url fails loudly.
+	f.opResult = map[string]any{"binding": map[string]any{"machine": "backend-1"}}
+	if _, _, err := f.run(nil, "ingress", "rebind", "bnd_1"); err == nil {
+		t.Fatal("expected error for malformed rebind response")
 	}
 }

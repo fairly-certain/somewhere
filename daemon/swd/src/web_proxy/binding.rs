@@ -30,7 +30,7 @@ use super::tap::{
     resolve_incarnation_with_hint, save_bindings, stop_listener, validate_bind_ports,
 };
 
-const MAX_TRANSITIONS: usize = 16;
+pub(super) const MAX_TRANSITIONS: usize = 16;
 
 /// Resolved live upstream target for a binding request or witness probe.
 #[derive(Debug, Clone)]
@@ -56,11 +56,11 @@ pub(super) enum TargetFailure {
 /// Manages active directed service bindings, durable state, loopback edge listeners, and
 /// in-memory redacted tap rings.
 pub(crate) struct BindingManager {
-    proxy: Arc<WebProxy>,
-    clock: Arc<dyn Clock>,
+    pub(super) proxy: Arc<WebProxy>,
+    pub(super) clock: Arc<dyn Clock>,
     path: PathBuf,
     authority: String,
-    load_error: Option<String>,
+    pub(super) load_error: Option<String>,
     bindings: Mutex<BTreeMap<String, LiveBinding>>,
     listeners: Mutex<JoinSet<()>>,
     next_seq: AtomicU64,
@@ -97,7 +97,7 @@ impl BindingManager {
         }
     }
 
-    fn persist(&self, map: &BTreeMap<String, LiveBinding>) -> Result<(), IngressError> {
+    pub(super) fn persist(&self, map: &BTreeMap<String, LiveBinding>) -> Result<(), IngressError> {
         save_bindings(&self.path, map, self.next_seq.load(Ordering::Relaxed))
     }
 
@@ -109,7 +109,7 @@ impl BindingManager {
         }
     }
 
-    fn ensure_loaded(&self) -> Result<(), IngressError> {
+    pub(super) fn ensure_loaded(&self) -> Result<(), IngressError> {
         if let Some(err) = &self.load_error {
             return Err(IngressError::Failed(format!(
                 "refusing to modify service bindings because existing state could not be loaded: {err}"
@@ -118,7 +118,7 @@ impl BindingManager {
         Ok(())
     }
 
-    fn lock_bindings(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, LiveBinding>> {
+    pub(super) fn lock_bindings(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, LiveBinding>> {
         self.bindings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -601,6 +601,9 @@ impl BindingManager {
             if let Some(orphan) = orphan {
                 stop_listener(&id, Some(orphan)).await;
             }
+        }
+        if let Some(err) = self.sweep_incarnation_drift().await {
+            persist_error = Some(err);
         }
         BindingsSweepOutcome {
             expired_ids: expired,

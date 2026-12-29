@@ -403,6 +403,7 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newIngressAttachCommand(options, daemon),
 		newIngressDetachCommand(options, daemon),
 		newIngressBindCommand(options, daemon),
+		newIngressRebindCommand(options, daemon),
 		newIngressUnbindCommand(options, daemon),
 		newIngressBindingsCommand(options, daemon),
 		newIngressWitnessCommand(options, daemon),

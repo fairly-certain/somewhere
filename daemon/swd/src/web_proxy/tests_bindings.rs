@@ -28,7 +28,7 @@ pub(super) struct ServerHandle {
 }
 
 impl ServerHandle {
-    async fn start(addr: SocketAddr, revision: &'static str, echo_nonce: bool) -> Self {
+    pub(super) async fn start(addr: SocketAddr, revision: &'static str, echo_nonce: bool) -> Self {
         Self::start_with(addr, revision, echo_nonce, 200, None).await
     }
 
@@ -108,7 +108,7 @@ impl ServerHandle {
     }
 }
 
-async fn raw_get(addr: SocketAddr, path: &str, extra_headers: &str) -> (u16, String) {
+pub(super) async fn raw_get(addr: SocketAddr, path: &str, extra_headers: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{extra_headers}Connection: close\r\n\r\n",

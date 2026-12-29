@@ -10,6 +10,7 @@
 )]
 
 mod attach_verbs;
+mod binding_rebind;
 pub mod binding_types;
 pub mod binding_verbs;
 pub mod failure;
@@ -36,8 +37,8 @@ use sw_verb::{Invalid, Options, Verb, complete, declare};
 
 pub use binding_types::{
     BindOutcome, BindRequest, BindingMode, BindingStatus, BindingsSnapshot, BindingsSweepOutcome,
-    EpistemicStatus, IncarnationTransition, ServiceBinding, ServiceWitness, TapSummary,
-    UnbindOutcome, UnbindRequest, WitnessRequest,
+    EpistemicStatus, IncarnationTransition, RebindOutcome, RebindRequest, ServiceBinding,
+    ServiceWitness, TapSummary, UnbindOutcome, UnbindRequest, WitnessRequest,
 };
 pub use binding_verbs::{
     BINDINGS_VIEW, DEFAULT_BINDING_TTL_SECONDS, MAX_BINDING_TTL_SECONDS, MIN_BINDING_TTL_SECONDS,
@@ -89,6 +90,7 @@ pub const PERSONAS_OBSERVE: &str = persona_verbs::ObservePersonas::NAME;
 pub const PERSONA_SET: &str = persona_verbs::PersonaSet::NAME;
 pub const PERSONA_CLEAR: &str = persona_verbs::PersonaClear::NAME;
 pub const BIND: &str = binding_verbs::Bind::NAME;
+pub const REBIND: &str = binding_rebind::Rebind::NAME;
 pub const UNBIND: &str = binding_verbs::Unbind::NAME;
 pub const BINDINGS_OBSERVE: &str = binding_verbs::ObserveBindings::NAME;
 pub const BINDINGS_SWEEP: &str = binding_verbs::BindingsSweep::NAME;

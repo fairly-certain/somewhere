@@ -180,6 +180,7 @@ var commandClasses = map[string]commandClass{
 	"ingress persona-clear":               classDaemon,
 	"ingress personas":                    classDaemon,
 	"ingress pin":                         classDaemon,
+	"ingress rebind":                      classDaemon,
 	"ingress revoke":                      classDaemon,
 	"ingress share":                       classDaemon,
 	"ingress shares":                      classDaemon,

@@ -230,6 +230,24 @@ pub struct UnbindOutcome {
     pub rows: Vec<ServiceBinding>,
 }
 
+/// Request passed to [`crate::types::IngressRuntime::rebind`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebindRequest {
+    pub binding_id: String,
+    pub expected_incarnation: Option<String>,
+    pub mode: Option<BindingMode>,
+    pub tap: Option<bool>,
+    pub ttl_seconds: Option<u64>,
+}
+
+/// Result of atomically rebinding a directed service binding in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub struct RebindOutcome {
+    pub binding: ServiceBinding,
+    pub rows: Vec<ServiceBinding>,
+}
+
 /// Snapshot returned by [`crate::types::IngressRuntime::observe_bindings`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = open)]

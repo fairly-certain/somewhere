@@ -38,7 +38,7 @@ fn default_binding_ttl() -> u64 {
 fn default_probe() -> Option<bool> {
     Some(true)
 }
-fn trim_opt(val: Option<String>) -> Option<String> {
+pub(crate) fn trim_opt(val: Option<String>) -> Option<String> {
     val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
@@ -503,7 +503,7 @@ fn binding_resource(
     Some(format!("ingress:binding:{consumer}:{machine}:{service}"))
 }
 
-fn binding_write(o: &mut Options) {
+pub(crate) fn binding_write(o: &mut Options) {
     let derived = DeriveLease(Arc::new(binding_resource));
     o.timeout = WRITE_TIMEOUT;
     o.resource = Some(ResourceAt::Derived(derived.clone()));
@@ -526,12 +526,22 @@ pub(crate) fn register_bindings(
     runtime: Arc<dyn IngressRuntime>,
 ) -> Result<(), RegisterError> {
     let bind_cap = CapabilityName::new(Bind::NAME)?;
+    let rebind_cap = CapabilityName::new(crate::binding_rebind::Rebind::NAME)?;
     let unbind_cap = CapabilityName::new(Unbind::NAME)?;
     let observe_cap = CapabilityName::new(ObserveBindings::NAME)?;
     let sweep_cap = CapabilityName::new(BindingsSweep::NAME)?;
     composer.capability(complete(
         declare(
             Bind {
+                runtime: runtime.clone(),
+            },
+            ADAPTER,
+        )
+        .options(binding_write),
+    )?);
+    composer.capability(complete(
+        declare(
+            crate::binding_rebind::Rebind {
                 runtime: runtime.clone(),
             },
             ADAPTER,
@@ -580,7 +590,7 @@ pub(crate) fn register_bindings(
                 },
             });
             o.timeout = SignedDuration::from_secs(45);
-            o.triggered_by = vec![bind_cap.clone(), unbind_cap.clone()];
+            o.triggered_by = vec![bind_cap.clone(), rebind_cap.clone(), unbind_cap.clone()];
             o.publishes = vec![BINDINGS_VIEW.into(), "operation".into()];
         }),
     )?);
@@ -603,6 +613,7 @@ pub(crate) fn register_bindings(
         updates: vec![
             ViewUpdate::whole(sweep_cap.clone(), "/rows"),
             ViewUpdate::whole(bind_cap, "/rows"),
+            ViewUpdate::whole(rebind_cap, "/rows"),
             ViewUpdate::whole(unbind_cap, "/rows"),
         ],
         resources: None,

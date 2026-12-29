@@ -10,6 +10,7 @@
 
 pub(crate) mod binding;
 mod binding_proxy;
+mod binding_rebind;
 mod endpoints;
 pub(crate) mod grant;
 mod host;
@@ -46,6 +47,8 @@ mod tests_ingress;
 mod tests_persona;
 #[cfg(test)]
 mod tests_phase2;
+#[cfg(test)]
+mod tests_rebind;
 #[cfg(test)]
 mod tests_serve;
 #[cfg(test)]

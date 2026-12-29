@@ -12,8 +12,8 @@ use serde_json::Value;
 use sw_kernel_types::EffectFuture;
 
 use crate::binding_types::{
-    BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome, ServiceWitness,
-    UnbindOutcome, UnbindRequest, WitnessRequest,
+    BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome, RebindOutcome, RebindRequest,
+    ServiceWitness, UnbindOutcome, UnbindRequest, WitnessRequest,
 };
 use crate::failure::IngressError;
 
@@ -589,6 +589,19 @@ pub trait IngressRuntime: Send + Sync {
         &self,
         _request: UnbindRequest,
     ) -> EffectFuture<'_, Result<UnbindOutcome, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "directed service bindings are not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Atomically rebinds an existing directed service binding in place, preserving its
+    /// `binding_id` and `listen_port`.
+    fn rebind(
+        &self,
+        _request: RebindRequest,
+    ) -> EffectFuture<'_, Result<RebindOutcome, IngressError>> {
         Box::pin(async {
             Err(IngressError::Unavailable(
                 "directed service bindings are not enabled on this daemon".into(),

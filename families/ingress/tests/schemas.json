@@ -129,6 +129,14 @@
   },
   {
     "class": "idempotent_write",
+    "input": "{\"additionalProperties\":false,\"properties\":{\"binding_id\":{\"minLength\":1,\"type\":\"string\"},\"expected_incarnation\":{\"type\":[\"string\",\"null\"]},\"mode\":{\"anyOf\":[{\"oneOf\":[{\"const\":\"pin\",\"type\":\"string\"},{\"const\":\"follow\",\"type\":\"string\"}]},{\"type\":\"null\"}]},\"tap\":{\"type\":[\"boolean\",\"null\"]},\"ttl_seconds\":{\"format\":\"uint64\",\"minimum\":0,\"type\":[\"integer\",\"null\"]}},\"required\":[\"binding_id\"],\"type\":\"object\"}",
+    "input_digest": "sha256:ce34e3d39d55f8285668bfd81e5e6127a4430caad36fc11fa6a2644a45b8d693",
+    "name": "ingress.rebind.v1",
+    "output": "{\"properties\":{\"binding\":{\"type\":\"object\"},\"rows\":{\"type\":\"array\"}},\"type\":\"object\"}",
+    "output_digest": "sha256:d9d5a72d53e8efd1f3b12a8f6ea09bcfb532dbf729533aa6a8105018b2e1a353"
+  },
+  {
+    "class": "idempotent_write",
     "input": "{\"additionalProperties\":false,\"properties\":{\"share_id\":{\"minLength\":1,\"type\":\"string\"}},\"required\":[\"share_id\"],\"type\":\"object\"}",
     "input_digest": "sha256:84de2ed90fb33a30f4d5dfd1022308c6bedfd9c6e67fdfee91639337b40435db",
     "name": "ingress.revoke.v1",

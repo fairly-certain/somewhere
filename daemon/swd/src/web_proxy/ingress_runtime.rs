@@ -15,9 +15,9 @@ use sw_family_ingress::{
     AttachOutcome, AttachRequest, BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome,
     DetachOutcome, DetachRequest, GrantOutcome, GrantRequest, GrantRevokeOutcome,
     GrantSweepOutcome, IngressError, IngressRuntime, IngressSnapshot, PersonaClearOutcome,
-    PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome, PortPin, RevokeOutcome,
-    ServiceWitness, ShareOutcome, ShareRequest, SweepOutcome, UnbindOutcome, UnbindRequest,
-    UnpinOutcome, WitnessRequest,
+    PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome, PortPin, RebindOutcome,
+    RebindRequest, RevokeOutcome, ServiceWitness, ShareOutcome, ShareRequest, SweepOutcome,
+    UnbindOutcome, UnbindRequest, UnpinOutcome, WitnessRequest,
 };
 use sw_kernel::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
@@ -575,6 +575,16 @@ impl IngressRuntime for WebProxyIngress {
                 return Err(IngressError::BindingNotFound(req.binding_id));
             };
             bindings.unbind(&req.binding_id).await
+        })
+    }
+    fn rebind(&self, req: RebindRequest) -> EffectFuture<'_, Result<RebindOutcome, IngressError>> {
+        Box::pin(async move {
+            let Some(bindings) = self.bindings.as_ref() else {
+                return Err(IngressError::Unavailable(
+                    "directed service bindings disabled".into(),
+                ));
+            };
+            bindings.rebind(req).await
         })
     }
     fn observe_bindings(&self) -> EffectFuture<'_, Result<BindingsSnapshot, IngressError>> {

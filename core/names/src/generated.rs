@@ -105,6 +105,8 @@ pub const INGRESS_PERSONAS_OBSERVE_V1: &str = "ingress.personas.observe.v1";
 pub const INGRESS_PIN_V1: &str = "ingress.pin.v1";
 /// Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
 pub const INGRESS_POLL_V1: &str = "ingress.poll.v1";
+/// Atomically rebind an existing directed service binding in place, preserving its binding_id and listen_port.
+pub const INGRESS_REBIND_V1: &str = "ingress.rebind.v1";
 /// Revoke an active ingress share immediately and tear down its external route and guarded loopback listener.
 pub const INGRESS_REVOKE_V1: &str = "ingress.revoke.v1";
 /// Expose a running local machine's web service over a time-bounded, Generation-fenced HTTPS share (e.g. Tailscale Serve for mobile/tablet devices).
@@ -460,6 +462,7 @@ pub const ALL: &[&str] = &[
     INGRESS_PERSONAS_OBSERVE_V1,
     INGRESS_PIN_V1,
     INGRESS_POLL_V1,
+    INGRESS_REBIND_V1,
     INGRESS_REVOKE_V1,
     INGRESS_SHARE_V1,
     INGRESS_SHARES_SWEEP_V1,

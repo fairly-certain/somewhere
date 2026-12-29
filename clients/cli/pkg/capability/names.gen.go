@@ -111,6 +111,8 @@ const (
 	IngressPinV1 = "ingress.pin.v1"
 	// IngressPollV1 is ingress.poll.v1: Recurring background poll that refreshes local ingress endpoints, bound ports, conflicts, and pins into the endpoints View.
 	IngressPollV1 = "ingress.poll.v1"
+	// IngressRebindV1 is ingress.rebind.v1: Atomically rebind an existing directed service binding in place, preserving its binding_id and listen_port.
+	IngressRebindV1 = "ingress.rebind.v1"
 	// IngressRevokeV1 is ingress.revoke.v1: Revoke an active ingress share immediately and tear down its external route and guarded loopback listener.
 	IngressRevokeV1 = "ingress.revoke.v1"
 	// IngressShareV1 is ingress.share.v1: Expose a running local machine's web service over a time-bounded, Generation-fenced HTTPS share (e.g. Tailscale Serve for mobile/tablet devices).
@@ -467,6 +469,7 @@ var All = []string{
 	IngressPersonasObserveV1,
 	IngressPinV1,
 	IngressPollV1,
+	IngressRebindV1,
 	IngressRevokeV1,
 	IngressShareV1,
 	IngressSharesSweepV1,
