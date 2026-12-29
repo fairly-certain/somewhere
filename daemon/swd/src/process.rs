@@ -79,6 +79,15 @@ impl Drop for Group {
     }
 }
 
+/// Constructs a `tokio::process::Command` in the workspace's single `home(process)` owner.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): the Runner starts a command in its own process group"
+)]
+pub(crate) fn new_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    tokio::process::Command::new(program)
+}
+
 async fn run_inner(
     request: ProcessRequest,
     cwd: Option<&str>,
@@ -89,11 +98,7 @@ async fn run_inner(
         program: program.clone(),
         message: e.to_string(),
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(process): the Runner starts a command in its own process group"
-    )]
-    let mut command = tokio::process::Command::new(&request.program);
+    let mut command = new_command(&request.program);
     command
         .args(&request.args)
         .stdin(if request.stdin.is_some() {

@@ -4,7 +4,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -41,7 +41,7 @@ const commandsOf = (sent: Sent[]) => sent.filter((r) => r.path.endsWith("/comman
 
 /** Boat over a socket to the mock; `rewrite` edits a request on its way. */
 async function withRig(rewrite: (req: Sent) => Sent, body: (rig: Rig) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "boat-stdin-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "boat-stdin-")));
   const mock = await startMockBoat(dir, 0);
   try {
     const sent: Sent[] = [];
@@ -225,7 +225,7 @@ describe("provider-boat file transfer", () => {
       const chunk = ft.capabilities().max_request_bytes;
       expect(chunk).toBe(2 * 1024 * 1024);
       const file = binary(5_000_000);
-      const dir = mkdtempSync(join(tmpdir(), "boat-ft-"));
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "boat-ft-")));
       const path = join(dir, "file.bin");
       try {
         for (let offset = 0; offset < file.length; offset += chunk) {

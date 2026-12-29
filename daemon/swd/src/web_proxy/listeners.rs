@@ -426,11 +426,12 @@ fn parse_lsof_cwds(stdout: &str) -> BTreeMap<u32, String> {
 async fn run_lsof_bounded(args: &[&str], timeout: std::time::Duration) -> Option<String> {
     use std::process::Stdio;
 
-    let mut cmd = tokio::process::Command::new("/usr/sbin/lsof");
+    let mut cmd = crate::process::new_command("/usr/sbin/lsof");
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true);
     let child = match crate::spawn_tokio(&mut cmd) {
         Ok(child) => child,

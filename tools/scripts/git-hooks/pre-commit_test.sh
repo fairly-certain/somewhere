@@ -322,7 +322,7 @@ if command -v cargo >/dev/null 2>&1; then
     sed -n '/^\[workspace\.package\]/,$p' "$real_root/Cargo.toml"
   } >Cargo.toml
   cp "$real_root/Cargo.lock" Cargo.lock
-  cargo metadata --offline --format-version=1 >/dev/null
+  cargo metadata --offline --format-version=1 >/dev/null 2>&1 || cargo metadata --format-version=1 >/dev/null
   git add -A && git commit -q --no-verify -m "add sw-lane crate"
 fi
 #    a. No lane recorded, as in the primary checkout, passes whatever is staged.

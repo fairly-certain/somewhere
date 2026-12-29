@@ -366,7 +366,7 @@ fn current_euid() -> Option<u32> {
     Some(euid::current_euid())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const DEFAULT_OVERFLOW_UID: u32 = 65534;
 
 #[cfg(unix)]
