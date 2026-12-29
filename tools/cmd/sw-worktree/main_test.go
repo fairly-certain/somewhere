@@ -343,13 +343,13 @@ exit 0
 	git(primary, "add", "-A")
 	git(primary, "commit", "-q", "-m", "init")
 
-	goLog := filepath.Join(tmp, "go.log")
-	fakeGo := filepath.Join(tmp, "fake-go.sh")
-	fakeGoScript := `#!/usr/bin/env bash
+	cargoLog := filepath.Join(tmp, "cargo.log")
+	fakeCargo := filepath.Join(tmp, "fake-cargo.sh")
+	fakeCargoScript := `#!/usr/bin/env bash
 set -euo pipefail
-printf 'go:%s\n' "$*" >>"$TEST_GO_LOG"
-# args: -C tools run ./cmd/sw-worktree <add|remove> ...
-case "${5:-}" in
+printf 'cargo:%s\n' "$*" >>"$TEST_CARGO_LOG"
+# args: run --quiet --locked -p sw-worktree -- <add|remove> ...
+case "${7:-}" in
   add)
     mkdir -p "$TEST_PRIMARY/.claude/worktrees/core-k5"
     ;;
@@ -358,14 +358,14 @@ case "${5:-}" in
     ;;
 esac
 `
-	if err := os.WriteFile(fakeGo, []byte(fakeGoScript), 0o755); err != nil {
+	if err := os.WriteFile(fakeCargo, []byte(fakeCargoScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	// 1. worktree-add with REMOTE=boat-dev must preserve remote-dev.sh up's exit code (23)
 	//    and still roll back the created worktree.
-	cmd := exec.Command("make", "-C", primary, "GO="+fakeGo, "worktree-add", "LANE=core", "NAME=k5", "REMOTE=boat-dev")
-	cmd.Env = append(os.Environ(), "TEST_RDEV_LOG="+rdevLog, "TEST_GO_LOG="+goLog, "TEST_PRIMARY="+primary)
+	cmd := exec.Command("make", "-C", primary, "CARGO="+fakeCargo, "worktree-add", "LANE=core", "NAME=k5", "REMOTE=boat-dev")
+	cmd.Env = append(os.Environ(), "TEST_RDEV_LOG="+rdevLog, "TEST_CARGO_LOG="+cargoLog, "TEST_PRIMARY="+primary)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("worktree-add unexpectedly succeeded when remote-dev.sh up exited 23:\n%s", out)
@@ -379,12 +379,12 @@ esac
 	if !strings.Contains(string(out), "worktree-add: remote-dev.sh up failed (exit 23); rolling back worktree core-k5") {
 		t.Fatalf("expected exit 23 rollback banner, got:\n%s", out)
 	}
-	goLogBytes, err := os.ReadFile(goLog)
+	cargoLogBytes, err := os.ReadFile(cargoLog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(goLogBytes), "go:-C tools run ./cmd/sw-worktree remove core-k5") {
-		t.Fatalf("expected rollback remove call in go log, got:\n%s", goLogBytes)
+	if !strings.Contains(string(cargoLogBytes), "cargo:run --quiet --locked -p sw-worktree -- remove core-k5") {
+		t.Fatalf("expected rollback remove call in cargo log, got:\n%s", cargoLogBytes)
 	}
 	if _, statErr := os.Stat(filepath.Join(primary, ".claude", "worktrees", "core-k5")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected core-k5 worktree to be rolled back, stat err=%v", statErr)
@@ -410,8 +410,8 @@ esac
 	if err := os.WriteFile(rdevLog, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rmCmd := exec.Command("make", "-C", primary, "GO="+fakeGo, "worktree-remove", "NAME=core-k6")
-	rmCmd.Env = append(os.Environ(), "TEST_RDEV_LOG="+rdevLog, "TEST_GO_LOG="+goLog, "TEST_PRIMARY="+primary)
+	rmCmd := exec.Command("make", "-C", primary, "CARGO="+fakeCargo, "worktree-remove", "NAME=core-k6")
+	rmCmd.Env = append(os.Environ(), "TEST_RDEV_LOG="+rdevLog, "TEST_CARGO_LOG="+cargoLog, "TEST_PRIMARY="+primary)
 	rmOut, err := rmCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("worktree-remove failed: %v\n%s", err, rmOut)

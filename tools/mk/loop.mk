@@ -10,6 +10,7 @@ hooks:
 	@echo "hooks installed: pre-commit checks the staged snapshot; pre-push checks the pushed commits"
 
 .PHONY: sccache-setup sccache-setup-check sccache-unset
+CARGO ?= cargo
 LANE ?=
 NAME ?=
 REMOTE ?=
@@ -23,7 +24,7 @@ GO_CACHE_BUDGET_GB ?= 15
 GO_MOD_CACHE_BUDGET_GB ?= 15
 DOCKER_VOLUMES ?=
 worktree-add:
-	cargo run --quiet --locked -p sw-worktree -- add --lane "$(LANE)" --name "$(NAME)"$(if $(REMOTE), --remote)
+	$(CARGO) run --quiet --locked -p sw-worktree -- add --lane "$(LANE)" --name "$(NAME)"$(if $(REMOTE), --remote)
 	@if [ -n "$(REMOTE)" ]; then \
 		common="$$(git rev-parse --path-format=absolute --git-common-dir)" || exit $$?; \
 		primary="$$(dirname "$$common")"; \
@@ -32,7 +33,7 @@ worktree-add:
 		(cd "$$wt" && bash "$$primary/tools/scripts/remote-dev.sh" up --provider "$(REMOTE)") || rc=$$?; \
 		if [ "$$rc" -ne 0 ]; then \
 			echo "worktree-add: remote-dev.sh up failed (exit $$rc); rolling back worktree $(LANE)-$(NAME)" >&2; \
-			cargo run --quiet --locked -p sw-worktree -- remove "$(LANE)-$(NAME)" || true; \
+			$(CARGO) run --quiet --locked -p sw-worktree -- remove "$(LANE)-$(NAME)" || true; \
 			exit "$$rc"; \
 		fi; \
 	fi
@@ -52,22 +53,22 @@ worktree-remove:
 				fi; \
 			fi ;; \
 	esac
-	cargo run --quiet --locked -p sw-worktree -- remove $(if $(filter 1,$(FORCE)),--force) "$(NAME)"
+	$(CARGO) run --quiet --locked -p sw-worktree -- remove $(if $(filter 1,$(FORCE)),--force) "$(NAME)"
 worktree-list:
-	cargo run --quiet --locked -p sw-worktree -- list
+	$(CARGO) run --quiet --locked -p sw-worktree -- list
 worktree-prune:
 	$(if $(filter-out 1,$(DRY_RUN)),$(error DRY_RUN must be 1 or unset; it is "$(DRY_RUN)"))
 	$(if $(filter-out 0,$(DOCKER_VOLUMES)),$(error DOCKER_VOLUMES must be 0 or unset; it is "$(DOCKER_VOLUMES)"))
-	cargo run --quiet --locked -p sw-worktree -- prune --target-budget-gb "$(TARGET_BUDGET_GB)" --primary-target-budget-gb "$(PRIMARY_TARGET_BUDGET_GB)" --total-target-budget-gb "$(TOTAL_TARGET_BUDGET_GB)" --incremental-days "$(INCREMENTAL_DAYS)" --go-cache-budget-gb "$(GO_CACHE_BUDGET_GB)" --go-mod-cache-budget-gb "$(GO_MOD_CACHE_BUDGET_GB)" $(if $(filter 0,$(DOCKER_VOLUMES)),--docker-volumes=false) $(if $(filter 1,$(DRY_RUN)),--dry-run)
+	$(CARGO) run --quiet --locked -p sw-worktree -- prune --target-budget-gb "$(TARGET_BUDGET_GB)" --primary-target-budget-gb "$(PRIMARY_TARGET_BUDGET_GB)" --total-target-budget-gb "$(TOTAL_TARGET_BUDGET_GB)" --incremental-days "$(INCREMENTAL_DAYS)" --go-cache-budget-gb "$(GO_CACHE_BUDGET_GB)" --go-mod-cache-budget-gb "$(GO_MOD_CACHE_BUDGET_GB)" $(if $(filter 0,$(DOCKER_VOLUMES)),--docker-volumes=false) $(if $(filter 1,$(DRY_RUN)),--dry-run)
 sccache-setup sccache-unset:
 	$(if $(filter-out 1,$(DRY_RUN)),$(error DRY_RUN must be 1 or unset; it is "$(DRY_RUN)"))
-	cargo run --quiet --locked -p sw-worktree -- $@ $(if $(filter 1,$(DRY_RUN)),--dry-run)
+	$(CARGO) run --quiet --locked -p sw-worktree -- $@ $(if $(filter 1,$(DRY_RUN)),--dry-run)
 sccache-setup-check:
-	cargo run --quiet --locked -p sw-worktree -- sccache-check
+	$(CARGO) run --quiet --locked -p sw-worktree -- sccache-check
 
 PATHS ?=
 lane-show:
-	cargo run --quiet --locked -p sw-lane -- show $(PATHS)
+	$(CARGO) run --quiet --locked -p sw-lane -- show $(PATHS)
 
 OWNER ?=
 NEED ?=
@@ -93,15 +94,15 @@ land land-check:
 SECTION ?=
 SLICE ?=
 finding-new:
-	cargo run --quiet --locked -p sw-register -- new-finding --section "$(SECTION)"
+	$(CARGO) run --quiet --locked -p sw-register -- new-finding --section "$(SECTION)"
 log-new:
-	cargo run --quiet --locked -p sw-register -- new-log --slice "$(SLICE)"
+	$(CARGO) run --quiet --locked -p sw-register -- new-log --slice "$(SLICE)"
 registers-generate:
-	cargo run --quiet --locked -p sw-register -- generate
+	$(CARGO) run --quiet --locked -p sw-register -- generate
 registers-lint:
-	cargo run --quiet --locked -p sw-register -- lint $(if $(BASE),--base $(BASE))
+	$(CARGO) run --quiet --locked -p sw-register -- lint $(if $(BASE),--base $(BASE))
 registers-check:
-	cargo run --quiet --locked -p sw-register -- check
+	$(CARGO) run --quiet --locked -p sw-register -- check
 
 .PHONY: remote-stress remote-targeted provider-matrix remote-dev-up remote-dev-run remote-dev-status remote-dev-down
 PROVIDER ?= boat-dev
