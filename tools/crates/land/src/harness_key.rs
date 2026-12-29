@@ -454,14 +454,17 @@ pub(crate) fn harness_key_with_snapshot(
 
     let mut paths: Vec<String> = closure.iter().map(|c| c.dir.clone()).collect();
     let closure_len = paths.len();
+    let groups_end = closure_len + groups.len();
     paths.extend(groups.iter().cloned());
     paths.extend(HARNESS_FILES.iter().map(|s| (*s).to_owned()));
     paths.extend(HARNESS_FOLDERS.iter().map(|s| (*s).to_owned()));
 
     let tree = tree_of(root, rev, &paths)?;
     let mut ids = tree_ids(root, &tree, &paths[..closure_len])?;
-    let top = tree_ids(root, &tree, &paths[closure_len..])?;
-    ids.extend(top);
+    let group_ids = tree_ids(root, &tree, &paths[closure_len..groups_end])?;
+    ids.extend(group_ids);
+    let extra_ids = tree_ids(root, &tree, &paths[groups_end..])?;
+    ids.extend(extra_ids);
 
     let folders: Vec<String> = binaries.iter().map(|c| format!("{}/", c.dir)).collect();
     let entries = tree_ids(root, &tree, &folders)?;

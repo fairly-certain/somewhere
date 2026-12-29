@@ -788,16 +788,24 @@ func harnessKeyWithSnapshot(ctx context.Context, root, rev string, snap harnessH
 		return HarnessKeys{}, nil, err
 	}
 	// Apart, since ls-tree shows a folder's children, not the folder, when a path names one
-	// inside it.
+	// inside it: groups (e.g. "clients") must also be queried apart from harnessFiles and
+	// harnessFolders (e.g. "clients/web").
 	ids, err := treeIDs(root, tree, paths[:len(closure)])
 	if err != nil {
 		return HarnessKeys{}, nil, err
 	}
-	top, err := treeIDs(root, tree, paths[len(closure):])
+	groupIDs, err := treeIDs(root, tree, groups)
 	if err != nil {
 		return HarnessKeys{}, nil, err
 	}
-	for p, id := range top {
+	for p, id := range groupIDs {
+		ids[p] = id
+	}
+	extraIDs, err := treeIDs(root, tree, paths[len(closure)+len(groups):])
+	if err != nil {
+		return HarnessKeys{}, nil, err
+	}
+	for p, id := range extraIDs {
 		ids[p] = id
 	}
 	// The binary closure's folders, each named with a slash, so that ls-tree lists their
