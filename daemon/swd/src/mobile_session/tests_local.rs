@@ -255,7 +255,7 @@ async fn local_backend_tools_dry_run_and_safe_revoke() {
         "    ticker=target local alert\n",
     )
     .to_owned();
-    let backend = LocalAdbBackend::with_runner(runner.clone());
+    let backend = LocalAdbBackend::with_runner(runner.clone()).with_holds_path(None);
     let grant = local_grant("emulator-5554");
 
     let info = backend
@@ -439,7 +439,7 @@ async fn local_multi_command_rechecks_expiry_and_boot_id() {
         .open_session(
             dir.path(),
             local_grant("emulator-5554"),
-            Arc::new(LocalAdbBackend::with_runner(runner.clone())),
+            Arc::new(LocalAdbBackend::with_runner(runner.clone()).with_holds_path(None)),
         )
         .unwrap();
     let reply = send_json(h.socket_path(), &launch_call("emulator-5554")).await;
@@ -465,7 +465,7 @@ async fn local_multi_command_rechecks_expiry_and_boot_id() {
         .open_session(
             dir.path(),
             local_grant("emulator-5554"),
-            Arc::new(LocalAdbBackend::with_runner(runner2.clone())),
+            Arc::new(LocalAdbBackend::with_runner(runner2.clone()).with_holds_path(None)),
         )
         .unwrap();
     let reply2 = send_json(h2.socket_path(), &launch_call("emulator-5554")).await;
@@ -630,7 +630,7 @@ async fn persisted_legacy_fence_file_and_local_pending_reconcile() {
     assert!(
         mgr.reconcile_pending_device(
             "local:emulator-5554",
-            Arc::new(LocalAdbBackend::with_runner(runner.clone())),
+            Arc::new(LocalAdbBackend::with_runner(runner.clone()).with_holds_path(None)),
         )
         .await
         .unwrap()

@@ -303,7 +303,7 @@ async fn human_takeover_blocks_mutations_but_allows_device_info() {
             }),
         )
         .await;
-        assert_eq!(reply["error_kind"], "SessionRevoked");
+        assert_eq!(reply["error_kind"], "HumanHoldActive");
         assert_eq!(reply["dispatched"], false);
     }
     assert!(

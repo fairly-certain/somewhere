@@ -444,11 +444,12 @@ pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 }
 
 /// Ensures `sw-android-emu.sh liveness` reports agent-compatible control (`"agent"` or `"idle"`),
-/// failing closed on human takeover (`"human"`), missing, or unknown controller values.
+/// returning `HumanHoldActive` on human takeover (`"human"`), and failing closed on missing or
+/// unknown controller values.
 pub(super) fn check_agent_controller(report: &Value) -> Result<(), ToolBackendError> {
     match report.get("controller").and_then(Value::as_str) {
         Some("agent" | "idle") => Ok(()),
-        Some("human") => Err(ToolBackendError::SessionRevoked(
+        Some("human") => Err(ToolBackendError::HumanHoldActive(
             "human takeover active (controller=human)".into(),
         )),
         Some(other) => Err(ToolBackendError::SessionRevoked(format!(

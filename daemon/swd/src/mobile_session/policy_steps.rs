@@ -298,7 +298,10 @@ pub fn is_mutating_tool_call(tool: &str, request: &Value) -> bool {
     match tool {
         "list_devices" | "device_info" | "ui_tree" | "screenshot" | "wait_for" | "wait_idle"
         | "wait_change" | "get_logs" | "app_state" | "bundle_failure" => false,
-        "tap" | "swipe" | "type_text" | "press_key" | "open_url" | "launch_app" | "act" => true,
+        "device_control" => request.get("action").and_then(Value::as_str) != Some("list"),
+        "virtual_display" => request.get("action").and_then(Value::as_str) != Some("list"),
+        "tap" | "swipe" | "type_text" | "press_key" | "open_url" | "launch_app" | "act"
+        | "act_and_observe" => true,
         "run_batch" => steps_contain_mutation(
             request
                 .get("steps_json")

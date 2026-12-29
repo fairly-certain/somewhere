@@ -73,34 +73,58 @@ impl DispatchTracker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolBackendError {
     SessionRevoked(String),
+    HumanHoldActive(String),
     PolicyBlocked(String),
     ToolUnsupported(String),
     ExecutionFailed(String),
+    Structured {
+        kind: &'static str,
+        message: String,
+        dispatched: Option<bool>,
+    },
 }
 
 impl ToolBackendError {
     pub fn error_kind(&self) -> &'static str {
         match self {
             Self::SessionRevoked(_) => "SessionRevoked",
+            Self::HumanHoldActive(_) => "HumanHoldActive",
             Self::PolicyBlocked(_) => "PolicyBlocked",
             Self::ToolUnsupported(_) => "ToolUnsupported",
             Self::ExecutionFailed(_) => "ToolFailed",
+            Self::Structured { kind, .. } => kind,
         }
     }
 
     pub fn message(&self) -> String {
         let raw = match self {
             Self::SessionRevoked(m)
+            | Self::HumanHoldActive(m)
             | Self::PolicyBlocked(m)
             | Self::ToolUnsupported(m)
             | Self::ExecutionFailed(m) => m,
+            Self::Structured { message, .. } => message,
         };
         sanitize_wire_message(raw)
+    }
+
+    /// Optional explicit `dispatched` override (e.g. `false` when `hydraulics` rejects a
+    /// pre-dispatch `if_tag` check before submitting any RPC to the device).
+    pub fn dispatched_override(&self) -> Option<bool> {
+        match self {
+            Self::Structured { dispatched, .. } => *dispatched,
+            _ => None,
+        }
     }
 }
 
 /// Execution backend invoked by the managed mobile session broker after policy checks pass.
 pub trait MobileToolBackend: Send + Sync + 'static {
+    /// Returns optional Hydraulics v5 tool names supported by this backend.
+    fn supported_v5_tools(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Executes an authorized tool call for `grant`, updating `tracker` only right before mutating.
     fn execute<'a>(
         &'a self,

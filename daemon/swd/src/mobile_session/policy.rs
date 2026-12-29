@@ -103,19 +103,39 @@ pub(crate) fn error_reply(error_kind: &str, message: &str, dispatched: Option<bo
 }
 
 /// Builds the `session_info` success JSON payload matching `cradle`'s exact schema.
+#[cfg(test)]
 pub(crate) fn session_info_reply(grant: &MobileSessionGrant, fence: u64) -> Value {
-    serde_json::json!({
-        "ok": true,
-        "device_id": grant.device_id,
-        "serial": grant.serial,
-        "name": grant.name,
-        "platform": grant.platform,
-        "boot_id": grant.boot_id,
-        "fence": fence,
-        "capabilities": grant.capabilities,
-        "allowed_packages": grant.allowed_packages,
-        "allowed_open_prefixes": grant.allowed_open_prefixes,
-    })
+    session_info_reply_with_v5(grant, fence, &[])
+}
+
+/// Builds the `session_info` reply, including `"v5_tools"` only when non-empty to preserve
+/// backward compatibility with existing golden tests and older `cradle` clients.
+pub(crate) fn session_info_reply_with_v5(
+    grant: &MobileSessionGrant,
+    fence: u64,
+    v5_tools: &[String],
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("ok".into(), Value::Bool(true));
+    map.insert("device_id".into(), Value::String(grant.device_id.clone()));
+    map.insert("serial".into(), Value::String(grant.serial.clone()));
+    map.insert("name".into(), Value::String(grant.name.clone()));
+    map.insert("platform".into(), Value::String(grant.platform.clone()));
+    map.insert("boot_id".into(), Value::String(grant.boot_id.clone()));
+    map.insert("fence".into(), Value::from(fence));
+    map.insert("capabilities".into(), serde_json::json!(grant.capabilities));
+    map.insert(
+        "allowed_packages".into(),
+        serde_json::json!(grant.allowed_packages),
+    );
+    map.insert(
+        "allowed_open_prefixes".into(),
+        serde_json::json!(grant.allowed_open_prefixes),
+    );
+    if !v5_tools.is_empty() {
+        map.insert("v5_tools".into(), serde_json::json!(v5_tools));
+    }
+    Value::Object(map)
 }
 
 /// Parses a single JSON-lines wire request from `cradle`.
@@ -280,7 +300,25 @@ pub fn authorize_tool_call(
         "list_devices" => Ok(()),
         "device_info" | "ui_tree" | "screenshot" | "wait_for" | "wait_idle" | "wait_change"
         | "get_logs" | "app_state" | "bundle_failure" => require_cap(grant, "observe", tool),
-        "tap" | "swipe" | "type_text" | "press_key" | "act" => require_cap(grant, "control", tool),
+        "tap" | "swipe" | "type_text" | "press_key" => require_cap(grant, "control", tool),
+        "act" => {
+            require_cap(grant, "control", tool)?;
+            if obj.get("observe").and_then(Value::as_bool) == Some(true) {
+                require_cap(grant, "observe", "act (observe=true)")?;
+            }
+            Ok(())
+        }
+        "act_and_observe" => {
+            require_cap(grant, "control", tool)?;
+            require_cap(grant, "observe", tool)
+        }
+        "device_control" => check_device_control_policy(grant, obj),
+        "virtual_display" => check_virtual_display_policy(grant, obj),
+        "capture_trace" => Err((
+            "PolicyBlocked",
+            "capture_trace is disabled in managed session mode until path confinement is implemented"
+                .into(),
+        )),
         "launch_app" => {
             require_cap(grant, "app_lifecycle", tool)?;
             let pkg = obj.get("package").and_then(Value::as_str).ok_or((
@@ -314,6 +352,55 @@ pub fn authorize_tool_call(
         other => Err((
             "PolicyBlocked",
             format!("tool '{other}' is not permitted in managed session mode"),
+        )),
+    }
+}
+
+fn check_device_control_policy(
+    grant: &MobileSessionGrant,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), (&'static str, String)> {
+    let action = obj.get("action").and_then(Value::as_str).ok_or((
+        "PolicyBlocked",
+        "device_control missing string 'action'".into(),
+    ))?;
+    match action {
+        "list" => require_cap(grant, "observe", "device_control"),
+        "theme" | "font_scale" | "font-scale" | "permission" | "clipboard_get"
+        | "clipboard_set" | "locale" | "stay_awake" | "stay-awake" | "battery" | "gps"
+        | "network" => require_cap(grant, "control", "device_control"),
+        "clipboard" => {
+            let op = obj.get("op").and_then(Value::as_str).unwrap_or("");
+            if matches!(op, "get" | "set") {
+                require_cap(grant, "control", "device_control")
+            } else {
+                Err((
+                    "PolicyBlocked",
+                    format!("device_control clipboard requires op 'get' or 'set', got '{op}'"),
+                ))
+            }
+        }
+        other => Err((
+            "PolicyBlocked",
+            format!("device_control action '{other}' is not permitted in managed session mode"),
+        )),
+    }
+}
+
+fn check_virtual_display_policy(
+    grant: &MobileSessionGrant,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), (&'static str, String)> {
+    let action = obj.get("action").and_then(Value::as_str).ok_or((
+        "PolicyBlocked",
+        "virtual_display missing string 'action'".into(),
+    ))?;
+    match action {
+        "list" => require_cap(grant, "observe", "virtual_display"),
+        "create" | "destroy" => require_cap(grant, "control", "virtual_display"),
+        other => Err((
+            "PolicyBlocked",
+            format!("virtual_display action '{other}' is not permitted in managed session mode"),
         )),
     }
 }

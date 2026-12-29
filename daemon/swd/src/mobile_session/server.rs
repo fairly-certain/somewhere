@@ -16,7 +16,7 @@ use super::SessionRuntime;
 use super::backend::DispatchTracker;
 use super::policy::{
     self, MANAGED_SESSION_MAX_REPLY_BYTES, MAX_REQUEST_LINE_BYTES, WireRequest, error_reply,
-    session_info_reply,
+    session_info_reply_with_v5,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -151,7 +151,10 @@ async fn dispatch_request(runtime: &Arc<SessionRuntime>, line: &str) -> Value {
 
     match req {
         WireRequest::SessionInfo => match runtime.check_live() {
-            Ok(()) => session_info_reply(&runtime.grant, runtime.fence),
+            Ok(()) => {
+                let v5_tools = runtime.backend.supported_v5_tools();
+                session_info_reply_with_v5(&runtime.grant, runtime.fence, &v5_tools)
+            }
             Err(msg) => error_reply("SessionRevoked", &msg, Some(false)),
         },
         WireRequest::ToolCall(tc) => dispatch_tool_call(runtime, tc).await,
@@ -223,11 +226,14 @@ async fn dispatch_tool_call(runtime: &Arc<SessionRuntime>, tc: policy::ToolCallR
 
     match outcome {
         Ok(val) => ensure_ok_object(val),
-        Err(err) => error_reply(
-            err.error_kind(),
-            &err.message(),
-            Some(tracker.is_dispatched()),
-        ),
+        Err(err) => {
+            let dispatched = if tracker.is_dispatched() {
+                err.dispatched_override().unwrap_or(true)
+            } else {
+                false
+            };
+            error_reply(err.error_kind(), &err.message(), Some(dispatched))
+        }
     }
 }
 

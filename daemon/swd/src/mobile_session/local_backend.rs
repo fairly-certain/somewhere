@@ -5,7 +5,7 @@
 //! --remove-all` teardown so developer Metro forwards on local emulators stay intact.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use jiff::SignedDuration;
@@ -18,6 +18,13 @@ use super::backend::{DispatchTracker, MobileToolBackend, ToolBackendError};
 use super::backend_plan::{
     DEFAULT_LOG_MAX_BYTES, LIVENESS_TIMEOUT, app_state_steps, filter_notifications_for_package,
     is_dry_run, plan_app_state, plan_get_logs, plan_mutation_for, request_timeout, truncate_utf8,
+};
+use super::holds_fence::{ActiveHold, HoldsSource, check_active_hold, system_wall_ms};
+use super::hydraulics_bridge::{
+    HydraulicsRunner, ProcessHydraulicsRunner, V5_TOOL_NAMES, call_timeout, execute_act,
+    execute_batch, execute_device_control, is_hydraulics_v5_tool, plan_batch, plan_device_control,
+    plan_display_destroy, plan_ui_tree, plan_virtual_display, plan_wait, run_hydraulics_json,
+    session_display_owner, virtual_display_dry_run,
 };
 
 const BACKEND_LABEL: &str = "local adb backend";
@@ -177,14 +184,30 @@ impl LocalAdbRunner for ProcessAdbRunner {
     }
 }
 
-/// [`MobileToolBackend`] driving a local Android emulator or opted-in physical handset via `adb`.
+type WallClockFn = dyn Fn() -> u64 + Send + Sync;
+
+/// [`MobileToolBackend`] driving a local Android emulator or opted-in physical handset via `adb`
+/// and (when installed) the optional Hydraulics v5 CLI binary.
 pub struct LocalAdbBackend {
     runner: Arc<dyn LocalAdbRunner>,
+    hydraulics: Arc<dyn HydraulicsRunner>,
+    holds_source: HoldsSource,
+    wall_ms: Arc<WallClockFn>,
+    virtual_displays: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for LocalAdbBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalAdbBackend").finish_non_exhaustive()
+        let leases = self
+            .virtual_displays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("LocalAdbBackend")
+            .field("hydraulics_available", &self.hydraulics.is_available())
+            .field("holds_source", &self.holds_source)
+            .field("tracked_virtual_displays", &leases)
+            .finish_non_exhaustive()
     }
 }
 
@@ -196,13 +219,52 @@ impl Default for LocalAdbBackend {
 
 impl LocalAdbBackend {
     pub fn new() -> Self {
-        Self {
-            runner: Arc::new(ProcessAdbRunner::new()),
-        }
+        Self::with_runner(Arc::new(ProcessAdbRunner::new()))
     }
 
     pub fn with_runner(runner: Arc<dyn LocalAdbRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            hydraulics: Arc::new(ProcessHydraulicsRunner::new()),
+            holds_source: HoldsSource::Env,
+            wall_ms: Arc::new(system_wall_ms),
+            virtual_displays: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Overrides the optional Hydraulics v5 runner (used by tests and custom installs).
+    pub fn with_hydraulics(mut self, hydraulics: Arc<dyn HydraulicsRunner>) -> Self {
+        self.hydraulics = hydraulics;
+        self
+    }
+
+    /// Overrides Cradle's optional `holds.json` source (`None` disables hold lookups).
+    pub fn with_holds_path(mut self, path: Option<PathBuf>) -> Self {
+        self.holds_source = match path {
+            Some(p) => HoldsSource::Path(p),
+            None => HoldsSource::Disabled,
+        };
+        self
+    }
+
+    /// Overrides the millisecond wall-clock reader used for hold expiry checks.
+    pub fn with_wall_ms(mut self, clock: Arc<WallClockFn>) -> Self {
+        self.wall_ms = clock;
+        self
+    }
+
+    fn active_hold(&self, grant: &MobileSessionGrant) -> Result<Option<ActiveHold>, String> {
+        check_active_hold(&self.holds_source, grant, (self.wall_ms)())
+    }
+
+    fn ensure_no_human_hold(&self, grant: &MobileSessionGrant) -> Result<(), ToolBackendError> {
+        match self.active_hold(grant) {
+            Ok(None) => Ok(()),
+            Ok(Some(hold)) => Err(ToolBackendError::HumanHoldActive(hold.human_message())),
+            Err(err) => Err(ToolBackendError::HumanHoldActive(format!(
+                "refusing mutation because holds fence failed closed: {err}"
+            ))),
+        }
     }
 
     fn strip_adb_program(argv: &[String]) -> &[String] {
@@ -352,6 +414,7 @@ impl LocalAdbBackend {
             if idx > 0 {
                 self.verify_liveness(grant).await?;
             }
+            self.ensure_no_human_hold(grant)?;
             tracker
                 .check_live()
                 .map_err(ToolBackendError::SessionRevoked)?;
@@ -436,9 +499,127 @@ impl LocalAdbBackend {
             ))
         })?
     }
+    async fn execute_v5(
+        &self,
+        grant: &MobileSessionGrant,
+        tool: &str,
+        request: &Value,
+        tracker: &DispatchTracker,
+    ) -> Result<Value, ToolBackendError> {
+        if !self.hydraulics.is_available() {
+            return Err(ToolBackendError::ToolUnsupported(format!(
+                "tool '{tool}' requires hydraulics v5 which is not installed"
+            )));
+        }
+        let runner = self.hydraulics.as_ref();
+        match tool {
+            "ui_tree" => {
+                let args = plan_ui_tree(&grant.serial, request)?;
+                run_hydraulics_json(runner, tool, &args, call_timeout(request)).await
+            }
+            "wait_for" | "wait_idle" | "wait_change" => {
+                let args = plan_wait(&grant.serial, tool, request)?;
+                run_hydraulics_json(runner, tool, &args, call_timeout(request)).await
+            }
+            "act" => {
+                if !is_dry_run(request) {
+                    self.ensure_no_human_hold(grant)?;
+                }
+                execute_act(runner, grant, tool, request, tracker, false).await
+            }
+            "act_and_observe" => {
+                if !is_dry_run(request) {
+                    self.ensure_no_human_hold(grant)?;
+                }
+                execute_act(runner, grant, tool, request, tracker, true).await
+            }
+            "device_control" => {
+                let (args, is_mutation) = plan_device_control(&grant.serial, request)?;
+                if is_mutation && !is_dry_run(request) {
+                    self.ensure_no_human_hold(grant)?;
+                }
+                execute_device_control(runner, grant, request, &args, is_mutation, tracker).await
+            }
+            "run_batch" => {
+                let args = plan_batch(&grant.serial, request)?;
+                if !is_dry_run(request) {
+                    self.ensure_no_human_hold(grant)?;
+                }
+                execute_batch(runner, grant, request, &args, tracker).await
+            }
+            "virtual_display" => self.execute_virtual_display(grant, request, tracker).await,
+            other => Err(ToolBackendError::ToolUnsupported(format!(
+                "tool '{other}' is not implemented by {BACKEND_LABEL}"
+            ))),
+        }
+    }
+
+    async fn execute_virtual_display(
+        &self,
+        grant: &MobileSessionGrant,
+        request: &Value,
+        tracker: &DispatchTracker,
+    ) -> Result<Value, ToolBackendError> {
+        let (args, action, destroy_lease_id) = plan_virtual_display(grant, request)?;
+        if action == "list" {
+            return run_hydraulics_json(
+                self.hydraulics.as_ref(),
+                "virtual_display",
+                &args,
+                call_timeout(request),
+            )
+            .await;
+        }
+        if is_dry_run(request) {
+            return Ok(virtual_display_dry_run(grant, args));
+        }
+        self.ensure_no_human_hold(grant)?;
+        tracker
+            .check_live()
+            .map_err(ToolBackendError::SessionRevoked)?;
+        tracker.mark_dispatched();
+        let out = run_hydraulics_json(
+            self.hydraulics.as_ref(),
+            "virtual_display",
+            &args,
+            call_timeout(request),
+        )
+        .await?;
+        if action == "create"
+            && let Some(lease_id) = out
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        {
+            let mut guard = self
+                .virtual_displays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !guard.iter().any(|existing| existing == lease_id) {
+                guard.push(lease_id.to_owned());
+            }
+        } else if action == "destroy"
+            && let Some(lease_id) = destroy_lease_id
+        {
+            let mut guard = self
+                .virtual_displays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.retain(|existing| existing != &lease_id);
+        }
+        Ok(out)
+    }
 }
 
 impl MobileToolBackend for LocalAdbBackend {
+    fn supported_v5_tools(&self) -> Vec<String> {
+        if self.hydraulics.is_available() {
+            V5_TOOL_NAMES.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn execute<'a>(
         &'a self,
         grant: &'a MobileSessionGrant,
@@ -470,17 +651,31 @@ impl MobileToolBackend for LocalAdbBackend {
                         LIVENESS_TIMEOUT.as_millis()
                     ))
                 })??;
+            if is_hydraulics_v5_tool(tool) {
+                return self.execute_v5(grant, tool, request, &tracker).await;
+            }
             match tool {
-                "device_info" => Ok(json!({
-                    "ok": true,
-                    "device_id": grant.device_id,
-                    "serial": grant.serial,
-                    "name": grant.name,
-                    "platform": grant.platform,
-                    "boot_id": grant.boot_id,
-                    "target_kind": "local",
-                    "liveness": liveness,
-                })),
+                "device_info" => {
+                    let hold = self
+                        .active_hold(grant)
+                        .map_err(ToolBackendError::ExecutionFailed)?;
+                    let controller = if hold.is_some() { "human" } else { "agent" };
+                    let mut reply = json!({
+                        "ok": true,
+                        "device_id": grant.device_id,
+                        "serial": grant.serial,
+                        "name": grant.name,
+                        "platform": grant.platform,
+                        "boot_id": grant.boot_id,
+                        "target_kind": "local",
+                        "controller": controller,
+                        "liveness": liveness,
+                    });
+                    if let Some(h) = hold {
+                        reply["human_hold"] = h.to_json();
+                    }
+                    Ok(reply)
+                }
                 "launch_app" | "open_url" | "tap" | "swipe" | "press_key" | "type_text" => {
                     let (planned, reply) = plan_mutation_for(grant, tool, request, BACKEND_LABEL)?;
                     self.run_mutation(grant, tool, request, &tracker, planned, reply)
@@ -495,13 +690,73 @@ impl MobileToolBackend for LocalAdbBackend {
 
     fn on_revoke<'a>(
         &'a self,
-        _grant: &'a MobileSessionGrant,
+        grant: &'a MobileSessionGrant,
         _reason: &'a str,
     ) -> EffectFuture<'a, Result<(), String>> {
         // Local sessions install no persistent device-side reverse routes or guest bridge
         // processes, and in-flight commands are terminated by handler drain + `kill_on_drop`.
-        // Returning `Ok(())` without invoking `adb` preserves pre-existing developer Metro
-        // forwards and prevents stranding a device in `CleanupPending` if `adb` is unavailable.
-        Box::pin(async { Ok(()) })
+        // Only tracked Hydraulics v5 virtual display leases are destroyed on revoke so
+        // pre-existing developer Metro forwards stay intact and `adb` is never invoked.
+        Box::pin(async move {
+            let leases = {
+                let mut guard = self
+                    .virtual_displays
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            if leases.is_empty() {
+                return Ok(());
+            }
+            if !self.hydraulics.is_available() {
+                let mut guard = self
+                    .virtual_displays
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.extend(leases);
+                return Err(
+                    "hydraulics unavailable to destroy tracked virtual display leases".into(),
+                );
+            }
+            let owner = session_display_owner(grant);
+            let mut remaining = Vec::new();
+            let mut errors = Vec::new();
+            for lease_id in leases {
+                let args = plan_display_destroy(&grant.serial, &lease_id, &owner);
+                match run_hydraulics_json(
+                    self.hydraulics.as_ref(),
+                    "display_destroy",
+                    &args,
+                    MUTATION_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(err) => {
+                        let msg = err.message();
+                        if msg.contains("DisplayNotFound")
+                            || msg.contains("not found")
+                            || msg.contains("expired")
+                        {
+                            continue;
+                        }
+                        errors.push(format!("{lease_id}: {msg}"));
+                        remaining.push(lease_id);
+                    }
+                }
+            }
+            if !remaining.is_empty() {
+                let mut guard = self
+                    .virtual_displays
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.extend(remaining);
+                return Err(format!(
+                    "failed destroying virtual display lease(s): {}",
+                    errors.join("; ")
+                ));
+            }
+            Ok(())
+        })
     }
 }

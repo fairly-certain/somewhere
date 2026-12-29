@@ -9,7 +9,9 @@
 
 pub mod backend;
 mod backend_plan;
+pub mod holds_fence;
 pub mod http;
+pub mod hydraulics_bridge;
 mod lease_store;
 pub mod local_backend;
 mod manager_api;
@@ -29,6 +31,8 @@ mod tests_http;
 mod tests_lifecycle;
 #[cfg(test)]
 mod tests_local;
+#[cfg(test)]
+mod tests_v5_holds;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -45,6 +49,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 pub use backend::{DispatchTracker, GuestMobileBackend, MobileToolBackend, ToolBackendError};
+pub use holds_fence::ActiveHold;
+pub use hydraulics_bridge::{HydraulicsRunner, ProcessHydraulicsRunner};
 pub use lease_store::MemoryLeaseStore;
 pub(crate) use lease_store::SessionRuntime;
 use lease_store::{ManagerState, SessionEntry, SessionPhase, validate_token};
