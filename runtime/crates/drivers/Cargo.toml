@@ -1,0 +1,25 @@
+[package]
+name = "sw-machined-drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Host storage, identity, networking, Firecracker VMM, snapshot, and broker-relay drivers for sw-machined, plus deterministic test fakes."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sw-compute = { path = "../../../core/compute" }
+sw-machined-core = { path = "../core" }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+jiff.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

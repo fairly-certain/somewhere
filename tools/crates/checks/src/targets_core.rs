@@ -517,5 +517,12 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
         ("sw-client-cli-admin", empty_target()),
         ("sw-client-cli-updater", empty_target()),
         ("sw-client-cli", empty_target()),
+        ("sw-machined-core", empty_target()),
+        ("sw-machined-guest", empty_target()),
+        ("sw-machined-store", empty_target()),
+        ("sw-machined-base", empty_target()),
+        ("sw-machined-drivers", empty_target()),
+        ("sw-machined-server", empty_target()),
+        ("sw-machined", empty_target()),
     ]
 }

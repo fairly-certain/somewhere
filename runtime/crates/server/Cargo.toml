@@ -1,0 +1,39 @@
+[package]
+name = "sw-machined-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Axum Unix-socket HTTP/1 server, peer-credential enforcement, supervisor loop, and all 42 v1 route groups for sw-machined."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
+flate2.workspace = true
+futures-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-compute = { path = "../../../core/compute" }
+sw-machined-core = { path = "../core" }
+sw-machined-drivers = { path = "../drivers" }
+sw-machined-guest = { path = "../guest" }
+sw-machined-store = { path = "../store" }
+tar.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+jiff.workspace = true
+sw-provider-firecracker = { path = "../../../providers/compute/firecracker" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

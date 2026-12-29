@@ -5403,6 +5403,143 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-machined"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "flate2",
+ "rustix",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sw-compute",
+ "sw-guest-protocol",
+ "sw-machined-base",
+ "sw-machined-core",
+ "sw-machined-drivers",
+ "sw-machined-guest",
+ "sw-machined-server",
+ "sw-machined-store",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "sw-machined-base"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-machined-core",
+ "tempfile",
+]
+
+[[package]]
+name = "sw-machined-core"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "jiff",
+ "rand 0.10.5",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "signal-hook",
+ "sw-compute",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "sw-machined-drivers"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sw-compute",
+ "sw-machined-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "sw-machined-guest"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-digest",
+ "sw-guest-protocol",
+ "sw-machined-core",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "sw-machined-server"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "flate2",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-compute",
+ "sw-machined-core",
+ "sw-machined-drivers",
+ "sw-machined-guest",
+ "sw-machined-store",
+ "sw-provider-firecracker",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "sw-machined-store"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "jiff",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sw-compute",
+ "sw-machined-core",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sw-names"
 version = "0.2.0"
 

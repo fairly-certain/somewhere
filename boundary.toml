@@ -171,6 +171,16 @@ sw-eval = ["sw-client-core", "sw-contract", "sw-names", "sw-tools-core"]
 sw-testcloud = ["sw-tools-core"]
 sw-testconn = ["sw-contract", "sw-digest", "sw-tools-core"]
 boundary-drill = ["sw-client-core", "sw-names", "sw-tools-core"]
+# Rust Linux host runtime (sw-machined) crates under runtime/crates/*.
+sw-machined-core = ["sw-compute"]
+sw-machined-guest = ["sw-digest", "sw-guest-protocol", "sw-machined-core"]
+sw-machined-store = ["sw-compute", "sw-machined-core"]
+sw-machined-base = ["sw-machined-core"]
+sw-machined-drivers = ["sw-compute", "sw-machined-core"]
+# sw-provider-firecracker is a development edge only: server integration tests drive the real Firecracker Runtime client over a Unix socket.
+sw-machined-server = ["sw-compute", "sw-machined-core", "sw-machined-drivers", "sw-machined-guest", "sw-machined-store", "sw-provider-firecracker"]
+# sw-compute is a development edge only: CLI integration tests start an in-process RuntimeServer.
+sw-machined = ["sw-compute", "sw-guest-protocol", "sw-machined-base", "sw-machined-core", "sw-machined-drivers", "sw-machined-guest", "sw-machined-server", "sw-machined-store"]
 
 # Rule 6: only composition roots register. A provider or family crate is a normal
 # dependency of a root only; any crate may take one as a development dependency. An
@@ -195,7 +205,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own

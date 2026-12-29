@@ -1,0 +1,25 @@
+[package]
+name = "sw-machined-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runtime-free guest control, framed file transfer, and zeroized guest credential delivery built on sw-guest-protocol."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-digest = { path = "../../../core/digest" }
+sw-guest-protocol = { path = "../../../guest/guest-protocol" }
+sw-machined-core = { path = "../core" }
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

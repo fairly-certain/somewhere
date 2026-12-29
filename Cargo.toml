@@ -78,6 +78,13 @@ members = [
     "tools/crates/testcloud",
     "tools/crates/testconn",
     "tools/crates/drill",
+    "runtime/crates/core",
+    "runtime/crates/guest",
+    "runtime/crates/store",
+    "runtime/crates/base",
+    "runtime/crates/drivers",
+    "runtime/crates/server",
+    "runtime/crates/machined",
 ]
 
 [workspace.package]

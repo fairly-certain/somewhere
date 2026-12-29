@@ -231,6 +231,14 @@ var crateTargets = map[string]Target{
 	"sw-client-cli-admin":     {},
 	"sw-client-cli-updater":   {},
 	"sw-client-cli":           {},
+	// Rust Linux host runtime (sw-machined) crates under runtime/crates/.
+	"sw-machined-core":    {},
+	"sw-machined-guest":   {},
+	"sw-machined-store":   {},
+	"sw-machined-base":    {},
+	"sw-machined-drivers": {},
+	"sw-machined-server":  {},
+	"sw-machined":         {},
 }
 
 // namesPackages are the Go packages that generate or hold the capability-name constants: a

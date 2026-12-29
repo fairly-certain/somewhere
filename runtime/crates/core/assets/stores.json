@@ -1,0 +1,7 @@
+[
+  {"name":"codex","path":".codex/auth.json","kind":"codex"},
+  {"name":"claude","path":".claude/.credentials.json","kind":"claude"},
+  {"name":"pi","path":".pi/agent/auth.json","kind":"providers"},
+  {"name":"omp","path":".omp/agent/agent.db","kind":"sqlite"},
+  {"name":"opencode","path":".local/share/opencode/auth.json","kind":"providers"}
+]

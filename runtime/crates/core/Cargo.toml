@@ -1,0 +1,29 @@
+[package]
+name = "sw-machined-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runtime-free shared core for sw-machined: protocol, wire types, Unix HTTP client, process-group runner, atomic/strict files, zeroized credentials, and host helpers."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+jiff.workspace = true
+rand.workspace = true
+regex.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+signal-hook.workspace = true
+sw-compute = { path = "../../../core/compute" }
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

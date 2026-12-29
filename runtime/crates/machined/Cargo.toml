@@ -1,0 +1,39 @@
+[package]
+name = "sw-machined"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Standalone Linux host runtime service and administration CLI (sw-machined)."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sw-machined"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+flate2.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sw-guest-protocol = { path = "../../../guest/guest-protocol" }
+sw-machined-base = { path = "../base" }
+sw-machined-core = { path = "../core" }
+sw-machined-drivers = { path = "../drivers" }
+sw-machined-guest = { path = "../guest" }
+sw-machined-server = { path = "../server" }
+tar.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+sw-compute = { path = "../../../core/compute" }
+sw-machined-store = { path = "../store" }
+
+[lints]
+workspace = true
