@@ -14,6 +14,7 @@ pub mod http;
 pub mod hydraulics_bridge;
 mod lease_store;
 pub mod local_backend;
+mod local_displays;
 mod manager_api;
 pub mod policy;
 mod policy_steps;
@@ -32,7 +33,13 @@ mod tests_lifecycle;
 #[cfg(test)]
 mod tests_local;
 #[cfg(test)]
+mod tests_v5_bridge;
+#[cfg(test)]
 mod tests_v5_holds;
+#[cfg(test)]
+mod tests_v5_policy;
+#[cfg(test)]
+mod tests_v5_revoke;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
