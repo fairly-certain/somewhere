@@ -397,6 +397,7 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 	cmd.AddCommand(
 		newIngressStatusCommand(options, daemon),
 		newIngressListCommand(options, daemon),
+		newIngressListenersCommand(options, daemon),
 		newIngressURLCommand(options, daemon),
 		newIngressPinCommand(options, daemon),
 		newIngressUnpinCommand(options, daemon),
@@ -418,6 +419,99 @@ func newIngressCommand(options *globalOptions, daemon daemonPaths) *cobra.Comman
 		newIngressPersonaClearCommand(options, daemon),
 	)
 	return cmd
+}
+
+type ingressObservedListener struct {
+	Port            int    `json:"port" yaml:"port"`
+	PID             int    `json:"pid" yaml:"pid"`
+	ProcessName     string `json:"process_name" yaml:"process_name"`
+	CWD             string `json:"cwd" yaml:"cwd"`
+	Incarnation     string `json:"incarnation" yaml:"incarnation"`
+	Attached        bool   `json:"attached" yaml:"attached"`
+	AttachedMachine string `json:"attached_machine,omitempty" yaml:"attached_machine,omitempty"`
+	AttachedService string `json:"attached_service,omitempty" yaml:"attached_service,omitempty"`
+}
+
+type ingressListenersObserved struct {
+	Authority string                    `json:"authority" yaml:"authority"`
+	Listeners []ingressObservedListener `json:"listeners" yaml:"listeners"`
+}
+
+func newIngressListenersCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
+	var (
+		asJSON bool
+		key    string
+		noWait bool
+	)
+	cmd := &cobra.Command{
+		Use:   "listeners",
+		Short: "List local listening TCP ports (>= 1024) observed by swd",
+		Args:  cobra.NoArgs,
+		Annotations: map[string]string{
+			skipConfigAnnotation:     "true",
+			optionalConfigAnnotation: "true",
+			streamsAnnotation:        "true",
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			format := effectiveIngressFormat(options.format, asJSON)
+			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capability.IngressListenersObserveV1, key, noWait, map[string]any{})
+			if err != nil || done {
+				return err
+			}
+			var res ingressListenersObserved
+			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
+				return printRefusal(cmd, format, err)
+			}
+			if structured(format) {
+				return encodeOutput(cmd.OutOrStdout(), format, res)
+			}
+			return renderIngressListenersTable(cmd.OutOrStdout(), res.Listeners)
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit JSON output")
+	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return once swd accepts the Intent")
+	return cmd
+}
+
+func renderIngressListenersTable(w io.Writer, listeners []ingressObservedListener) error {
+	if len(listeners) == 0 {
+		_, err := fmt.Fprintln(w, "No local listening TCP ports (>= 1024) found.")
+		return err
+	}
+	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(table, "PORT\tPID\tPROCESS\tATTACHED\tCWD"); err != nil {
+		return err
+	}
+	for _, l := range listeners {
+		pid := "-"
+		if l.PID > 0 {
+			pid = strconv.Itoa(l.PID)
+		}
+		proc := strings.TrimSpace(l.ProcessName)
+		if proc == "" {
+			proc = "-"
+		}
+		attached := "-"
+		if l.Attached {
+			switch {
+			case l.AttachedService != "" && l.AttachedMachine != "":
+				attached = l.AttachedService + "--" + l.AttachedMachine
+			case l.AttachedMachine != "":
+				attached = l.AttachedMachine
+			default:
+				attached = "yes"
+			}
+		}
+		cwd := strings.TrimSpace(l.CWD)
+		if cwd == "" {
+			cwd = "-"
+		}
+		if _, err := fmt.Fprintf(table, "%d\t%s\t%s\t%s\t%s\n", l.Port, pid, proc, attached, cwd); err != nil {
+			return err
+		}
+	}
+	return table.Flush()
 }
 
 func newIngressStatusCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
@@ -944,7 +1038,7 @@ func submitAndFollowIngressRaw(
 	if err != nil {
 		return contract.Operation{}, daemonClient{}, false, err
 	}
-	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve && capName != capability.IngressBindingsObserveV1 {
+	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve && capName != capability.IngressBindingsObserveV1 && capName != capability.IngressListenersObserveV1 {
 		access = access.withWriteIntent()
 	}
 	op, accepted, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, arguments)

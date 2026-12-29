@@ -14,10 +14,10 @@ use sw_compute::OperationContext;
 use sw_family_ingress::{
     AttachOutcome, AttachRequest, BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome,
     DetachOutcome, DetachRequest, GrantOutcome, GrantRequest, GrantRevokeOutcome,
-    GrantSweepOutcome, IngressError, IngressRuntime, IngressSnapshot, PersonaClearOutcome,
-    PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome, PortPin, RebindOutcome,
-    RebindRequest, RevokeOutcome, ServiceWitness, ShareOutcome, ShareRequest, SweepOutcome,
-    UnbindOutcome, UnbindRequest, UnpinOutcome, WitnessRequest,
+    GrantSweepOutcome, IngressError, IngressRuntime, IngressSnapshot, LocalListenersSnapshot,
+    PersonaClearOutcome, PersonaSetOutcome, PersonaSetRequest, PersonasSnapshot, PinOutcome,
+    PortPin, RebindOutcome, RebindRequest, RevokeOutcome, ServiceWitness, ShareOutcome,
+    ShareRequest, SweepOutcome, UnbindOutcome, UnbindRequest, UnpinOutcome, WitnessRequest,
 };
 use sw_kernel::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
@@ -619,5 +619,10 @@ impl IngressRuntime for WebProxyIngress {
             )
             .await
         })
+    }
+    fn observe_listeners(&self) -> EffectFuture<'_, Result<LocalListenersSnapshot, IngressError>> {
+        Box::pin(
+            async move { super::listeners::observe_listeners(&self.proxy, &self.authority).await },
+        )
     }
 }

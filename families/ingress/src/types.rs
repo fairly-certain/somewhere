@@ -12,8 +12,8 @@ use serde_json::Value;
 use sw_kernel_types::EffectFuture;
 
 use crate::binding_types::{
-    BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome, RebindOutcome, RebindRequest,
-    ServiceWitness, UnbindOutcome, UnbindRequest, WitnessRequest,
+    BindOutcome, BindRequest, BindingsSnapshot, BindingsSweepOutcome, LocalListenersSnapshot,
+    RebindOutcome, RebindRequest, ServiceWitness, UnbindOutcome, UnbindRequest, WitnessRequest,
 };
 use crate::failure::IngressError;
 
@@ -631,6 +631,16 @@ pub trait IngressRuntime: Send + Sync {
         Box::pin(async {
             Err(IngressError::Unavailable(
                 "service witness probing is not enabled on this daemon".into(),
+            ))
+        })
+    }
+
+    /// Discovers local loopback/wildcard listening TCP ports (`>= 1024`) on demand without
+    /// reading process argv or environment variables.
+    fn observe_listeners(&self) -> EffectFuture<'_, Result<LocalListenersSnapshot, IngressError>> {
+        Box::pin(async {
+            Err(IngressError::Unavailable(
+                "local listener discovery is not enabled on this daemon".into(),
             ))
         })
     }

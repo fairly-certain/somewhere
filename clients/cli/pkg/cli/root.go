@@ -279,6 +279,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	root.AddCommand(newNetworkCommand(options, daemon))
 	root.AddCommand(newMobileCommand(options, daemon, deps.DevRunner))
 	root.AddCommand(newFanoutCommand(options, daemon, deps.DevRunner))
+	root.AddCommand(newAttachCommand(options, daemon))
 
 	// Standard CLI utilities.
 	root.AddCommand(newVersionCommand(options, info))

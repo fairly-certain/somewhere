@@ -93,6 +93,7 @@ const CONTEXT_NEUTRAL_CAPABILITIES: &[&str] = &[
     names::INGRESS_SHARES_SWEEP_V1,
     names::INGRESS_UNPIN_V1,
     sw_family_ingress::BINDINGS_OBSERVE,
+    sw_family_ingress::LISTENERS_OBSERVE,
     sw_family_ingress::BINDINGS_SWEEP,
     sw_family_ingress::REBIND,
     sw_family_ingress::UNBIND,

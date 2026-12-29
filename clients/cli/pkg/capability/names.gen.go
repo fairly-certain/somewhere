@@ -99,6 +99,8 @@ const (
 	IngressGrantV1 = "ingress.grant.v1"
 	// IngressGrantsSweepV1 is ingress.grants.sweep.v1: Recurring background sweep that revokes expired or stale-Generation agent browser grants and refreshes the grants View.
 	IngressGrantsSweepV1 = "ingress.grants.sweep.v1"
+	// IngressListenersObserveV1 is ingress.listeners.observe.v1: Scan local loopback and wildcard listening TCP ports (>= 1024) on demand without reading process argv or environment variables.
+	IngressListenersObserveV1 = "ingress.listeners.observe.v1"
 	// IngressObserveV1 is ingress.observe.v1: Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 	IngressObserveV1 = "ingress.observe.v1"
 	// IngressPersonaClearV1 is ingress.persona.clear.v1: Clear the active dev SSO persona binding on a local machine immediately.
@@ -463,6 +465,7 @@ var All = []string{
 	IngressGrantRevokeV1,
 	IngressGrantV1,
 	IngressGrantsSweepV1,
+	IngressListenersObserveV1,
 	IngressObserveV1,
 	IngressPersonaClearV1,
 	IngressPersonaSetV1,

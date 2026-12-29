@@ -352,6 +352,7 @@ const P3_REMOVED_LEGACY_VPN: &[&str] = &[
 const P2_INGRESS_BINDINGS: &[&str] = &[
     "ingress.bind.v1",
     "ingress.bindings.observe.v1",
+    "ingress.listeners.observe.v1",
     "ingress.bindings.sweep.v1",
     "ingress.rebind.v1",
     "ingress.unbind.v1",

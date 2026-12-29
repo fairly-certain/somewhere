@@ -278,3 +278,31 @@ pub struct WitnessRequest {
     pub fixture_ref: Option<String>,
     pub wiretap_session_id: Option<String>,
 }
+
+/// One local loopback/wildcard TCP listener discovered on demand by `ingress.listeners.observe.v1`.
+///
+/// Never exposes process argv or environment variables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub struct LocalListener {
+    pub port: u16,
+    pub pid: u32,
+    pub process_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_service: Option<String>,
+}
+
+/// Snapshot returned by [`crate::types::IngressRuntime::observe_listeners`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(crate = "sw_verb::schemars", transform = open)]
+pub struct LocalListenersSnapshot {
+    pub authority: String,
+    pub listeners: Vec<LocalListener>,
+}

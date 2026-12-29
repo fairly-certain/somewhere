@@ -93,6 +93,8 @@ pub const INGRESS_GRANT_REVOKE_V1: &str = "ingress.grant.revoke.v1";
 pub const INGRESS_GRANT_V1: &str = "ingress.grant.v1";
 /// Recurring background sweep that revokes expired or stale-Generation agent browser grants and refreshes the grants View.
 pub const INGRESS_GRANTS_SWEEP_V1: &str = "ingress.grants.sweep.v1";
+/// Scan local loopback and wildcard listening TCP ports (>= 1024) on demand without reading process argv or environment variables.
+pub const INGRESS_LISTENERS_OBSERVE_V1: &str = "ingress.listeners.observe.v1";
 /// Observe local machines' abstract service endpoints, bound loopback ports, conflicts, and active bare-localhost pins.
 pub const INGRESS_OBSERVE_V1: &str = "ingress.observe.v1";
 /// Clear the active dev SSO persona binding on a local machine immediately.
@@ -456,6 +458,7 @@ pub const ALL: &[&str] = &[
     INGRESS_GRANT_REVOKE_V1,
     INGRESS_GRANT_V1,
     INGRESS_GRANTS_SWEEP_V1,
+    INGRESS_LISTENERS_OBSERVE_V1,
     INGRESS_OBSERVE_V1,
     INGRESS_PERSONA_CLEAR_V1,
     INGRESS_PERSONA_SET_V1,

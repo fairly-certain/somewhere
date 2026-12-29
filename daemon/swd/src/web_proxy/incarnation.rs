@@ -69,9 +69,9 @@ pub(super) fn resolve_local_incarnation_with_hint(
     resolve_port_incarnation(port)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddrTier {
+pub(super) enum AddrTier {
     Loopback,
     Wildcard,
 }
@@ -504,7 +504,7 @@ fn read_state_json_incarnation(
 }
 
 #[cfg(target_os = "linux")]
-fn read_boot_id() -> Option<String> {
+pub(super) fn read_boot_id() -> Option<String> {
     static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(id) = BOOT_ID.get() {
         return Some(id.clone());
@@ -543,7 +543,7 @@ fn parse_ipv6_proc_addr(hex: &str) -> Option<Ipv6Addr> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_proc_addr(ip_hex: &str, ipv6: bool) -> Option<AddrTier> {
+pub(super) fn classify_proc_addr(ip_hex: &str, ipv6: bool) -> Option<AddrTier> {
     if ipv6 {
         let ip = parse_ipv6_proc_addr(ip_hex)?;
         if ip == Ipv6Addr::LOCALHOST || ip.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST) {
@@ -600,7 +600,7 @@ fn parse_listening_inodes_tiered(content: &str, port: u16, ipv6: bool) -> Vec<(A
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_alive_proc_stat_start_time(stat: &str) -> Option<String> {
+pub(super) fn parse_alive_proc_stat_start_time(stat: &str) -> Option<String> {
     let (_, after) = stat.rsplit_once(") ")?;
     let fields: Vec<&str> = after.split_whitespace().collect();
     let state = *fields.first()?;
@@ -635,7 +635,7 @@ fn read_proc_ppid(pid: u32) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn pid_owned_inodes(pid: u32, targets: &BTreeMap<String, u64>) -> Vec<u64> {
+pub(super) fn pid_owned_inodes(pid: u32, targets: &BTreeMap<String, u64>) -> Vec<u64> {
     let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return Vec::new();
     };
