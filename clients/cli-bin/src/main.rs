@@ -14,7 +14,7 @@ mod registry_mount;
 #[cfg(test)]
 mod tests;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -23,6 +23,50 @@ use sw_client_cli_core::process::{ExecRunner, install_cancel_signals};
 use sw_client_cli_core::role::current as current_role;
 
 use crate::app::{AppDeps, run_app};
+
+struct StdoutWriter {
+    inner: io::Stdout,
+    broken_pipe: bool,
+}
+
+impl StdoutWriter {
+    fn new() -> Self {
+        Self {
+            inner: io::stdout(),
+            broken_pipe: false,
+        }
+    }
+}
+
+impl Write for StdoutWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.broken_pipe {
+            return Ok(buf.len());
+        }
+        match self.inner.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                self.broken_pipe = true;
+                Ok(buf.len())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.broken_pipe {
+            return Ok(());
+        }
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                self.broken_pipe = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let raw_argv: Vec<String> = std::env::args().collect();
@@ -44,7 +88,7 @@ fn main() -> ExitCode {
     };
 
     let mut stdin = io::stdin();
-    let mut stdout = io::stdout();
+    let mut stdout = StdoutWriter::new();
     let mut stderr = io::stderr();
     let interactive_stdin = stdin.is_terminal();
     let io_handles =

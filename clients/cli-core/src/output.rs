@@ -64,6 +64,14 @@ impl Format {
     }
 }
 
+fn write_output_bytes(w: &mut dyn Write, bytes: &[u8]) -> CliResult<()> {
+    match w.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(CliError::new("SW_OUTPUT_ENCODE", e.to_string())),
+    }
+}
+
 /// Encodes `value` in `format` (`Json`, `Yaml`, or `Quiet`/`Jsonl`) to `w`.
 pub fn encode<T: Serialize + ?Sized>(
     w: &mut dyn Write,
@@ -72,30 +80,25 @@ pub fn encode<T: Serialize + ?Sized>(
 ) -> CliResult<()> {
     match format {
         Format::Json => {
-            serde_json::to_writer_pretty(&mut *w, value)
+            let mut buf = serde_json::to_vec_pretty(value)
                 .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
-            w.write_all(b"\n")
-                .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
-            Ok(())
+            buf.push(b'\n');
+            write_output_bytes(w, &buf)
         }
         Format::Quiet | Format::Jsonl => {
-            serde_json::to_writer(&mut *w, value)
+            let mut buf = serde_json::to_vec(value)
                 .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
-            w.write_all(b"\n")
-                .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
-            Ok(())
+            buf.push(b'\n');
+            write_output_bytes(w, &buf)
         }
         Format::Yaml => {
             let json_val = serde_json::to_value(value)
                 .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
-            let yaml = render_yaml_value(&json_val, 0);
-            w.write_all(yaml.as_bytes())
-                .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
+            let mut yaml = render_yaml_value(&json_val, 0);
             if !yaml.ends_with('\n') {
-                w.write_all(b"\n")
-                    .map_err(|e| CliError::new("SW_OUTPUT_ENCODE", e.to_string()))?;
+                yaml.push('\n');
             }
-            Ok(())
+            write_output_bytes(w, yaml.as_bytes())
         }
         Format::Table => Err(CliError::new(
             "SW_OUTPUT_RENDERER_REQUIRED",
@@ -373,5 +376,44 @@ mod tests {
 
         let parsed: Value = serde_saphyr::from_str(&text).expect("yaml round trip");
         assert_eq!(parsed, input);
+    }
+
+    #[test]
+    fn encode_buffers_single_write_and_ignores_broken_pipe() {
+        struct CountingBrokenPipe {
+            writes: usize,
+            fail_with_broken_pipe: bool,
+        }
+        impl Write for CountingBrokenPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                if self.fail_with_broken_pipe {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "broken pipe",
+                    ));
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload = json!({"version": "v1.0.0", "commit": "abc1234"});
+        for format in [Format::Json, Format::Yaml, Format::Quiet, Format::Jsonl] {
+            let mut single = CountingBrokenPipe {
+                writes: 0,
+                fail_with_broken_pipe: false,
+            };
+            encode(&mut single, format, &payload).expect("buffered encode");
+            assert_eq!(single.writes, 1, "format {format:?} should use one write");
+
+            let mut broken = CountingBrokenPipe {
+                writes: 0,
+                fail_with_broken_pipe: true,
+            };
+            encode(&mut broken, format, &payload).expect("broken pipe should succeed cleanly");
+        }
     }
 }
