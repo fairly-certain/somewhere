@@ -82,12 +82,7 @@ fn table_rows(text: &str) -> usize {
 fn migration_fixtures_round_trip() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
-    let testdata = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("internal")
-        .join("register")
-        .join("testdata");
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
     for &kind in KINDS {
         let src = testdata.join(format!("{}.in", kind.index));
         let data = fs::read_to_string(&src).expect("read fixture");
