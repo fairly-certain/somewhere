@@ -236,6 +236,7 @@ pub(crate) fn parse_snapshot_list(output: &str, dataset: &str) -> Vec<String> {
 }
 
 /// Validates `zfs list` volume rows against the expected persistent storage layout.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn check_persistent_rows(
     pool: &str,
     store: &StoragePoolRecord,

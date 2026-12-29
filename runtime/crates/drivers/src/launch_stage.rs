@@ -281,6 +281,7 @@ fn validate_boot_config(cfg: &Value) -> CoreResult<()> {
 }
 
 /// Reads the bounded guest console boot log recorded for an attempt.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn read_boot_log(
     attempt_dir: &Path,
     attempt: &LaunchAttempt,
@@ -316,6 +317,7 @@ pub(crate) fn read_boot_log(
 }
 
 /// Reads the structured VMM exit status written by `vmm-exit`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn read_exit_status(
     attempt_dir: &Path,
     attempt: &LaunchAttempt,
