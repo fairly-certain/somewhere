@@ -279,6 +279,42 @@ pub struct WitnessRequest {
     pub wiretap_session_id: Option<String>,
 }
 
+/// Argument descriptions advertised by `ingress.bind.v1`.
+pub(crate) const BIND_ARGUMENTS: &[(&str, &str)] = &[
+    ("machine", "Target machine name (managed or observed)."),
+    (
+        "service",
+        "Service label matching [a-z][a-z0-9-]{0,30} without \"--\".",
+    ),
+    (
+        "consumer_scope",
+        "Consumer label stamped on non-authoritative forwarding headers.",
+    ),
+    (
+        "consumer_generation",
+        "Optional consumer generation checked on every request.",
+    ),
+    (
+        "mode",
+        "Incarnation handling mode: follow (default) or pin.",
+    ),
+    ("port", "Optional explicit target port (1024..=65535)."),
+    (
+        "listen_port",
+        "Optional loopback listen port (0 or omitted for ephemeral).",
+    ),
+    (
+        "ttl_seconds",
+        "Binding lifetime in seconds between 60 and 86400 (default 14400).",
+    ),
+    ("tap", "Capture bounded in-memory redacted L7 summaries."),
+    ("fixture_ref", "Optional fixture reference identifier."),
+    (
+        "wiretap_session_id",
+        "Optional external wiretap session identifier.",
+    ),
+];
+
 /// Argument descriptions advertised by `ingress.witness.v1`.
 pub(crate) const WITNESS_ARGUMENTS: &[(&str, &str)] = &[
     (

@@ -107,19 +107,7 @@ impl Verb for Bind {
             Some("Check sw://views/endpoints or sw://views/machines for the target service."),
         )
         .example(json!({"machine": "int-9709", "service": "api", "consumer_scope": "fe-master", "mode": "pin", "tap": true}))
-        .arguments(&[
-            ("machine", "Target machine name (managed or observed)."),
-            ("service", "Service label matching [a-z][a-z0-9-]{0,30} without \"--\"."),
-            ("consumer_scope", "Consumer label stamped on non-authoritative forwarding headers."),
-            ("consumer_generation", "Optional consumer generation checked on every request."),
-            ("mode", "Incarnation handling mode: follow (default) or pin."),
-            ("port", "Optional explicit target port (1024..=65535)."),
-            ("listen_port", "Optional loopback listen port (0 or omitted for ephemeral)."),
-            ("ttl_seconds", "Binding lifetime in seconds between 60 and 86400 (default 14400)."),
-            ("tap", "Capture bounded in-memory redacted L7 summaries."),
-            ("fixture_ref", "Optional fixture reference identifier."),
-            ("wiretap_session_id", "Optional external wiretap session identifier."),
-        ])
+        .arguments(crate::binding_types::BIND_ARGUMENTS)
         .cli(CliHint {
             path: Some(vec!["ingress".into(), "bind".into()]),
             positional: vec!["machine".into(), "service".into()],
