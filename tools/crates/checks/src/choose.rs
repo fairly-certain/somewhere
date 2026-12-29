@@ -11,10 +11,34 @@ use crate::classify::{
 };
 use crate::targets::{MODELS_RULE, register_file, rule_target};
 use crate::tier::{
-    AST_GREP_CACHE, GO_COMPILE_DIR, Group, Inputs, Plan, Planner, Step, Tier,
+    AST_GREP_CACHE, GO_COMPILE_DIR, GO_MODULES, Group, Inputs, Plan, Planner, Step, Tier,
     changed_go_module_dirs, group_by_module, listed, package_flags, rust_test_args,
     rust_test_command, short_paths, sorted_keys,
 };
+
+fn go_compile_args(mod_dir: &str) -> Vec<String> {
+    let has_commands = GO_MODULES
+        .iter()
+        .find(|m| m.dir == mod_dir)
+        .is_some_and(|m| m.has_commands);
+    if has_commands {
+        vec![
+            "go".to_owned(),
+            "build".to_owned(),
+            "-buildvcs=false".to_owned(),
+            "-o".to_owned(),
+            GO_COMPILE_DIR.to_owned(),
+            "./...".to_owned(),
+        ]
+    } else {
+        vec![
+            "go".to_owned(),
+            "build".to_owned(),
+            "-buildvcs=false".to_owned(),
+            "./...".to_owned(),
+        ]
+    }
+}
 
 const BUNDLE_ROLE_PARITY_FILES: &[&str] = &[
     "daemon/extensions/src/roles/kinds.rs",
@@ -64,14 +88,7 @@ pub fn choose(tier: Tier, in_data: &Inputs<'_>) -> Plan {
                     "compile every Go package and link every command in {}",
                     m.dir
                 ),
-                args: vec![
-                    "go".to_owned(),
-                    "build".to_owned(),
-                    "-buildvcs=false".to_owned(),
-                    "-o".to_owned(),
-                    GO_COMPILE_DIR.to_owned(),
-                    "./...".to_owned(),
-                ],
+                args: go_compile_args(m.dir),
             });
         }
     }
@@ -334,14 +351,7 @@ fn choose_check(
                 dir: mod_dir.clone(),
                 env: Vec::new(),
                 why: format!("compile every Go package and link every command in {mod_dir}"),
-                args: vec![
-                    "go".to_owned(),
-                    "build".to_owned(),
-                    "-buildvcs=false".to_owned(),
-                    "-o".to_owned(),
-                    GO_COMPILE_DIR.to_owned(),
-                    "./...".to_owned(),
-                ],
+                args: go_compile_args(mod_dir),
             });
         }
     } else if !pkgs.is_empty() {

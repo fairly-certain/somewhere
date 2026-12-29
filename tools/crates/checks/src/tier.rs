@@ -126,6 +126,8 @@ pub struct GoModule {
     pub dir: &'static str,
     /// Go module import path.
     pub path: &'static str,
+    /// True when the module contains `package main` commands (`go build -o bin/compile/ ./...`).
+    pub has_commands: bool,
 }
 
 /// Runtime Go module path.
@@ -138,10 +140,12 @@ pub const GO_MODULES: &[GoModule] = &[
     GoModule {
         dir: "runtime",
         path: RUNTIME_MODULE,
+        has_commands: true,
     },
     GoModule {
         dir: "tools",
         path: TOOLS_MODULE,
+        has_commands: false,
     },
 ];
 
