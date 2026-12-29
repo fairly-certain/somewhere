@@ -23,11 +23,12 @@ use super::backend_plan::{
 };
 use super::holds_fence::{ActiveHold, HoldsSource, check_active_hold, system_wall_ms};
 use super::hydraulics_bridge::{
-    HydraulicsRunner, ProcessHydraulicsRunner, REVOKE_DESTROY_TIMEOUT, REVOKE_LIST_TIMEOUT,
-    V5_TOOL_NAMES, call_timeout, execute_act, execute_batch, execute_device_control,
-    extract_owned_lease_ids, is_hydraulics_v5_tool, plan_batch, plan_device_control,
-    plan_display_destroy, plan_display_list, plan_ui_tree, plan_virtual_display, plan_wait,
-    run_hydraulics_json, session_display_owner, virtual_display_dry_run,
+    HydraulicsRunner, ProcessHydraulicsRunner, REVOKE_DESTROY_TIMEOUT, REVOKE_IN_FLIGHT_WAIT,
+    REVOKE_LIST_TIMEOUT, V5_TOOL_NAMES, call_timeout, execute_act, execute_batch,
+    execute_device_control, extract_owned_lease_ids, is_hydraulics_v5_tool, is_lease_absent_code,
+    plan_batch, plan_device_control, plan_display_destroy, plan_display_list, plan_ui_tree,
+    plan_virtual_display, plan_wait, run_hydraulics_json, session_display_owner,
+    virtual_display_dry_run,
 };
 use super::policy::is_mutating_tool_call;
 
@@ -196,7 +197,24 @@ static NEXT_SESSION_OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
 struct DisplayTrackState {
     revoking: bool,
     display_create_attempted: bool,
+    in_flight_creates: usize,
     leases: BTreeSet<String>,
+    create_tasks: tokio::task::JoinSet<()>,
+}
+
+struct InFlightCreateGuard {
+    state: Arc<Mutex<DisplayTrackState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightCreateGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.in_flight_creates = guard.in_flight_creates.saturating_sub(1);
+        }
+        self.notify.notify_waiters();
+    }
 }
 
 /// [`MobileToolBackend`] driving a local Android emulator or opted-in physical handset via `adb`
@@ -207,23 +225,25 @@ pub struct LocalAdbBackend {
     holds_source: HoldsSource,
     wall_ms: Arc<WallClockFn>,
     owner_nonce: String,
-    display_state: Mutex<DisplayTrackState>,
+    display_state: Arc<Mutex<DisplayTrackState>>,
+    create_notify: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for LocalAdbBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (revoking, lease_count) = {
+        let (revoking, lease_count, in_flight) = {
             let guard = self
                 .display_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            (guard.revoking, guard.leases.len())
+            (guard.revoking, guard.leases.len(), guard.in_flight_creates)
         };
         f.debug_struct("LocalAdbBackend")
             .field("hydraulics_available", &self.hydraulics.is_available())
             .field("holds_source", &self.holds_source)
             .field("owner_nonce", &self.owner_nonce)
             .field("revoking", &revoking)
+            .field("in_flight_creates", &in_flight)
             .field("tracked_virtual_displays", &lease_count)
             .finish_non_exhaustive()
     }
@@ -248,7 +268,8 @@ impl LocalAdbBackend {
             holds_source: HoldsSource::Env,
             wall_ms: Arc::new(system_wall_ms),
             owner_nonce: format!("{}-{seq}", std::process::id()),
-            display_state: Mutex::new(DisplayTrackState::default()),
+            display_state: Arc::new(Mutex::new(DisplayTrackState::default())),
+            create_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -583,34 +604,17 @@ impl LocalAdbBackend {
         }
     }
 
-    async fn destroy_single_lease(
-        &self,
+    async fn destroy_single_lease_with(
+        runner: &dyn HydraulicsRunner,
         serial: &str,
         lease_id: &str,
         owner: &str,
     ) -> Result<(), String> {
         let args = plan_display_destroy(serial, lease_id, owner);
-        match run_hydraulics_json(
-            self.hydraulics.as_ref(),
-            "display_destroy",
-            &args,
-            REVOKE_DESTROY_TIMEOUT,
-        )
-        .await
-        {
+        match run_hydraulics_json(runner, "display_destroy", &args, REVOKE_DESTROY_TIMEOUT).await {
             Ok(_) => Ok(()),
-            Err(err) => {
-                let msg = err.message();
-                if err.error_kind() == "DisplayNotFound"
-                    || msg.contains("DisplayNotFound")
-                    || msg.contains("not found")
-                    || msg.contains("expired")
-                {
-                    Ok(())
-                } else {
-                    Err(msg)
-                }
-            }
+            Err(err) if is_lease_absent_code(err.error_kind()) => Ok(()),
+            Err(err) => Err(err.message()),
         }
     }
 
@@ -651,16 +655,108 @@ impl LocalAdbBackend {
             .check_live()
             .map_err(ToolBackendError::SessionRevoked)?;
         if action == "create" {
-            let mut guard = self
-                .display_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if guard.revoking {
-                return Err(ToolBackendError::SessionRevoked(
-                    "session is revoking; cannot create virtual display".into(),
-                ));
+            {
+                let mut guard = self
+                    .display_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if guard.revoking {
+                    return Err(ToolBackendError::SessionRevoked(
+                        "session is revoking; cannot create virtual display".into(),
+                    ));
+                }
+                guard.display_create_attempted = true;
+                guard.in_flight_creates += 1;
             }
-            guard.display_create_attempted = true;
+            tracker.mark_dispatched();
+            // Run `display create` inside a detached task owned by `LocalAdbBackend` so even if
+            // `server.rs` cancels `execute` on revoke mid-RPC, the spawned task still tracks or
+            // immediately compensates the newly created lease.
+            let hydraulics = Arc::clone(&self.hydraulics);
+            let display_state = Arc::clone(&self.display_state);
+            let create_notify = Arc::clone(&self.create_notify);
+            let serial = grant.serial.clone();
+            let owner_owned = owner.to_owned();
+            let timeout = call_timeout(request);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            {
+                let mut guard = self
+                    .display_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                while guard.create_tasks.try_join_next().is_some() {}
+                guard.create_tasks.spawn(async move {
+                    let _in_flight = InFlightCreateGuard {
+                        state: Arc::clone(&display_state),
+                        notify: create_notify,
+                    };
+                    let res =
+                        run_hydraulics_json(hydraulics.as_ref(), "virtual_display", &args, timeout)
+                            .await;
+                    match res {
+                        Ok(out) => {
+                            let lease_opt = out
+                                .get("lease_id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned);
+                            if let Some(lease_id) = lease_opt {
+                                let should_destroy = {
+                                    let mut guard = display_state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    guard.leases.insert(lease_id.clone());
+                                    guard.revoking || tx.is_closed()
+                                };
+                                if should_destroy {
+                                    if Self::destroy_single_lease_with(
+                                        hydraulics.as_ref(),
+                                        &serial,
+                                        &lease_id,
+                                        &owner_owned,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        let mut guard = display_state
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        guard.leases.remove(&lease_id);
+                                    }
+                                    let _ = tx.send(Err(ToolBackendError::SessionRevoked(
+                                        "session began revoking during virtual display create"
+                                            .into(),
+                                    )));
+                                    return;
+                                }
+                                if tx.send(Ok(out)).is_err()
+                                    && Self::destroy_single_lease_with(
+                                        hydraulics.as_ref(),
+                                        &serial,
+                                        &lease_id,
+                                        &owner_owned,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    let mut guard = display_state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    guard.leases.remove(&lease_id);
+                                }
+                            } else {
+                                let _ = tx.send(Ok(out));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                        }
+                    }
+                });
+            }
+            return rx.await.map_err(|_| {
+                ToolBackendError::ExecutionFailed("virtual display create task aborted".into())
+            })?;
         }
         tracker.mark_dispatched();
         let out = run_hydraulics_json(
@@ -670,37 +766,7 @@ impl LocalAdbBackend {
             call_timeout(request),
         )
         .await?;
-        if action == "create"
-            && let Some(lease_id) = out
-                .get("lease_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-        {
-            let revoking_now = {
-                let mut guard = self
-                    .display_state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard.leases.insert(lease_id.to_owned());
-                guard.revoking
-            };
-            if revoking_now {
-                if self
-                    .destroy_single_lease(&grant.serial, lease_id, owner)
-                    .await
-                    .is_ok()
-                {
-                    let mut guard = self
-                        .display_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    guard.leases.remove(lease_id);
-                }
-                return Err(ToolBackendError::SessionRevoked(
-                    "session began revoking during virtual display create".into(),
-                ));
-            }
-        } else if action == "destroy"
+        if action == "destroy"
             && let Some(lease_id) = destroy_lease_id
         {
             let mut guard = self
@@ -801,12 +867,39 @@ impl MobileToolBackend for LocalAdbBackend {
         // destroyed on revoke so pre-existing developer Metro forwards stay intact and `adb`
         // is never invoked.
         Box::pin(async move {
-            let (mut snapshot, create_attempted) = {
+            let has_in_flight = {
                 let mut guard = self
                     .display_state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 guard.revoking = true;
+                guard.in_flight_creates > 0
+            };
+            if has_in_flight {
+                let _ = tokio::time::timeout(REVOKE_IN_FLIGHT_WAIT, async {
+                    loop {
+                        let notified = self.create_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let remaining = self
+                            .display_state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .in_flight_creates;
+                        if remaining == 0 {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await;
+            }
+            let (mut snapshot, create_attempted) = {
+                let mut guard = self
+                    .display_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                while guard.create_tasks.try_join_next().is_some() {}
                 (guard.leases.clone(), guard.display_create_attempted)
             };
             if snapshot.is_empty() && !create_attempted {
@@ -846,9 +939,13 @@ impl MobileToolBackend for LocalAdbBackend {
             }
             let mut errors = Vec::new();
             for lease_id in snapshot {
-                match self
-                    .destroy_single_lease(&grant.serial, &lease_id, &owner)
-                    .await
+                match Self::destroy_single_lease_with(
+                    self.hydraulics.as_ref(),
+                    &grant.serial,
+                    &lease_id,
+                    &owner,
+                )
+                .await
                 {
                     Ok(()) => {
                         let mut guard = self

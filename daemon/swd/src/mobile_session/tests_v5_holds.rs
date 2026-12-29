@@ -15,8 +15,8 @@ use sw_kernel_types::EffectFuture;
 
 use super::holds_fence::check_active_hold_at;
 use super::hydraulics_bridge::{
-    HydraulicsRunner, call_timeout, plan_act, plan_batch, plan_ui_tree, plan_wait,
-    session_display_owner, ui_matches_expect,
+    HydraulicsRunner, call_timeout, is_lease_absent_code, plan_act, plan_batch, plan_ui_tree,
+    plan_wait, session_display_owner, ui_matches_expect,
 };
 use super::local_backend::{LocalAdbBackend, LocalAdbRunner};
 use super::policy::{authorize_tool_call, is_mutating_tool_call, session_info_reply_with_v5};
@@ -108,7 +108,7 @@ impl LocalAdbRunner for StubAdbRunner {
 struct MockHydraulicsRunner {
     available: AtomicBool,
     calls: Mutex<Vec<Vec<String>>>,
-    responses: Mutex<VecDeque<RunOutput>>,
+    responses: Mutex<VecDeque<Result<RunOutput, String>>>,
     default_stdout: Mutex<String>,
 }
 
@@ -123,12 +123,16 @@ impl MockHydraulicsRunner {
     }
 
     fn push_json(&self, status: i32, body: Value) {
-        self.responses.lock().unwrap().push_back(RunOutput {
+        self.responses.lock().unwrap().push_back(Ok(RunOutput {
             status,
             stdout: body.to_string().into_bytes(),
             stderr: Vec::new(),
             truncated: false,
-        });
+        }));
+    }
+
+    fn push_err(&self, msg: &str) {
+        self.responses.lock().unwrap().push_back(Err(msg.into()));
     }
 
     fn recorded(&self) -> Vec<Vec<String>> {
@@ -150,7 +154,7 @@ impl HydraulicsRunner for MockHydraulicsRunner {
         let next = self.responses.lock().unwrap().pop_front();
         let default = self.default_stdout.lock().unwrap().clone();
         Box::pin(async move {
-            Ok(next.unwrap_or(RunOutput {
+            next.unwrap_or(Ok(RunOutput {
                 status: 0,
                 stdout: default.into_bytes(),
                 stderr: Vec::new(),
@@ -593,11 +597,12 @@ async fn local_backend_v5_tools_owner_stamping_revoke_and_fallback() {
     assert!(last_three[1].iter().any(|a| a == "--gone"));
     assert!(last_three[2].iter().any(|a| a == "tap"));
 
-    // act_and_observe unmet expect (wait timeout) returns ok=true, matched=false, dispatched=true.
+    // act_and_observe unmet expect (genuine structured Hydraulics wait timeout with matched=false)
+    // returns ok=true, matched=false, dispatched=true.
     hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
     hyd.push_json(
         1,
-        json!({ "ok": false, "code": "timeout", "dispatched": true, "error": "timed out waiting" }),
+        json!({ "ok": false, "code": "timeout", "dispatched": false, "mode": "for", "matched": false, "error": "timed out waiting" }),
     );
     hyd.push_json(
         0,
@@ -617,6 +622,71 @@ async fn local_backend_v5_tools_owner_stamping_revoke_and_fallback() {
     assert_eq!(unmet["dispatched"], true);
     assert_eq!(unmet["matched"], false);
     assert_eq!(unmet["ui"]["tag"], VALID_TAG);
+
+    // act_and_observe wait subprocess timeout (NOT structured matched=false) returns
+    // ObservationFailed with dispatched=true.
+    hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
+    hyd.push_err("hydraulics command timed out after 6000ms");
+    let wait_subproc_to = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "act_and_observe",
+            "emulator-5554",
+            1,
+            json!({ "action": "tap", "text": "Save", "expect": { "text": "Saved" }, "timeout_ms": 1000 }),
+        ),
+    )
+    .await;
+    assert_eq!(wait_subproc_to["ok"], false);
+    assert_eq!(wait_subproc_to["error_kind"], "ObservationFailed");
+    assert_eq!(wait_subproc_to["dispatched"], true);
+
+    // act_and_observe mux transport timeout (code=timeout WITHOUT matched=false) returns
+    // ObservationFailed with dispatched=true.
+    hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
+    hyd.push_json(
+        1,
+        json!({ "ok": false, "code": "timeout", "dispatched": false, "error": "deadline expired before daemon connect" }),
+    );
+    let wait_mux_to = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "act_and_observe",
+            "emulator-5554",
+            1,
+            json!({ "action": "tap", "text": "Save", "expect": { "text": "Saved" }, "timeout_ms": 1000 }),
+        ),
+    )
+    .await;
+    assert_eq!(wait_mux_to["ok"], false);
+    assert_eq!(wait_mux_to["error_kind"], "ObservationFailed");
+    assert_eq!(wait_mux_to["dispatched"], true);
+
+    // act_and_observe activity expectation succeeds against compact UI (no activity field) using
+    // activity returned by hydraulics wait.
+    hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
+    hyd.push_json(
+        0,
+        json!({ "ok": true, "mode": "for", "matched": true, "activity": "com.example/.MainActivity" }),
+    );
+    hyd.push_json(
+        0,
+        json!({ "ok": true, "tag": VALID_TAG_2, "elements": [{ "text": "Home" }] }),
+    );
+    let act_expect = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "act_and_observe",
+            "emulator-5554",
+            1,
+            json!({ "action": "tap", "text": "Home", "expect": { "activity": ".MainActivity" }, "timeout_ms": 1000 }),
+        ),
+    )
+    .await;
+    assert_eq!(act_expect["ok"], true);
+    assert_eq!(act_expect["dispatched"], true);
+    assert_eq!(act_expect["matched"], true);
+    assert_eq!(act_expect["activity"], "com.example/.MainActivity");
 
     // act_and_observe observation RPC failure returns ObservationFailed with dispatched=true.
     hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
@@ -1024,14 +1094,38 @@ fn v5_validation_owner_propagation_timeout_budget_and_expect_matching() {
         ]
     });
     assert!(
-        !ui_matches_expect(&ui, &json!({ "text": "Save", "id": "save_btn" })),
+        !ui_matches_expect(&ui, &json!({ "text": "Save", "id": "save_btn" }), None),
         "split predicates across two elements must not match"
     );
     assert!(ui_matches_expect(
         &ui,
-        &json!({ "text": "Cancel", "id": "save_btn", "desc": "Cancel button", "activity": "MainActivity", "absent_text": "Loading" })
+        &json!({ "text": "Cancel", "id": "save_btn", "desc": "Cancel button", "activity": "MainActivity", "absent_text": "Loading" }),
+        None,
     ));
-    assert!(!ui_matches_expect(&ui, &json!({ "absent_text": "Save" })));
+    assert!(!ui_matches_expect(
+        &ui,
+        &json!({ "absent_text": "Save" }),
+        None,
+    ));
+    let compact_ui = json!({ "elements": [{ "text": "Home" }] });
+    assert!(!ui_matches_expect(
+        &compact_ui,
+        &json!({ "activity": ".MainActivity" }),
+        None,
+    ));
+    assert!(ui_matches_expect(
+        &compact_ui,
+        &json!({ "activity": ".MainActivity" }),
+        Some("com.example/.MainActivity"),
+    ));
+
+    // Exact structured lease-absence codes only (never message substring matching).
+    assert!(is_lease_absent_code("lease_not_found"));
+    assert!(is_lease_absent_code("display_expired"));
+    assert!(is_lease_absent_code("not_found"));
+    assert!(!is_lease_absent_code("timeout"));
+    assert!(!is_lease_absent_code("rpc_failed"));
+    assert!(!is_lease_absent_code("daemon_unavailable"));
 }
 
 #[tokio::test]
@@ -1058,11 +1152,12 @@ async fn revoke_retains_failed_display_lease_and_retries_cleanly() {
         .await
         .unwrap();
 
-    // First revoke: list ok, destroy fails -> lease retained and Err returned.
+    // First revoke: list ok, destroy returns timeout with "deadline expired" message -> MUST
+    // NOT be misclassified as lease-expired; lease is retained and Err returned.
     hyd.push_json(0, json!({ "ok": true, "displays": [] }));
     hyd.push_json(
         1,
-        json!({ "ok": false, "code": "rpc_failed", "dispatched": true, "error": "busy" }),
+        json!({ "ok": false, "code": "timeout", "dispatched": false, "error": "deadline expired before daemon connect" }),
     );
     assert!(backend.on_revoke(&grant, "first").await.is_err());
 
@@ -1174,11 +1269,16 @@ async fn concurrent_display_create_during_revoke_destroys_late_lease() {
         .await
         .unwrap();
 
-    // Revoke while create is in flight, then release create.
-    backend.on_revoke(&grant, "concurrent").await.unwrap();
+    // Start revoke while create is in flight, then release create so revoke waits cleanly for
+    // the spawned create task to compensate `lease-late`.
+    let b2 = Arc::clone(&backend);
+    let g2 = grant.clone();
+    let revoke_task = tokio::spawn(async move { b2.on_revoke(&g2, "concurrent").await });
+    tokio::task::yield_now().await;
     hyd.release.notify_waiters();
 
     let res = create_task.await.unwrap();
+    revoke_task.await.unwrap().unwrap();
     assert_eq!(res.unwrap_err().error_kind(), "SessionRevoked");
     let calls = hyd.calls.lock().unwrap().clone();
     assert!(
@@ -1188,6 +1288,120 @@ async fn concurrent_display_create_during_revoke_destroys_late_lease() {
                 && c.windows(2).any(|w| w == ["--lease-id", "lease-late"])
         }),
         "late-created lease must be destroyed immediately when revoking"
+    );
+}
+
+#[tokio::test]
+async fn dropped_display_create_future_still_destroys_lease_on_revoke() {
+    use tokio::sync::Notify;
+
+    struct GatedDropHydraulics {
+        started: Notify,
+        release: Notify,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl HydraulicsRunner for GatedDropHydraulics {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn run_hydraulics<'a>(
+            &'a self,
+            args: &'a [String],
+            _timeout: Duration,
+        ) -> EffectFuture<'a, Result<RunOutput, String>> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let action = args.get(1).map(String::as_str).unwrap_or("");
+            let is_create = action == "create";
+            let is_list = action == "list";
+            Box::pin(async move {
+                if is_create {
+                    self.started.notify_waiters();
+                    self.release.notified().await;
+                    return Ok(RunOutput {
+                        status: 0,
+                        stdout:
+                            json!({ "ok": true, "lease_id": "lease-dropped", "display_id": 12 })
+                                .to_string()
+                                .into_bytes(),
+                        stderr: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                let body = if is_list {
+                    json!({ "ok": true, "displays": [] })
+                } else {
+                    json!({ "ok": true, "destroyed": true })
+                };
+                Ok(RunOutput {
+                    status: 0,
+                    stdout: body.to_string().into_bytes(),
+                    stderr: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    let adb = Arc::new(StubAdbRunner::new("boot-v5-1"));
+    let hyd = Arc::new(GatedDropHydraulics {
+        started: Notify::new(),
+        release: Notify::new(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let backend = Arc::new(
+        LocalAdbBackend::with_runner(adb)
+            .with_hydraulics(hyd.clone())
+            .with_holds_path(None),
+    );
+    let grant = local_grant("emulator-5554");
+
+    // Simulate server.rs cancelling backend.execute mid-display-create via tokio::select!.
+    let cancel = Arc::new(Notify::new());
+    let cancel_rx = Arc::clone(&cancel);
+    let b1 = Arc::clone(&backend);
+    let g1 = grant.clone();
+    let select_handle = tokio::spawn(async move {
+        let req = json!({ "action": "create" });
+        let exec_fut = b1.execute(
+            &g1,
+            "virtual_display",
+            &req,
+            Arc::new(DispatchTracker::new()),
+        );
+        tokio::select! {
+            biased;
+            _ = cancel_rx.notified() => "cancelled",
+            _ = exec_fut => "finished",
+        }
+    });
+
+    // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): wait for gated display create
+    tokio::time::timeout(Duration::from_secs(2), hyd.started.notified())
+        .await
+        .unwrap();
+
+    // Cancel (dropping the execute future) while create is still running inside hydraulics.
+    cancel.notify_waiters();
+    assert_eq!(select_handle.await.unwrap(), "cancelled");
+
+    // Trigger revoke, then release the underlying create RPC.
+    let b2 = Arc::clone(&backend);
+    let g2 = grant.clone();
+    let revoke_task = tokio::spawn(async move { b2.on_revoke(&g2, "cancelled").await });
+    tokio::task::yield_now().await;
+    hyd.release.notify_waiters();
+    revoke_task.await.unwrap().unwrap();
+
+    let calls = hyd.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|c| {
+            c.first().map(String::as_str) == Some("display")
+                && c.get(1).map(String::as_str) == Some("destroy")
+                && c.windows(2).any(|w| w == ["--lease-id", "lease-dropped"])
+        }),
+        "lease created after caller dropped execute future must still be destroyed"
     );
 }
 

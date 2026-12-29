@@ -40,6 +40,14 @@ const MAX_VDISPLAY_DPI: u64 = 640;
 const MAX_VDISPLAY_TTL_MS: u64 = 3_600_000;
 pub(super) const REVOKE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const REVOKE_DESTROY_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const REVOKE_IN_FLIGHT_WAIT: Duration = Duration::from_secs(2);
+
+/// Returns `true` only for exact structured lease-absence error codes emitted by Hydraulics
+/// (`VDisplayError::LeaseNotFound`, `VDisplayError::DisplayExpired`, or `AgentRpcBridge` `not_found`).
+/// Never matches message substrings (e.g. `"deadline expired before daemon connect"`).
+pub(super) fn is_lease_absent_code(code: &str) -> bool {
+    matches!(code, "lease_not_found" | "display_expired" | "not_found")
+}
 
 /// Managed v5 tools advertised when `hydraulics` is available on the host.
 pub(super) const V5_TOOL_NAMES: &[&str] = &[
@@ -1215,12 +1223,58 @@ fn dry_run_reply(grant: &MobileSessionGrant, tool: &str, planned: Vec<Vec<String
     })
 }
 
-fn is_wait_timeout_error(err: &ToolBackendError) -> bool {
-    let kind = err.error_kind();
-    let msg = err.message().to_ascii_lowercase();
-    matches!(kind, "timeout" | "wait_timeout" | "Timeout")
-        || msg.contains("timed out")
-        || msg.contains("timeout")
+/// Executes a `hydraulics wait` call and distinguishes a genuine structured Hydraulics wait
+/// timeout (`ok: false`, `code: "timeout"`, `matched: false`) from subprocess timeouts,
+/// transport failures, or malformed JSON.
+async fn run_hydraulics_wait_step(
+    runner: &dyn HydraulicsRunner,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(bool, Option<String>), ToolBackendError> {
+    let out = runner
+        .run_hydraulics(args, timeout)
+        .await
+        .map_err(ToolBackendError::ExecutionFailed)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty()
+        && let Ok(parsed) = parse_strict_json(trimmed)
+        && let Some(obj) = parsed.as_object()
+    {
+        if obj.get("ok").and_then(Value::as_bool) == Some(false) {
+            if obj.get("code").and_then(Value::as_str) == Some("timeout")
+                && obj.get("matched").and_then(Value::as_bool) == Some(false)
+            {
+                return Ok((false, None));
+            }
+            return Err(map_hydraulics_error_object("wait_for", obj));
+        }
+        if out.succeeded() {
+            let matched = obj.get("matched").and_then(Value::as_bool).unwrap_or(true);
+            let activity = obj
+                .get("activity")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Ok((matched, activity));
+        }
+        return Err(map_hydraulics_error_object("wait_for", obj));
+    }
+    if !out.succeeded() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = if stderr.trim().is_empty() {
+            trimmed
+        } else {
+            stderr.trim()
+        };
+        return Err(ToolBackendError::ExecutionFailed(format!(
+            "hydraulics wait_for exited {}: {detail}",
+            out.status
+        )));
+    }
+    Err(ToolBackendError::ExecutionFailed(
+        "hydraulics wait_for returned invalid or empty JSON".into(),
+    ))
 }
 
 fn extract_ui_elements<'a>(ui: &'a Value, out: &mut Vec<&'a serde_json::Map<String, Value>>) {
@@ -1259,8 +1313,13 @@ fn matches_resource_id(actual: &str, want: &str) -> bool {
 /// - All positive element predicates (`text`, `text_contains`, `id`/`resource_id`, `desc`) must
 ///   match the SAME single element.
 /// - `absent_text` requires that no element has exact `text` or `content_desc` equal to it.
-/// - `activity` checks substring match on `activity` or `foreground_activity`.
-pub(super) fn ui_matches_expect(ui: &Value, expect: &Value) -> bool {
+/// - `activity` checks substring match on `activity` or `foreground_activity`, falling back to
+///   `activity_fallback` (e.g. returned by `hydraulics wait --activity`) when compact UI omits it.
+pub(super) fn ui_matches_expect(
+    ui: &Value,
+    expect: &Value,
+    activity_fallback: Option<&str>,
+) -> bool {
     let Some(obj) = expect.as_object() else {
         return false;
     };
@@ -1314,6 +1373,8 @@ pub(super) fn ui_matches_expect(ui: &Value, expect: &Value) -> bool {
             .get("activity")
             .or_else(|| ui.get("foreground_activity"))
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or(activity_fallback)
             .unwrap_or("");
         if actual_act.is_empty() || !actual_act.contains(want_act) {
             return false;
@@ -1363,15 +1424,22 @@ pub(super) async fn execute_act(
     if !want_observe && expect_val.is_none() {
         return Ok(action_res);
     }
-    if let Some(wait_args) = expect_wait
-        && let Err(err) = run_hydraulics_json(runner, "wait_for", &wait_args, timeout).await
-        && !is_wait_timeout_error(&err)
-    {
-        return Err(ToolBackendError::Structured {
-            kind: "ObservationFailed".into(),
-            message: format!("post-action expect wait failed: {}", err.message()),
-            dispatched: Some(true),
-        });
+    let mut wait_activity: Option<String> = None;
+    let mut wait_matched = true;
+    if let Some(wait_args) = expect_wait {
+        match run_hydraulics_wait_step(runner, &wait_args, timeout).await {
+            Ok((matched, act)) => {
+                wait_matched = matched;
+                wait_activity = act;
+            }
+            Err(err) => {
+                return Err(ToolBackendError::Structured {
+                    kind: "ObservationFailed".into(),
+                    message: format!("post-action expect wait failed: {}", err.message()),
+                    dispatched: Some(true),
+                });
+            }
+        }
     }
     let ui_args = plan_ui_tree(&grant.serial, &ui_req, owner)?;
     let ui_val = run_hydraulics_json(runner, "ui_tree", &ui_args, timeout)
@@ -1382,7 +1450,7 @@ pub(super) async fn execute_act(
             dispatched: Some(true),
         })?;
     let matched = match expect_val {
-        Some(exp) => ui_matches_expect(&ui_val, exp),
+        Some(exp) => wait_matched && ui_matches_expect(&ui_val, exp, wait_activity.as_deref()),
         None => true,
     };
     let mut reply = json!({
@@ -1391,6 +1459,9 @@ pub(super) async fn execute_act(
         "matched": matched,
         "action": action_res,
     });
+    if let Some(act) = wait_activity {
+        reply["activity"] = Value::String(act);
+    }
     if let Some(tag) = ui_val.get("tag").cloned() {
         reply["tag"] = tag;
     }
