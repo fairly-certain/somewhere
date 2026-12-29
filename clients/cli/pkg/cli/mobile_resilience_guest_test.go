@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -501,14 +502,21 @@ func main() {
 		}
 		return
 	}
-	var readyFile, ctrlSock string
+	var readyFile, ctrlSock, listenAddr string
 	for i := 1; i+1 < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--ready-file":
 			readyFile = os.Args[i+1]
 		case "--control-socket":
 			ctrlSock = os.Args[i+1]
+		case "--listen":
+			listenAddr = os.Args[i+1]
+		case "--serial", "--dir", "--state-file":
+			i++
 		}
+	}
+	if listenAddr == "" {
+		listenAddr = "0.0.0.0:27183"
 	}
 	if readyFile == "" {
 		fmt.Fprintln(os.Stderr, "missing --ready-file")
@@ -525,6 +533,13 @@ func main() {
 			}
 		}
 		ctrlSock = filepath.Join(home, ".local", "state", "sw-android", "bridge.ctrl.sock")
+	}
+	if err := os.MkdirAll(filepath.Dir(ctrlSock), 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if b, err := json.Marshal(os.Args[1:]); err == nil {
+		_ = os.WriteFile(filepath.Join(filepath.Dir(ctrlSock), "mock-bridge-argv.json"), b, 0o600)
 	}
 	statePath := filepath.Join(filepath.Dir(ctrlSock), "mock-bridge-state.json")
 	var mu sync.Mutex
@@ -552,7 +567,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer ln.Close()
-	if err := os.WriteFile(readyFile, []byte("0.0.0.0:27183\n"), 0o600); err != nil {
+	if err := os.WriteFile(readyFile, []byte(listenAddr+"\n"), 0o600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -1010,5 +1025,879 @@ func TestMobileAndroidRevokeAdbErr(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(g.read("somewhere-emulators.json")), &emus); err != nil || len(emus) != 1 || emus[0].Controller != "agent" {
 		t.Fatalf("expected published controller=agent despite ADB failure, got %s (%v)", g.read("somewhere-emulators.json"), err)
+	}
+}
+
+func (g *androidGuest) runWithEnv(wantError string, extraEnv []string, args ...string) []byte {
+	g.t.Helper()
+	cmd := exec.Command("bash", append([]string{filepath.Join(g.home, "helper")}, args...)...)
+	cmd.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "BOOT=" + g.boot, "FAULT=" + g.fault}
+	cmd.Env = append(cmd.Env, "SW_ANDROID_RECOVER_TIMEOUT_SECONDS="+g.recoverTimeout)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if wantError != "" {
+		if !errors.As(err, &exit) || !bytes.Contains(exit.Stderr, []byte(wantError)) {
+			var stderr []byte
+			if exit != nil {
+				stderr = exit.Stderr
+			}
+			g.t.Fatalf("%v (env=%v): expected %q, got %v (stdout=%q stderr=%q)", args, extraEnv, wantError, err, out, stderr)
+		}
+	} else if errors.As(err, &exit) {
+		g.t.Fatalf("%v (env=%v): %s (%v)", args, extraEnv, exit.Stderr, err)
+	} else if err != nil {
+		g.t.Fatal(err)
+	}
+	return out
+}
+
+func TestMobileAndroidCapacityAndRAMGate(t *testing.T) {
+	g := newAndroidGuest(t)
+	meminfo := filepath.Join(g.home, "meminfo")
+	g.write("meminfo", "MemTotal:       16777216 kB\nMemAvailable:    4194304 kB\n") // 4096 MiB
+	env := []string{"SW_ANDROID_MEMINFO_FILE=" + meminfo}
+
+	type capacityReport struct {
+		AvailableMiB        int    `json:"available_mib"`
+		PendingReservedMiB  int    `json:"pending_reserved_mib"`
+		ReserveMiB          int    `json:"reserve_mib"`
+		PerEmuMiB           int    `json:"per_emu_mib"`
+		Requested           int    `json:"requested"`
+		MaxFit              int    `json:"max_fit"`
+		Fits                bool   `json:"fits"`
+		QuickBootFileBacked bool   `json:"quick_boot_file_backed"`
+		Slot                int    `json:"slot"`
+		Serial              string `json:"serial"`
+		Port                int    `json:"port"`
+		ADBPort             int    `json:"adb_port"`
+		BridgePort          int    `json:"bridge_port"`
+	}
+
+	// fits=true and quick_boot_file_backed=false before ram.img exists.
+	out := g.runWithEnv("", env, "capacity", "--count", "3", "--ram-mib", "1024", "--reserve-mib", "768")
+	var capRep capacityReport
+	if err := json.Unmarshal(out, &capRep); err != nil {
+		t.Fatalf("decode capacity: %v (%s)", err, out)
+	}
+	if capRep.AvailableMiB != 4096 || capRep.PendingReservedMiB != 0 || capRep.ReserveMiB != 768 || capRep.PerEmuMiB != 1024 ||
+		capRep.Requested != 3 || capRep.MaxFit != 3 || !capRep.Fits || capRep.QuickBootFileBacked ||
+		capRep.Slot != 0 || capRep.Serial != "emulator-5554" || capRep.Port != 5554 || capRep.ADBPort != 5555 || capRep.BridgePort != 27183 {
+		t.Fatalf("unexpected capacity report: %+v", capRep)
+	}
+	// capacity is read-only and must not create state dir or lock file.
+	if _, err := os.Stat(filepath.Join(g.home, androidState+"lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("capacity unexpectedly created lock file: %v", err)
+	}
+
+	// fits=false when requesting more than max_fit.
+	out = g.runWithEnv("", env, "capacity", "--count", "4", "--ram-mib", "1024", "--reserve-mib", "768")
+	if err := json.Unmarshal(out, &capRep); err != nil || capRep.Fits || capRep.MaxFit != 3 {
+		t.Fatalf("expected fits=false max_fit=3, got %+v err=%v", capRep, err)
+	}
+
+	// Empty (0-byte) ram.img is NOT reported as quick_boot_file_backed; non-empty ram.img is.
+	avdHome := filepath.Join(g.home, "avds")
+	ramImg := filepath.Join(avdHome, "sw-android-15.avd", "snapshots", "default_boot", "ram.img")
+	if err := os.MkdirAll(filepath.Dir(ramImg), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ramImg, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envWithAVD := append(slices.Clone(env), "ANDROID_AVD_HOME="+avdHome)
+	out = g.runWithEnv("", envWithAVD, "capacity", "--count", "1")
+	if err := json.Unmarshal(out, &capRep); err != nil || capRep.QuickBootFileBacked {
+		t.Fatalf("expected empty ram.img quick_boot_file_backed=false, got %+v err=%v", capRep, err)
+	}
+	if err := os.WriteFile(ramImg, []byte("snapshot"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out = g.runWithEnv("", envWithAVD, "capacity", "--count", "1")
+	if err := json.Unmarshal(out, &capRep); err != nil || !capRep.QuickBootFileBacked {
+		t.Fatalf("expected quick_boot_file_backed=true, got %+v err=%v", capRep, err)
+	}
+	// status also publishes quick_boot_file_backed in emulators.json.
+	statusOut := g.runWithEnv("", envWithAVD, "status")
+	var statusRows []struct {
+		QuickBootFileBacked bool `json:"quick_boot_file_backed"`
+	}
+	if err := json.Unmarshal(statusOut, &statusRows); err != nil || len(statusRows) != 1 || !statusRows[0].QuickBootFileBacked {
+		t.Fatalf("expected status quick_boot_file_backed=true, got %s err=%v", statusOut, err)
+	}
+
+	// Invalid integer/bound/flag inputs fail loudly.
+	g.runWithEnv("positive integer", env, "capacity", "--count", "0")
+	g.runWithEnv("between 1 and 1048576 MiB", env, "capacity", "--ram-mib", "abc")
+	g.runWithEnv("between 1 and 1048576 MiB", env, "capacity", "--reserve-mib", "0")
+	g.runWithEnv("between 1 and 1048576 MiB", env, "capacity", "--ram-mib", "1048577")
+	g.runWithEnv("between 1 and 1048576 MiB", env, "capacity", "--reserve-mib", "1048577")
+	g.runWithEnv("SW_ANDROID_RESERVE_MIB", append(slices.Clone(env), "SW_ANDROID_RESERVE_MIB=0"), "capacity")
+	g.runWithEnv("SW_ANDROID_EMU_RAM_MIB", append(slices.Clone(env), "SW_ANDROID_EMU_RAM_MIB=-5"), "capacity")
+
+	// start refuses before touching /dev/kvm or emulator when MemAvailable < guest + reserve.
+	g.write("adb", "#!/bin/bash\necho offline\n")
+	g.write("meminfo", "MemAvailable:    1024000 kB\n") // 1000 MiB < 1024 + 768 = 1792 MiB
+	g.write("emulator", "#!/bin/bash\ntouch \"$HOME/emu-called\"\nexit 9\n")
+	g.runWithEnv("insufficient host RAM: available 1000 MiB (pending reserved 0 MiB, effective 1000 MiB) < required 1792 MiB (guest 1024 MiB + reserve 768 MiB)", env, "start")
+	if _, err := os.Stat(filepath.Join(g.home, "emu-called")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("start invoked emulator despite insufficient RAM")
+	}
+
+	// SW_ANDROID_SKIP_RAM_CHECK=1 bypasses the RAM gate and reaches the /dev/kvm check
+	// (newAndroidGuest rewrites /dev/kvm to <home>/missing-kvm in the test copy).
+	g.runWithEnv("missing-kvm required; enable nested KVM", append(slices.Clone(env), "SW_ANDROID_SKIP_RAM_CHECK=1"), "start")
+
+	// Verify disposable mode passes -read-only (and -memory only when explicitly set) while default omits -read-only.
+	rawScript, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-emu.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace /dev/kvm with /dev/null (a real writable character device) to capture emulator argv.
+	if info, statErr := os.Stat("/dev/null"); statErr == nil && info.Mode()&os.ModeCharDevice != 0 {
+		g.write("helper-kvm", strings.NewReplacer("/run/somewhere", g.home+"/missing-run", "/usr/local/bin/sw-emu-bridge", g.home+"/sw-emu-bridge", "/dev/kvm", "/dev/null").Replace(string(rawScript)))
+		g.write("emulator", `#!/bin/bash
+if [[ ${1:-} == -accel-check ]]; then exit 0; fi
+printf '%s\n' "$*" >"$HOME/emu-args"
+sleep 0.2
+`)
+		g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5554 ]]
+shift 2
+if flock -n "$HOME/.local/state/sw-android/lock" true; then exit 90; fi
+case "$*" in
+    get-state)
+        if [[ -f $HOME/.local/state/sw-android/pid ]]; then
+            for _ in {1..50}; do
+                [[ -f $HOME/emu-args ]] && break
+                sleep 0.02
+            done
+        fi
+        if [[ -f $HOME/emu-args ]]; then echo device; else echo offline; fi ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo "$BOOT" ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+		g.write("meminfo", "MemAvailable:    8388608 kB\n")
+		runKVM := func(extraEnv ...string) string {
+			g.t.Helper()
+			_ = os.Remove(filepath.Join(g.home, "emu-args"))
+			_ = os.Remove(filepath.Join(g.home, androidState+"pid"))
+			cmd := exec.Command("bash", filepath.Join(g.home, "helper-kvm"), "start")
+			cmd.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "BOOT=" + g.boot, "FAULT="}
+			cmd.Env = append(cmd.Env, extraEnv...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("helper-kvm start (%v): %v\n%s", extraEnv, err, out)
+			}
+			return strings.TrimSpace(g.read("emu-args"))
+		}
+		defaultArgs := runKVM("SW_ANDROID_MEMINFO_FILE=" + meminfo)
+		if strings.Contains(defaultArgs, "-read-only") || strings.Contains(defaultArgs, "-memory") {
+			t.Fatalf("default start must omit -read-only and -memory, got %q", defaultArgs)
+		}
+		dispNoMemArgs := runKVM("SW_ANDROID_MEMINFO_FILE="+meminfo, "SW_ANDROID_DISPOSABLE=1")
+		if !strings.Contains(dispNoMemArgs, "-read-only") || !strings.Contains(dispNoMemArgs, "-memory 1024") {
+			t.Fatalf("disposable start must pass -read-only and -memory 1024, got %q", dispNoMemArgs)
+		}
+		dispArgs := runKVM("SW_ANDROID_MEMINFO_FILE="+meminfo, "SW_ANDROID_DISPOSABLE=1", "SW_ANDROID_EMU_RAM_MIB=1536")
+		if !strings.Contains(dispArgs, "-read-only") || !strings.Contains(dispArgs, "-memory 1536") {
+			t.Fatalf("disposable start missing -read-only or -memory 1536, got %q", dispArgs)
+		}
+	}
+}
+
+func TestMobileAndroidSlotIsolation(t *testing.T) {
+	g := newAndroidGuest(t)
+	// Multi-slot mock adb verifies each slot gets its own serial and per-slot lock.
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s ]]
+serial=$2
+shift 2
+case "$serial" in
+    emulator-5554) lock="$HOME/.local/state/sw-android/lock" ;;
+    emulator-5556) lock="$HOME/.local/state/sw-android/slot-1/lock" ;;
+    emulator-5586) lock="$HOME/.local/state/sw-android/slot-16/lock" ;;
+    *) exit 91 ;;
+esac
+if flock -n "$lock" true; then exit 90; fi
+case "$*" in
+    get-state) echo device ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo "$BOOT" ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    "shell pm path com.slot0") [[ $serial == emulator-5554 ]] && echo "package:/data/app/slot0.apk" ;;
+    "shell sha256sum /data/app/slot0.apk") [[ $serial == emulator-5554 ]] && echo "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  /data/app/slot0.apk" ;;
+    "reverse --list") touch "$HOME/map-$serial"; cat "$HOME/map-$serial" ;;
+    "reverse --no-rebind "*) echo "host $3 $4" >>"$HOME/map-$serial"; echo "$3" ;;
+    "reverse --remove "*) sed -i "\\| $3 |d" "$HOME/map-$serial" ;;
+    *) exit 5 ;;
+esac
+`)
+
+	// Reject invalid slot values.
+	for _, bad := range []string{"-1", "64", "01", "abc"} {
+		g.runWithEnv("SW_ANDROID_SLOT must be an integer between 0 and 63", []string{"SW_ANDROID_SLOT=" + bad}, "capacity")
+	}
+
+	// Verify slot 0, slot 1, and slot 16 port/bridge mapping via capacity.
+	for _, tt := range []struct {
+		slot       string
+		serial     string
+		port       int
+		adbPort    int
+		bridgePort int
+	}{
+		{"0", "emulator-5554", 5554, 5555, 27183},
+		{"1", "emulator-5556", 5556, 5557, 27184},
+		{"16", "emulator-5586", 5586, 5587, 27199},
+	} {
+		g.write("meminfo", "MemAvailable:    8388608 kB\n")
+		out := g.runWithEnv("", []string{"SW_ANDROID_SLOT=" + tt.slot, "SW_ANDROID_MEMINFO_FILE=" + filepath.Join(g.home, "meminfo")}, "capacity")
+		var rep struct {
+			Serial     string `json:"serial"`
+			Port       int    `json:"port"`
+			ADBPort    int    `json:"adb_port"`
+			BridgePort int    `json:"bridge_port"`
+		}
+		if err := json.Unmarshal(out, &rep); err != nil {
+			t.Fatalf("slot %s capacity decode: %v", tt.slot, err)
+		}
+		if rep.Serial != tt.serial || rep.Port != tt.port || rep.ADBPort != tt.adbPort || rep.BridgePort != tt.bridgePort {
+			t.Fatalf("slot %s capacity mismatch: %+v", tt.slot, rep)
+		}
+	}
+
+	// Seed slot 0 with app metadata and a human control fence, then verify slot 1 and slot 16 remain isolated.
+	g.write("somewhere-emulators.json", `[{"id":"emu-5554","platform":"android","serial":"emulator-5554","boot_id":"boot-1","state":"ready","headless":true,"controller":"agent","adb_port":5555,"stream_port":null,"app_package":"com.slot0","apk_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","js_revision":"r0","quick_boot_file_backed":false,"updated_at":"2026-01-01T00:00:00Z"}]`+"\n")
+	if err := os.MkdirAll(filepath.Join(g.home, androidState), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g.write(androidState+"control-fence.json", fmt.Sprintf(`{"controller":"human","boot_id":"boot-1","pid":%d}`, os.Getpid()))
+	// Discover each non-zero slot's nonce-bound boot_id first, then bind its route to that exact boot_id.
+	var s1Pre, s16Pre []mobileEmulator
+	if err := json.Unmarshal(g.runWithEnv("", []string{"SW_ANDROID_SLOT=1"}, "status"), &s1Pre); err != nil || len(s1Pre) != 1 {
+		t.Fatalf("slot 1 initial status: %v", err)
+	}
+	if err := json.Unmarshal(g.runWithEnv("", []string{"SW_ANDROID_SLOT=16"}, "status"), &s16Pre); err != nil || len(s16Pre) != 1 {
+		t.Fatalf("slot 16 initial status: %v", err)
+	}
+	g.runWithEnv("", []string{"SW_ANDROID_SLOT=1"}, "route-add", "8081", "9001", s1Pre[0].BootID, "slot1")
+	g.runWithEnv("", []string{"SW_ANDROID_SLOT=16"}, "route-add", "8081", "9016", s16Pre[0].BootID, "slot16")
+	g.runWithEnv("human control active", []string{"SW_ANDROID_SLOT=0"}, "fence-check")
+	g.runWithEnv("", []string{"SW_ANDROID_SLOT=1"}, "fence-check")
+	g.runWithEnv("", []string{"SW_ANDROID_SLOT=16"}, "fence-check")
+
+	// Slot 1 and slot 16 have distinct routes.json and did not inherit slot 0's app metadata even with same boot_id.
+	if !strings.Contains(g.read(androidState+"slot-1/routes.json"), `"owner":"slot1"`) ||
+		!strings.Contains(g.read(androidState+"slot-16/routes.json"), `"owner":"slot16"`) {
+		t.Fatal("missing per-slot routes.json")
+	}
+	if _, err := os.Stat(filepath.Join(g.home, androidState+"routes.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("slot 1/16 leaked into slot 0 routes.json: %v", err)
+	}
+	g.runWithEnv("", []string{"SW_ANDROID_SLOT=0"}, "status")
+	out1 := g.runWithEnv("", []string{"SW_ANDROID_SLOT=1"}, "status")
+	out16 := g.runWithEnv("", []string{"SW_ANDROID_SLOT=16"}, "status")
+
+	// Each slot keeps its own single-row emulators.json file (compatible with sw-emu-bridge and decodeMobile).
+	var slot0Rows, slot1Rows, slot16Rows []mobileEmulator
+	if err := json.Unmarshal([]byte(g.read("somewhere-emulators.json")), &slot0Rows); err != nil || len(slot0Rows) != 1 {
+		t.Fatalf("slot 0 emulators.json must stay 1-row, got %s err=%v", g.read("somewhere-emulators.json"), err)
+	}
+	if err := json.Unmarshal(out1, &slot1Rows); err != nil || len(slot1Rows) != 1 {
+		t.Fatalf("slot 1 emulators.json must be 1-row, got %s err=%v", out1, err)
+	}
+	// Slot-aware decoder accepts real slot-1 output; legacy slot-0 decodeMobile rejects it.
+	if decoded, err := decodeMobileSlot(string(out1), "demo", "status", "android", 1); err != nil || decoded.ADBPort != 5557 {
+		t.Fatalf("decodeMobileSlot(1) failed: %+v err=%v", decoded, err)
+	}
+	if _, err := decodeMobile(string(out1), "demo", "status", "android"); err == nil {
+		t.Fatal("decodeMobile(slot 0) unexpectedly accepted slot 1 output")
+	}
+	if err := json.Unmarshal(out16, &slot16Rows); err != nil || len(slot16Rows) != 1 {
+		t.Fatalf("slot 16 emulators.json must be 1-row, got %s err=%v", out16, err)
+	}
+	if slot0Rows[0].ID != "emu-5554" || slot0Rows[0].ADBPort != 5555 || slot0Rows[0].AppPackage != "com.slot0" || slot0Rows[0].BootID != "boot-1" {
+		t.Fatalf("slot 0 entry corrupted: %+v", slot0Rows[0])
+	}
+	if slot1Rows[0].ID != "emu-5556" || slot1Rows[0].ADBPort != 5557 || slot1Rows[0].AppPackage != "" || slot1Rows[0].Controller != "agent" || !strings.HasPrefix(slot1Rows[0].BootID, "boot-1.s1-") {
+		t.Fatalf("slot 1 inherited slot 0 state or missing launch nonce: %+v", slot1Rows[0])
+	}
+	if slot16Rows[0].ID != "emu-5586" || slot16Rows[0].ADBPort != 5587 || slot16Rows[0].AppPackage != "" || slot16Rows[0].Controller != "agent" || !strings.HasPrefix(slot16Rows[0].BootID, "boot-1.s16-") {
+		t.Fatalf("slot 16 inherited slot 0 state or missing launch nonce: %+v", slot16Rows[0])
+	}
+	if slot1Rows[0].BootID == slot16Rows[0].BootID {
+		t.Fatalf("slots 1 and 16 collided on boot_id: %s", slot1Rows[0].BootID)
+	}
+	// Aggregate pool-status lists all 3 slots sorted by adb_port.
+	poolOut := g.runWithEnv("", nil, "pool-status")
+	var poolRows []mobileEmulator
+	if err := json.Unmarshal(poolOut, &poolRows); err != nil || len(poolRows) != 3 {
+		t.Fatalf("expected 3 entries from pool-status, got %s err=%v", poolOut, err)
+	}
+	if poolRows[0].ID != "emu-5554" || poolRows[1].ID != "emu-5556" || poolRows[2].ID != "emu-5586" {
+		t.Fatalf("pool-status ordering mismatch: %+v", poolRows)
+	}
+}
+
+func TestMobileAndroidConcurrentRAMAdmission(t *testing.T) {
+	g := newAndroidGuest(t)
+	rawScript, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-emu.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, statErr := os.Stat("/dev/null")
+	if statErr != nil || info.Mode()&os.ModeCharDevice == 0 {
+		t.Skip("/dev/null unavailable as char device")
+	}
+	g.write("helper-kvm", strings.NewReplacer("/run/somewhere", g.home+"/missing-run", "/usr/local/bin/sw-emu-bridge", g.home+"/sw-emu-bridge", "/dev/kvm", "/dev/null").Replace(string(rawScript)))
+	// Exactly enough RAM for 1 emulator (768 reserve + 1024 guest = 1792 MiB).
+	meminfo := filepath.Join(g.home, "meminfo")
+	g.write("meminfo", "MemAvailable:    1835008 kB\n") // 1792 MiB
+	g.write("emulator", `#!/bin/bash
+if [[ ${1:-} == -accel-check ]]; then exit 0; fi
+touch "$HOME/emu-started-$2"
+sleep 0.2
+`)
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s ]]
+serial=$2
+shift 2
+case "$*" in
+    get-state)
+        if [[ $serial == emulator-5554 && ! -f $HOME/release-slot0 ]]; then
+            echo offline
+        elif [[ $serial == emulator-5556 && ! -f $HOME/emu-started-5556 ]]; then
+            echo offline
+        else
+            echo device
+        fi ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-shared ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+	// Launch slot 0 in background; it acquires admission and waits for release-slot0.
+	slot0Done := make(chan error, 1)
+	cmd0 := exec.Command("bash", filepath.Join(g.home, "helper-kvm"), "start")
+	cmd0.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "SW_ANDROID_SLOT=0", "SW_ANDROID_MEMINFO_FILE=" + meminfo}
+	var slot0Out, slot0Err bytes.Buffer
+	cmd0.Stdout = &slot0Out
+	cmd0.Stderr = &slot0Err
+	if err := cmd0.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { slot0Done <- cmd0.Wait() }()
+
+	// Wait until slot 0 writes its reservation file (after passing admission).
+	resFile := filepath.Join(g.home, androidState+"reservations", "slot-0.json")
+	for i := 0; i < 200; i++ {
+		if _, err := os.Stat(resFile); err == nil {
+			break
+		}
+		if err := exec.Command("sleep", "0.02").Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(resFile); err != nil {
+		g.write("release-slot0", "")
+		waitErr := <-slot0Done
+		t.Fatalf("slot 0 never created reservation file: waitErr=%v stdout=%q stderr=%q", waitErr, slot0Out.String(), slot0Err.String())
+	}
+
+	// While slot 0 holds its reservation, capacity subtracts pending_reserved_mib.
+	capOut := g.runWithEnv("", []string{"SW_ANDROID_MEMINFO_FILE=" + meminfo}, "capacity", "--count", "1")
+	var capRep struct {
+		AvailableMiB       int  `json:"available_mib"`
+		PendingReservedMiB int  `json:"pending_reserved_mib"`
+		MaxFit             int  `json:"max_fit"`
+		Fits               bool `json:"fits"`
+	}
+	if err := json.Unmarshal(capOut, &capRep); err != nil || capRep.AvailableMiB != 1792 || capRep.PendingReservedMiB != 1024 || capRep.MaxFit != 0 || capRep.Fits {
+		g.write("release-slot0", "")
+		waitErr := <-slot0Done
+		t.Fatalf("capacity did not subtract live reservation: %s err=%v waitErr=%v", capOut, err, waitErr)
+	}
+
+	// Slot 1 start MUST fail admission while slot 0 holds its reservation.
+	cmd1 := exec.Command("bash", filepath.Join(g.home, "helper-kvm"), "start")
+	cmd1.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "SW_ANDROID_SLOT=1", "SW_ANDROID_MEMINFO_FILE=" + meminfo}
+	out1, err1 := cmd1.CombinedOutput()
+	if err1 == nil || !bytes.Contains(out1, []byte("pending reserved 1024 MiB")) {
+		g.write("release-slot0", "")
+		waitErr := <-slot0Done
+		t.Fatalf("expected slot 1 refused by pending reservation, err=%v waitErr=%v out=%q", err1, waitErr, out1)
+	}
+
+	// Release slot 0 and verify it finishes cleanly and removes its reservation file.
+	g.write("release-slot0", "")
+	if err := <-slot0Done; err != nil {
+		t.Fatalf("slot 0 start failed: %v (stderr=%q)", err, slot0Err.String())
+	}
+	if _, err := os.Stat(resFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("slot 0 reservation file leaked after ready: %v", err)
+	}
+}
+
+func TestMobileAndroidNonZeroSlotBridgeArgs(t *testing.T) {
+	g := newAndroidGuest(t)
+	buildMockBridge(t, g)
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s ]]
+serial=$2
+shift 2
+case "$*" in
+    get-state) echo device ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-1 ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    "reverse --list") true ;;
+    *) exit 5 ;;
+esac
+`)
+	// Seed slot 0 with a single-row emulators.json file and confirm slot 1 leaves it untouched.
+	slot0JSON := `[{"id":"emu-5554","platform":"android","serial":"emulator-5554","boot_id":"boot-0","state":"ready","headless":true,"controller":"agent","adb_port":5555,"stream_port":null,"app_package":"com.slot0","apk_sha256":"","js_revision":"","quick_boot_file_backed":false,"updated_at":"2026-01-01T00:00:00Z"}]` + "\n"
+	g.write("somewhere-emulators.json", slot0JSON)
+
+	out := g.runWithEnv("", []string{"SW_ANDROID_SLOT=1"}, "recover")
+	t.Cleanup(func() {
+		pidBytes, err := os.ReadFile(filepath.Join(g.home, androidState+"slot-1", "bridge.pid"))
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes))); err == nil {
+			if proc, err := os.FindProcess(pid); err == nil {
+				_ = proc.Kill()
+			}
+		}
+	})
+	var rep mobileAndroidReport
+	if err := json.Unmarshal(out, &rep); err != nil || rep.Serial != "emulator-5556" || rep.BridgeRunning == nil || !*rep.BridgeRunning {
+		t.Fatalf("slot 1 recover: %s err=%v", out, err)
+	}
+	var argv []string
+	if err := json.Unmarshal([]byte(g.read(androidState+"slot-1/mock-bridge-argv.json")), &argv); err != nil {
+		t.Fatalf("read mock-bridge-argv: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	slot1Dir := filepath.Join(g.home, androidState+"slot-1")
+	for _, want := range []string{
+		"--serial emulator-5556",
+		"--dir " + slot1Dir,
+		"--listen 0.0.0.0:27184",
+		"--state-file " + filepath.Join(slot1Dir, "emulators.json"),
+		"--ready-file " + filepath.Join(slot1Dir, "bridge.ready"),
+		"--control-socket " + filepath.Join(slot1Dir, "bridge.ctrl.sock"),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("slot 1 bridge argv missing %q: got %q", want, joined)
+		}
+	}
+	if got := g.read("somewhere-emulators.json"); got != slot0JSON {
+		t.Fatalf("slot 1 modified slot 0 emulators.json: %q", got)
+	}
+	var slot1Rows []mobileEmulator
+	if err := json.Unmarshal([]byte(g.read(androidState+"slot-1/emulators.json")), &slot1Rows); err != nil || len(slot1Rows) != 1 || slot1Rows[0].StreamPort == nil || *slot1Rows[0].StreamPort != 27184 {
+		t.Fatalf("slot 1 emulators.json invalid: %s err=%v", g.read(androidState+"slot-1/emulators.json"), err)
+	}
+}
+
+func TestMobileAndroidDisposableDistinctBootID(t *testing.T) {
+	g := newAndroidGuest(t)
+	rawScript, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-emu.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, statErr := os.Stat("/dev/null")
+	if statErr != nil || info.Mode()&os.ModeCharDevice == 0 {
+		t.Skip("/dev/null unavailable as char device")
+	}
+	g.write("helper-kvm", strings.NewReplacer("/run/somewhere", g.home+"/missing-run", "/usr/local/bin/sw-emu-bridge", g.home+"/sw-emu-bridge", "/dev/kvm", "/dev/null").Replace(string(rawScript)))
+	meminfo := filepath.Join(g.home, "meminfo")
+	g.write("meminfo", "MemAvailable:    8388608 kB\n")
+	g.write("emulator", `#!/bin/bash
+if [[ ${1:-} == -accel-check ]]; then exit 0; fi
+port=
+while (($# > 0)); do
+    if [[ $1 == -port && $# -ge 2 ]]; then port=$2; shift 2; continue; fi
+    shift
+done
+if [[ -n $port ]]; then rm -f "$HOME/stopped-emulator-$port"; fi
+sleep 0.2
+`)
+	// Both slots and repeated boots return identical raw kernel sys.boot_id.
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s ]]
+shift 2
+case "$*" in
+    get-state) echo device ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-snap ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    "emu kill") echo OK ;;
+    *) exit 5 ;;
+esac
+`)
+	extractBoot := func(out []byte) string {
+		t.Helper()
+		var rows []mobileEmulator
+		if err := json.Unmarshal(out, &rows); err != nil || len(rows) != 1 {
+			t.Fatalf("decode rows: %s err=%v", out, err)
+		}
+		return rows[0].BootID
+	}
+	envBase := []string{"SW_ANDROID_MEMINFO_FILE=" + meminfo}
+	// Non-disposable slot 0 keeps raw boot_id.
+	rawBoot := extractBoot(g.runWithEnv("", envBase, "status"))
+	if rawBoot != "boot-snap" {
+		t.Fatalf("slot 0 non-disposable boot_id=%q, want boot-snap", rawBoot)
+	}
+	// Disposable slot 0 and slot 1 get distinct launch-nonce-bound boot_ids.
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s ]]
+serial=$2
+shift 2
+case "$*" in
+    get-state)
+        if [[ -f $HOME/stopped-$serial ]]; then echo offline; else echo device; fi ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-snap ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    "emu kill") echo OK ;;
+    *) exit 5 ;;
+esac
+`)
+	runKVM := func(extraEnv []string, args ...string) []byte {
+		g.t.Helper()
+		cmd := exec.Command("bash", append([]string{filepath.Join(g.home, "helper-kvm")}, args...)...)
+		cmd.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH")}
+		cmd.Env = append(cmd.Env, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			g.t.Fatalf("helper-kvm %v (%v): %v\n%s", args, extraEnv, err, out)
+		}
+		return out
+	}
+	g.write("stopped-emulator-5554", "")
+	b0a := extractBoot(runKVM(append(slices.Clone(envBase), "SW_ANDROID_DISPOSABLE=1"), "start"))
+	if !strings.HasPrefix(b0a, "boot-snap.s0-") {
+		t.Fatalf("expected disposable slot 0 nonce boot_id, got %q", b0a)
+	}
+	// Subsequent status without SW_ANDROID_DISPOSABLE keeps the active nonce boot_id.
+	if again := extractBoot(runKVM(envBase, "status")); again != b0a {
+		t.Fatalf("status lost active launch nonce: got %q want %q", again, b0a)
+	}
+	g.write("stopped-emulator-5556", "")
+	b1 := extractBoot(runKVM(append(slices.Clone(envBase), "SW_ANDROID_SLOT=1", "SW_ANDROID_DISPOSABLE=1"), "start"))
+	if !strings.HasPrefix(b1, "boot-snap.s1-") || b1 == b0a {
+		t.Fatalf("expected distinct slot 1 nonce boot_id, got %q (slot0=%q)", b1, b0a)
+	}
+	// Stopping and relaunching disposable slot 0 generates a brand-new nonce.
+	runKVM(envBase, "stop")
+	g.write("stopped-emulator-5554", "")
+	b0b := extractBoot(runKVM(append(slices.Clone(envBase), "SW_ANDROID_DISPOSABLE=1"), "start"))
+	if !strings.HasPrefix(b0b, "boot-snap.s0-") || b0b == b0a || b0b == b1 {
+		t.Fatalf("expected fresh nonce on relaunch, got %q (prev=%q slot1=%q)", b0b, b0a, b1)
+	}
+}
+
+func TestMobileAndroidMalformedInventoryFailsClosed(t *testing.T) {
+	g := newAndroidGuest(t)
+	if err := os.MkdirAll(filepath.Join(g.home, androidState), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g.write(androidState+"pool-inventory.json", "{corrupt")
+	g.runWithEnv("invalid pool inventory file", nil, "pool-status")
+	g.runWithEnv("invalid pool inventory file", nil, "status")
+	if got := g.read(androidState + "pool-inventory.json"); got != "{corrupt" {
+		t.Fatalf("malformed pool-inventory.json was overwritten: %q", got)
+	}
+
+	_ = os.Remove(filepath.Join(g.home, androidState+"pool-inventory.json"))
+	if err := os.MkdirAll(filepath.Join(g.home, androidState+"slot-1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g.write(androidState+"slot-1/emulators.json", "not-json")
+	g.runWithEnv("invalid state file", []string{"SW_ANDROID_SLOT=1"}, "status")
+	if got := g.read(androidState + "slot-1/emulators.json"); got != "not-json" {
+		t.Fatalf("malformed slot-1/emulators.json was overwritten: %q", got)
+	}
+	// Also verify restore_app fails closed when device is ready with malformed slot-1/emulators.json.
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5556 ]]
+shift 2
+case "$*" in
+    get-state) echo device ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-1 ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+	g.runWithEnv("invalid state file", []string{"SW_ANDROID_SLOT=1"}, "status")
+	if got := g.read(androidState + "slot-1/emulators.json"); got != "not-json" {
+		t.Fatalf("malformed slot-1/emulators.json was overwritten when ready: %q", got)
+	}
+}
+
+func TestMobileAndroidAVDRAMSizeConfig(t *testing.T) {
+	g := newAndroidGuest(t)
+	meminfo := filepath.Join(g.home, "meminfo")
+	g.write("meminfo", "MemAvailable:    8388608 kB\n")
+	avdHome := filepath.Join(g.home, "avds")
+	config := filepath.Join(avdHome, "sw-android-15.avd", "config.ini")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"SW_ANDROID_MEMINFO_FILE=" + meminfo, "ANDROID_AVD_HOME=" + avdHome}
+
+	for _, tt := range []struct {
+		raw     string
+		wantMiB int
+		wantErr string
+	}{
+		{"hw.ramSize=2048\n", 2048, ""},
+		{"hw.ramSize = 2048M\n", 2048, ""},
+		{"hw.ramSize = 2G\n", 2048, ""},
+		{"hw.ramSize=bogus\n", 0, "invalid hw.ramSize"},
+	} {
+		if err := os.WriteFile(config, []byte(tt.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if tt.wantErr != "" {
+			g.runWithEnv(tt.wantErr, env, "capacity")
+			continue
+		}
+		out := g.runWithEnv("", env, "capacity")
+		var rep struct {
+			PerEmuMiB int `json:"per_emu_mib"`
+		}
+		if err := json.Unmarshal(out, &rep); err != nil || rep.PerEmuMiB != tt.wantMiB {
+			t.Fatalf("config %q: got %s err=%v, want %d", tt.raw, out, err, tt.wantMiB)
+		}
+	}
+
+	// Explicit SW_ANDROID_EMU_RAM_MIB overrides config.ini.
+	if err := os.WriteFile(config, []byte("hw.ramSize=2048\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := g.runWithEnv("", append(slices.Clone(env), "SW_ANDROID_EMU_RAM_MIB=1536"), "capacity")
+	var rep struct {
+		PerEmuMiB int `json:"per_emu_mib"`
+	}
+	if err := json.Unmarshal(out, &rep); err != nil || rep.PerEmuMiB != 1536 {
+		t.Fatalf("override failed: got %s err=%v", out, err)
+	}
+
+	// Non-zero slot passes -memory from hw.ramSize even when SW_ANDROID_EMU_RAM_MIB is unset.
+	info, statErr := os.Stat("/dev/null")
+	if statErr == nil && info.Mode()&os.ModeCharDevice != 0 {
+		rawScript, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-emu.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.write("helper-kvm", strings.NewReplacer("/run/somewhere", g.home+"/missing-run", "/usr/local/bin/sw-emu-bridge", g.home+"/sw-emu-bridge", "/dev/kvm", "/dev/null").Replace(string(rawScript)))
+		g.write("emulator", "#!/bin/bash\nif [[ ${1:-} == -accel-check ]]; then exit 0; fi\nprintf '%s\\n' \"$*\" >\"$HOME/emu-args-s1\"\nsleep 0.2\n")
+		g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5556 ]]
+shift 2
+case "$*" in
+    get-state)
+        if [[ -f $HOME/.local/state/sw-android/slot-1/pid ]]; then
+            for _ in {1..50}; do [[ -f $HOME/emu-args-s1 ]] && break; sleep 0.02; done
+        fi
+        if [[ -f $HOME/emu-args-s1 ]]; then echo device; else echo offline; fi ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-1 ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+		cmd := exec.Command("bash", filepath.Join(g.home, "helper-kvm"), "start")
+		cmd.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "SW_ANDROID_SLOT=1", "SW_ANDROID_MEMINFO_FILE=" + meminfo, "ANDROID_AVD_HOME=" + avdHome}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("slot 1 start failed: %v (%s)", err, out)
+		}
+		args := strings.TrimSpace(g.read("emu-args-s1"))
+		if !strings.Contains(args, "-memory 2048") || !strings.Contains(args, "-port 5556") {
+			t.Fatalf("slot 1 start missing -memory 2048 or -port 5556: %q", args)
+		}
+	}
+
+	// (a) Malformed hw.ramSize still allows stop, status, and pool-status (lazy RAM config parsing).
+	if err := os.WriteFile(config, []byte("hw.ramSize=bogus\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5554 ]]
+shift 2
+case "$*" in
+    get-state) echo offline ;;
+    *) exit 5 ;;
+esac
+`)
+	g.runWithEnv("", env, "pool-status")
+	g.runWithEnv("", env, "status")
+	g.runWithEnv("", env, "stop")
+	g.runWithEnv("invalid hw.ramSize", env, "start")
+}
+
+func TestMobileAndroidFailedStartCleanupAndModeConflict(t *testing.T) {
+	info, statErr := os.Stat("/dev/null")
+	if statErr != nil || info.Mode()&os.ModeCharDevice == 0 {
+		t.Skip("/dev/null unavailable as char device")
+	}
+	g := newAndroidGuest(t)
+	rawScript, err := assets.ProvisionBundle.ReadFile("provision/guest/sw-android-emu.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.write("helper-kvm", strings.NewReplacer("/run/somewhere", g.home+"/missing-run", "/usr/local/bin/sw-emu-bridge", g.home+"/sw-emu-bridge", "/dev/kvm", "/dev/null").Replace(string(rawScript)))
+	meminfo := filepath.Join(g.home, "meminfo")
+	g.write("meminfo", "MemAvailable:    8388608 kB\n")
+	if err := os.MkdirAll(filepath.Join(g.home, androidState), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runKVM := func(wantErr string, extraEnv []string, args ...string) []byte {
+		g.t.Helper()
+		cmd := exec.Command("bash", append([]string{filepath.Join(g.home, "helper-kvm")}, args...)...)
+		cmd.Env = []string{"HOME=" + g.home, "ANDROID_HOME=" + g.home, "XDG_RUNTIME_DIR=" + g.home, "PATH=" + g.home + ":" + os.Getenv("PATH"), "SW_ANDROID_MEMINFO_FILE=" + meminfo}
+		cmd.Env = append(cmd.Env, extraEnv...)
+		out, err := cmd.Output()
+		var exit *exec.ExitError
+		if wantErr != "" {
+			if !errors.As(err, &exit) || !bytes.Contains(exit.Stderr, []byte(wantErr)) {
+				var stderr []byte
+				if exit != nil {
+					stderr = exit.Stderr
+				}
+				g.t.Fatalf("helper-kvm %v: expected %q, got %v (stdout=%q stderr=%q)", args, wantErr, err, out, stderr)
+			}
+			return out
+		}
+		if errors.As(err, &exit) {
+			g.t.Fatalf("helper-kvm %v: %s (%v)", args, exit.Stderr, err)
+		} else if err != nil {
+			g.t.Fatal(err)
+		}
+		return out
+	}
+
+	// (b1) Pre-existing corrupt pool-inventory.json fails before launching emulator or creating reservations.
+	g.write("emulator", "#!/bin/bash\nif [[ ${1:-} == -accel-check ]]; then exit 0; fi\necho $$ >\"$HOME/spawned-pid\"\nexec sleep 30\n")
+	g.write("adb", "#!/bin/bash\necho offline\n")
+	g.write(androidState+"pool-inventory.json", "{corrupt")
+	runKVM("invalid pool inventory file", nil, "start")
+	if _, err := os.Stat(filepath.Join(g.home, "spawned-pid")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("start spawned emulator despite pre-existing corrupt pool-inventory.json")
+	}
+	if _, err := os.Stat(filepath.Join(g.home, androidState+"reservations", "slot-0.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("start left reservation behind on pre-existing corrupt pool-inventory.json")
+	}
+
+	// (b2) Corrupting pool-inventory.json mid-boot after spawn terminates the emulator and cleans up all files.
+	_ = os.Remove(filepath.Join(g.home, androidState+"pool-inventory.json"))
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5554 ]]
+shift 2
+case "$*" in
+    get-state)
+        if [[ -f $HOME/spawned-pid ]]; then
+            printf '{corrupt' >"$HOME/.local/state/sw-android/pool-inventory.json"
+            echo device
+        else
+            echo offline
+        fi ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-mid ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+	runKVM("invalid pool inventory file", []string{"SW_ANDROID_DISPOSABLE=1"}, "start")
+	pidText := strings.TrimSpace(g.read("spawned-pid"))
+	if pid, err := strconv.Atoi(pidText); err == nil {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+			t.Fatalf("failed start left orphan emulator pid %d running", pid)
+		}
+	}
+	for _, rel := range []string{"pid", "launch-nonce", "launch-mode", "reservations/slot-0.json"} {
+		if _, err := os.Stat(filepath.Join(g.home, androidState+rel)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed start left %s behind: %v", rel, err)
+		}
+	}
+
+	// (c) Mode conflict fails closed without mutating boot_id, and fresh writable relaunch clears stale launch-nonce.
+	_ = os.Remove(filepath.Join(g.home, androidState+"pool-inventory.json"))
+	_ = os.Remove(filepath.Join(g.home, "spawned-pid"))
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5554 ]]
+shift 2
+case "$*" in
+    get-state) echo device ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-live ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+	runKVM("", nil, "start") // already running writable (no launch-mode file)
+	runKVM("emulator already running in writable mode; stop it first", []string{"SW_ANDROID_DISPOSABLE=1"}, "start")
+	if _, err := os.Stat(filepath.Join(g.home, androidState+"launch-nonce")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("rejected disposable start created launch-nonce on running writable slot 0")
+	}
+
+	// Fresh writable relaunch clears any stale launch-nonce left by a crashed disposable run.
+	g.write(androidState+"launch-nonce", "stale0123456789abcdef")
+	g.write(androidState+"launch-mode", "disposable")
+	g.write("emulator", "#!/bin/bash\nif [[ ${1:-} == -accel-check ]]; then exit 0; fi\ntouch \"$HOME/relaunched\"\nsleep 0.2\n")
+	g.write("adb", `#!/bin/bash
+set -eu
+[[ $1 == -s && $2 == emulator-5554 ]]
+shift 2
+case "$*" in
+    get-state)
+        if [[ -f $HOME/relaunched ]]; then echo device; else echo offline; fi ;;
+    "emu avd name") echo sw-android-15 ;;
+    "shell getprop sys.boot_id") echo boot-fresh ;;
+    "shell getprop sys.boot_completed") echo 1 ;;
+    "shell pm path android") echo "package:/system/framework/framework-res.apk" ;;
+    *) exit 5 ;;
+esac
+`)
+	out := runKVM("", nil, "start")
+	var rows []mobileEmulator
+	if err := json.Unmarshal(out, &rows); err != nil || len(rows) != 1 || rows[0].BootID != "boot-fresh" {
+		t.Fatalf("writable relaunch inherited stale nonce: %s err=%v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(g.home, androidState+"launch-nonce")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("writable relaunch did not remove stale launch-nonce")
+	}
+	if got := strings.TrimSpace(g.read(androidState + "launch-mode")); got != "writable" {
+		t.Fatalf("expected launch-mode=writable, got %q", got)
 	}
 }

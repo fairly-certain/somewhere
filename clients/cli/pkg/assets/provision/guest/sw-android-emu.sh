@@ -1,21 +1,353 @@
 #!/usr/bin/env bash
-# One AVD per isolated guest. Keep diagnostics separate from the emulators.json array.
+# Manage headless Android emulators (default slot 0, or isolated slots 0..63 via SW_ANDROID_SLOT).
+# Keep diagnostics separate from the emulators.json array.
 set -euo pipefail
 umask 077
 export ANDROID_HOME=${ANDROID_HOME:-/opt/sw-android/sdk}
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/build-tools/35.0.0:$PATH"
-serial=emulator-5554
 avd=sw-android-15
-dir="$HOME/.local/state/sw-android"
-mkdir -p "$dir"
-exec 9>"$dir/lock"
-flock -w 300 9
+fail() { echo "sw-android-emu: $*" >&2; exit 1; }
+
+max_ram_mib=1048576
+
+require_pos_int() {
+    local name=$1 val=$2
+    if [[ ! $val =~ ^[1-9][0-9]*$ ]] || ((${#val} > 12)); then
+        fail "$name must be a positive integer"
+    fi
+}
+
+require_ram_mib() {
+    local name=$1 val=$2
+    if [[ ! $val =~ ^[1-9][0-9]*$ ]] || ((${#val} > 7 || val > max_ram_mib)); then
+        fail "$name must be an integer between 1 and $max_ram_mib MiB"
+    fi
+}
+
+require_bool_flag() {
+    local name=$1 val=$2
+    if [[ $val != 0 && $val != 1 ]]; then
+        fail "$name must be 0 or 1"
+    fi
+}
+
+read_avd_ram_mib() {
+    local avd_home=${ANDROID_AVD_HOME:-$HOME/.android/avd} config val rc=0
+    config="$avd_home/$avd.avd/config.ini"
+    [[ -r $config ]] || { echo 1024; return 0; }
+    val=$(awk '
+        BEGIN { IGNORECASE = 1 }
+        /^[[:space:]]*hw\.ramSize[[:space:]]*=/ {
+            line = $0
+            sub(/^[^=]*=/, "", line)
+            gsub(/[[:space:]\r]/, "", line)
+            raw = line
+            found = 1
+        }
+        END {
+            if (!found) exit 3
+            if (raw ~ /^[0-9]+(M|MB)?$/) {
+                sub(/(M|MB)$/, "", raw)
+                print raw
+                exit 0
+            }
+            if (raw ~ /^[0-9]+(G|GB)$/) {
+                sub(/(G|GB)$/, "", raw)
+                print raw * 1024
+                exit 0
+            }
+            exit 2
+        }
+    ' "$config") || rc=$?
+    if ((rc == 3)); then
+        echo 1024
+        return 0
+    fi
+    if ((rc != 0)); then
+        fail "invalid hw.ramSize in $config"
+    fi
+    require_ram_mib "hw.ramSize ($config)" "$val"
+    printf '%s\n' "$val"
+}
+
+slot=${SW_ANDROID_SLOT:-0}
+if [[ ! $slot =~ ^(0|[1-9][0-9]*)$ ]] || ((${#slot} > 2 || slot > 63)); then
+    fail "SW_ANDROID_SLOT must be an integer between 0 and 63"
+fi
+if ((slot <= 15)); then
+    port=$((5554 + 2 * slot))
+else
+    port=$((5586 + 2 * (slot - 16)))
+fi
+adb_port=$((port + 1))
+bridge_port=$((27183 + slot))
+id="emu-$port"
+serial="emulator-$port"
+
+base_dir="$HOME/.local/state/sw-android"
+if ((slot == 0)); then
+    dir="$base_dir"
+else
+    dir="$base_dir/slot-$slot"
+fi
 state_file=/run/somewhere/emulators.json
 if [[ ! -d /run/somewhere || ! -w /run/somewhere ]]; then
     state_file=${XDG_RUNTIME_DIR:-/tmp}/somewhere-emulators.json
 fi
+if ((slot == 0)); then
+    slot_state_file="$state_file"
+else
+    slot_state_file="$dir/emulators.json"
+fi
+pool_inventory_file="$base_dir/pool-inventory.json"
+admission_lock="$base_dir/admission.lock"
+reservations_dir="$base_dir/reservations"
+reservation_file="$reservations_dir/slot-$slot.json"
+nonce_file="$dir/launch-nonce"
+mode_file="$dir/launch-mode"
 
-fail() { echo "sw-android-emu: $*" >&2; exit 1; }
+reserve_mib=
+emu_ram_mib=
+emu_ram_mib_explicit=0
+disposable=${SW_ANDROID_DISPOSABLE:-0}
+require_bool_flag SW_ANDROID_DISPOSABLE "$disposable"
+skip_ram_check=${SW_ANDROID_SKIP_RAM_CHECK:-0}
+require_bool_flag SW_ANDROID_SKIP_RAM_CHECK "$skip_ram_check"
+
+load_ram_config() {
+    local skip_avd_ram=${1:-0}
+    reserve_mib=${SW_ANDROID_RESERVE_MIB:-768}
+    require_ram_mib SW_ANDROID_RESERVE_MIB "$reserve_mib"
+    emu_ram_mib_explicit=0
+    if [[ -n ${SW_ANDROID_EMU_RAM_MIB:-} ]]; then
+        emu_ram_mib=$SW_ANDROID_EMU_RAM_MIB
+        emu_ram_mib_explicit=1
+        require_ram_mib SW_ANDROID_EMU_RAM_MIB "$emu_ram_mib"
+    elif ((skip_avd_ram == 0)); then
+        emu_ram_mib=$(read_avd_ram_mib)
+    else
+        emu_ram_mib=1024
+    fi
+}
+
+pid_is_live() {
+    local pid=$1 stat state_ch
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ -e /proc/$pid/stat ]] || return 1
+    if stat=$(<"/proc/$pid/stat") 2>/dev/null; then
+        state_ch=${stat##*) }
+        state_ch=${state_ch%% *}
+        [[ $state_ch != Z && $state_ch != X ]]
+        return
+    fi
+    return 1
+}
+
+read_memavailable_mib() {
+    local meminfo=${SW_ANDROID_MEMINFO_FILE:-/proc/meminfo} val rc=0
+    [[ -r $meminfo ]] || fail "cannot read meminfo file: $meminfo"
+    val=$(awk '
+        $1 == "MemAvailable:" {
+            if ($2 ~ /^[0-9]+$/ && ($3 == "kB" || $3 == "KB" || $3 == "")) {
+                print int($2 / 1024)
+                found = 1
+                exit 0
+            }
+            exit 2
+        }
+        END { if (!found) exit 1 }
+    ' "$meminfo") || rc=$?
+    if ((rc != 0)) || [[ ! $val =~ ^(0|[1-9][0-9]*)$ ]]; then
+        fail "cannot parse MemAvailable from $meminfo"
+    fi
+    printf '%s\n' "$val"
+}
+
+quick_boot_file_backed() {
+    local avd_home=${ANDROID_AVD_HOME:-$HOME/.android/avd}
+    [[ -s "$avd_home/$avd.avd/snapshots/default_boot/ram.img" ]]
+}
+
+# Sum live pending RAM reservations across slots (excluding exclude_slot if non-empty).
+# When prune=1 (caller must hold admission.lock), remove reservations for dead/zombie PIDs.
+sum_pending_reservations() {
+    local exclude_slot=$1 prune=$2 total=0 f rec rec_slot rec_pid rec_mib
+    [[ -d $reservations_dir ]] || { echo 0; return 0; }
+    local -a files=()
+    shopt -s nullglob
+    files=("$reservations_dir"/slot-*.json)
+    shopt -u nullglob
+    for f in "${files[@]}"; do
+        if [[ ! -f $f || -L $f || ! -O $f ]]; then
+            fail "unsafe reservation file: $f"
+        fi
+        rec=$(jq -r 'select(type=="object" and (.slot|type)=="number" and (.slot|floor)==.slot and (.pid|type)=="number" and (.pid|floor)==.pid and (.reserved_mib|type)=="number" and (.reserved_mib|floor)==.reserved_mib and .reserved_mib>=1) | [.slot,.pid,.reserved_mib] | @tsv' "$f") ||
+            fail "invalid reservation file: $f"
+        [[ -n $rec ]] || fail "invalid reservation file: $f"
+        IFS=$'\t' read -r rec_slot rec_pid rec_mib <<<"$rec"
+        if ! pid_is_live "$rec_pid"; then
+            if ((prune == 1)); then
+                rm -f "$f"
+            fi
+            continue
+        fi
+        if [[ -n $exclude_slot && $rec_slot == "$exclude_slot" ]]; then
+            continue
+        fi
+        total=$((total + rec_mib))
+    done
+    printf '%s\n' "$total"
+}
+
+write_reservation_file() {
+    local res_slot=$1 res_pid=$2 res_mib=$3 tmp=''
+    mkdir -p "$reservations_dir"
+    tmp=$(mktemp "$reservation_file.XXXXXX")
+    trap '[[ -n ${tmp:-} ]] && rm -f "$tmp"' RETURN
+    jq -n --argjson slot "$res_slot" --argjson pid "$res_pid" --argjson reserved_mib "$res_mib" \
+        '{slot:$slot,pid:$pid,reserved_mib:$reserved_mib}' >"$tmp"
+    mv -fT "$tmp" "$reservation_file"
+    tmp=''
+}
+
+reservation_held=0
+release_ram_reservation() {
+    ((reservation_held == 1)) || return 0
+    reservation_held=0
+    [[ -d $base_dir ]] || return 0
+    (
+        exec 8>"$admission_lock"
+        flock -w 30 8 || exit 0
+        if [[ -f $reservation_file && ! -L $reservation_file && -O $reservation_file ]]; then
+            local owner_pid
+            owner_pid=$(jq -r '.pid // empty' "$reservation_file" 2>/dev/null || true)
+            if [[ $owner_pid == "$$" ]]; then
+                rm -f "$reservation_file"
+            fi
+        fi
+    ) || true
+}
+
+acquire_ram_reservation() {
+    local guest_mib=$1 res_mib=$2
+    mkdir -p "$reservations_dir"
+    (
+        exec 8>"$admission_lock"
+        flock -w 60 8
+        local pending_mib available_mib effective_avail required_mib
+        pending_mib=$(sum_pending_reservations "$slot" 1)
+        available_mib=$(read_memavailable_mib)
+        effective_avail=$((available_mib - pending_mib))
+        required_mib=$((guest_mib + res_mib))
+        if ((effective_avail < required_mib)); then
+            fail "insufficient host RAM: available ${available_mib} MiB (pending reserved ${pending_mib} MiB, effective ${effective_avail} MiB) < required ${required_mib} MiB (guest ${guest_mib} MiB + reserve ${res_mib} MiB)"
+        fi
+        write_reservation_file "$slot" "$$" "$guest_mib"
+    )
+    reservation_held=1
+}
+
+capacity_cmd() {
+    local requested=1 cap_ram='' cap_reserve='' ram_cli_set=0
+    local available_mib pending_mib effective_avail max_fit=0 fits=false qb=false
+    while (($# > 0)); do
+        case $1 in
+            --count)
+                (($# >= 2)) || fail "missing value for --count"
+                requested=$2
+                shift 2
+                ;;
+            --count=*)
+                requested=${1#--count=}
+                shift
+                ;;
+            --ram-mib)
+                (($# >= 2)) || fail "missing value for --ram-mib"
+                cap_ram=$2
+                ram_cli_set=1
+                shift 2
+                ;;
+            --ram-mib=*)
+                cap_ram=${1#--ram-mib=}
+                ram_cli_set=1
+                shift
+                ;;
+            --reserve-mib)
+                (($# >= 2)) || fail "missing value for --reserve-mib"
+                cap_reserve=$2
+                shift 2
+                ;;
+            --reserve-mib=*)
+                cap_reserve=${1#--reserve-mib=}
+                shift
+                ;;
+            *)
+                fail "unknown capacity option: $1"
+                ;;
+        esac
+    done
+    load_ram_config "$ram_cli_set"
+    if [[ -z $cap_ram ]]; then cap_ram=$emu_ram_mib; fi
+    if [[ -z $cap_reserve ]]; then cap_reserve=$reserve_mib; fi
+    require_pos_int --count "$requested"
+    require_ram_mib --ram-mib "$cap_ram"
+    require_ram_mib --reserve-mib "$cap_reserve"
+    available_mib=$(read_memavailable_mib)
+    pending_mib=$(sum_pending_reservations "" 0)
+    effective_avail=$((available_mib - pending_mib))
+    if ((effective_avail >= cap_reserve)); then
+        max_fit=$(((effective_avail - cap_reserve) / cap_ram))
+    fi
+    if ((requested <= max_fit)); then fits=true; fi
+    if quick_boot_file_backed; then qb=true; fi
+    jq -n \
+        --argjson available_mib "$available_mib" \
+        --argjson pending_reserved_mib "$pending_mib" \
+        --argjson reserve_mib "$cap_reserve" \
+        --argjson per_emu_mib "$cap_ram" \
+        --argjson requested "$requested" \
+        --argjson max_fit "$max_fit" \
+        --argjson fits "$fits" \
+        --argjson qb "$qb" \
+        --argjson slot "$slot" \
+        --arg serial "$serial" \
+        --argjson port "$port" \
+        --argjson adb_port "$adb_port" \
+        --argjson bridge_port "$bridge_port" \
+        '{available_mib:$available_mib,pending_reserved_mib:$pending_reserved_mib,
+          reserve_mib:$reserve_mib,per_emu_mib:$per_emu_mib,
+          requested:$requested,max_fit:$max_fit,fits:$fits,quick_boot_file_backed:$qb,
+          slot:$slot,serial:$serial,port:$port,adb_port:$adb_port,bridge_port:$bridge_port}'
+}
+
+pool_status_cmd() {
+    if [[ ! -e $pool_inventory_file && ! -L $pool_inventory_file ]]; then
+        echo '[]'
+        return 0
+    fi
+    if [[ ! -f $pool_inventory_file || -L $pool_inventory_file || ! -O $pool_inventory_file ]]; then
+        fail "unsafe pool inventory file: $pool_inventory_file"
+    fi
+    jq 'if type=="array" then . else error("not an array") end' "$pool_inventory_file" ||
+        fail "invalid pool inventory file: $pool_inventory_file"
+}
+
+case ${1:-status} in
+    capacity)
+        shift
+        capacity_cmd "$@"
+        exit 0
+        ;;
+    pool-status)
+        pool_status_cmd
+        exit 0
+        ;;
+esac
+
+mkdir -p "$dir"
+exec 9>"$dir/lock"
+flock -w 300 9
+
 device() { timeout 10 adb -s "$serial" "$@" 9>&- | tr -d '\r'; }
 bridge=/usr/local/bin/sw-emu-bridge
 fence="$dir/control-fence.json"
@@ -26,7 +358,7 @@ bridge_running() {
     pid=$(<"$dir/bridge.pid")
     address=$(<"$dir/bridge.ready")
     [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $bridge &&
-        ( $address == 0.0.0.0:27183 || $address == 127.0.0.1:27183 ) ]]
+        ( $address == "0.0.0.0:$bridge_port" || $address == "127.0.0.1:$bridge_port" ) ]]
 }
 
 bridge_ctl_active() {
@@ -75,7 +407,16 @@ start_bridge() {
     [[ -x $bridge ]] || return 0
     if bridge_running; then return; fi
     rm -f "$dir/bridge.ready"
-    nohup "$bridge" --listen 0.0.0.0:27183 --state-file "$state_file" --ready-file "$dir/bridge.ready" \
+    local -a bridge_args=()
+    if ((slot > 0)); then
+        bridge_args=(--serial "$serial" --dir "$dir" --listen "0.0.0.0:$bridge_port"
+            --state-file "$slot_state_file" --ready-file "$dir/bridge.ready"
+            --control-socket "$ctrl_sock")
+    else
+        bridge_args=(--listen "0.0.0.0:$bridge_port" --state-file "$slot_state_file"
+            --ready-file "$dir/bridge.ready")
+    fi
+    nohup "$bridge" "${bridge_args[@]}" \
         </dev/null >"$dir/bridge.log" 2>&1 9>&- &
     local pid=$!
     echo "$pid" >"$dir/bridge.pid"
@@ -147,18 +488,175 @@ read_controller() {
     fi
 }
 
+write_atomic_text() {
+    local target=$1 value=$2 tmp=''
+    tmp=$(mktemp "$target.XXXXXX")
+    trap '[[ -n ${tmp:-} ]] && rm -f "$tmp"' RETURN
+    printf '%s\n' "$value" >"$tmp"
+    mv -fT "$tmp" "$target"
+    tmp=''
+}
+
+write_launch_nonce() {
+    local nonce
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        nonce=$(tr -d '\r\n-' </proc/sys/kernel/random/uuid)
+    else
+        nonce=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+    fi
+    if [[ ! $nonce =~ ^[a-zA-Z0-9]+$ || ${#nonce} -lt 12 ]]; then
+        fail "failed to generate launch nonce"
+    fi
+    write_atomic_text "$nonce_file" "$nonce"
+}
+
+write_mode_file() {
+    local mode=$1
+    case $mode in
+        writable|disposable|slot) ;;
+        *) fail "invalid launch mode: $mode" ;;
+    esac
+    write_atomic_text "$mode_file" "$mode"
+}
+
+read_mode_file() {
+    local mode
+    if [[ ! -e $mode_file && ! -L $mode_file ]]; then
+        if ((slot == 0)); then
+            echo writable
+        else
+            echo slot
+        fi
+        return 0
+    fi
+    [[ -f $mode_file && ! -L $mode_file && -O $mode_file ]] || fail "unsafe launch mode file: $mode_file"
+    mode=$(<"$mode_file")
+    case $mode in
+        writable|disposable|slot) printf '%s\n' "$mode" ;;
+        *) fail "invalid launch mode file: $mode_file" ;;
+    esac
+}
+
+validate_state_files() {
+    if [[ -e $pool_inventory_file || -L $pool_inventory_file ]]; then
+        [[ -f $pool_inventory_file && ! -L $pool_inventory_file && -O $pool_inventory_file ]] ||
+            fail "unsafe pool inventory file: $pool_inventory_file"
+        jq -e 'type=="array"' "$pool_inventory_file" >/dev/null ||
+            fail "invalid pool inventory file: $pool_inventory_file"
+    fi
+    if [[ -e $slot_state_file || -L $slot_state_file ]]; then
+        [[ -f $slot_state_file && ! -L $slot_state_file && -O $slot_state_file ]] ||
+            fail "unsafe state file: $slot_state_file"
+        jq -e 'type=="array"' "$slot_state_file" >/dev/null ||
+            fail "invalid state file: $slot_state_file"
+    fi
+}
+
+launched_pid=
+start_succeeded=false
+cleanup_start() {
+    if [[ $start_succeeded != true && -n $launched_pid ]]; then
+        if pid_is_live "$launched_pid"; then
+            kill "$launched_pid" 2>/dev/null || true
+            for _ in {1..50}; do
+                if ! pid_is_live "$launched_pid"; then break; fi
+                sleep 0.05
+            done
+            if pid_is_live "$launched_pid"; then
+                kill -9 "$launched_pid" 2>/dev/null || true
+            fi
+            wait "$launched_pid" 2>/dev/null || true
+        else
+            wait "$launched_pid" 2>/dev/null || true
+        fi
+        rm -f "$dir/pid" "$nonce_file" "$mode_file"
+    fi
+    release_ram_reservation
+}
+
+read_or_create_launch_nonce() {
+    local nonce
+    if [[ -e $nonce_file || -L $nonce_file ]]; then
+        [[ -f $nonce_file && ! -L $nonce_file && -O $nonce_file ]] || fail "unsafe launch nonce file: $nonce_file"
+        nonce=$(<"$nonce_file")
+        [[ $nonce =~ ^[a-zA-Z0-9]+$ && ${#nonce} -ge 12 ]] || fail "invalid launch nonce file: $nonce_file"
+        printf '%s\n' "$nonce"
+        return 0
+    fi
+    write_launch_nonce
+    cat "$nonce_file"
+}
+
+check_unique_boot_id() {
+    local candidate=$1
+    [[ -n $candidate && $state != stopped ]] || return 0
+    if [[ ! -e $pool_inventory_file && ! -L $pool_inventory_file ]]; then
+        return 0
+    fi
+    if [[ ! -f $pool_inventory_file || -L $pool_inventory_file || ! -O $pool_inventory_file ]]; then
+        fail "unsafe pool inventory file: $pool_inventory_file"
+    fi
+    local collision
+    collision=$(jq -r --arg id "$id" --arg boot "$candidate" '
+        if type=="array" then
+            [.[] | select(.id != $id and .state != "stopped" and .boot_id == $boot) | .id] | first // empty
+        else
+            error("not an array")
+        end' "$pool_inventory_file") || fail "invalid pool inventory file: $pool_inventory_file"
+    if [[ -n $collision ]]; then
+        fail "duplicate boot_id $candidate already active on $collision"
+    fi
+}
+
 publish() {
-    local controller tmp stream=null
+    local controller stream=null qb=false entry
     read_controller
-    if bridge_running; then stream=27183; fi
-    tmp=$(mktemp "$state_file.XXXXXX")
-    jq -n --arg boot "$boot_id" --arg state "$state" --arg controller "$controller" \
+    if bridge_running; then stream=$bridge_port; fi
+    if quick_boot_file_backed; then qb=true; fi
+    entry=$(jq -cn --arg id "$id" --arg serial "$serial" --argjson adb_port "$adb_port" \
+        --arg boot "$boot_id" --arg state "$state" --arg controller "$controller" \
         --arg package "$package" --arg digest "$digest" --arg revision "$revision" \
-        --arg now "$(date -u +%FT%TZ)" --argjson stream "$stream" \
-        '[{id:"emu-5554",platform:"android",serial:"emulator-5554",boot_id:$boot,
-           state:$state,headless:true,controller:$controller,adb_port:5555,stream_port:$stream,
-           app_package:$package,apk_sha256:$digest,js_revision:$revision,updated_at:$now}]' >"$tmp"
-    mv -fT "$tmp" "$state_file"
+        --arg now "$(date -u +%FT%TZ)" --argjson stream "$stream" --argjson qb "$qb" \
+        '{id:$id,platform:"android",serial:$serial,boot_id:$boot,
+          state:$state,headless:true,controller:$controller,adb_port:$adb_port,stream_port:$stream,
+          app_package:$package,apk_sha256:$digest,js_revision:$revision,quick_boot_file_backed:$qb,updated_at:$now}')
+    # Update aggregate pool inventory fail-closed under emulators.lock before
+    # publishing the slot's single-row emulators.json file.
+    (
+        local inv_tmp='' slot_tmp='' existing='[]' collision
+        mkdir -p "$base_dir"
+        exec 7>"$base_dir/emulators.lock"
+        flock -w 30 7
+        if [[ -e $pool_inventory_file || -L $pool_inventory_file ]]; then
+            [[ -f $pool_inventory_file && ! -L $pool_inventory_file && -O $pool_inventory_file ]] ||
+                fail "unsafe pool inventory file: $pool_inventory_file"
+            existing=$(jq -ce 'if type=="array" then . else error("not an array") end' "$pool_inventory_file") ||
+                fail "invalid pool inventory file: $pool_inventory_file"
+        fi
+        if [[ -e $slot_state_file || -L $slot_state_file ]]; then
+            [[ -f $slot_state_file && ! -L $slot_state_file && -O $slot_state_file ]] ||
+                fail "unsafe state file: $slot_state_file"
+            jq -e 'type=="array"' "$slot_state_file" >/dev/null ||
+                fail "invalid state file: $slot_state_file"
+        fi
+        if [[ -n $boot_id && $state != stopped ]]; then
+            collision=$(jq -r --arg id "$id" --arg boot "$boot_id" \
+                '[.[] | select(.id != $id and .state != "stopped" and .boot_id == $boot) | .id] | first // empty' <<<"$existing")
+            if [[ -n $collision ]]; then
+                fail "duplicate boot_id $boot_id already active on $collision"
+            fi
+        fi
+        inv_tmp=$(mktemp "$pool_inventory_file.XXXXXX")
+        slot_tmp=$(mktemp "$slot_state_file.XXXXXX")
+        trap '[[ -n ${inv_tmp:-} ]] && rm -f "$inv_tmp"; [[ -n ${slot_tmp:-} ]] && rm -f "$slot_tmp"' EXIT
+        jq -n --argjson existing "$existing" --argjson entry "$entry" \
+            '($existing | map(select(.id != $entry.id))) + [$entry] | sort_by(.adb_port)' >"$inv_tmp"
+        jq -n --argjson entry "$entry" '[$entry]' >"$slot_tmp"
+        mv -fT "$inv_tmp" "$pool_inventory_file"
+        inv_tmp=''
+        mv -fT "$slot_tmp" "$slot_state_file"
+        slot_tmp=''
+    )
 }
 
 emulator_running() {
@@ -169,7 +667,7 @@ emulator_running() {
 }
 
 probe() {
-    local transport name completed
+    local transport name completed raw_boot_id nonce
     state=booting
     boot_id=
     if ! transport=$(device get-state 2>/dev/null) || [[ $transport != device ]]; then
@@ -184,13 +682,22 @@ probe() {
         return
     fi
     state=adb_ready
-    boot_id=$(device shell getprop sys.boot_id) || boot_id=
-    if [[ -z $boot_id ]]; then boot_id=$(device shell cat /proc/sys/kernel/random/boot_id) || boot_id=; fi
-    if [[ ! $boot_id =~ ^[a-zA-Z0-9._-]+$ ]]; then boot_id=; fi
+    raw_boot_id=$(device shell getprop sys.boot_id) || raw_boot_id=
+    if [[ -z $raw_boot_id ]]; then raw_boot_id=$(device shell cat /proc/sys/kernel/random/boot_id) || raw_boot_id=; fi
+    if [[ ! $raw_boot_id =~ ^[a-zA-Z0-9._-]+$ ]]; then raw_boot_id=; fi
+    if [[ -n $raw_boot_id ]]; then
+        if [[ -e $nonce_file || -L $nonce_file ]] || ((slot > 0)); then
+            nonce=$(read_or_create_launch_nonce)
+            boot_id="${raw_boot_id}.s${slot}-${nonce}"
+        else
+            boot_id=$raw_boot_id
+        fi
+    fi
     if [[ -n $boot_id ]] && completed=$(device shell getprop sys.boot_completed) && [[ $completed == 1 ]] &&
         device shell pm path android | grep -q '^package:'; then
         state=ready
     fi
+    check_unique_boot_id "$boot_id"
 }
 
 check_apk() {
@@ -215,10 +722,15 @@ installed_digest() {
 
 # A new Android boot, uninstall or package replacement invalidates observations.
 restore_app() {
-    [[ $state == ready && -f $state_file && ! -L $state_file && -O $state_file ]] || return 0
+    [[ $state == ready ]] || return 0
+    if [[ ! -e $slot_state_file && ! -L $slot_state_file ]]; then return 0; fi
+    if [[ ! -f $slot_state_file || -L $slot_state_file || ! -O $slot_state_file ]]; then
+        fail "unsafe state file: $slot_state_file"
+    fi
     local previous
-    previous=$(jq -r --arg boot "$boot_id" '.[0] | select(.boot_id==$boot) |
-        [.app_package,.apk_sha256,.js_revision] | @tsv' "$state_file")
+    previous=$(jq -r --arg id "$id" --arg boot "$boot_id" 'if type=="array" then .[] | select(.id==$id and .boot_id==$boot) |
+        [.app_package,.apk_sha256,.js_revision] | @tsv else error("not an array") end' "$slot_state_file") ||
+        fail "invalid state file: $slot_state_file"
     if [[ -n $previous ]]; then
         IFS=$'\t' read -r package digest revision <<<"$previous"
         if [[ -n $package && $(installed_digest "$package" 2>/dev/null || true) != "$digest" ]]; then
@@ -672,13 +1184,48 @@ case ${1:-status} in
     start)
         prune_stale_fence
         fence_check
-        [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || fail "accessible /dev/kvm required; enable nested KVM"
-        emulator -accel-check >&2 || fail "KVM acceleration unavailable"
+        load_ram_config 0
+        launched_pid=
+        start_succeeded=false
+        trap cleanup_start EXIT
+        validate_state_files
         probe
+        if ((disposable == 1)); then
+            requested_mode=disposable
+        elif ((slot > 0)); then
+            requested_mode=slot
+        else
+            requested_mode=writable
+        fi
         if [[ $state == stopped || $state == degraded ]]; then
-            nohup emulator -avd "$avd" -port 5554 -accel on -no-window -gpu swiftshader_indirect \
-                -no-audio -no-boot-anim </dev/null >"$dir/emulator.log" 2>&1 9>&- &
-            echo "$!" >"$dir/pid"
+            if ((skip_ram_check == 0)); then
+                acquire_ram_reservation "$emu_ram_mib" "$reserve_mib"
+            fi
+            [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || fail "accessible /dev/kvm required; enable nested KVM"
+            emulator -accel-check >&2 || fail "KVM acceleration unavailable"
+            if ((slot > 0 || disposable == 1)); then
+                write_launch_nonce
+            else
+                rm -f "$nonce_file"
+            fi
+            write_mode_file "$requested_mode"
+            emu_args=(-avd "$avd" -port "$port" -accel on -no-window -gpu swiftshader_indirect \
+                -no-audio -no-boot-anim)
+            if ((disposable == 1)); then
+                emu_args+=(-read-only)
+            fi
+            if ((disposable == 1 || slot > 0 || emu_ram_mib_explicit == 1)); then
+                emu_args+=(-memory "$emu_ram_mib")
+            fi
+            nohup emulator "${emu_args[@]}" </dev/null >"$dir/emulator.log" 2>&1 9>&- &
+            launched_pid=$!
+            echo "$launched_pid" >"$dir/pid"
+        else
+            existing_mode=$(read_mode_file)
+            if [[ $existing_mode != "$requested_mode" ]]; then
+                fail "emulator already running in ${existing_mode} mode; stop it first"
+            fi
+            [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || fail "accessible /dev/kvm required; enable nested KVM"
         fi
         deadline=$((SECONDS + 240))
         while true; do
@@ -695,6 +1242,8 @@ case ${1:-status} in
         done
         start_bridge
         publish
+        start_succeeded=true
+        release_ram_reservation
         ;;
     status)
         probe
@@ -740,10 +1289,10 @@ case ${1:-status} in
             done
             rm -f "$dir/pid"
         fi
-        rm -f "$routes_file"
+        rm -f "$routes_file" "$nonce_file" "$mode_file"
         state=stopped
         publish
         ;;
-    *) fail "usage: sw-android-emu.sh start|status|stop|liveness|recover [BOOT_ID]|revoke [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
+    *) fail "usage: sw-android-emu.sh capacity [--count N] [--ram-mib M] [--reserve-mib R]|pool-status|start|status|stop|liveness|recover [BOOT_ID]|revoke [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
 esac
-cat "$state_file"
+cat "$slot_state_file"

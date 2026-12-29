@@ -103,6 +103,7 @@ func newMobileCommand(options *globalOptions, daemon daemonPaths, r runner.Runne
 	cmd := &cobra.Command{Use: "mobile", Short: "Manage headless Android emulators and iOS Simulators for this worktree", Args: cobra.NoArgs, Annotations: devCommandAnnotations()}
 	cmd.AddCommand(m.upCommand(), m.sessionsCommand("status"), m.sessionsCommand("down"), m.sessionsCommand("pull-apk"), m.snapshotCommand())
 	m.addResilienceCommands(cmd)
+	m.addPoolCommands(cmd)
 	m.addSessionCommands(cmd)
 	return cmd
 }

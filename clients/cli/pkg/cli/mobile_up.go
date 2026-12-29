@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,8 +24,8 @@ import (
 
 type mobileUpFlags struct {
 	platform, provider, prefix, branch, branches, repoDir, apk, build, buildAPK string
-	count                                                                       int
-	dry, allowPayg, providerExplicit                                            bool
+	count, reserveMiB                                                           int
+	dry, allowPayg, providerExplicit, reserveSet, disposable                    bool
 }
 
 func (m mobileCLI) upCommand() *cobra.Command {
@@ -36,6 +37,7 @@ func (m mobileCLI) upCommand() *cobra.Command {
 		Annotations: devCommandAnnotations(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			f.providerExplicit = cmd.Flags().Changed("provider")
+			f.reserveSet = cmd.Flags().Changed("reserve-mib")
 			if f.branches != "" && !cmd.Flags().Changed("count") {
 				f.count = len(strings.Split(f.branches, ","))
 			}
@@ -66,6 +68,8 @@ func (m mobileCLI) upCommand() *cobra.Command {
 	flags.StringVar(&f.buildAPK, "build-apk", mobileDefaultAPK, "APK produced by --build-cmd, relative to --repo-dir")
 	flags.BoolVar(&f.dry, "dry-run", false, "Print the plan without contacting swd or writing a binding")
 	flags.BoolVar(&f.allowPayg, "allow-payg", false, "Allow a paid or unpriced instance")
+	flags.IntVar(&f.reserveMiB, "reserve-mib", 0, "Host RAM reserve in MiB enforced before launching Android emulators (guest default: 768)")
+	flags.BoolVar(&f.disposable, "disposable", false, "Launch Android emulators with -read-only for disposable shared Quick Boot pools")
 	cmd.MarkFlagsMutuallyExclusive("branch", "branches")
 	cmd.MarkFlagsMutuallyExclusive("apk", "build-cmd")
 	return cmd
@@ -126,6 +130,9 @@ func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
 	st := mobileManifest{Worktree: root}
 	f.platform = orDefault(f.platform, "android")
 	if f.platform == "ios" {
+		if f.reserveSet || f.disposable {
+			return st, clierror.New("SW_USAGE", "--reserve-mib and --disposable require Android")
+		}
 		if err := f.validateIOSPlan(); err != nil {
 			return st, err
 		}
@@ -133,6 +140,9 @@ func (f mobileUpFlags) plan(root string) (mobileManifest, error) {
 		return st, clierror.New("SW_USAGE", "--platform must be android or ios")
 	} else if err := validateMobileProvider(f.provider); err != nil {
 		return st, err
+	}
+	if (f.reserveSet && (f.reserveMiB <= 0 || f.reserveMiB > mobileMaxRAMMiB)) || f.reserveMiB < 0 || f.reserveMiB > mobileMaxRAMMiB {
+		return st, clierror.New("SW_USAGE", fmt.Sprintf("--reserve-mib must be between 1 and %d", mobileMaxRAMMiB))
 	}
 	if f.count < 1 || f.count > 10 {
 		return st, clierror.New("SW_USAGE", "--count must be between 1 and 10")
@@ -271,7 +281,7 @@ func (m mobileCLI) up(cmd *cobra.Command, f mobileUpFlags) error {
 			return rollback(err)
 		}
 		if err = st.save(file); err == nil {
-			err = m.prepare(cmd, s, data, apk, f.build)
+			err = m.prepare(cmd, s, data, apk, f.build, f.reserveMiB, f.disposable)
 		}
 		if err != nil {
 			return rollback(fmt.Errorf("setting up %s: %w", s.Target, err))
@@ -559,17 +569,33 @@ func (m mobileCLI) emulator(cmd *cobra.Command, target, action string, args ...s
 }
 
 func decodeMobile(out, target, action, platform string) (mobileEmulator, error) {
+	return decodeMobileSlot(out, target, action, platform, 0)
+}
+
+func decodeMobileSlot(out, target, action, platform string, slot int) (mobileEmulator, error) {
 	var rows []mobileEmulator
 	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 1 {
 		return mobileEmulator{}, clierror.New("SW_MOBILE_GUEST", "expected one emulator on "+target)
 	}
 	e := rows[0]
-	valid := e.Serial == "emulator-5554" && e.ID == "emu-5554" && e.ADBPort == 5555
+	var valid bool
+	bridgePort := mobileBaseBridgePort + slot
 	if platform == "ios" {
+		if slot != 0 {
+			return e, clierror.New("SW_USAGE", "iOS simulator does not support non-zero emulator slots")
+		}
 		valid = validIOSBinding(e)
+	} else {
+		consolePort, adbPort, err := AllocateEmulatorSlotPort(slot)
+		if err != nil {
+			return e, err
+		}
+		valid = e.Serial == fmt.Sprintf("emulator-%d", consolePort) &&
+			e.ID == fmt.Sprintf("emu-%d", consolePort) &&
+			e.ADBPort == adbPort
 	}
 	if e.Platform != platform || !valid || !e.Headless || e.UpdatedAt.IsZero() ||
-		(e.StreamPort != nil && *e.StreamPort != 27183) ||
+		(e.StreamPort != nil && *e.StreamPort != bridgePort) ||
 		!slices.Contains([]string{"ready", "booting", "adb_ready", "degraded", "stopped"}, e.State) || !slices.Contains([]string{"agent", "idle", "human"}, e.Controller) ||
 		(e.State == "ready" && e.BootID == "") || (action == "stop" && e.State != "stopped") || (action != "status" && action != "stop" && e.State != "ready") {
 		return e, clierror.New("SW_MOBILE_GUEST", "invalid emulator identity or readiness on "+target)
@@ -577,13 +603,32 @@ func decodeMobile(out, target, action, platform string) (mobileEmulator, error) 
 	return e, nil
 }
 
-func (m mobileCLI) prepare(cmd *cobra.Command, s *mobileSession, data, apk []byte, build string) error {
-	e, err := m.emulator(cmd, s.Target, "start")
+func (m mobileCLI) startEmulator(cmd *cobra.Command, target string, reserveMiB int, disposable bool) (mobileEmulator, error) {
+	if reserveMiB == 0 && !disposable {
+		return m.emulator(cmd, target, "start")
+	}
+	argv := []string{"env"}
+	if reserveMiB > 0 {
+		argv = append(argv, "SW_ANDROID_RESERVE_MIB="+strconv.Itoa(reserveMiB))
+	}
+	if disposable {
+		argv = append(argv, "SW_ANDROID_DISPOSABLE=1")
+	}
+	argv = append(argv, mobileHelper, "start")
+	out, err := m.exec(cmd, target, argv...)
+	if err != nil {
+		return mobileEmulator{}, err
+	}
+	return decodeMobile(out, target, "start", "android")
+}
+
+func (m mobileCLI) prepare(cmd *cobra.Command, s *mobileSession, data, apk []byte, build string, reserveMiB int, disposable bool) error {
+	e, err := m.startEmulator(cmd, s.Target, reserveMiB, disposable)
 	if err != nil && isMissingMobileHelper(err) {
 		if provErr := m.provisionAndroidGuest(cmd, s.Target); provErr != nil {
 			return provErr
 		}
-		e, err = m.emulator(cmd, s.Target, "start")
+		e, err = m.startEmulator(cmd, s.Target, reserveMiB, disposable)
 	}
 	if err != nil {
 		return err

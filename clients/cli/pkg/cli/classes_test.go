@@ -251,6 +251,7 @@ var commandClasses = map[string]commandClass{
 	"mcp read":                            classDaemon,
 	"mcp serve":                           classDaemon,
 	"mobile down":                         classDaemon,
+	"mobile pool plan":                    classLocal,
 	"mobile pull-apk":                     classDaemon,
 	"mobile snapshot":                     classDaemon,
 	"mobile status":                       classDaemon,

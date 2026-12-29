@@ -24,6 +24,7 @@ Read the guide matching your task. Return to the [documentation index](../README
 ## Bases, caches and guest provisioning
 
 - [Guest provisioning phases, pins, slice cache and images](provisioning.md)
+- [Android emulator pools and Cuttlefish fork spike plan](android-emulator-pools.md)
 - [Linux base refresh, freshness and rollback](base-refresh.md)
 - [Host Git mirrors](git-mirror.md)
 - [Host artefact cache](artifact-cache.md)
