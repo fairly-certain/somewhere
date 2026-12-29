@@ -1595,3 +1595,119 @@ async fn session_reply_too_large_preserves_dispatched_flag() {
     assert_eq!(r2["dispatched"], false);
     h2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn act_with_empty_expect_and_observe_false_skips_ui_capture() {
+    let adb = Arc::new(StubAdbRunner::new("boot-v5-1"));
+    let hyd = Arc::new(MockHydraulicsRunner::new(true));
+    hyd.push_json(0, json!({ "ok": true, "dispatched": true }));
+
+    let backend = LocalAdbBackend::with_runner(adb)
+        .with_hydraulics(hyd.clone())
+        .with_holds_path(None);
+    let grant = local_grant("emulator-5554");
+    let reply = backend
+        .execute(
+            &grant,
+            "act",
+            &json!({
+                "action": "tap",
+                "ref": "@e1",
+                "observe": false,
+                "expect": {},
+            }),
+            Arc::new(DispatchTracker::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(hyd.recorded().len(), 1);
+    assert_eq!(hyd.recorded()[0][0], "act");
+}
+
+#[tokio::test]
+async fn revoke_returns_error_when_display_create_still_in_flight() {
+    use tokio::sync::Notify;
+
+    struct StuckCreateHydraulics {
+        started: Notify,
+        release: Notify,
+    }
+
+    impl HydraulicsRunner for StuckCreateHydraulics {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn run_hydraulics<'a>(
+            &'a self,
+            args: &'a [String],
+            _timeout: Duration,
+        ) -> EffectFuture<'a, Result<RunOutput, String>> {
+            let is_create = args.get(1).map(String::as_str) == Some("create");
+            Box::pin(async move {
+                if is_create {
+                    self.started.notify_waiters();
+                    self.release.notified().await;
+                    return Ok(RunOutput {
+                        status: 0,
+                        stdout: json!({ "ok": true, "lease_id": "lease-slow", "display_id": 15 })
+                            .to_string()
+                            .into_bytes(),
+                        stderr: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                Ok(RunOutput {
+                    status: 0,
+                    stdout: json!({ "ok": true, "displays": [], "destroyed": true })
+                        .to_string()
+                        .into_bytes(),
+                    stderr: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    let adb = Arc::new(StubAdbRunner::new("boot-v5-1"));
+    let hyd = Arc::new(StuckCreateHydraulics {
+        started: Notify::new(),
+        release: Notify::new(),
+    });
+    let backend = Arc::new(
+        LocalAdbBackend::with_runner(adb)
+            .with_hydraulics(hyd.clone())
+            .with_holds_path(None),
+    );
+    let grant = local_grant("emulator-5554");
+
+    let b1 = Arc::clone(&backend);
+    let g1 = grant.clone();
+    let create_fut = tokio::spawn(async move {
+        b1.execute(
+            &g1,
+            "virtual_display",
+            &json!({ "action": "create" }),
+            Arc::new(DispatchTracker::new()),
+        )
+        .await
+    });
+    // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): wait for gated display create
+    tokio::time::timeout(Duration::from_secs(2), hyd.started.notified())
+        .await
+        .unwrap();
+
+    // Create stays blocked past REVOKE_IN_FLIGHT_WAIT (2s), so on_revoke must return Err
+    // (leaving CleanupPending scheduled) rather than silently returning Ok(()).
+    let err = backend.on_revoke(&grant, "timeout").await.unwrap_err();
+    assert!(
+        err.contains("still in flight"),
+        "expected in-flight revoke error, got: {err}"
+    );
+
+    // Once the slow create finally finishes, its task compensates and retry revoke succeeds.
+    hyd.release.notify_waiters();
+    let _ = create_fut.await;
+    backend.on_revoke(&grant, "retry").await.unwrap();
+}

@@ -1400,17 +1400,18 @@ pub(super) async fn execute_act(
     if let Some(disp) = request.get("display_id").filter(|v| !v.is_null()) {
         ui_req["display_id"] = disp.clone();
     }
-    let expect_val = request.get("expect").filter(|v| !v.is_null());
-    let expect_wait = match expect_val {
+    let raw_expect = request.get("expect").filter(|v| !v.is_null());
+    let expect_wait = match raw_expect {
         Some(exp) => plan_expect_wait(&grant.serial, exp, request)?,
         None => None,
     };
+    let expect_val = raw_expect.filter(|_| expect_wait.is_some());
     if is_dry_run(request) {
         let mut planned = vec![act_args];
         if let Some(wait_args) = expect_wait {
             planned.push(wait_args);
         }
-        if want_observe {
+        if want_observe || expect_val.is_some() {
             planned.push(plan_ui_tree(&grant.serial, &ui_req, owner)?);
         }
         return Ok(dry_run_reply(grant, tool, planned));

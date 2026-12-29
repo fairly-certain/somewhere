@@ -965,6 +965,23 @@ impl MobileToolBackend for LocalAdbBackend {
                     errors.join("; ")
                 ));
             }
+            let (still_in_flight, remaining_leases) = {
+                let guard = self
+                    .display_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (guard.in_flight_creates, guard.leases.len())
+            };
+            if still_in_flight > 0 {
+                return Err(format!(
+                    "{still_in_flight} virtual display create(s) still in flight during revoke"
+                ));
+            }
+            if remaining_leases > 0 {
+                return Err(format!(
+                    "{remaining_leases} virtual display lease(s) still pending cleanup"
+                ));
+            }
             Ok(())
         })
     }
