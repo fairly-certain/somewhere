@@ -1,7 +1,7 @@
 //! Reporting, scorecard ratchet checks, and flock-serialized JSONL log helpers for `sw-lane`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -237,47 +237,60 @@ pub(crate) fn record_log(req: &CheckRequest, mut rec: Record) -> Result<String, 
     Ok(file.to_string_lossy().into_owned())
 }
 
-/// Returns `true` when `file` exists, is non-empty, and does not end with `\n`.
-fn needs_leading_newline(file: &Path) -> Result<bool, LaneError> {
-    let mut f = match File::open(file) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(LaneError::Message(format!("{}: {e}", file.display()))),
-    };
+/// Returns `true` when `f` is non-empty and does not end with `\n`.
+/// Caller must hold `flock_exclusive` on `f`.
+fn file_needs_leading_newline(f: &mut File, path: &Path) -> Result<bool, LaneError> {
     let len = f
         .metadata()
-        .map_err(|e| LaneError::Message(format!("{}: {e}", file.display())))?
+        .map_err(|e| LaneError::Message(format!("{}: {e}", path.display())))?
         .len();
     if len == 0 {
         return Ok(false);
     }
     f.seek(SeekFrom::End(-1))
-        .map_err(|e| LaneError::Message(format!("{}: {e}", file.display())))?;
+        .map_err(|e| LaneError::Message(format!("{}: {e}", path.display())))?;
     let mut last = [0u8; 1];
     f.read_exact(&mut last)
-        .map_err(|e| LaneError::Message(format!("{}: {e}", file.display())))?;
+        .map_err(|e| LaneError::Message(format!("{}: {e}", path.display())))?;
     Ok(last[0] != b'\n')
 }
 
-/// Appends one complete JSON line under an exclusive `flock` directly on `file` (`O_APPEND`).
+/// Appends one complete JSON line under an exclusive `flock` directly on `file` (`O_APPEND`),
+/// checking the trailing newline under the same lock so concurrent writers and readers never
+/// race on partial records.
 pub(crate) fn append_line(file: &Path, line: &[u8]) -> Result<(), LaneError> {
-    let mut buf = Vec::with_capacity(line.len() + 2);
-    if needs_leading_newline(file)? {
+    let mut f = sw_tools_core::fs::open_append_file(file, 0o644, 0o755)?;
+    sw_tools_core::fs::flock_exclusive(&f, false)?;
+    let res = (|| -> Result<(), LaneError> {
+        let mut buf = Vec::with_capacity(line.len() + 2);
+        if file_needs_leading_newline(&mut f, file)? {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(line);
         buf.push(b'\n');
-    }
-    buf.extend_from_slice(line);
-    buf.push(b'\n');
-    sw_tools_core::atomic::append_line(file, &buf, 0o644, 0o755)?;
-    Ok(())
+        f.write_all(&buf)
+            .and_then(|()| f.sync_data())
+            .map_err(|e| LaneError::Message(format!("{}: {e}", file.display())))
+    })();
+    let _ = sw_tools_core::fs::flock_unlock(&f);
+    res
 }
 
-/// Reads a JSON-lines file strictly: every non-empty line must decode as `T`.
+/// Reads a JSON-lines file strictly under a shared `flock` so concurrent writers never expose
+/// a partial line; every non-empty line must decode as `T`.
 pub(crate) fn read_lines<T: DeserializeOwned>(file: &Path) -> Result<Vec<T>, LaneError> {
-    let data = match fs::read_to_string(file) {
-        Ok(text) => text,
+    let mut f = match File::open(file) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(LaneError::Message(format!("{}: {e}", file.display()))),
     };
+    sw_tools_core::fs::flock_shared(&f, false)?;
+    let mut data = String::new();
+    let read_res = f
+        .read_to_string(&mut data)
+        .map_err(|e| LaneError::Message(format!("{}: {e}", file.display())));
+    let _ = sw_tools_core::fs::flock_unlock(&f);
+    read_res?;
     let mut out = Vec::new();
     for (idx, line) in data.split('\n').enumerate() {
         if line.is_empty() {
@@ -367,6 +380,8 @@ pub(crate) fn sgconfig_rule_dirs(dir: &Path, range: &str, old_rev: &str) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
