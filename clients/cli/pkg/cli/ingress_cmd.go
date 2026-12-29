@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
@@ -76,9 +78,10 @@ type ingressUnpinResult struct {
 }
 
 type ingressAttachResult struct {
-	Endpoint  ingressServiceEndpoint   `json:"endpoint" yaml:"endpoint"`
-	Endpoints []ingressServiceEndpoint `json:"endpoints" yaml:"endpoints"`
-	MuxPort   *int                     `json:"mux_port,omitempty" yaml:"mux_port,omitempty"`
+	Endpoint     ingressServiceEndpoint   `json:"endpoint" yaml:"endpoint"`
+	Endpoints    []ingressServiceEndpoint `json:"endpoints" yaml:"endpoints"`
+	MuxPort      *int                     `json:"mux_port,omitempty" yaml:"mux_port,omitempty"`
+	TailscaleURL string                   `json:"tailscale_url,omitempty" yaml:"tailscale_url,omitempty"`
 }
 
 type ingressDetachResult struct {
@@ -178,6 +181,115 @@ func sanitizeDNSLabel(raw string) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "-")
+}
+
+const localTailscaleStatusTimeout = 750 * time.Millisecond
+
+// localTailscalePeerLabel queries /v1/host/tailscale/status best-effort and returns
+// the local host's sanitized Tailscale short DNS label when Tailscale is Running.
+// It decodes only backend_state and dns_name (never auth_url) and returns "" silently
+// on any error, timeout, non-Running state, or delegated 403.
+func localTailscalePeerLabel(ctx context.Context, client daemonClient) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, localTailscaleStatusTimeout)
+	defer cancel()
+	shortClient, closeIdle := client.withRequestTimeout(localTailscaleStatusTimeout)
+	defer closeIdle()
+	var status struct {
+		BackendState string `json:"backend_state"`
+		DNSName      string `json:"dns_name"`
+	}
+	if _, err := shortClient.doOnce(reqCtx, http.MethodGet, "/v1/host/tailscale/status", nil, &status); err != nil {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(status.BackendState), "Running") {
+		return ""
+	}
+	trimmed := strings.TrimSuffix(strings.TrimSpace(status.DNSName), ".")
+	if trimmed == "" {
+		return ""
+	}
+	short, _, _ := strings.Cut(trimmed, ".")
+	return sanitizeDNSLabel(short)
+}
+
+func loadLocalTailnetPeerLabel(cmd *cobra.Command, daemon daemonPaths) string {
+	if cmd == nil {
+		return ""
+	}
+	return localTailscalePeerLabel(cmd.Context(), daemon.clientForCmd(cmd))
+}
+
+func observedServicesForMachine(ctx context.Context, client daemonClient, machine string) []string {
+	page, err := client.viewPageWithArgs(ctx, viewEndpoints, nil, 0)
+	if err != nil {
+		return nil
+	}
+	rows, err := values[ingressServiceEndpoint](observedView{Rows: page.Rows})
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var services []string
+	for _, ep := range rows {
+		if !strings.EqualFold(ep.Machine, machine) {
+			continue
+		}
+		if !ep.Observed && ep.ProviderInstance != "_observed" {
+			continue
+		}
+		svc := strings.TrimSpace(ep.Service)
+		if svc != "" && !seen[svc] {
+			seen[svc] = true
+			services = append(services, svc)
+		}
+	}
+	sort.Strings(services)
+	return services
+}
+
+func ingressDetachHint(ctx context.Context, client daemonClient, machine string) string {
+	if services := observedServicesForMachine(ctx, client, machine); len(services) > 0 {
+		example := "<svc>"
+		if len(services) == 1 {
+			example = services[0]
+		}
+		return fmt.Sprintf("Hint: %s has attached service(s): %s. Remove with: sw ingress detach %s %s", machine, strings.Join(services, ", "), machine, example)
+	}
+	page, err := client.viewPageWithArgs(ctx, viewMachines, nil, 0)
+	if err != nil {
+		return ""
+	}
+	rows, err := values[struct {
+		Machine          string `json:"machine"`
+		ProviderInstance string `json:"provider_instance"`
+		Fleet            *struct {
+			Name     string `json:"name"`
+			Provider string `json:"provider"`
+		} `json:"fleet"`
+	}](observedView{Rows: page.Rows})
+	if err != nil {
+		return ""
+	}
+	for _, row := range rows {
+		isHostdir := row.ProviderInstance == "hostdir" ||
+			strings.HasPrefix(row.ProviderInstance, "hostdir-") ||
+			strings.HasPrefix(row.Machine, "hostdir/") ||
+			(row.Fleet != nil && (row.Fleet.Provider == "hostdir" || strings.HasPrefix(row.Fleet.Provider, "hostdir-")))
+		if !isHostdir {
+			continue
+		}
+		_, bare, ok := strings.Cut(row.Machine, "/")
+		if !ok {
+			bare = row.Machine
+		}
+		if strings.EqualFold(bare, machine) || (row.Fleet != nil && strings.EqualFold(row.Fleet.Name, machine)) {
+			return fmt.Sprintf("Hint: %s is an enrolled hostdir folder, not an observed port attachment. Remove with: sw machine detach %s", machine, machine)
+		}
+	}
+	return ""
 }
 
 // loadEnrolledPeerLabels reads swd's peers View (best-effort) and maps each enrolled peer's
@@ -359,8 +471,9 @@ func newIngressListCommand(options *globalOptions, daemon daemonPaths) *cobra.Co
 			}
 			localAuthority := localHostName(options.config)
 			peerLabels := loadEnrolledPeerLabels(cmd, daemon)
+			localTailnetLabel := loadLocalTailnetPeerLabel(cmd, daemon)
 			return printObserved(cmd, format, view, func(w io.Writer) error {
-				return renderIngressEndpointsTable(w, rows, 0, localAuthority, peerLabels)
+				return renderIngressEndpointsTable(w, rows, 0, localAuthority, peerLabels, localTailnetLabel)
 			})
 		},
 	}
@@ -376,6 +489,7 @@ type ingressURLOutput struct {
 	Authority       string `json:"authority" yaml:"authority"`
 	URL             string `json:"url" yaml:"url"`
 	MuxURL          string `json:"mux_url,omitempty" yaml:"mux_url,omitempty"`
+	TailscaleURL    string `json:"tailscale_url,omitempty" yaml:"tailscale_url,omitempty"`
 	PinnedLocalhost string `json:"pinned_localhost,omitempty" yaml:"pinned_localhost,omitempty"`
 	Opened          bool   `json:"opened,omitempty" yaml:"opened,omitempty"`
 }
@@ -384,11 +498,12 @@ const defaultIngressMuxPort = 7480
 
 func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	var (
-		port        int
-		muxPort     int
-		useMux      bool
-		openBrowser bool
-		refresh     bool
+		port         int
+		muxPort      int
+		useMux       bool
+		useTailscale bool
+		openBrowser  bool
+		refresh      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "url <machine> [service]",
@@ -424,14 +539,28 @@ func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 			localAuthority := localHostName(options.config)
 			local := endpointIsLocal(ep, localAuthority)
 			resolvedMuxPort := muxPort
+			if !cmd.Flags().Changed("mux-port") && ep.MuxPort != nil && *ep.MuxPort > 0 {
+				resolvedMuxPort = *ep.MuxPort
+			}
 			if resolvedMuxPort == 0 {
 				resolvedMuxPort = defaultIngressMuxPort
 			}
-			var directURL, muxURL, pinnedURL string
+			var directURL, muxURL, tailscaleURL, pinnedURL string
 			if local {
 				directURL = projectEndpointURL(ep, true)
 				muxURL = projectMuxEndpointURL(ep, resolvedMuxPort, true)
 				pinnedURL = projectPinnedURL(ep, true)
+				if localTailnetLabel := loadLocalTailnetPeerLabel(cmd, daemon); localTailnetLabel != "" {
+					if (useMux || prefersMuxURL(ep)) && resolvedMuxPort > 0 {
+						tailscaleURL = projectPeerMuxEndpointURL(ep, localTailnetLabel, resolvedMuxPort)
+					} else {
+						tailscaleURL = projectPeerEndpointURL(ep, localTailnetLabel)
+					}
+				}
+				if useTailscale && tailscaleURL == "" {
+					return printRefusal(cmd, options.format, clierror.New("SW_TAILSCALE_UNAVAILABLE", "Tailscale is not running on this host").
+						WithHint("Start Tailscale and confirm 'tailscale status' reports Running."))
+				}
 			} else {
 				peerLabels := loadEnrolledPeerLabels(cmd, daemon)
 				peerLabel := peerLabelForAuthority(ep.Authority, peerLabels)
@@ -442,8 +571,11 @@ func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				muxURL = projectPeerMuxEndpointURL(ep, peerLabel, resolvedMuxPort)
 			}
 			chosen := directURL
-			if useMux && muxURL != "" {
+			if (useMux || prefersMuxURL(ep)) && muxURL != "" {
 				chosen = muxURL
+			}
+			if useTailscale && local && tailscaleURL != "" {
+				chosen = tailscaleURL
 			}
 			out := ingressURLOutput{
 				Machine:         ep.Machine,
@@ -452,6 +584,7 @@ func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 				Authority:       ep.Authority,
 				URL:             chosen,
 				MuxURL:          muxURL,
+				TailscaleURL:    tailscaleURL,
 				PinnedLocalhost: pinnedURL,
 			}
 			if openBrowser && chosen != "" {
@@ -471,6 +604,7 @@ func newIngressURLCommand(options *globalOptions, daemon daemonPaths) *cobra.Com
 	cmd.Flags().IntVar(&port, "port", 0, "Select the endpoint declared on this guest port")
 	cmd.Flags().BoolVar(&useMux, "mux", false, "Emit the conflict-free mux URL (http://<service>--<machine>.sw.localhost:7480/)")
 	cmd.Flags().IntVar(&muxPort, "mux-port", defaultIngressMuxPort, "Mux port used with --mux")
+	cmd.Flags().BoolVar(&useTailscale, "tailscale", false, "Emit the Tailscale peer URL for a local endpoint (requires Tailscale running)")
 	cmd.Flags().BoolVar(&openBrowser, "open", false, "Open the projected URL in the default browser")
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "Trigger swd's recurring ingress observer before reading the endpoints View")
 	return cmd
@@ -681,6 +815,9 @@ func newIngressAttachCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			if err := decodeIngressResult(cmd.Context(), client, settled, &res); err != nil {
 				return err
 			}
+			if localTailnetLabel := localTailscalePeerLabel(cmd.Context(), client); localTailnetLabel != "" && res.MuxPort != nil && *res.MuxPort > 0 {
+				res.TailscaleURL = projectPeerMuxEndpointURL(res.Endpoint, localTailnetLabel, *res.MuxPort)
+			}
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
@@ -732,7 +869,16 @@ func newIngressDetachCommand(options *globalOptions, daemon daemonPaths) *cobra.
 			if structured(options.format) {
 				return encodeOutput(cmd.OutOrStdout(), options.format, res)
 			}
-			return renderIngressDetach(cmd.OutOrStdout(), res)
+			if err := renderIngressDetach(cmd.OutOrStdout(), res); err != nil {
+				return err
+			}
+			if !res.Detached {
+				if hint := ingressDetachHint(cmd.Context(), client, res.Machine); hint != "" {
+					_, err = fmt.Fprintln(cmd.OutOrStdout(), hint)
+					return err
+				}
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&key, "key", "", "Explicit Intent key")
@@ -754,7 +900,8 @@ func runIngressStatus(cmd *cobra.Command, options *globalOptions, daemon daemonP
 	if structured(options.format) {
 		return encodeOutput(cmd.OutOrStdout(), options.format, res)
 	}
-	return renderIngressStatus(cmd.OutOrStdout(), res)
+	localTailnetLabel := localTailscalePeerLabel(cmd.Context(), client)
+	return renderIngressStatusWithTailnet(cmd.OutOrStdout(), res, localTailnetLabel)
 }
 
 // submitAndFollowIngress submits an ingress capability Intent and follows it via
@@ -767,9 +914,24 @@ func submitAndFollowIngress(
 	noWait bool,
 	arguments map[string]any,
 ) (contract.Operation, daemonClient, bool, error) {
+	op, client, done, err := submitAndFollowIngressRaw(cmd, options, daemon, capName, key, noWait, arguments)
+	if err != nil {
+		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, err)
+	}
+	return op, client, done, nil
+}
+
+func submitAndFollowIngressRaw(
+	cmd *cobra.Command,
+	options *globalOptions,
+	daemon daemonPaths,
+	capName, key string,
+	noWait bool,
+	arguments map[string]any,
+) (contract.Operation, daemonClient, bool, error) {
 	explicit := key != ""
 	if explicit && !intentKeyPattern.MatchString(key) {
-		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit"))
+		return contract.Operation{}, daemonClient{}, false, clierror.New("SW_INTENT_KEY", "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit")
 	}
 	if !explicit {
 		var err error
@@ -779,14 +941,14 @@ func submitAndFollowIngress(
 	}
 	access, err := daemon.open(cmd)
 	if err != nil {
-		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, err)
+		return contract.Operation{}, daemonClient{}, false, err
 	}
 	if capName != capabilityIngressObserve && capName != capabilityIngressPersonasObserve && capName != capability.IngressBindingsObserveV1 {
 		access = access.withWriteIntent()
 	}
 	op, accepted, authority, err := access.submitRoot(cmd.Context(), capName, key, explicit, arguments)
 	if err != nil {
-		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, refusedAt(err))
+		return contract.Operation{}, daemonClient{}, false, refusedAt(err)
 	}
 	if options.format != output.Quiet {
 		verb := "Accepted"
@@ -816,10 +978,10 @@ func submitAndFollowIngress(
 		},
 	)
 	if err != nil {
-		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, refusedAt(err))
+		return contract.Operation{}, daemonClient{}, false, refusedAt(err)
 	}
 	if settled.State != contract.OperationStateSucceeded {
-		return contract.Operation{}, daemonClient{}, false, printRefusal(cmd, options.format, operationFailureError(settled))
+		return contract.Operation{}, daemonClient{}, false, operationFailureError(settled)
 	}
 	if options.format == output.Quiet || options.format == output.JSONL {
 		return settled, access.client, true, nil
@@ -844,6 +1006,10 @@ func decodeIngressResult(ctx context.Context, client daemonClient, op contract.O
 }
 
 func renderIngressStatus(w io.Writer, res ingressObserved) error {
+	return renderIngressStatusWithTailnet(w, res, "")
+}
+
+func renderIngressStatusWithTailnet(w io.Writer, res ingressObserved, localTailnetLabel string) error {
 	muxPort := 0
 	muxLabel := "disabled"
 	if res.MuxPort != nil && *res.MuxPort > 0 {
@@ -919,7 +1085,7 @@ func renderIngressStatus(w io.Writer, res ingressObserved) error {
 		if _, err := fmt.Fprintln(w, "\nEndpoints:"); err != nil {
 			return err
 		}
-		return renderIngressEndpointsTable(w, res.Rows, muxPort, "", nil)
+		return renderIngressEndpointsTable(w, res.Rows, muxPort, "", nil, localTailnetLabel)
 	}
 	if res.Serving {
 		_, err := fmt.Fprintln(w, "\nEndpoints: none")
@@ -928,7 +1094,7 @@ func renderIngressStatus(w io.Writer, res ingressObserved) error {
 	return nil
 }
 
-func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, muxPort int, localAuthority string, peerLabels map[string]string) error {
+func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, muxPort int, localAuthority string, peerLabels map[string]string, localTailnetLabel string) error {
 	if len(rows) == 0 {
 		_, err := fmt.Fprintln(w, "No service endpoints observed.")
 		return err
@@ -946,15 +1112,41 @@ func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, mux
 		}
 		return sorted[i].Service < sorted[j].Service
 	})
+	showTailscale := strings.TrimSpace(localTailnetLabel) != ""
 	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(table, "MACHINE\tSERVICE\tPORT\tSTATE\tURL\tLOCALHOST PIN"); err != nil {
+	header := "MACHINE\tSERVICE\tPORT\tSTATE\tURL\tLOCALHOST PIN"
+	if showTailscale {
+		header = "MACHINE\tSERVICE\tPORT\tSTATE\tURL\tTAILSCALE URL\tLOCALHOST PIN"
+	}
+	if _, err := fmt.Fprintln(table, header); err != nil {
 		return err
 	}
 	for _, ep := range sorted {
 		local := endpointIsLocal(ep, localAuthority)
-		projected := projectEndpointURL(ep, local)
-		if projected == "" && !local {
-			if peerLabel := peerLabelForAuthority(ep.Authority, peerLabels); peerLabel != "" {
+		epMuxPort := muxPort
+		if epMuxPort <= 0 && ep.MuxPort != nil && *ep.MuxPort > 0 {
+			epMuxPort = *ep.MuxPort
+		}
+		if epMuxPort <= 0 && prefersMuxURL(ep) {
+			epMuxPort = defaultIngressMuxPort
+		}
+		projected := ""
+		if local {
+			projected = projectEndpointURL(ep, true)
+			if projected != "" {
+				if prefersMuxURL(ep) && epMuxPort > 0 {
+					if muxURL := projectMuxEndpointURL(ep, epMuxPort, true); muxURL != "" {
+						projected = muxURL
+					}
+				}
+				if ep.HostRewrite == "localhost" {
+					projected += " (host=localhost)"
+				}
+			}
+		} else if peerLabel := peerLabelForAuthority(ep.Authority, peerLabels); peerLabel != "" {
+			if prefersMuxURL(ep) && epMuxPort > 0 {
+				projected = projectPeerMuxEndpointURL(ep, peerLabel, epMuxPort)
+			} else {
 				projected = projectPeerEndpointURL(ep, peerLabel)
 			}
 		}
@@ -963,14 +1155,6 @@ func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, mux
 				projected = "(remote: " + ep.Authority + ")"
 			} else {
 				projected = "-"
-			}
-		} else if local {
-			muxURL := projectMuxEndpointURL(ep, muxPort, local)
-			if muxURL != "" && prefersMuxURL(ep) {
-				projected = muxURL
-			}
-			if ep.HostRewrite == "localhost" {
-				projected += " (host=localhost)"
 			}
 		}
 		pinCol := "-"
@@ -987,6 +1171,24 @@ func renderIngressEndpointsTable(w io.Writer, rows []ingressServiceEndpoint, mux
 		}
 		if ep.Incarnation != "" {
 			stateCol += fmt.Sprintf(" (incarnation=%s)", ep.Incarnation)
+		}
+		if showTailscale {
+			tsCol := "-"
+			if local {
+				var tsURL string
+				if prefersMuxURL(ep) && epMuxPort > 0 {
+					tsURL = projectPeerMuxEndpointURL(ep, localTailnetLabel, epMuxPort)
+				} else {
+					tsURL = projectPeerEndpointURL(ep, localTailnetLabel)
+				}
+				if tsURL != "" {
+					tsCol = tsURL
+				}
+			}
+			if _, err := fmt.Fprintf(table, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", ep.Machine, ep.Service, ep.Port, stateCol, projected, tsCol, pinCol); err != nil {
+				return err
+			}
+			continue
 		}
 		if _, err := fmt.Fprintf(table, "%s\t%s\t%d\t%s\t%s\t%s\n", ep.Machine, ep.Service, ep.Port, stateCol, projected, pinCol); err != nil {
 			return err
@@ -1041,7 +1243,15 @@ func renderIngressAttach(w io.Writer, res ingressAttachResult) error {
 	if res.Endpoint.Incarnation != "" {
 		line += fmt.Sprintf(" (incarnation %s)", res.Endpoint.Incarnation)
 	}
-	_, err := fmt.Fprintln(w, line)
+	if _, err := fmt.Fprintln(w, line); err != nil {
+		return err
+	}
+	if res.TailscaleURL != "" {
+		if _, err := fmt.Fprintf(w, "Tailscale: %s (from enrolled peers)\n", res.TailscaleURL); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "Detach:    sw ingress detach %s %s (port attachment only; leaves process running)\n", res.Endpoint.Machine, res.Endpoint.Service)
 	return err
 }
 

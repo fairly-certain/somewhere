@@ -2,6 +2,8 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 func registerMachineEnrollCapabilities(t *testing.T, f *twelveVerbFakeDaemon) {
@@ -37,6 +42,12 @@ func registerMachineEnrollCapabilities(t *testing.T, f *twelveVerbFakeDaemon) {
 func TestMachineEnrollAndDetachCommands(t *testing.T) {
 	f := startTwelveVerbFakeDaemon(t)
 	registerMachineEnrollCapabilities(t, f)
+	mountFakeTailscaleStatus(f, func(w http.ResponseWriter) {
+		f.writeJSON(w, http.StatusOK, map[string]any{
+			"backend_state": "Running",
+			"dns_name":      "actuallymaybe-linux.taile1200.ts.net.",
+		})
+	})
 
 	tmpDir := t.TempDir()
 	origWD, err := os.Getwd()
@@ -93,7 +104,17 @@ func TestMachineEnrollAndDetachCommands(t *testing.T) {
 	if !reflect.DeepEqual(gotRoutes, wantRoutes) {
 		t.Fatalf("routes = %+v, want %+v", gotRoutes, wantRoutes)
 	}
-	for _, want := range []string{"enrolled fe-a at " + wantAbs, "generation 3", "[realm team]", "(routes: /state/routes/fe-a)"} {
+	for _, want := range []string{
+		"enrolled fe-a at " + wantAbs,
+		"generation 3",
+		"[realm team]",
+		"(routes: /state/routes/fe-a)",
+		"URL:       http://web--fe-a.team.sw.localhost:7480/",
+		"Tailscale: http://web--fe-a.actuallymaybe-linux.team.sw.localhost:7480/",
+		"URL:       http://api--fe-a.team.sw.localhost:7480/",
+		"Tailscale: http://api--fe-a.actuallymaybe-linux.team.sw.localhost:7480/",
+		"Detach:    sw machine detach fe-a (preserves files on disk)",
+	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("machine enroll output missing %q:\n%s", want, stdout)
 		}
@@ -173,6 +194,87 @@ func TestMachineEnrollAndDetachCommands(t *testing.T) {
 		}
 		if _, _, err := f.run(nil, "machine", "detach", "fe-a"); err == nil {
 			t.Fatalf("expected detach decode error for result %+v", badResult)
+		}
+	}
+}
+
+func TestMachineDetachHintsForObservedAndMissing(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	registerMachineEnrollCapabilities(t, f)
+	localName := localHostName(config.Config{})
+
+	f.views["endpoints"] = []map[string]any{
+		{"current": map[string]any{
+			"key":               localName + "/_observed/fe-master/web",
+			"authority":         localName,
+			"provider_instance": "_observed",
+			"machine":           "fe-master",
+			"service":           "web",
+			"port":              30000,
+			"protocol":          "http",
+			"state":             "observed",
+			"observed":          true,
+		}},
+		{"current": map[string]any{
+			"key":               localName + "/_observed/fe-master/api",
+			"authority":         localName,
+			"provider_instance": "_observed",
+			"machine":           "fe-master",
+			"service":           "api",
+			"port":              30001,
+			"protocol":          "http",
+			"state":             "observed",
+			"observed":          true,
+		}},
+	}
+	f.intentHook = func(_ contract.Intent) (contract.OperationState, map[string]any) {
+		return contract.OperationStateFailed, map[string]any{
+			"error": map[string]any{
+				"code":    "failed",
+				"reason":  "SW_MACHINE_NOT_FOUND",
+				"message": "no enrolled hostdir machine fe-master",
+			},
+		}
+	}
+
+	_, _, err := f.run(nil, "machine", "detach", "fe-master")
+	if err == nil {
+		t.Fatal("expected SW_MACHINE_NOT_FOUND error")
+	}
+	var ce *clierror.Error
+	if !errors.As(err, &ce) || ce.Code != "SW_MACHINE_NOT_FOUND" {
+		t.Fatalf("expected SW_MACHINE_NOT_FOUND, got %v", err)
+	}
+	for _, want := range []string{
+		"fe-master is an observed ingress port attachment, not an enrolled hostdir folder",
+		"sw ingress detach fe-master api",
+		"sw ingress detach fe-master web",
+	} {
+		if !strings.Contains(ce.Hint, want) {
+			t.Fatalf("expected hint containing %q, got %q", want, ce.Hint)
+		}
+	}
+
+	f.views["endpoints"] = []map[string]any{}
+	f.intentHook = func(_ contract.Intent) (contract.OperationState, map[string]any) {
+		return contract.OperationStateFailed, map[string]any{
+			"error": map[string]any{
+				"code":    "failed",
+				"reason":  "SW_PROVIDER_TARGET_ABSENT",
+				"message": "missing hostdir machine ghost",
+			},
+		}
+	}
+	_, _, err = f.run(nil, "machine", "detach", "ghost")
+	if err == nil {
+		t.Fatal("expected SW_PROVIDER_TARGET_ABSENT error")
+	}
+	if !errors.As(err, &ce) || ce.Code != "SW_PROVIDER_TARGET_ABSENT" {
+		t.Fatalf("expected SW_PROVIDER_TARGET_ABSENT, got %v", err)
+	}
+	for _, want := range []string{"sw machine list", "sw ingress list", "sw ingress detach <name> <service>"} {
+		if !strings.Contains(ce.Hint, want) {
+			t.Fatalf("expected fallback hint containing %q, got %q", want, ce.Hint)
 		}
 	}
 }

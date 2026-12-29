@@ -2,10 +2,13 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
 )
 
 func registerIngressBindCapabilities(t *testing.T, f *twelveVerbFakeDaemon) {
@@ -73,7 +76,7 @@ func TestIngressBindUnbindAndBindingsCommands(t *testing.T) {
 		args["fixture_ref"] != "fixtures/api" || args["wiretap_session_id"] != "wt-1" {
 		t.Fatalf("unexpected bind args: %+v", args)
 	}
-	for _, want := range []string{"bind_123", "http://127.0.0.1:9080/", "pin", "inc-42", "yes (3 consumers)"} {
+	for _, want := range []string{"bind_123", "http://127.0.0.1:9080/", "pin", "inc-42", "yes (3 consumers)", "Witness:     sw ingress witness bind_123", "Unbind:      sw ingress unbind bind_123"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("bind output missing %q:\n%s", want, out)
 		}
@@ -288,5 +291,50 @@ func TestIngressWitnessAndStrictExit(t *testing.T) {
 	f.opResult = map[string]any{"binding_id": "bind_123"}
 	if _, _, err := f.run(nil, "ingress", "witness", "bind_123"); err == nil {
 		t.Fatal("expected error for malformed witness response missing epistemic_status")
+	}
+}
+
+func TestIngressWitnessBindingNotFoundHint(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	registerIngressBindCapabilities(t, f)
+	f.intentHook = func(_ contract.Intent) (contract.OperationState, map[string]any) {
+		return contract.OperationStateFailed, map[string]any{
+			"error": map[string]any{
+				"code":    "failed",
+				"reason":  "SW_BINDING_NOT_FOUND",
+				"message": "binding bnd_missing does not exist",
+			},
+		}
+	}
+
+	const wantHint = "Run 'sw ingress bindings' to list active bindings, 'sw ingress bind <machine> <service>' to create one, or 'sw ingress witness <machine> <service>' to probe an endpoint directly."
+
+	_, _, err := f.run(nil, "ingress", "witness", "bnd_missing")
+	if err == nil {
+		t.Fatal("expected SW_BINDING_NOT_FOUND error")
+	}
+	var ce *clierror.Error
+	if !errors.As(err, &ce) || ce.Code != "SW_BINDING_NOT_FOUND" {
+		t.Fatalf("expected SW_BINDING_NOT_FOUND, got %v", err)
+	}
+	if !strings.Contains(ce.Hint, wantHint) || !strings.Contains(ce.Error(), wantHint) {
+		t.Fatalf("expected hint %q in error, got %q", wantHint, ce.Error())
+	}
+
+	jsonOut, _, err := f.run(nil, "ingress", "witness", "bnd_missing", "--json")
+	if err == nil {
+		t.Fatal("expected SW_BINDING_NOT_FOUND error with --json")
+	}
+	var envelope struct {
+		Error struct {
+			Reason string `json:"reason"`
+			Hint   string `json:"hint"`
+		} `json:"error"`
+	}
+	if decodeErr := json.Unmarshal([]byte(jsonOut), &envelope); decodeErr != nil {
+		t.Fatalf("invalid --json error output: %v\n%s", decodeErr, jsonOut)
+	}
+	if envelope.Error.Reason != "SW_BINDING_NOT_FOUND" || envelope.Error.Hint != wantHint {
+		t.Fatalf("unexpected --json error payload: %+v\nraw:\n%s", envelope, jsonOut)
 	}
 }

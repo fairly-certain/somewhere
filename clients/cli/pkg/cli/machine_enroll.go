@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -184,7 +186,38 @@ or isolating its files. Relative paths are resolved to an absolute path before s
 			if result.RoutesFile != "" {
 				line += fmt.Sprintf(" (routes: %s)", result.RoutesFile)
 			}
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), line)
+			if _, err = fmt.Fprintln(cmd.OutOrStdout(), line); err != nil {
+				return err
+			}
+			if len(parsedRoutes) > 0 {
+				localTailnetLabel := localTailscalePeerLabel(cmd.Context(), access.client)
+				for _, route := range parsedRoutes {
+					fields := strings.Fields(route)
+					if len(fields) < 2 {
+						continue
+					}
+					port, _ := strconv.Atoi(fields[1])
+					ep := ingressServiceEndpoint{
+						Machine: result.Machine,
+						Realm:   result.Realm,
+						Service: fields[0],
+						Port:    port,
+					}
+					if muxURL := projectMuxEndpointURL(ep, defaultIngressMuxPort, true); muxURL != "" {
+						if _, err = fmt.Fprintf(cmd.OutOrStdout(), "URL:       %s\n", muxURL); err != nil {
+							return err
+						}
+					}
+					if localTailnetLabel != "" {
+						if tsURL := projectPeerMuxEndpointURL(ep, localTailnetLabel, defaultIngressMuxPort); tsURL != "" {
+							if _, err = fmt.Fprintf(cmd.OutOrStdout(), "Tailscale: %s\n", tsURL); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Detach:    sw machine detach %s (preserves files on disk)\n", result.Machine)
 			return err
 		},
 	}
@@ -195,12 +228,31 @@ or isolating its files. Relative paths are resolved to an absolute path before s
 	return command
 }
 
+func enrichMachineDetachError(ctx context.Context, client daemonClient, name string, err error) error {
+	var ce *clierror.Error
+	if !errors.As(err, &ce) {
+		return err
+	}
+	if ce.Code != "SW_MACHINE_NOT_FOUND" && ce.Code != "SW_PROVIDER_TARGET_ABSENT" {
+		return err
+	}
+	if services := observedServicesForMachine(ctx, client, name); len(services) > 0 {
+		cmds := make([]string, len(services))
+		for i, svc := range services {
+			cmds[i] = fmt.Sprintf("sw ingress detach %s %s", name, svc)
+		}
+		return ce.WithHint(fmt.Sprintf("%s is an observed ingress port attachment, not an enrolled hostdir folder. Remove it with: %s", name, strings.Join(cmds, ", ")))
+	}
+	return ce.WithHint("Run 'sw machine list' to see enrolled hostdir folders, or 'sw ingress list' to see attached host ports (removed with 'sw ingress detach <name> <service>').")
+}
+
 func newMachineDetach(options *globalOptions, daemon daemonPaths) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "detach <name>",
-		Short: "Detach an enrolled host directory without deleting any files",
-		Long: `Removes the enrolled hostdir record and stops tracked processes while preserving all
-files inside the enrolled directory.`,
+		Short: "Detach an enrolled hostdir folder without deleting any files",
+		Long: `Removes an enrolled hostdir folder record and stops tracked processes while preserving
+all files inside the directory. This does not remove an 'sw ingress attach' port
+attachment; use 'sw ingress detach <machine> <service>' for attached host ports.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			trimmedName := strings.TrimSpace(args[0])
@@ -220,16 +272,16 @@ files inside the enrolled directory.`,
 				"name": trimmedName,
 			})
 			if err != nil {
-				return refusedAt(err)
+				return enrichMachineDetachError(cmd.Context(), access.client, trimmedName, refusedAt(err))
 			}
 			if !terminal(op.State) {
 				op, err = followWithApproval(cmd.Context(), cmd, access.client, op.ID, authority, nil)
 				if err != nil {
-					return refusedAt(err)
+					return enrichMachineDetachError(cmd.Context(), access.client, trimmedName, refusedAt(err))
 				}
 			}
 			if op.State != contract.OperationStateSucceeded {
-				return operationFailureError(op)
+				return enrichMachineDetachError(cmd.Context(), access.client, trimmedName, operationFailureError(op))
 			}
 			op, _, err = access.client.hydrateOutputPointer(cmd.Context(), op)
 			if err != nil {

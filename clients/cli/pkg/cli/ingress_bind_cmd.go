@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -421,9 +422,18 @@ func newIngressWitnessCommand(options *globalOptions, daemon daemonPaths) *cobra
 				arguments["wiretap_session_id"] = v
 			}
 
-			settled, client, done, err := submitAndFollowIngress(cmd, options, daemon, capability.IngressWitnessV1, key, noWait, arguments)
-			if err != nil || done {
-				return err
+			settled, client, done, err := submitAndFollowIngressRaw(cmd, options, daemon, capability.IngressWitnessV1, key, noWait, arguments)
+			if err != nil {
+				if len(args) == 1 {
+					var ce *clierror.Error
+					if errors.As(err, &ce) && ce.Code == "SW_BINDING_NOT_FOUND" {
+						err = ce.WithHint("Run 'sw ingress bindings' to list active bindings, 'sw ingress bind <machine> <service>' to create one, or 'sw ingress witness <machine> <service>' to probe an endpoint directly.")
+					}
+				}
+				return printRefusal(cmd, format, err)
+			}
+			if done {
+				return nil
 			}
 			var wit ingressWitness
 			if err := decodeIngressResult(cmd.Context(), client, settled, &wit); err != nil {
@@ -485,7 +495,7 @@ func renderIngressBind(w io.Writer, b ingressBinding) error {
 	}
 	_, err := fmt.Fprintf(
 		w,
-		"Binding:     %s\nURL:         %s\nTarget:      %s/%s\nMode:        %s\nIncarnation: %s\nShared:      %s\n",
+		"Binding:     %s\nURL:         %s\nTarget:      %s/%s\nMode:        %s\nIncarnation: %s\nShared:      %s\nWitness:     sw ingress witness %s\nUnbind:      sw ingress unbind %s\n",
 		b.BindingID,
 		b.ListenURL,
 		b.Machine,
@@ -493,6 +503,8 @@ func renderIngressBind(w io.Writer, b ingressBinding) error {
 		b.Mode,
 		b.displayIncarnation(),
 		shared,
+		b.BindingID,
+		b.BindingID,
 	)
 	return err
 }

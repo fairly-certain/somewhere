@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
 	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
 )
 
@@ -584,5 +588,454 @@ func TestIngressAttachDetachAndObservedStatus(t *testing.T) {
 		if !strings.Contains(statusOut, want) {
 			t.Fatalf("ingress status output missing %q:\n%s", want, statusOut)
 		}
+	}
+}
+
+func mountFakeTailscaleStatus(f *twelveVerbFakeDaemon, handler func(w http.ResponseWriter)) {
+	mux := f.server.Handler.(*http.ServeMux)
+	mux.HandleFunc("GET /v1/host/tailscale/status", func(w http.ResponseWriter, _ *http.Request) {
+		handler(w)
+	})
+}
+
+func TestLocalTailscalePeerLabelEdgeCases(t *testing.T) {
+	var (
+		statusCode  int
+		body        map[string]any
+		waitForever bool
+	)
+	f := startTwelveVerbFakeDaemon(t)
+	mux := f.server.Handler.(*http.ServeMux)
+	mux.HandleFunc("GET /v1/host/tailscale/status", func(w http.ResponseWriter, r *http.Request) {
+		if waitForever {
+			<-r.Context().Done()
+			return
+		}
+		f.writeJSON(w, statusCode, body)
+	})
+	client := newDaemonClient(f.socket)
+
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        map[string]any
+		waitForever bool
+		want        string
+	}{
+		{
+			name:   "running with trailing dot and auth_url ignored",
+			status: http.StatusOK,
+			body: map[string]any{
+				"backend_state": "Running",
+				"dns_name":      "actuallymaybe-linux.taile1200.ts.net.",
+				"auth_url":      "https://login.tailscale.com/secret",
+			},
+			want: "actuallymaybe-linux",
+		},
+		{
+			name:   "case insensitive running and sanitized label",
+			status: http.StatusOK,
+			body: map[string]any{
+				"backend_state": "running",
+				"dns_name":      "My_Mac.tail123.ts.net",
+			},
+			want: "my-mac",
+		},
+		{
+			name:   "stopped returns empty",
+			status: http.StatusOK,
+			body: map[string]any{
+				"backend_state": "Stopped",
+				"dns_name":      "actuallymaybe-linux.taile1200.ts.net.",
+			},
+			want: "",
+		},
+		{
+			name:   "empty dns_name returns empty",
+			status: http.StatusOK,
+			body: map[string]any{
+				"backend_state": "Running",
+				"dns_name":      "",
+			},
+			want: "",
+		},
+		{
+			name:   "delegated 403 returns empty silently",
+			status: http.StatusForbidden,
+			body:   map[string]any{"error": map[string]any{"code": "decision_denied", "reason": "SW_HOST_TAILSCALE_DELEGATION_FORBIDDEN", "message": "forbidden"}},
+			want:   "",
+		},
+		{
+			name:   "server error returns empty silently",
+			status: http.StatusInternalServerError,
+			body:   map[string]any{"error": "boom"},
+			want:   "",
+		},
+		{
+			name:        "timeout returns empty silently",
+			status:      http.StatusOK,
+			body:        map[string]any{"backend_state": "Running", "dns_name": "slow.ts.net."},
+			waitForever: true,
+			want:        "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode = tc.status
+			body = tc.body
+			waitForever = tc.waitForever
+			got := localTailscalePeerLabel(context.Background(), client)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIngressListMuxURLsAndTailscaleColumn(t *testing.T) {
+	tsState := "Running"
+	tsDNS := "actuallymaybe-linux.taile1200.ts.net."
+	f := startTwelveVerbFakeDaemon(t)
+	registerIngressCapabilities(t, f)
+	mountFakeTailscaleStatus(f, func(w http.ResponseWriter) {
+		f.writeJSON(w, http.StatusOK, map[string]any{
+			"backend_state": tsState,
+			"dns_name":      tsDNS,
+			"auth_url":      "SECRET_MUST_NOT_LEAK",
+		})
+	})
+
+	localName := localHostName(config.Config{})
+	customMux := 7490
+	f.views["peers"] = []map[string]any{
+		{"daemon": "dmn_peer", "node": "macbook.taile1200.ts.net", "display_name": "macbook", "state": "enrolled"},
+	}
+	f.views["endpoints"] = []map[string]any{
+		{"current": map[string]any{
+			"key":               localName + "/_observed/fe-master/web",
+			"authority":         localName,
+			"provider_instance": "_observed",
+			"machine":           "fe-master",
+			"service":           "web",
+			"port":              30000,
+			"protocol":          "http",
+			"host_rewrite":      "localhost",
+			"state":             "observed",
+			"observed":          true,
+		}},
+		{"current": map[string]any{
+			"key":               localName + "/hostdir/docs/web",
+			"authority":         localName,
+			"provider_instance": "hostdir",
+			"machine":           "docs",
+			"service":           "web",
+			"port":              4000,
+			"protocol":          "http",
+			"state":             "running",
+			"mux_port":          customMux,
+		}},
+		{"current": map[string]any{
+			"key":               "macbook/_observed/peer-app/api",
+			"authority":         "macbook",
+			"provider_instance": "_observed",
+			"machine":           "peer-app",
+			"service":           "api",
+			"port":              8080,
+			"protocol":          "http",
+			"state":             "observed",
+			"observed":          true,
+		}},
+	}
+
+	outRunning, _, err := f.run(nil, "ingress", "list")
+	if err != nil {
+		t.Fatalf("ingress list (Tailscale Running) failed: %v", err)
+	}
+	if strings.Contains(outRunning, "SECRET_MUST_NOT_LEAK") {
+		t.Fatalf("auth_url leaked into ingress list output:\n%s", outRunning)
+	}
+	for _, want := range []string{
+		"TAILSCALE URL",
+		"http://web--fe-master.sw.localhost:7480/ (host=localhost)",
+		"http://web--fe-master.actuallymaybe-linux.sw.localhost:7480/",
+		"http://web--docs.sw.localhost:7490/",
+		"http://web--docs.actuallymaybe-linux.sw.localhost:7490/",
+		"http://api--peer-app.macbook.sw.localhost:7480/",
+	} {
+		if !strings.Contains(outRunning, want) {
+			t.Fatalf("ingress list (Tailscale Running) missing %q:\n%s", want, outRunning)
+		}
+	}
+	// Remote row must display "-" in the TAILSCALE URL column rather than fabricating a local peer URL.
+	for _, line := range strings.Split(outRunning, "\n") {
+		if strings.Contains(line, "peer-app") && strings.Contains(line, "actuallymaybe-linux") {
+			t.Fatalf("remote endpoint should not get local tailscale URL:\n%s", line)
+		}
+	}
+
+	// sw ingress status also shows TAILSCALE URL column when Tailscale is Running.
+	f.opResult = map[string]any{
+		"source":   "ingress",
+		"serving":  true,
+		"mux_port": 7480,
+		"ports":    []int{30000},
+		"pins":     []map[string]any{},
+		"rows": []map[string]any{
+			{
+				"key":               localName + "/_observed/fe-master/web",
+				"authority":         localName,
+				"provider_instance": "_observed",
+				"machine":           "fe-master",
+				"service":           "web",
+				"port":              30000,
+				"protocol":          "http",
+				"state":             "observed",
+				"observed":          true,
+			},
+		},
+	}
+	statusOut, _, err := f.run(nil, "ingress", "status")
+	if err != nil {
+		t.Fatalf("ingress status (Tailscale Running) failed: %v", err)
+	}
+	if !strings.Contains(statusOut, "TAILSCALE URL") || !strings.Contains(statusOut, "http://web--fe-master.actuallymaybe-linux.sw.localhost:7480/") {
+		t.Fatalf("ingress status missing Tailscale URL column:\n%s", statusOut)
+	}
+
+	// Stopped Tailscale omits the TAILSCALE URL column while keeping mux URLs.
+	tsState = "Stopped"
+	outStopped, _, err := f.run(nil, "ingress", "list")
+	if err != nil {
+		t.Fatalf("ingress list (Tailscale Stopped) failed: %v", err)
+	}
+	if strings.Contains(outStopped, "TAILSCALE URL") {
+		t.Fatalf("ingress list should omit TAILSCALE URL when Tailscale is Stopped:\n%s", outStopped)
+	}
+	for _, want := range []string{
+		"http://web--fe-master.sw.localhost:7480/ (host=localhost)",
+		"http://web--docs.sw.localhost:7490/",
+		"http://api--peer-app.macbook.sw.localhost:7480/",
+	} {
+		if !strings.Contains(outStopped, want) {
+			t.Fatalf("ingress list (Tailscale Stopped) missing %q:\n%s", want, outStopped)
+		}
+	}
+}
+
+func TestIngressAttachTailscaleAndDetachLine(t *testing.T) {
+	tsState := "Running"
+	f := startTwelveVerbFakeDaemon(t)
+	registerIngressCapabilities(t, f)
+	mountFakeTailscaleStatus(f, func(w http.ResponseWriter) {
+		f.writeJSON(w, http.StatusOK, map[string]any{
+			"backend_state": tsState,
+			"dns_name":      "actuallymaybe-linux.taile1200.ts.net.",
+			"auth_url":      "SECRET_MUST_NOT_LEAK",
+		})
+	})
+
+	attachedEP := map[string]any{
+		"key":               "workstation/_observed/tmux-app/web",
+		"authority":         "workstation",
+		"provider_instance": "_observed",
+		"machine":           "tmux-app",
+		"service":           "web",
+		"port":              3000,
+		"protocol":          "http",
+		"state":             "observed",
+		"incarnation":       "inc-1",
+		"observed":          true,
+	}
+	f.opResult = map[string]any{
+		"endpoint":  attachedEP,
+		"endpoints": []map[string]any{attachedEP},
+		"mux_port":  7481,
+	}
+
+	out, _, err := f.run(nil, "ingress", "attach", "tmux-app", "web", "3000")
+	if err != nil {
+		t.Fatalf("ingress attach failed: %v", err)
+	}
+	for _, want := range []string{
+		"http://web--tmux-app.sw.localhost:7481/ -> 127.0.0.1:3000 [observed] (incarnation inc-1)",
+		"Tailscale: http://web--tmux-app.actuallymaybe-linux.sw.localhost:7481/ (from enrolled peers)",
+		"Detach:    sw ingress detach tmux-app web (port attachment only; leaves process running)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("ingress attach output missing %q:\n%s", want, out)
+		}
+	}
+
+	jsonOut, _, err := f.run(nil, "ingress", "attach", "tmux-app", "web", "3000", "-o", "json")
+	if err != nil {
+		t.Fatalf("ingress attach -o json failed: %v", err)
+	}
+	var res ingressAttachResult
+	if err := json.Unmarshal([]byte(jsonOut), &res); err != nil {
+		t.Fatalf("invalid attach JSON: %v\n%s", err, jsonOut)
+	}
+	if res.TailscaleURL != "http://web--tmux-app.actuallymaybe-linux.sw.localhost:7481/" {
+		t.Fatalf("unexpected tailscale_url: %q", res.TailscaleURL)
+	}
+
+	tsState = "Stopped"
+	outOff, _, err := f.run(nil, "ingress", "attach", "tmux-app", "web", "3000")
+	if err != nil {
+		t.Fatalf("ingress attach (Tailscale Stopped) failed: %v", err)
+	}
+	if strings.Contains(outOff, "Tailscale:") {
+		t.Fatalf("should omit Tailscale line when Stopped:\n%s", outOff)
+	}
+	if !strings.Contains(outOff, "Detach:    sw ingress detach tmux-app web (port attachment only; leaves process running)") {
+		t.Fatalf("missing Detach line when Stopped:\n%s", outOff)
+	}
+}
+
+func TestIngressURLDefaultsToMuxAndTailscaleFlag(t *testing.T) {
+	tsState := "Running"
+	f := startTwelveVerbFakeDaemon(t)
+	mountFakeTailscaleStatus(f, func(w http.ResponseWriter) {
+		f.writeJSON(w, http.StatusOK, map[string]any{
+			"backend_state": tsState,
+			"dns_name":      "actuallymaybe-linux.taile1200.ts.net.",
+		})
+	})
+
+	localName := localHostName(config.Config{})
+	f.views["endpoints"] = []map[string]any{
+		{"current": map[string]any{
+			"key":               localName + "/_observed/fe-master/web",
+			"authority":         localName,
+			"provider_instance": "_observed",
+			"machine":           "fe-master",
+			"service":           "web",
+			"port":              30000,
+			"protocol":          "http",
+			"state":             "observed",
+			"observed":          true,
+		}},
+		{"current": map[string]any{
+			"key":               localName + "/hostdir/docs/web",
+			"authority":         localName,
+			"provider_instance": "hostdir",
+			"machine":           "docs",
+			"service":           "web",
+			"port":              4000,
+			"protocol":          "http",
+			"state":             "running",
+			"mux_port":          7491,
+		}},
+	}
+
+	gotObs, _, err := f.run(nil, "ingress", "url", "fe-master", "web")
+	if err != nil {
+		t.Fatalf("ingress url observed failed: %v", err)
+	}
+	if strings.TrimSpace(gotObs) != "http://web--fe-master.sw.localhost:7480/" {
+		t.Fatalf("observed default URL = %q", gotObs)
+	}
+
+	gotHostdir, _, err := f.run(nil, "ingress", "url", "docs", "web")
+	if err != nil {
+		t.Fatalf("ingress url hostdir failed: %v", err)
+	}
+	if strings.TrimSpace(gotHostdir) != "http://web--docs.sw.localhost:7491/" {
+		t.Fatalf("hostdir default URL = %q", gotHostdir)
+	}
+
+	gotOverride, _, err := f.run(nil, "ingress", "url", "docs", "web", "--mux-port", "7499")
+	if err != nil {
+		t.Fatalf("ingress url --mux-port failed: %v", err)
+	}
+	if strings.TrimSpace(gotOverride) != "http://web--docs.sw.localhost:7499/" {
+		t.Fatalf("hostdir override mux-port URL = %q", gotOverride)
+	}
+
+	gotTS, _, err := f.run(nil, "ingress", "url", "fe-master", "web", "--tailscale")
+	if err != nil {
+		t.Fatalf("ingress url --tailscale failed: %v", err)
+	}
+	if strings.TrimSpace(gotTS) != "http://web--fe-master.actuallymaybe-linux.sw.localhost:7480/" {
+		t.Fatalf("tailscale URL = %q", gotTS)
+	}
+
+	jsonOut, _, err := f.run(nil, "ingress", "url", "fe-master", "web", "-o", "json")
+	if err != nil {
+		t.Fatalf("ingress url -o json failed: %v", err)
+	}
+	var parsed ingressURLOutput
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("invalid ingress url JSON: %v\n%s", err, jsonOut)
+	}
+	if parsed.URL != "http://web--fe-master.sw.localhost:7480/" || parsed.TailscaleURL != "http://web--fe-master.actuallymaybe-linux.sw.localhost:7480/" {
+		t.Fatalf("unexpected ingress url JSON payload: %+v", parsed)
+	}
+
+	tsState = "Stopped"
+	_, _, err = f.run(nil, "ingress", "url", "fe-master", "web", "--tailscale")
+	if err == nil {
+		t.Fatal("expected SW_TAILSCALE_UNAVAILABLE when Tailscale is Stopped")
+	}
+	var ce *clierror.Error
+	if !errors.As(err, &ce) || ce.Code != "SW_TAILSCALE_UNAVAILABLE" {
+		t.Fatalf("expected SW_TAILSCALE_UNAVAILABLE, got %v", err)
+	}
+}
+
+func TestIngressDetachHintsForOtherServicesAndEnrolledHostdir(t *testing.T) {
+	f := startTwelveVerbFakeDaemon(t)
+	registerIngressCapabilities(t, f)
+	localName := localHostName(config.Config{})
+
+	f.views["endpoints"] = []map[string]any{
+		{"current": map[string]any{
+			"key":               localName + "/_observed/fe-master/api",
+			"authority":         localName,
+			"provider_instance": "_observed",
+			"machine":           "fe-master",
+			"service":           "api",
+			"port":              4000,
+			"protocol":          "http",
+			"state":             "observed",
+			"observed":          true,
+		}},
+	}
+	f.opResult = map[string]any{
+		"machine":   "fe-master",
+		"service":   "web",
+		"detached":  false,
+		"endpoints": []map[string]any{},
+	}
+
+	outOther, _, err := f.run(nil, "ingress", "detach", "fe-master", "web")
+	if err != nil {
+		t.Fatalf("ingress detach (other service) failed: %v", err)
+	}
+	if !strings.Contains(outOther, "Hint: fe-master has attached service(s): api. Remove with: sw ingress detach fe-master api") {
+		t.Fatalf("missing other-service hint:\n%s", outOther)
+	}
+
+	f.views["endpoints"] = []map[string]any{}
+	f.views["machines"] = []map[string]any{
+		{"current": map[string]any{
+			"machine":           "hostdir/fe-dir",
+			"provider_instance": "hostdir",
+			"fleet": map[string]any{
+				"name":     "fe-dir",
+				"provider": "hostdir",
+			},
+		}},
+	}
+	f.opResult = map[string]any{
+		"machine":   "fe-dir",
+		"service":   "web",
+		"detached":  false,
+		"endpoints": []map[string]any{},
+	}
+	outHostdir, _, err := f.run(nil, "ingress", "detach", "fe-dir", "web")
+	if err != nil {
+		t.Fatalf("ingress detach (enrolled hostdir) failed: %v", err)
+	}
+	if !strings.Contains(outHostdir, "Hint: fe-dir is an enrolled hostdir folder, not an observed port attachment. Remove with: sw machine detach fe-dir") {
+		t.Fatalf("missing hostdir hint:\n%s", outHostdir)
 	}
 }
