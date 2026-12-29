@@ -8,16 +8,19 @@ use serde_json::json;
 use sw_compute::{Clock as _, SystemClock};
 use sw_machined_core::error::{CoreError, CoreResult};
 use sw_machined_core::process::{CommandOutput, CommandRunner, CommandSpec};
+#[cfg(target_os = "linux")]
+use sw_machined_core::wire::HostIdentityRecord;
 use sw_machined_core::wire::{
-    HostIdentityRecord, Machine, MachineSpec, NetworkLeaseRecord, NetworkRequest,
-    NetworkTopologyRecord, StoragePoolRecord, StorageRequest,
+    Machine, MachineSpec, NetworkLeaseRecord, NetworkRequest, NetworkTopologyRecord,
+    StoragePoolRecord, StorageRequest,
 };
 use sw_machined_drivers::{
     DISK_MACHINE_PROPERTY, DISK_RESOURCE_PROPERTY, FirecrackerLaunchDriver,
-    FirecrackerSnapshotDriver, IdentityDriver, NativeIdentityDriver, NativeNetworkDriver,
-    NetworkBlocker, NetworkSnapshot, STORAGE_OWNER_PROPERTY, STORAGE_ROLE_PROPERTY, StorageDriver,
-    ZfsStorageDriver,
+    FirecrackerSnapshotDriver, NativeNetworkDriver, NetworkBlocker, NetworkSnapshot,
+    STORAGE_OWNER_PROPERTY, STORAGE_ROLE_PROPERTY, ZfsStorageDriver,
 };
+#[cfg(target_os = "linux")]
+use sw_machined_drivers::{IdentityDriver, NativeIdentityDriver, StorageDriver};
 
 #[derive(Debug, Default)]
 struct MockRunner {
@@ -38,6 +41,7 @@ impl MockRunner {
             });
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn push_err(&self, code: i32, stderr: impl Into<Vec<u8>>) {
         self.replies
             .lock()
@@ -50,6 +54,7 @@ impl MockRunner {
             });
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn calls(&self) -> Vec<(String, Vec<String>)> {
         self.calls.lock().expect("mock calls lock").clone()
     }

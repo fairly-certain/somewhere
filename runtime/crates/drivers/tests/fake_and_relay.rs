@@ -10,12 +10,17 @@ use sw_machined_core::wire::{
     HostIdentityRecord, LaunchAttempt, LaunchProcess, LaunchReviewRecord, Machine, MachineSpec,
     NetworkLeaseRecord, NetworkRequest, NetworkTopologyRecord, StoragePoolRecord, StorageRequest,
 };
+#[cfg(target_os = "linux")]
 use sw_machined_drivers::{
-    BROKER_SOCKET_NAME, BROKER_VSOCK_PORT, BrokerRelayManager, BrokerRelaySpec, HostDrivers,
-    PersistentVolumeSpec, StorageInspection, check_channel_directory, dial_broker_channel,
-    open_relay,
+    BROKER_SOCKET_NAME, BROKER_VSOCK_PORT, BrokerRelayManager, BrokerRelaySpec,
+    dial_broker_channel, open_relay,
 };
+use sw_machined_drivers::{
+    HostDrivers, PersistentVolumeSpec, StorageInspection, check_channel_directory,
+};
+#[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(target_os = "linux")]
 use tokio::net::UnixListener;
 
 fn ts() -> Timestamp {
