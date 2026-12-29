@@ -107,7 +107,9 @@ build:
 
 build-machined:
 	mkdir -p "$(dir $(MACHINED_BINARY))"
-	$(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(MACHINED_BINARY))" ./cmd/sw-machined
+	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
+		cargo build --locked --profile $(CLI_PROFILE) -p sw-machined --bin sw-machined
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/sw-machined" "$(abspath $(MACHINED_BINARY))"
 
 # SOMEWHERE_CODESIGN_IDENTITY (a codesigning identity from `security find-identity -v -p codesigning`)
 # signs the macOS build with a stable identity, so macOS keeps its Local Network permission across
@@ -145,13 +147,15 @@ build-cross:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-machined" ./cmd/sw-machined
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-machined" ./cmd/sw-machined
 	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
-		cargo build --locked --profile $(CLI_PROFILE) -p sw-client-cli --bin somewhere
+		cargo build --locked --profile $(CLI_PROFILE) -p sw-client-cli --bin somewhere -p sw-machined --bin sw-machined
 	mkdir -p dist/$(HOST_PLATFORM)
 	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/somewhere" "dist/$(HOST_PLATFORM)/somewhere"
 	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/somewhere" "dist/$(HOST_PLATFORM)/sw"
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/sw-machined" "dist/$(HOST_PLATFORM)/sw-machined"
 	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then \
 		codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.somewhere dist/darwin-arm64/somewhere && codesign --verify --strict dist/darwin-arm64/somewhere && \
-		codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw dist/darwin-arm64/sw && codesign --verify --strict dist/darwin-arm64/sw; \
+		codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw dist/darwin-arm64/sw && codesign --verify --strict dist/darwin-arm64/sw && \
+		codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-machined dist/darwin-arm64/sw-machined && codesign --verify --strict dist/darwin-arm64/sw-machined; \
 	fi
 
 HOST_PLATFORM = $$($(GO) env GOOS)-$$($(GO) env GOARCH)

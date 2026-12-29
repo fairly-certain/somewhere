@@ -10,6 +10,7 @@ docker info >/dev/null 2>&1 || { echo 'Linux root role component checks require 
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo_root"
 go_command="${GO:-go}"
+cargo_target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 stage="$(mktemp -d -t sw-role-test.XXXXXXXX)"
 image=
 cleanup() {
@@ -19,8 +20,30 @@ cleanup() {
 trap cleanup EXIT
 architecture="$("$go_command" env GOHOSTARCH)"
 CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" "$go_command" -C "$repo_root/clients/cli" test -c -o "$stage/role.test" ./pkg/role
-CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" "$go_command" -C "$repo_root/clients/cli" build -trimpath -o "$stage/somewhere" ./cmd/somewhere
-CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" "$go_command" -C "$repo_root/runtime" build -trimpath -o "$stage/sw-machined" ./cmd/sw-machined
+cargo build --locked --profile gates -p sw-client-cli --bin somewhere -p sw-machined --bin sw-machined
+install -m 0755 "$cargo_target_dir/gates/somewhere" "$stage/somewhere"
+install -m 0755 "$cargo_target_dir/gates/sw-machined" "$stage/sw-machined"
+mkdir -p "$stage/sysroot"
+# Stage only the minimal host shared libraries required by the Rust binaries so the
+# scratch container stays offline (--network none) and isolated from host paths.
+copy_libs() {
+  local bin="$1" line lib dest
+  while IFS= read -r line; do
+    lib="$(awk '{
+      for (i = 1; i <= NF; i++) {
+        if ($i == "=>" && $(i+1) ~ /^\//) { print $(i+1); exit }
+        if ($i ~ /^\// && $i !~ /linux-vdso/) { print $i; exit }
+      }
+    }' <<<"$line")"
+    [[ -n "$lib" && -e "$lib" ]] || continue
+    dest="$stage/sysroot$lib"
+    mkdir -p "$(dirname "$dest")"
+    cp -L -- "$lib" "$dest"
+    chmod 0755 "$dest"
+  done < <(ldd "$bin" 2>/dev/null || true)
+}
+copy_libs "$stage/somewhere"
+copy_libs "$stage/sw-machined"
 mkdir "$stage/etc"
 chmod 0755 "$stage/etc"
 printf 'root:x:0:0:root:/tmp:/bin/false\n' >"$stage/etc/passwd"
@@ -30,6 +53,7 @@ printf 'isolated-role-component\n' >"$stage/scope"
 cat >"$stage/Dockerfile" <<DOCKERFILE
 FROM scratch
 LABEL sw.role-test="${stage##*/}"
+COPY sysroot/ /
 COPY role.test /role.test
 COPY somewhere /somewhere
 COPY sw-machined /sw-machined

@@ -200,7 +200,7 @@ pub fn install_host_marker(marker_path: &Path) -> CliResult<()> {
             return Err(CliError::new(
                 "SW_ROLE_GUEST_REFUSED",
                 format!(
-                    "{} already declares guest; refusing to overwrite with host",
+                    "refusing to replace a guest or unknown role marker at {}",
                     marker_path.display()
                 ),
             ));
@@ -267,7 +267,10 @@ pub fn install_host_marker(marker_path: &Path) -> CliResult<()> {
                 HostMarkerStatus::PresentHost => Ok(()),
                 HostMarkerStatus::Guest => Err(CliError::new(
                     "SW_ROLE_GUEST_REFUSED",
-                    format!("{} declares guest", marker_path.display()),
+                    format!(
+                        "refusing to replace a guest or unknown role marker at {}",
+                        marker_path.display()
+                    ),
                 )),
                 HostMarkerStatus::Invalid(reason) => {
                     Err(CliError::new("SW_ROLE_MARKER_INVALID", reason))
