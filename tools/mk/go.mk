@@ -134,18 +134,14 @@ build-cross:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw" ./cmd/sw
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/somewhere" ./cmd/somewhere
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw" ./cmd/sw
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-machined" ./cmd/sw-machined
-	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-machined dist/darwin-arm64/sw-machined && codesign --verify --strict dist/darwin-arm64/sw-machined; fi
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-netd" ./cmd/sw-netd
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-netd" ./cmd/sw-netd
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-netd dist/darwin-arm64/sw-netd && codesign --verify --strict dist/darwin-arm64/sw-netd; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-netd" ./cmd/sw-netd
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-netd" ./cmd/sw-netd
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpnd" ./cmd/sw-vpnd
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-netd" ./cmd/sw-netd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-netd" ./cmd/sw-netd
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-vpnd" ./cmd/sw-vpnd
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-vpnd dist/darwin-arm64/sw-vpnd && codesign --verify --strict dist/darwin-arm64/sw-vpnd; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-vpnd" ./cmd/sw-vpnd
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-vpnd" ./cmd/sw-vpnd
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-machined" ./cmd/sw-machined
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-machined" ./cmd/sw-machined
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-vpnd" ./cmd/sw-vpnd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-vpnd" ./cmd/sw-vpnd
 	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
 		cargo build --locked --profile $(CLI_PROFILE) -p sw-client-cli --bin somewhere -p sw-machined --bin sw-machined
 	mkdir -p dist/$(HOST_PLATFORM)
@@ -191,7 +187,7 @@ guestd-dist:
 # Slice-one gateway build. Release packaging stays with the existing Forge artifacts.
 vpn-build: build
 	mkdir -p runtime/bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/runtime/bin/sw-vpnd-linux-amd64" ./cmd/sw-vpnd
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/runtime/bin/sw-vpnd-linux-amd64" ./cmd/sw-vpnd
 
 # OpenVPN for the multi-VPN daemon, with OpenSSL, LZO and LZ4 linked in. Pins live in the script.
 openvpn:

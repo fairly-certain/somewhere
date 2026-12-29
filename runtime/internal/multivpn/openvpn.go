@@ -27,8 +27,8 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
 	"github.com/fairly-certain/somewhere/runtime/internal/netenv"
+	"github.com/fairly-certain/somewhere/runtime/internal/runner"
 )
 
 // ErrUnboundTunnelInterface is returned when an OpenVPN tunnel cannot bind

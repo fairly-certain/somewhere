@@ -21,7 +21,7 @@ import (
 	"github.com/fairly-certain/somewhere-net/pkg/router"
 	"golang.org/x/net/publicsuffix"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
+	"github.com/fairly-certain/somewhere/runtime/internal/atomicfile"
 	"github.com/fairly-certain/somewhere/runtime/internal/localgw"
 	"github.com/fairly-certain/somewhere/runtime/internal/multivpn"
 )

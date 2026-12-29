@@ -492,8 +492,8 @@ func TestTheModuleIsRead(t *testing.T) {
 	if p, ok := pkgs["pkg/cli"]; !ok || !p.imports["github.com/spf13/cobra"] {
 		t.Error("pkg/cli was not read with its Cobra import")
 	}
-	if _, ok := pkgs["internal/machined"]; !ok {
-		t.Error("runtime/internal/machined was not read")
+	if _, ok := pkgs["internal/multivpn"]; !ok {
+		t.Error("runtime/internal/multivpn was not read")
 	}
 	if _, ok := pkgs["internal/checktier"]; !ok {
 		t.Error("tools/internal/checktier was not read")

@@ -23,7 +23,13 @@ pub(crate) fn command() -> Command {
         .subcommand(
             Command::new("install")
                 .about("Install swd behind its socket")
-                .arg(Arg::new("build").long("build").help("Local swd build path")),
+                .arg(Arg::new("build").long("build").help("Local swd build path"))
+                .arg(
+                    Arg::new("check-only")
+                        .long("check-only")
+                        .action(ArgAction::SetTrue)
+                        .help("Verify the daemon binary and store compatibility without modifying units or symlinks"),
+                ),
         )
         .subcommand(
             Command::new("uninstall").about("Stop swd and remove its unit or launchd agent"),
@@ -127,7 +133,9 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         Some(("start", _)) => run_service_cmd(ctx, "start"),
         Some(("stop", _)) => run_service_cmd(ctx, "stop"),
         Some(("restart", _)) => run_service_cmd(ctx, "restart"),
-        Some(("install", sub)) => daemon_units::cmd_install(ctx, opt_str(sub, "build")),
+        Some(("install", sub)) => {
+            daemon_units::cmd_install(ctx, opt_str(sub, "build"), flag_bool(sub, "check-only"))
+        }
         Some(("uninstall", _)) => crate::daemon_maint::cmd_uninstall(ctx),
         Some(("logs", sub)) => cmd_logs(ctx, sub),
         Some(("peers", _)) => {

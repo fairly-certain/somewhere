@@ -55,7 +55,9 @@ VERSION ?= dev
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 MODULE_CLI := github.com/fairly-certain/somewhere/clients/cli
+MODULE_RUNTIME := github.com/fairly-certain/somewhere/runtime
 LDFLAGS := -X $(MODULE_CLI)/pkg/version.Version=$(VERSION) -X $(MODULE_CLI)/pkg/version.Commit=$(COMMIT) -X $(MODULE_CLI)/pkg/version.BuildDate=$(BUILD_DATE)
+RUNTIME_LDFLAGS := -X $(MODULE_RUNTIME)/internal/version.Version=$(VERSION) -X $(MODULE_RUNTIME)/internal/version.Commit=$(COMMIT) -X $(MODULE_RUNTIME)/internal/version.BuildDate=$(BUILD_DATE)
 # forged's version: a release's VERSION, else dev-<commit time in UTC>-<commit> from
 # tools/scripts/build-version.sh, the stamp the app's bundled forged carries, so forge daemon
 # install and the app order a local forged by its commit.

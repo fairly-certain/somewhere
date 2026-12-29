@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/runner"
 )
 
 // DetectIsolationMode returns the strongest local Linux tunnel isolation available on this host.

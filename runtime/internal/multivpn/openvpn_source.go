@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/runner"
 )
 
 // A static /32 can retain an obsolete source after a DHCP change on macOS.

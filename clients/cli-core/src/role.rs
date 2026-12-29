@@ -115,22 +115,31 @@ pub enum HostMarkerStatus {
     Invalid(String),
 }
 
-/// Inspects `/etc/somewhere/role` safely on Linux using `O_NOFOLLOW` without unsafe code.
+/// Inspects `/etc/somewhere/role` safely on Linux using `O_NOFOLLOW` + `O_NONBLOCK`
+/// directory-fd traversal without unsafe code.
 #[cfg(target_os = "linux")]
 pub fn inspect_host_marker(marker_path: &Path) -> CliResult<HostMarkerStatus> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    use rustix::io::Errno;
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
-    let flags =
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
-    let fd = match rustix::fs::openat(
-        rustix::fs::CWD,
-        marker_path,
-        flags,
-        rustix::fs::Mode::empty(),
-    ) {
+
+    let Some(file_name) = marker_path.file_name() else {
+        return Ok(HostMarkerStatus::Invalid(format!(
+            "{} is not a file path",
+            marker_path.display()
+        )));
+    };
+    let parent = marker_path.parent().unwrap_or_else(|| Path::new("/"));
+    let dir_fd = match open_role_dir_chain(parent, false)? {
+        Some(fd) => fd,
+        None => return Ok(HostMarkerStatus::Absent),
+    };
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match openat(&dir_fd, file_name, flags, Mode::empty()) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(HostMarkerStatus::Absent),
-        Err(rustix::io::Errno::LOOP) => {
+        Err(Errno::NOENT) => return Ok(HostMarkerStatus::Absent),
+        Err(Errno::LOOP) => {
             return Ok(HostMarkerStatus::Invalid(format!(
                 "{} must not be a symlink",
                 marker_path.display()
@@ -147,53 +156,146 @@ pub fn inspect_host_marker(marker_path: &Path) -> CliResult<HostMarkerStatus> {
             ));
         }
     };
-    let file = std::fs::File::from(fd);
-    let meta = file
-        .metadata()
-        .map_err(|e| CliError::new("SW_ROLE_MARKER_READ", e.to_string()))?;
-    if !meta.is_file() {
+    let info = fstat(&fd).map_err(|e| CliError::new("SW_ROLE_MARKER_READ", e.to_string()))?;
+    let is_regular =
+        rustix::fs::FileType::from_raw_mode(info.st_mode) == rustix::fs::FileType::RegularFile;
+    if !is_regular
+        || info.st_uid != 0
+        || (info.st_mode & 0o7777) != 0o644
+        || info.st_nlink != 1
+        || info.st_size > 16
+    {
         return Ok(HostMarkerStatus::Invalid(format!(
-            "{} is not a regular file",
+            "{} must be a single regular root-owned file with mode 0644",
             marker_path.display()
         )));
     }
-    if meta.uid() != 0 {
-        return Ok(HostMarkerStatus::Invalid(format!(
-            "{} must be owned by root (uid 0), got uid {}",
-            marker_path.display(),
-            meta.uid()
-        )));
-    }
-    if meta.mode() & 0o022 != 0 {
-        return Ok(HostMarkerStatus::Invalid(format!(
-            "{} has group/world write bits ({:o})",
-            marker_path.display(),
-            meta.mode() & 0o777
-        )));
-    }
+    let file = std::fs::File::from(fd);
+    let _ = file.metadata().map(|m| m.ino());
     let mut buf = Vec::new();
-    file.take(64)
+    file.take(17)
         .read_to_end(&mut buf)
         .map_err(|e| CliError::new("SW_ROLE_MARKER_READ", e.to_string()))?;
-    let text = String::from_utf8_lossy(&buf);
-    match Role::parse(&text) {
+    if buf.len() > 16 {
+        return Ok(HostMarkerStatus::Invalid(format!(
+            "refusing to replace a guest or unknown role marker at {}",
+            marker_path.display()
+        )));
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return Ok(HostMarkerStatus::Invalid(format!(
+            "refusing to replace a guest or unknown role marker at {}",
+            marker_path.display()
+        )));
+    };
+    match Role::parse(text) {
         Some(Role::Host) => Ok(HostMarkerStatus::PresentHost),
         Some(Role::Guest) => Ok(HostMarkerStatus::Guest),
         None => Ok(HostMarkerStatus::Invalid(format!(
-            "{} holds unrecognized role {:?}",
+            "refusing to replace a guest or unknown role marker at {} (got {:?})",
             marker_path.display(),
             text.trim()
         ))),
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_role_dir_chain(dir: &Path, create_leaf: bool) -> CliResult<Option<rustix::fd::OwnedFd>> {
+    use rustix::fs::{Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = openat(rustix::fs::CWD, "/", flags, Mode::empty())
+        .map_err(|e| CliError::new("SW_ROLE_MARKER_READ", format!("open /: {e}")))?;
+    let components: Vec<&std::ffi::OsStr> = dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    for (idx, name) in components.iter().enumerate() {
+        let is_leaf = idx + 1 == components.len();
+        let allow_create = create_leaf && is_leaf;
+        let mut created = false;
+        let next = match openat(&cur, *name, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !allow_create => return Ok(None),
+            Err(Errno::NOENT) => {
+                match mkdirat(&cur, *name, Mode::from_raw_mode(0o755)) {
+                    Ok(()) => created = true,
+                    Err(Errno::EXIST) => {}
+                    Err(e) => {
+                        return Err(CliError::new(
+                            "SW_ROLE_MARKER_WRITE",
+                            format!("create role directory {}: {e}", name.to_string_lossy()),
+                        ));
+                    }
+                }
+                openat(&cur, *name, flags, Mode::empty()).map_err(|e| {
+                    CliError::new(
+                        "SW_ROLE_MARKER_INVALID",
+                        format!(
+                            "open role directory {} without redirection: {e}",
+                            name.to_string_lossy()
+                        ),
+                    )
+                })?
+            }
+            Err(e) => {
+                return Err(CliError::new(
+                    "SW_ROLE_MARKER_INVALID",
+                    format!(
+                        "open role directory {} without redirection: {e}",
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+        };
+        let info = fstat(&next)
+            .map_err(|e| CliError::new("SW_ROLE_MARKER_READ", format!("stat role dir: {e}")))?;
+        if info.st_uid != 0 || (info.st_mode & 0o022) != 0 {
+            return Err(CliError::new(
+                "SW_ROLE_MARKER_INVALID",
+                format!(
+                    "role directory {} must be root-owned and not writable by other accounts",
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+        if created {
+            fchmod(&next, Mode::from_raw_mode(0o755))
+                .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", format!("chmod dir: {e}")))?;
+            fsync(&cur)
+                .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", format!("sync parent: {e}")))?;
+        } else if (info.st_mode & 0o111) != 0o111 {
+            return Err(CliError::new(
+                "SW_ROLE_MARKER_INVALID",
+                format!(
+                    "role directory {} must permit public traversal",
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+        cur = next;
+    }
+    Ok(Some(cur))
+}
+
 /// Atomically installs the root-owned `/etc/somewhere/role` host marker on Linux using
 /// `renameat2(RENAME_NOREPLACE)`, refusing to overwrite an existing `guest` or invalid marker.
 #[cfg(target_os = "linux")]
 pub fn install_host_marker(marker_path: &Path) -> CliResult<()> {
+    use rustix::fs::{Mode, OFlags, RenameFlags, fchmod, fsync, openat, renameat_with, unlinkat};
+    use rustix::io::Errno;
     use std::io::Write as _;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
+    if !rustix::process::geteuid().is_root() {
+        return Err(CliError::new(
+            "SW_ROLE_ROOT_REQUIRED",
+            "host role installation requires root",
+        ));
+    }
     match inspect_host_marker(marker_path)? {
         HostMarkerStatus::PresentHost => return Ok(()),
         HostMarkerStatus::Guest => {
@@ -211,58 +313,56 @@ pub fn install_host_marker(marker_path: &Path) -> CliResult<()> {
         HostMarkerStatus::Absent => {}
     }
 
+    let Some(file_name) = marker_path.file_name() else {
+        return Err(CliError::new(
+            "SW_ROLE_MARKER_INVALID",
+            format!("{} is not a file path", marker_path.display()),
+        ));
+    };
     let parent = marker_path.parent().unwrap_or_else(|| Path::new("/"));
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", e.to_string()))?;
-    }
-    let parent_meta = std::fs::symlink_metadata(parent)
-        .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", e.to_string()))?;
-    if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
-        return Err(CliError::new(
-            "SW_ROLE_MARKER_INVALID",
-            format!("{} must be a real directory", parent.display()),
-        ));
-    }
-    if parent_meta.uid() != 0 || (parent_meta.mode() & 0o022 != 0) {
-        return Err(CliError::new(
-            "SW_ROLE_MARKER_INVALID",
-            format!(
-                "{} must be root-owned without group/world write bits",
-                parent.display()
-            ),
-        ));
+    let dir_fd = open_role_dir_chain(parent, true)?.ok_or_else(|| {
+        CliError::new(
+            "SW_ROLE_MARKER_WRITE",
+            format!("could not open role directory {}", parent.display()),
+        )
+    })?;
+
+    let tmp_name = format!(".role-{}", crate::daemon::new_intent_key());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(&dir_fd, &tmp_name, flags, Mode::from_raw_mode(0o600)).map_err(|e| {
+        CliError::new(
+            "SW_ROLE_MARKER_WRITE",
+            format!("create temporary role marker: {e}"),
+        )
+    })?;
+    let mut file = std::fs::File::from(fd);
+    let write_res = file
+        .write_all(b"host\n")
+        .and_then(|()| {
+            fchmod(&file, Mode::from_raw_mode(0o644))
+                .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+        })
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
+        return Err(CliError::new("SW_ROLE_MARKER_WRITE", e.to_string()));
     }
 
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".role-")
-        .tempfile_in(parent)
-        .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", e.to_string()))?;
-    tmp.write_all(b"host\n")
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", e.to_string()))?;
-    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644))
-        .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", e.to_string()))?;
-
-    let tmp_path = tmp.into_temp_path();
-    let src_path: &Path = tmp_path.as_ref();
-    let res = rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        src_path,
-        rustix::fs::CWD,
-        marker_path,
-        rustix::fs::RenameFlags::NOREPLACE,
-    );
-    match res {
+    match renameat_with(
+        &dir_fd,
+        &tmp_name,
+        &dir_fd,
+        file_name,
+        RenameFlags::NOREPLACE,
+    ) {
         Ok(()) => {
-            let _ = tmp_path.keep();
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+            fsync(&dir_fd)
+                .map_err(|e| CliError::new("SW_ROLE_MARKER_WRITE", format!("sync dir: {e}")))?;
             Ok(())
         }
-        Err(rustix::io::Errno::EXIST) => {
-            let _ = tmp_path.close();
+        Err(Errno::EXIST) => {
+            let _ = unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
             match inspect_host_marker(marker_path)? {
                 HostMarkerStatus::PresentHost => Ok(()),
                 HostMarkerStatus::Guest => Err(CliError::new(
@@ -282,7 +382,7 @@ pub fn install_host_marker(marker_path: &Path) -> CliResult<()> {
             }
         }
         Err(e) => {
-            let _ = tmp_path.close();
+            let _ = unlinkat(&dir_fd, &tmp_name, rustix::fs::AtFlags::empty());
             Err(CliError::new(
                 "SW_ROLE_MARKER_WRITE",
                 format!(

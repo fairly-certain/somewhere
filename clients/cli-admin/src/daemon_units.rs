@@ -431,11 +431,28 @@ fn write_approvals_if_missing(
     Ok(Some(layout.approvals_path.display().to_string()))
 }
 
-pub(crate) fn cmd_install(ctx: &mut CliCtx<'_>, build_opt: Option<&str>) -> CliResult<()> {
+pub(crate) fn cmd_install(
+    ctx: &mut CliCtx<'_>,
+    build_opt: Option<&str>,
+    check_only: bool,
+) -> CliResult<()> {
     let layout = DaemonPathsLayout::from_ctx(ctx)?;
     let offered = locate_offered_swd(build_opt)?;
     let (ver, commit) = verify_swd_version(ctx, &offered)?;
     let opening = check_swd_store(ctx, &offered, &layout.store)?;
+    if check_only {
+        return emit_json_default(
+            ctx,
+            &json!({
+                "check_only": true,
+                "ok": true,
+                "offered": offered.display().to_string(),
+                "build": if commit.is_empty() { format!("swd {ver}") } else { format!("swd {ver} {commit}") },
+                "opening": opening,
+                "store": layout.store.display().to_string(),
+            }),
+        );
+    }
     let installed = install_versioned_copy(&layout, &offered, &ver)?;
     atomic_repoint_symlink(&installed, &layout.link)?;
     std::fs::create_dir_all(&layout.state_dir)
@@ -550,4 +567,163 @@ pub(crate) fn cmd_install(ctx: &mut CliCtx<'_>, build_opt: Option<&str>) -> CliR
             "notes": notes,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use sw_client_cli_core::context::{CliIo, DaemonPaths, GlobalOptions};
+    use sw_client_cli_core::output::Format;
+    use sw_client_cli_core::process::{CommandOutput, CommandRunner};
+    use sw_client_cli_core::role::Role;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct MockRunner {
+        check_store_err: Option<String>,
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run(&self, spec: &CommandSpec) -> CliResult<CommandOutput> {
+            let mut argv = vec![spec.program.clone()];
+            argv.extend(spec.args.iter().map(|a| a.to_string_lossy().into_owned()));
+            self.calls.lock().expect("lock calls").push(argv);
+            if spec.args.iter().any(|a| a == "--version") {
+                return Ok(CommandOutput {
+                    code: 0,
+                    success: true,
+                    stdout: serde_json::to_vec(&json!({
+                        "command": "swd",
+                        "version": "1.2.3",
+                        "commit": "abc123",
+                        "activation": if cfg!(target_os = "macos") { "launchd" } else { "systemd" },
+                    }))
+                    .expect("version json"),
+                    stderr: Vec::new(),
+                });
+            }
+            if spec.args.iter().any(|a| a == "--check-store") {
+                if let Some(err) = &self.check_store_err {
+                    return Ok(CommandOutput {
+                        code: 1,
+                        success: false,
+                        stdout: Vec::new(),
+                        stderr: err.as_bytes().to_vec(),
+                    });
+                }
+                return Ok(CommandOutput {
+                    code: 0,
+                    success: true,
+                    stdout: br#"{"opening":"existing"}"#.to_vec(),
+                    stderr: Vec::new(),
+                });
+            }
+            panic!("unexpected command during --check-only: {spec:?}");
+        }
+
+        fn run_interactive(&self, _spec: &CommandSpec) -> CliResult<i32> {
+            panic!("unexpected interactive command during --check-only");
+        }
+    }
+
+    fn write_fake_swd(dir: &Path) -> PathBuf {
+        let bin = dir.join("swd");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").expect("write fake swd");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        bin
+    }
+
+    #[test]
+    fn check_only_succeeds_on_clean_store_without_modifying_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = write_fake_swd(tmp.path());
+        let state_dir = tmp.path().join("state");
+        let store = state_dir.join("sw.db");
+        let socket = state_dir.join("sw-api.sock");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(MockRunner {
+            check_store_err: None,
+            calls: Arc::clone(&calls),
+        });
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                output: "json".to_owned(),
+                format: Format::Json,
+                role: Role::Host,
+                ..GlobalOptions::default()
+            },
+            daemon: DaemonPaths {
+                state_dir: state_dir.clone(),
+                store,
+                socket,
+                ..DaemonPaths::from_env()
+            },
+            runner,
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        cmd_install(&mut ctx, Some(bin.to_str().expect("bin str")), true)
+            .expect("check-only succeeds");
+        assert!(!state_dir.exists(), "check-only must not create state_dir");
+        let val: Value = serde_json::from_slice(&stdout).expect("output json");
+        assert_eq!(val["check_only"], true);
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["opening"], "existing");
+        let recorded = calls.lock().expect("lock calls");
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].iter().any(|a| a == "--version"));
+        assert!(recorded[1].iter().any(|a| a == "--check-store"));
+    }
+
+    #[test]
+    fn check_only_returns_pinned_error_with_verbatim_stderr() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = write_fake_swd(tmp.path());
+        let state_dir = tmp.path().join("state");
+        let pinned_msg = "SW_GENERATION_PINNED: op-123 pins machine.create.v1, which this build does not register";
+        let runner = Arc::new(MockRunner {
+            check_store_err: Some(pinned_msg.to_owned()),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                output: "json".to_owned(),
+                format: Format::Json,
+                role: Role::Host,
+                ..GlobalOptions::default()
+            },
+            daemon: DaemonPaths {
+                state_dir: state_dir.clone(),
+                store: state_dir.join("sw.db"),
+                socket: state_dir.join("sw-api.sock"),
+                ..DaemonPaths::from_env()
+            },
+            runner,
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let err = cmd_install(&mut ctx, Some(bin.to_str().expect("bin str")), true)
+            .expect_err("pinned build must fail");
+        assert_eq!(err.code, "SW_DAEMON_BUILD_PINNED");
+        assert!(
+            err.message.contains(pinned_msg),
+            "expected verbatim stderr in {:?}, got {:?}",
+            pinned_msg,
+            err.message
+        );
+        assert!(!state_dir.exists(), "check-only must not create state_dir");
+    }
 }

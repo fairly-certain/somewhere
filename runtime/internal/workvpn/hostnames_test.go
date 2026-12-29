@@ -18,7 +18,7 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
+	"github.com/fairly-certain/somewhere/runtime/internal/testutil/wait"
 )
 
 func validConfig() Config {

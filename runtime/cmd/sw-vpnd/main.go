@@ -8,10 +8,17 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/version"
+	"github.com/fairly-certain/somewhere/runtime/internal/version"
 )
+
+type buildInfoPayload struct {
+	Commit     string     `json:"commit"`
+	CommitTime *time.Time `json:"commit_time,omitempty"`
+	Modified   bool       `json:"modified"`
+	Version    *string    `json:"version,omitempty"`
+}
 
 func main() { os.Exit(runMain()) }
 
@@ -25,8 +32,8 @@ func runMain() int {
 	return 0
 }
 
-func buildInfo(b version.Build) contract.BuildInfo {
-	out := contract.BuildInfo{Commit: b.Commit, Modified: b.Modified}
+func buildInfo(b version.Build) buildInfoPayload {
+	out := buildInfoPayload{Commit: b.Commit, Modified: b.Modified}
 	if b.Version != "" {
 		out.Version = &b.Version
 	}

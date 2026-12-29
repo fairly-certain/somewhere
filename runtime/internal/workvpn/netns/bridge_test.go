@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/runner"
 )
 
 func tempBridgeSocket(t *testing.T) string {

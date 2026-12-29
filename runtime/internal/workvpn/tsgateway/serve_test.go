@@ -29,7 +29,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/nettype"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
+	"github.com/fairly-certain/somewhere/runtime/internal/testutil/wait"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn"
 )
 

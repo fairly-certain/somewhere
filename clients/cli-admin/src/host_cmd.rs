@@ -141,8 +141,19 @@ pub(crate) fn dispatch_internal_host_role(ctx: &mut CliCtx<'_>, sub: &ArgMatches
             &format!("Explicit host role is ready at {MARKER_PATH}"),
         );
     }
-    let status = role::inspect_host_marker(path)?;
-    let present = matches!(status, HostMarkerStatus::PresentHost);
+    let present = match role::inspect_host_marker(path)? {
+        HostMarkerStatus::PresentHost => true,
+        HostMarkerStatus::Absent => false,
+        HostMarkerStatus::Guest => {
+            return Err(CliError::new(
+                "SW_ROLE_GUEST_REFUSED",
+                format!("refusing to replace a guest or unknown role marker at {MARKER_PATH}"),
+            ));
+        }
+        HostMarkerStatus::Invalid(reason) => {
+            return Err(CliError::new("SW_ROLE_MARKER_INVALID", reason));
+        }
+    };
     write_line(
         ctx.io.stdout,
         &format!(

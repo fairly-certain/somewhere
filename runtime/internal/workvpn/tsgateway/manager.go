@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
+	"github.com/fairly-certain/somewhere/runtime/internal/atomicfile"
 	"github.com/fairly-certain/somewhere/runtime/internal/workvpn/netns"
 )
 

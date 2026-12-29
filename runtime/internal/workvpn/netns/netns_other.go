@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/runner"
+	"github.com/fairly-certain/somewhere/runtime/internal/runner"
 )
 
 // DetectIsolationMode returns host interface isolation on non-Linux platforms (e.g. macOS utun).

@@ -9,7 +9,6 @@ fi
 docker info >/dev/null 2>&1 || { echo 'Linux root role component checks require a running Docker daemon.' >&2; exit 1; }
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo_root"
-go_command="${GO:-go}"
 cargo_target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 stage="$(mktemp -d -t sw-role-test.XXXXXXXX)"
 image=
@@ -18,8 +17,22 @@ cleanup() {
   rm -rf -- "$stage"
 }
 trap cleanup EXIT
-architecture="$("$go_command" env GOHOSTARCH)"
-CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" "$go_command" -C "$repo_root/clients/cli" test -c -o "$stage/role.test" ./pkg/role
+role_bin="$(
+  cargo test --locked --no-run -p sw-machined --test role_component --message-format=json \
+    | python3 -c 'import json,sys
+found = None
+for line in sys.stdin:
+    try: msg = json.loads(line)
+    except Exception: continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "role_component":
+        exe = msg.get("executable")
+        if exe:
+            found = exe
+if not found:
+    sys.exit(1)
+print(found)'
+)"
+install -m 0755 "$role_bin" "$stage/role.test"
 cargo build --locked --profile gates -p sw-client-cli --bin somewhere -p sw-machined --bin sw-machined
 install -m 0755 "$cargo_target_dir/gates/somewhere" "$stage/somewhere"
 install -m 0755 "$cargo_target_dir/gates/sw-machined" "$stage/sw-machined"
@@ -42,6 +55,7 @@ copy_libs() {
     chmod 0755 "$dest"
   done < <(ldd "$bin" 2>/dev/null || true)
 }
+copy_libs "$stage/role.test"
 copy_libs "$stage/somewhere"
 copy_libs "$stage/sw-machined"
 mkdir "$stage/etc"
@@ -64,4 +78,4 @@ DOCKERFILE
 image="$(docker build --network none --quiet "$stage")"
 docker run --rm --network none --user 0:0 --memory 512m --cpus 2 \
   --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env SOMEWHERE_ROLE_COMPONENT_TEST=1 \
-  "$image" -test.v -test.timeout=60s
+  "$image" --nocapture --test-threads=1
