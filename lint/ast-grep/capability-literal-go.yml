@@ -25,6 +25,8 @@ ignores:
   - "tools/**/*_test.go"
   - "tools/**/testdata/**"
   - "tools/**/*.gen.go"
+  - "tools/internal/gatetypes/capability/names.go"
+  - "tools/internal/gatetypes/kernel/capability.go"
 rule:
   any:
     - kind: interpreted_string_literal

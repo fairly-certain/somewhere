@@ -50,16 +50,11 @@ var ErrOutcomeUnknown = errors.New("the effect may have happened and no receipt 
 
 // The kernel's own capabilities (kernel.md).
 const (
-	// ast-grep-ignore: no-capability-literal-go -- home(names): gatetypes copy of kernel capability constant
-	CapabilityCancel = "kernel.operation.cancel.v1"
-	// ast-grep-ignore: no-capability-literal-go -- home(names): gatetypes copy of kernel capability constant
-	CapabilityAnswer = "kernel.operation.answer.v1"
-	// ast-grep-ignore: no-capability-literal-go -- home(names): gatetypes copy of kernel capability constant
+	CapabilityCancel  = "kernel.operation.cancel.v1"
+	CapabilityAnswer  = "kernel.operation.answer.v1"
 	CapabilityTrigger = "kernel.operation.trigger.v1"
-	// ast-grep-ignore: no-capability-literal-go -- home(names): gatetypes copy of kernel capability constant
 	CapabilityResolve = "kernel.resource.resolve.v1"
-	// ast-grep-ignore: no-capability-literal-go -- home(names): gatetypes copy of kernel capability constant
-	CapabilityNote = "kernel.operation.note.v1"
+	CapabilityNote    = "kernel.operation.note.v1"
 )
 
 // maxAnswerCode is the longest one-time code an answer may carry.
