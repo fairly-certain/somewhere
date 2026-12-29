@@ -39,6 +39,7 @@ pub const VIEWS: &[&str] = &[
     "placements",
     "updates",
     "endpoints",
+    "bindings",
     "shares",
     "grants",
     "personas",
@@ -66,6 +67,14 @@ fn eq_ci(obj: &Value, key: &str, want: &str) -> bool {
     obj.get(key)
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case(want))
+}
+
+fn is_host_or_observed(c: &Value) -> bool {
+    c.get("observed").and_then(Value::as_bool) == Some(true)
+        || trimmed_field(c, "provider_instance").is_some_and(|i| {
+            let l = i.to_ascii_lowercase();
+            l == "_observed" || l == "hostdir" || l.starts_with("hostdir-")
+        })
 }
 
 /// Whether a replicated authority is heard, as its own coverage entry says.
@@ -370,7 +379,9 @@ impl Federation {
             let found: Vec<u16> = latest
                 .rows(Timestamp::UNIX_EPOCH)
                 .into_iter()
-                .filter(|(_, row, _)| eq_ci(&row.current, "state", "running"))
+                .filter(|(_, r, _)| {
+                    eq_ci(&r.current, "state", "running") && !is_host_or_observed(&r.current)
+                })
                 .filter_map(|(_, row, _)| {
                     u16::try_from(row.current.get("port")?.as_u64()?)
                         .ok()
@@ -826,5 +837,133 @@ mod tests {
             obs.machine_generation, None,
             "observed endpoint must not inherit managed machine_generation fallback"
         );
+    }
+
+    #[test]
+    fn views_includes_bindings() {
+        assert!(VIEWS.contains(&"bindings"));
+    }
+
+    #[test]
+    fn peer_endpoint_ports_excludes_hostdir_and_observed_rows() {
+        let origin = "dmn_01M6G4SN3EDVQ0Q013B4DM0011";
+        let me = "dmn_01M6G4SN3EDVQ0Q013B4DM0012";
+        let op = "op_01M6G4SN3EDVQ0Q013B49P0011";
+        let cap = "ingress.observe.v1";
+        let endpoints_decl = ViewDecl::new(
+            FoldSpec {
+                view: "endpoints".into(),
+                key: "/key".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            CapabilityName::new(cap).unwrap(),
+            "/endpoints",
+        );
+        let empty = ReplicaFold::new([endpoints_decl.clone()]);
+        let fed = Federation::new(
+            sw_core::Composer::new().daemon(),
+            None,
+            Listener::off(),
+            None,
+            vec![endpoints_decl],
+        );
+        let registry = RegistryBuilder::new(1).build().unwrap();
+        let at = "2026-12-28T23:00:00Z";
+        let mk_frame = |seq: u64, kind: &str, extra: Value| {
+            let mut val = json!({"seq": seq, "operation": op, "kind": kind, "at": at});
+            if let (Some(o), Some(a)) = (val.as_object_mut(), extra.as_object()) {
+                o.extend(a.clone());
+            }
+            let entry = sw_kernel::Entry::from_json(val).unwrap();
+            Frame {
+                origin: origin.into(),
+                epoch: 1,
+                seq: entry.seq.get(),
+                operation: entry.operation,
+                capability: CapabilityName::new(cap).unwrap(),
+                resource: None,
+                tombstone: None,
+                entry,
+            }
+        };
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let frames = vec![
+            mk_frame(
+                1,
+                "accepted",
+                json!({
+                    "decision": "dec_01M6G4SN3EDVQ0Q013B4DMDYM4",
+                    "principal": origin,
+                    "key": "endpoints-ports-1",
+                    "capability": cap,
+                    "payload_digest": digest
+                }),
+            ),
+            mk_frame(
+                2,
+                "intent",
+                json!({"effect": "repeatable_read", "arguments": {}, "parent": null}),
+            ),
+            mk_frame(
+                3,
+                "effect_begun",
+                json!({"provider": "lima", "worker": "w1", "restart": 0}),
+            ),
+            mk_frame(
+                4,
+                "result",
+                json!({
+                    "state": "succeeded",
+                    "artifacts": [],
+                    "endpoints": [
+                        {"key": "hd-1", "provider_instance": "hostdir", "port": 5173, "state": "running"},
+                        {"key": "hd-2", "provider_instance": "hostdir-custom", "port": 5174, "state": "running"},
+                        {"key": "hd-3", "provider_instance": "HOSTDIR-Dev", "port": 5175, "state": "running"},
+                        {"key": "hd-4", "provider_instance": "  hostdir  ", "port": 5176, "state": "running"},
+                        {"key": "obs-1", "provider_instance": "_observed", "port": 30000, "state": "running"},
+                        {"key": "obs-2", "provider_instance": "_OBSERVED", "port": 30001, "state": "running"},
+                        {"key": "obs-3", "provider_instance": "apple", "observed": true, "port": 30002, "state": "running"},
+                        {"key": "vm-1", "provider_instance": "apple", "observed": false, "port": 4000, "state": "running"},
+                        {"key": "vm-2", "provider_instance": "lima", "port": 3000, "state": "running"},
+                        {"key": "vm-2-dup", "provider_instance": "docker", "port": 3000, "state": "running"},
+                        {"key": "vm-low", "provider_instance": "docker", "port": 80, "state": "running"},
+                        {"key": "vm-3", "provider_instance": "boat", "port": 8080, "state": "running"},
+                        {"key": "vm-stop", "provider_instance": "boat", "port": 8081, "state": "stopped"},
+                        {"key": "vm-no-inst", "port": 9090, "state": "running"}
+                    ]
+                }),
+            ),
+        ];
+        let blank = SnapshotPage {
+            origin: origin.into(),
+            epoch: 1,
+            build: "dev".into(),
+            seq: 0,
+            offset: 0,
+            next: 0,
+            total: 0,
+            generations: Vec::new(),
+            views: Vec::new(),
+            frames: Vec::new(),
+            artifacts: Vec::new(),
+        };
+        fed.replicas
+            .apply_snapshot_for_test(origin, blank, &empty, me, "daemon.heartbeat.v1");
+        let page = Page {
+            origin: origin.into(),
+            epoch: 1,
+            build: "dev".into(),
+            after: 0,
+            through: 4,
+            last: 4,
+            frames,
+            artifacts: Vec::new(),
+        };
+        fed.replicas
+            .apply_page_for_test(origin, &page, &registry, me, "daemon.heartbeat.v1");
+
+        assert_eq!(fed.peer_endpoint_ports(), vec![3000, 4000, 8080, 9090]);
     }
 }

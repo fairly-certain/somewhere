@@ -5,6 +5,7 @@
 //! `somewhere-desktop`, and MCP agents all consume the exact same rollup.
 
 mod alerts;
+mod bindings;
 mod derive;
 mod humanize;
 #[cfg(test)]
@@ -92,6 +93,7 @@ pub struct IssuesInput {
     pub providers_rows: Vec<Value>,
     pub modules_rows: Vec<Value>,
     pub updates_rows: Vec<Value>,
+    pub bindings_rows: Vec<Value>,
     pub peer_names: BTreeMap<String, String>,
 }
 
@@ -257,6 +259,7 @@ pub(crate) async fn issues_page_with_policy(
         providers_page,
         mut modules_page,
         updates_page,
+        bindings_page,
         mut peers_page,
     ) = tokio::join!(
         read_optional_view(daemon, reader, &query.context, "machines"),
@@ -267,6 +270,7 @@ pub(crate) async fn issues_page_with_policy(
         read_optional_view(daemon, reader, &query.context, "providers"),
         read_optional_view_all(daemon, reader, &query.context, sw_kernel::bundle::VIEW),
         read_optional_view(daemon, reader, &query.context, "updates"),
+        read_optional_view(daemon, reader, &query.context, "bindings"),
         read_optional_view(daemon, reader, &query.context, "peers"),
     );
 
@@ -368,6 +372,7 @@ pub(crate) async fn issues_page_with_policy(
         providers_rows: providers_page.map(|p| p.rows).unwrap_or_default(),
         modules_rows: modules_page.map(|p| p.rows).unwrap_or_default(),
         updates_rows: updates_page.map(|p| p.rows).unwrap_or_default(),
+        bindings_rows: bindings_page.map(|p| p.rows).unwrap_or_default(),
         peer_names: extract_peer_names(peers_page.as_ref()),
     };
 

@@ -182,6 +182,12 @@ pub fn derive_issues(input: &IssuesInput) -> Vec<IssueRow> {
         &input.peer_names,
         &mut raw,
     );
+    super::bindings::collect_binding_issues(
+        &input.bindings_rows,
+        &input.local_daemon_id,
+        &input.peer_names,
+        &mut raw,
+    );
 
     merge_issues(raw)
 }
