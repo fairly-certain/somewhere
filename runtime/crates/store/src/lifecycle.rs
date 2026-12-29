@@ -189,7 +189,7 @@ impl RegistryStore {
         self.with_reader(|conn| {
             let mut out = Vec::new();
             if let Some(mid) = machine_id {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT record FROM launch_attempts WHERE machine_id=?1 ORDER BY id",
                 )?;
                 let rows = stmt.query_map([mid], |r| r.get::<_, Vec<u8>>(0))?;
@@ -197,7 +197,8 @@ impl RegistryStore {
                     out.push(decode_json(&row?)?);
                 }
             } else {
-                let mut stmt = conn.prepare("SELECT record FROM launch_attempts ORDER BY id")?;
+                let mut stmt =
+                    conn.prepare_cached("SELECT record FROM launch_attempts ORDER BY id")?;
                 let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
                 for row in rows {
                     out.push(decode_json(&row?)?);
@@ -261,18 +262,16 @@ impl RegistryStore {
         }
         self.with_read_tx(|tx| {
             if cursor_value.is_empty() {
-                cursor.through = tx.query_row(
-                    "SELECT COALESCE(MAX(rowid), 0) FROM launch_attempts",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let mut max_stmt =
+                    tx.prepare_cached("SELECT COALESCE(MAX(rowid), 0) FROM launch_attempts")?;
+                cursor.through = max_stmt.query_row([], |r| r.get(0))?;
             }
             let limit: i64 = if maximum > 0 {
                 i64::try_from(maximum.saturating_add(1)).unwrap_or(-1)
             } else {
                 -1
             };
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT record FROM launch_attempts \
                  WHERE rowid<=?1 AND id>?2 AND (?3='' OR machine_id=?3) \
                  ORDER BY id LIMIT ?4",

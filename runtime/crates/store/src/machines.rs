@@ -26,7 +26,7 @@ pub fn derive_machine_mac(cid: u32) -> String {
     format!("02:fc:{b0:02x}:{b1:02x}:{b2:02x}:{b3:02x}")
 }
 
-fn valid_channel_path(directory: &str) -> bool {
+pub(crate) fn valid_channel_path(directory: &str) -> bool {
     if directory.len() < 2 || directory.len() > 200 {
         return false;
     }
@@ -45,7 +45,31 @@ fn valid_channel_path(directory: &str) -> bool {
     })
 }
 
-fn scan_machine_row(id: String, record: Vec<u8>, gen_id: Option<String>) -> StoreResult<Machine> {
+pub(crate) fn scan_broker_channel(
+    mid: String,
+    uid: u32,
+    dir: String,
+    at: String,
+) -> StoreResult<BrokerChannelRecord> {
+    if !valid_channel_path(&dir) {
+        return Err(StoreError::invalid(
+            "broker-channel-corrupt",
+            "broker channel directory is invalid",
+        ));
+    }
+    Ok(BrokerChannelRecord {
+        machine_id: mid,
+        actor_uid: uid,
+        directory: dir,
+        updated_at: parse_timestamp(&at)?,
+    })
+}
+
+pub(crate) fn scan_machine_row(
+    id: String,
+    record: Vec<u8>,
+    gen_id: Option<String>,
+) -> StoreResult<Machine> {
     let mut machine: Machine = decode_json(&record)?;
     if machine.id.is_empty() {
         machine.id = id;
@@ -393,21 +417,8 @@ impl RegistryStore {
                     ))
                 },
             ))?;
-            row.map(|(mid, uid, dir, at)| {
-                if !valid_channel_path(&dir) {
-                    return Err(StoreError::invalid(
-                        "broker-channel-corrupt",
-                        "broker channel directory is invalid",
-                    ));
-                }
-                Ok(BrokerChannelRecord {
-                    machine_id: mid,
-                    actor_uid: uid,
-                    directory: dir,
-                    updated_at: parse_timestamp(&at)?,
-                })
-            })
-            .transpose()
+            row.map(|(mid, uid, dir, at)| scan_broker_channel(mid, uid, dir, at))
+                .transpose()
         })
     }
 
@@ -428,21 +439,8 @@ impl RegistryStore {
             let mut out = BTreeMap::new();
             for row in rows {
                 let (mid, uid, dir, at) = row?;
-                if !valid_channel_path(&dir) {
-                    return Err(StoreError::invalid(
-                        "broker-channel-corrupt",
-                        "broker channel directory is invalid",
-                    ));
-                }
-                out.insert(
-                    mid.clone(),
-                    BrokerChannelRecord {
-                        machine_id: mid,
-                        actor_uid: uid,
-                        directory: dir,
-                        updated_at: parse_timestamp(&at)?,
-                    },
-                );
+                let rec = scan_broker_channel(mid, uid, dir, at)?;
+                out.insert(rec.machine_id.clone(), rec);
             }
             Ok(out)
         })

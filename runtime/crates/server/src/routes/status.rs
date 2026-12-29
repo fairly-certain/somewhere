@@ -7,12 +7,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::Uri;
 use axum::response::Response;
 use axum::routing::get;
-use sw_machined_core::protocol::release_status;
 use sw_machined_core::wire::{GuestIdentityBootRecord, LaunchAttempt};
 use sw_machined_store::{LAUNCH_HISTORY_PAGE_ITEMS, is_hex_id};
 
 use crate::error::{ServerError, ServerResult};
-use crate::routes::{json_ok, require_id_or_404};
+use crate::routes::{json_bytes_ok, json_ok, require_id_or_404};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -27,9 +26,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn get_status(State(state): State<AppState>) -> ServerResult<Response> {
-    let mut status = release_status();
-    status.registry_id = Some(state.store.registry_identity().to_owned());
-    json_ok(&status)
+    Ok(json_bytes_ok(state.status_json.clone()))
 }
 
 fn parse_single_param_query(

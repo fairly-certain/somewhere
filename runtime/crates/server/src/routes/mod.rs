@@ -57,9 +57,8 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Serializes `value` as HTTP 200 JSON with `X-Sw-Runtime-Protocol: 1`.
-pub fn json_ok<T: Serialize>(value: &T) -> ServerResult<Response> {
-    let payload = serde_json::to_vec(value)?;
+/// Returns HTTP 200 JSON from pre-serialized `Bytes` with `X-Sw-Runtime-Protocol: 1`.
+pub fn json_bytes_ok(payload: Bytes) -> Response {
     let mut response = (StatusCode::OK, payload).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -69,7 +68,12 @@ pub fn json_ok<T: Serialize>(value: &T) -> ServerResult<Response> {
         PROTOCOL_HEADER,
         HeaderValue::from_static(protocol_version_str()),
     );
-    Ok(response)
+    response
+}
+
+/// Serializes `value` as HTTP 200 JSON with `X-Sw-Runtime-Protocol: 1`.
+pub fn json_ok<T: Serialize>(value: &T) -> ServerResult<Response> {
+    Ok(json_bytes_ok(Bytes::from(serde_json::to_vec(value)?)))
 }
 
 /// Strictly decodes a single JSON object from `body`, rejecting trailing tokens and excess size.

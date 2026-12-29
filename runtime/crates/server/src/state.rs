@@ -4,15 +4,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use axum::body::Bytes;
 use serde::de::DeserializeOwned;
 use sw_compute::Clock;
-use sw_machined_core::wire::{LaunchAttempt, Machine, Observation, Observations, Progress};
+use sw_machined_core::protocol::release_status;
+use sw_machined_core::wire::{CleanupRecord, Machine, Observation, Observations, Progress};
 use sw_machined_drivers::{
     BROKER_VSOCK_PORT, BrokerRelayManager, BrokerRelaySpec, HOST_MEMORY_RESERVE_BYTES, HostDrivers,
     VMM_OVERHEAD_MIB, current_host_boot_id, jail_root_path,
 };
 use sw_machined_guest::MAX_GUEST_CONCURRENCY;
-use sw_machined_store::RegistryStore;
+use sw_machined_store::{MachineObservationRows, RegistryStore};
 use tokio::sync::{Notify, Semaphore};
 use tracing::{info, warn};
 
@@ -30,6 +32,7 @@ pub struct AppState {
     pub in_flight: Arc<AtomicUsize>,
     pub drained: Arc<Notify>,
     pub state_dir: PathBuf,
+    pub status_json: Bytes,
 }
 
 impl std::fmt::Debug for AppState {
@@ -47,6 +50,13 @@ impl AppState {
     pub fn new(store: Arc<RegistryStore>, drivers: Arc<HostDrivers>, state_dir: PathBuf) -> Self {
         let clock = Arc::clone(store.clock());
         let relays = Arc::clone(&drivers.relays);
+        let mut status = release_status();
+        status.registry_id = Some(store.registry_identity().to_owned());
+        let status_json = serde_json::to_vec(&status)
+            .map(Bytes::from)
+            .unwrap_or_else(|_| {
+                Bytes::from_static(br#"{"protocol":1,"registry_schema":72,"capabilities":[]}"#)
+            });
         Self {
             store,
             drivers,
@@ -57,6 +67,7 @@ impl AppState {
             in_flight: Arc::new(AtomicUsize::new(0)),
             drained: Arc::new(Notify::new()),
             state_dir,
+            status_json,
         }
     }
 
@@ -252,16 +263,10 @@ impl AppState {
     /// Observes every machine known to the registry (or a single machine when filtered).
     pub fn observe_machines(&self, machine_filter: Option<&str>) -> ServerResult<Observations> {
         let started_at = self.clock.now();
-        let machines = match machine_filter {
-            Some(id) => match self.store.get_machine(id)? {
-                Some(m) => vec![m],
-                None => Vec::new(),
-            },
-            None => self.store.list_machines()?,
-        };
-        let mut observed = Vec::with_capacity(machines.len());
-        for machine in machines {
-            observed.push(self.observe_one(&machine)?);
+        let rows = self.store.load_observation_rows(machine_filter)?;
+        let mut observed = Vec::with_capacity(rows.len());
+        for row in rows {
+            observed.push(self.build_observation(row));
         }
         let completed_at = self.clock.now();
         Ok(Observations {
@@ -273,12 +278,36 @@ impl AppState {
 
     /// Builds a complete [`Observation`] for one machine.
     pub fn observe_one(&self, machine: &Machine) -> ServerResult<Observation> {
-        let mid = &machine.id;
-        let root_disk = self.store.get_root_disk_for_machine(mid)?;
-        let retirement = self.store.get_machine_retirement(mid)?;
-        let lease = self.store.get_network_lease_for_machine(mid)?;
-        let channel = self.store.get_broker_channel(mid)?;
-        let latest_launch: Option<LaunchAttempt> = self.store.latest_launch_for_machine(mid)?;
+        let mut row = self
+            .store
+            .load_observation_rows(Some(&machine.id))?
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| MachineObservationRows::empty(machine.clone()));
+        row.machine = machine.clone();
+        Ok(self.build_observation(row))
+    }
+
+    fn build_observation(&self, rows: MachineObservationRows) -> Observation {
+        let MachineObservationRows {
+            machine,
+            root_disk,
+            retirement,
+            network_lease,
+            broker_channel,
+            latest_launch,
+            suspension,
+            resume,
+            capture_restore,
+            root_checkpoint,
+            root_restore,
+            destruction_reservation,
+            account_cleanup,
+            storage_cleanup,
+            network_cleanup,
+            file_cleanup,
+            process_retirement,
+        } = rows;
 
         let mut state = if retirement.is_some() {
             "destroyed".to_owned()
@@ -343,128 +372,101 @@ impl AppState {
             }
         }
 
-        let suspension = self
-            .latest_machine_record::<sw_machined_core::wire::SuspensionRecord>(
-                "machine_suspensions",
-                mid,
-            )?
-            .map(|s| Progress {
-                id: s.id,
-                stage: s.stage,
-                updated_at: s.updated_at,
-                attempt_id: Some(s.source.id),
-                capture_id: (!s.capture_id.is_empty()).then_some(s.capture_id),
-                checkpoint_id: None,
-                error_code: s.error_code,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            });
-        let resume = self
-            .latest_machine_record::<sw_machined_core::wire::ResumeRecord>("machine_resumes", mid)?
-            .map(|r| Progress {
-                id: r.id,
-                stage: r.stage,
-                updated_at: r.updated_at,
-                attempt_id: Some(r.attempt_id),
-                capture_id: None,
-                checkpoint_id: None,
-                error_code: r.error_code,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            });
-        let capture_restore = self
-            .latest_machine_record::<sw_machined_core::wire::CaptureRestore>(
-                "capture_restores",
-                mid,
-            )?
-            .map(|r| Progress {
-                id: r.id,
-                stage: r.stage,
-                updated_at: r.updated_at,
-                attempt_id: None,
-                capture_id: Some(r.capture_id),
-                checkpoint_id: None,
-                error_code: r.error_code,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            });
-        let root_checkpoint = self
-            .latest_machine_record::<sw_machined_core::wire::RootCheckpointRecord>(
-                "root_checkpoints",
-                mid,
-            )?
-            .map(|c| Progress {
-                id: c.id,
-                stage: c.stage,
-                updated_at: c.updated_at,
-                attempt_id: None,
-                capture_id: None,
-                checkpoint_id: None,
-                error_code: c.error_code,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            });
-        let root_restore = self
-            .latest_machine_record::<sw_machined_core::wire::RootRestoreRecord>(
-                "root_restores",
-                mid,
-            )?
-            .map(|r| Progress {
-                id: r.id,
-                stage: r.stage,
-                updated_at: r.updated_at,
-                attempt_id: None,
-                capture_id: None,
-                checkpoint_id: Some(r.source.id),
-                error_code: r.error_code,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            });
-        let destruction_reservation = self
-            .latest_machine_record::<sw_machined_core::wire::DestructionReservationRecord>(
-                "machine_destruction_reservations",
-                mid,
-            )?
-            .map(|d| Progress {
-                id: d.id,
-                stage: d.stage,
-                updated_at: d.updated_at,
-                attempt_id: None,
-                capture_id: None,
-                checkpoint_id: None,
-                error_code: None,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            });
+        let suspension = suspension.map(|s| Progress {
+            id: s.id,
+            stage: s.stage,
+            updated_at: s.updated_at,
+            attempt_id: Some(s.source.id),
+            capture_id: (!s.capture_id.is_empty()).then_some(s.capture_id),
+            checkpoint_id: None,
+            error_code: s.error_code,
+            saved_bytes: None,
+            saved_physical_bytes: None,
+            reviewed_objects: None,
+            completed_launches: None,
+            total_launches: None,
+        });
+        let resume = resume.map(|r| Progress {
+            id: r.id,
+            stage: r.stage,
+            updated_at: r.updated_at,
+            attempt_id: Some(r.attempt_id),
+            capture_id: None,
+            checkpoint_id: None,
+            error_code: r.error_code,
+            saved_bytes: None,
+            saved_physical_bytes: None,
+            reviewed_objects: None,
+            completed_launches: None,
+            total_launches: None,
+        });
+        let capture_restore = capture_restore.map(|r| Progress {
+            id: r.id,
+            stage: r.stage,
+            updated_at: r.updated_at,
+            attempt_id: None,
+            capture_id: Some(r.capture_id),
+            checkpoint_id: None,
+            error_code: r.error_code,
+            saved_bytes: None,
+            saved_physical_bytes: None,
+            reviewed_objects: None,
+            completed_launches: None,
+            total_launches: None,
+        });
+        let root_checkpoint = root_checkpoint.map(|c| Progress {
+            id: c.id,
+            stage: c.stage,
+            updated_at: c.updated_at,
+            attempt_id: None,
+            capture_id: None,
+            checkpoint_id: None,
+            error_code: c.error_code,
+            saved_bytes: None,
+            saved_physical_bytes: None,
+            reviewed_objects: None,
+            completed_launches: None,
+            total_launches: None,
+        });
+        let root_restore = root_restore.map(|r| Progress {
+            id: r.id,
+            stage: r.stage,
+            updated_at: r.updated_at,
+            attempt_id: None,
+            capture_id: None,
+            checkpoint_id: Some(r.source.id),
+            error_code: r.error_code,
+            saved_bytes: None,
+            saved_physical_bytes: None,
+            reviewed_objects: None,
+            completed_launches: None,
+            total_launches: None,
+        });
+        let destruction_reservation = destruction_reservation.map(|d| Progress {
+            id: d.id,
+            stage: d.stage,
+            updated_at: d.updated_at,
+            attempt_id: None,
+            capture_id: None,
+            checkpoint_id: None,
+            error_code: None,
+            saved_bytes: None,
+            saved_physical_bytes: None,
+            reviewed_objects: None,
+            completed_launches: None,
+            total_launches: None,
+        });
         let memory_limit_bytes = (u64::from(machine.spec.memory_mib) + VMM_OVERHEAD_MIB) << 20;
         let _ = HOST_MEMORY_RESERVE_BYTES;
 
-        Ok(Observation {
-            machine: machine.clone(),
+        Observation {
+            machine,
             root_disk,
             state,
             desired,
             source,
             reason,
-            address: lease.map(|l| l.address),
+            address: network_lease.map(|l| l.address),
             attempt_id,
             attempt_mode,
             stage,
@@ -480,41 +482,35 @@ impl AppState {
             suspension,
             resume,
             retirement,
-            account_cleanup: self.cleanup_progress("machine_account_cleanups", mid)?,
-            storage_cleanup: self.cleanup_progress("machine_storage_cleanups", mid)?,
-            network_cleanup: self.cleanup_progress("machine_network_cleanups", mid)?,
-            file_cleanup: self.cleanup_progress("machine_file_cleanups", mid)?,
-            process_retirement: self.cleanup_progress("machine_process_retirements", mid)?,
+            account_cleanup: account_cleanup.map(cleanup_to_progress),
+            storage_cleanup: storage_cleanup.map(cleanup_to_progress),
+            network_cleanup: network_cleanup.map(cleanup_to_progress),
+            file_cleanup: file_cleanup.map(cleanup_to_progress),
+            process_retirement: process_retirement.map(cleanup_to_progress),
             physical_state: None,
             destruction_reservation,
             root_restore,
             root_checkpoint,
             capture_restore,
-            broker_channel: channel.map(|c| c.directory),
+            broker_channel: broker_channel.map(|c| c.directory),
             admitted_restore: None,
-        })
+        }
     }
+}
 
-    fn cleanup_progress(
-        &self,
-        table: &'static str,
-        machine_id: &str,
-    ) -> ServerResult<Option<Progress>> {
-        Ok(self
-            .latest_machine_record::<sw_machined_core::wire::CleanupRecord>(table, machine_id)?
-            .map(|c| Progress {
-                id: c.id,
-                stage: c.stage,
-                updated_at: c.updated_at,
-                attempt_id: None,
-                capture_id: None,
-                checkpoint_id: None,
-                error_code: c.error_code,
-                saved_bytes: None,
-                saved_physical_bytes: None,
-                reviewed_objects: None,
-                completed_launches: None,
-                total_launches: None,
-            }))
+fn cleanup_to_progress(c: CleanupRecord) -> Progress {
+    Progress {
+        id: c.id,
+        stage: c.stage,
+        updated_at: c.updated_at,
+        attempt_id: None,
+        capture_id: None,
+        checkpoint_id: None,
+        error_code: c.error_code,
+        saved_bytes: None,
+        saved_physical_bytes: None,
+        reviewed_objects: None,
+        completed_launches: None,
+        total_launches: None,
     }
 }

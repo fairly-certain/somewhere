@@ -18,6 +18,7 @@ pub mod generations;
 pub mod lifecycle;
 pub mod machines;
 pub mod network;
+pub mod observations;
 pub mod public_base;
 pub mod retirement_guards;
 pub mod storage;
@@ -30,6 +31,7 @@ pub use lifecycle::{
     encode_launch_history_cursor,
 };
 pub use machines::{MAX_VSOCK_CID, MachineInputs, derive_machine_mac};
+pub use observations::MachineObservationRows;
 pub use public_base::PublicBaseBuildFileRow;
 pub use retirement_guards::{
     GenerationConsumer, check_generation_retirement_references, generation_consumers,
