@@ -1,0 +1,33 @@
+[package]
+name = "sw-testcloud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Local file-backed HTTPS test cloud with ECDSA P-256 CA, bearer auth, and idempotency keys."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "http1", "server"] }
+jiff.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sw-tools-core = { path = "../core" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

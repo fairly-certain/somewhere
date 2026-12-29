@@ -1,0 +1,27 @@
+[package]
+name = "sw-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Scripted and agent evaluation harness and VPN scorecard runner for Somewhere."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sw-client-core = { path = "../../../clients/core" }
+sw-contract = { path = "../../../core/contract" }
+sw-names = { path = "../../../core/names" }
+sw-tools-core = { path = "../core" }
+thiserror.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

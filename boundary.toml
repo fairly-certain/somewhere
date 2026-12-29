@@ -151,6 +151,19 @@ sw-emu-bridge = []
 # It drives the daemon through the client core, as decision 5 asks.
 sw-harness = ["sw-client-core"]
 swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-harness", "sw-kernel", "sw-kernel-types", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-provider-hostdir", "sw-store", "sw-transport", "sw-verb"]
+# Repository tooling crates (tools/crates/*): thin, synchronous, runtime-free tools (except sw-testcloud's HTTPS server).
+sw-tools-core = ["sw-compute"]
+sw-lane = ["sw-tools-core"]
+sw-register = ["sw-tools-core"]
+sw-scorecard = ["sw-tools-core"]
+sw-worktree = ["sw-lane", "sw-tools-core"]
+sw-land = ["sw-lane", "sw-scorecard", "sw-tools-core", "sw-worktree"]
+sw-checks = ["sw-land", "sw-lane", "sw-scorecard", "sw-tools-core"]
+sw-dev-loop = ["sw-scorecard", "sw-tools-core"]
+sw-eval = ["sw-client-core", "sw-contract", "sw-names", "sw-tools-core"]
+sw-testcloud = ["sw-tools-core"]
+sw-testconn = ["sw-contract", "sw-digest", "sw-tools-core"]
+boundary-drill = ["sw-client-core", "sw-names", "sw-tools-core"]
 
 # Rule 6: only composition roots register. A provider or family crate is a normal
 # dependency of a root only; any crate may take one as a development dependency. An
@@ -175,7 +188,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["sw-claims", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-digest", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-names", "sw-policy", "sw-store", "sw-verb"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own
@@ -196,6 +209,10 @@ reason = "socket activation takes the descriptor systemd passes and calls launch
 [lint_overrides.sw-provider-docker]
 lints = { "rust.unsafe_code" = "deny" }
 reason = "Unix socket ownership checks read the calling process's effective UID directly with libc::geteuid(); only socket.rs's euid helper allows unsafe code with its SAFETY comment"
+
+[lint_overrides.boundary-drill]
+lints = { "rust.unsafe_code" = "deny" }
+reason = "macOS awake clock reads CLOCK_UPTIME_RAW via libc::clock_gettime because rustix omits UptimeRaw on Darwin; awake.rs alone allows unsafe code with its SAFETY comment"
 
 # Extra lints: each crate named here denies these lints in code that is not a test,
 # with `#![cfg_attr(not(test), deny(...))]` at its crate root, since Cargo cannot combine

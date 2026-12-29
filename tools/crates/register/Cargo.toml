@@ -1,0 +1,22 @@
+[package]
+name = "sw-register"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Findings and implementation-log register generator, allocator, and linter."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sw-tools-core = { path = "../core" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

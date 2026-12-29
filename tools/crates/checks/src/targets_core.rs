@@ -1,0 +1,515 @@
+//! Crate target entries split out to stay comfortably under the file-size ceiling.
+
+use crate::targets::{ALL, BUNDLE_ROWS, EVERY_FILE, Target, empty_target};
+
+pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
+    vec![
+        (
+            "sw-kernel",
+            Target {
+                why: "the power-loss sweep over the kernel's commits",
+                sweep: EVERY_FILE,
+                kill: &[ALL],
+                make: &["rust-boundary"],
+                tests: &[&[
+                    "-p",
+                    "sw-scenario",
+                    "--features",
+                    "faults",
+                    "--test",
+                    "storage_loss",
+                ]],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-kernel-types",
+            Target {
+                why: "the power-loss sweep over the kernel's commits",
+                sweep: EVERY_FILE,
+                kill: &[ALL],
+                make: &["rust-boundary"],
+                tests: &[&[
+                    "-p",
+                    "sw-scenario",
+                    "--features",
+                    "faults",
+                    "--test",
+                    "storage_loss",
+                ]],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-policy",
+            Target {
+                why: "the power-loss sweep over the kernel's policy decisions",
+                sweep: EVERY_FILE,
+                kill: &[ALL],
+                make: &["rust-boundary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-store",
+            Target {
+                why: "the power-loss sweep over the store",
+                sweep: EVERY_FILE,
+                kill: &[ALL],
+                tests: &[
+                    &["-p", "sw-power-loss"],
+                    &[
+                        "-p",
+                        "sw-scenario",
+                        "--features",
+                        "faults",
+                        "--test",
+                        "storage_loss",
+                    ],
+                ],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-power-loss",
+            Target {
+                why: "the power-loss sweep it cuts power for",
+                tests: &[&[
+                    "-p",
+                    "sw-scenario",
+                    "--features",
+                    "faults",
+                    "--test",
+                    "storage_loss",
+                ]],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-digest",
+            Target {
+                sweep: EVERY_FILE,
+                kill: BUNDLE_ROWS,
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-claims",
+            Target {
+                make: &["rust-boundary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-conditions",
+            Target {
+                make: &["rust-boundary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-claims",
+            Target {
+                gates_run: &["^TestForgedRustOptimisedBinary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-ingress",
+            Target {
+                gates_run: &["^TestForgedRustOptimisedBinary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-network",
+            Target {
+                gates_run: &["^TestForgedRustOptimisedBinary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-work",
+            Target {
+                make: &["rust-boundary"],
+                gates_run: &["^TestForgedRustOptimisedBinary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-compute",
+            Target {
+                sweep: EVERY_FILE,
+                kill: &[ALL],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-compose",
+            Target {
+                sweep: EVERY_FILE,
+                kill: &[ALL],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-provider-fake",
+            Target {
+                why: "the conformance suite over the fake kind and its broken variants",
+                sweep: EVERY_FILE,
+                tests: &[&[
+                    "-p",
+                    "sw-provider-fake",
+                    "--features",
+                    "faults",
+                    "--test",
+                    "conformance",
+                ]],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-scenario",
+            Target {
+                sweep: EVERY_FILE,
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-machines",
+            Target {
+                sweep: &["S23"],
+                kill: &[ALL],
+                gates_run: &[
+                    "^TestForgedServesTheMachines",
+                    "^TestTheCLIsWake",
+                    "^TestTheCLIsProvision",
+                    "^TestAProvision",
+                    "^TestACancelOfAProvision",
+                    "^TestADelete",
+                    "^TestACreateKilled",
+                    "^TestTheCLIsUndo",
+                    "^TestACancelledCreate",
+                    "^TestForgeLogsFollowsAMachinesLog",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker-export"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-pools",
+            Target {
+                why: "the planted reset that skips the revoke",
+                kill: &["pool-reset", "pool-fill"],
+                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                tests: &[&["-p", "sw-family-pools", "--features", "planted"]],
+                live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker-pool"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-access",
+            Target {
+                why: "the planted decision that skips the epoch",
+                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                tests: &[&[
+                    "-p",
+                    "sw-family-access",
+                    "--features",
+                    "planted",
+                    "--test",
+                    "family",
+                ]],
+                live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker-broker"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-accounts",
+            Target {
+                gates_run: &["^TestAnAWSLoginRequest", "^TestForgedRustOptimisedBinary"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-compute",
+            Target {
+                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-secrets",
+            Target {
+                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-vpn",
+            Target {
+                gates_run: &[
+                    "^TestMultiVPNProfileLifecycleAndStatusThroughSwd",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-family-workspace",
+            Target {
+                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                ..empty_target()
+            },
+        ),
+    ]
+}
+
+pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
+    vec![
+        (
+            "sw-broker",
+            Target {
+                why: "the planted broker that forwards a guest's credential",
+                tests: &[&[
+                    "-p",
+                    "sw-broker",
+                    "--features",
+                    "planted",
+                    "--test",
+                    "broker",
+                ]],
+                live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker-broker"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-extensions",
+            Target {
+                why: "the planted start that skips the executable's digest",
+                kill: BUNDLE_ROWS,
+                gates_run: &[
+                    "^TestACompiledCapabilitysTimeout",
+                    "^TestAWedgedCompiledHandler",
+                    "^TestADrainingModule",
+                    "^TestTheSubprocessHost",
+                    "^TestAConnectorThat",
+                    "^TestASlowConnector",
+                    "^TestABundle",
+                    "^TestAnExecutableReplaced",
+                    "^TestTheConfirmAsk",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                make: &["compat-check"],
+                tests: &[&[
+                    "-p",
+                    "sw-extensions",
+                    "--features",
+                    "planted",
+                    "--test",
+                    "security",
+                    "--test",
+                    "provider",
+                ]],
+                live: &["make live-untrusted"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-bundle",
+            Target {
+                kill: BUNDLE_ROWS,
+                gates_run: &[
+                    "^TestADockerInstanceServedByItsBundle",
+                    "^TestTheSubprocessHost",
+                    "^TestABundle",
+                    "^TestAnExecutableReplaced",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                live: &["make live-untrusted"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-sdk",
+            Target {
+                kill: BUNDLE_ROWS,
+                make: &["rust-boundary"],
+                gates_run: &[
+                    "^TestADockerInstanceServedByItsBundle",
+                    "^TestTheSubprocessHost",
+                    "^TestABundle",
+                    "^TestAnExecutableReplaced",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                live: &["make live-untrusted"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-provider-docker",
+            Target {
+                kill: &[ALL],
+                gates_run: &[
+                    "^TestADockerInstanceServedByItsBundle",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-core",
+            Target {
+                why: "the step loop under S8's load with a hung listing",
+                kill: BUNDLE_ROWS,
+                make: &["rust-boundary"],
+                tests: &[&["-p", "sw-core", "--test", "step"]],
+                ..empty_target()
+            },
+        ),
+        (
+            "swd",
+            Target {
+                kill: BUNDLE_ROWS,
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-harness",
+            Target {
+                why: "the daemon-wiring rows, which forged-rust runs",
+                gates: true,
+                ..empty_target()
+            },
+        ),
+        ("sw-transport", empty_target()),
+        (
+            "sw-federation",
+            Target {
+                gates_run: &[
+                    "^TestPair",
+                    "^TestRebuildCatalogue",
+                    "^TestForgeLogsFollowsAMachineOnTheOtherHost",
+                    "^TestARelay",
+                    "^TestARunsIntent",
+                    "^TestTheWorkflowOwner",
+                    "^TestAHungPeer",
+                    "^TestForgedRustOptimisedBinary",
+                ],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-provider-apple",
+            Target {
+                live: &["the Mac gate, on the Mac"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-provider-firecracker",
+            Target {
+                why: "the published clones the inventory leaves out (F128)",
+                tests: &[&[
+                    "-p",
+                    "sw-provider-firecracker",
+                    "--test",
+                    "kind",
+                    "--",
+                    "published_clone_the_runtime_observes",
+                ]],
+                live: &["SOMEWHERE_FIRECRACKER_LIVE=1 make live-firecracker-kill"],
+                ..empty_target()
+            },
+        ),
+        ("sw-provider-hostdir", empty_target()),
+        (
+            "sw-contract",
+            Target {
+                make: &[
+                    "rust-contract-check",
+                    "contract-check",
+                    "compat-check",
+                    "rust-boundary",
+                ],
+                gates: true,
+                ..empty_target()
+            },
+        ),
+        ("sw-config", empty_target()),
+        (
+            "sw-contract-gen",
+            Target {
+                make: &["rust-contract-check"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-boundary",
+            Target {
+                make: &["rust-boundary"],
+                ..empty_target()
+            },
+        ),
+        ("sw-conform", empty_target()),
+        (
+            "sw-conformance",
+            Target {
+                kill: BUNDLE_ROWS,
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-client-core",
+            Target {
+                make: &["client-core", "compat-check"],
+                ..empty_target()
+            },
+        ),
+        ("sw-client-remote", empty_target()),
+        ("sw-federation-iroh", empty_target()),
+        ("sw-emu-bridge", empty_target()),
+        (
+            "sw-guestd",
+            Target {
+                make: &["guestd-rust"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-guest-protocol",
+            Target {
+                make: &["guestd-rust"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-names",
+            Target {
+                make: &["names-check"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-verb",
+            Target {
+                kill: &[ALL],
+                ..empty_target()
+            },
+        ),
+        ("sw-tools-core", empty_target()),
+        ("sw-lane", empty_target()),
+        ("sw-register", empty_target()),
+        ("sw-scorecard", empty_target()),
+        ("sw-worktree", empty_target()),
+        ("sw-land", empty_target()),
+        ("sw-checks", empty_target()),
+        ("sw-dev-loop", empty_target()),
+        ("sw-eval", empty_target()),
+        ("sw-testcloud", empty_target()),
+        ("sw-testconn", empty_target()),
+        ("boundary-drill", empty_target()),
+    ]
+}

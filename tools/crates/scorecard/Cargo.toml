@@ -1,0 +1,22 @@
+[package]
+name = "sw-scorecard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Scorecard threshold checker, ratcheter, mark counter, and known-failure validator."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sw-tools-core = { path = "../core" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

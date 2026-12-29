@@ -211,6 +211,19 @@ var crateTargets = map[string]Target{
 	// The verb standard's adapter: every converted family runs its verbs through it, so its
 	// change reaches the whole kill gate as sw-compute's does.
 	"sw-verb": {Kill: []string{All}},
+	// Rust developer tooling crates under tools/crates/.
+	"sw-tools-core":  {},
+	"sw-lane":        {},
+	"sw-register":    {},
+	"sw-scorecard":   {},
+	"sw-worktree":    {},
+	"sw-land":        {},
+	"sw-checks":      {},
+	"sw-dev-loop":    {},
+	"sw-eval":        {},
+	"sw-testcloud":   {},
+	"sw-testconn":    {},
+	"boundary-drill": {},
 }
 
 // namesPackages are the Go packages that generate or hold the capability-name constants: a
