@@ -9,6 +9,7 @@
 
 mod app;
 mod errors;
+mod fast_path;
 mod registry_mount;
 #[cfg(test)]
 mod tests;

@@ -199,7 +199,7 @@ impl DaemonClient {
 
         let (tx, rx) = mpsc::channel();
         let listener = Arc::new(ChannelListener { tx });
-        let sub = self.core.events(op_id.to_owned(), None, listener);
+        let sub = self.core()?.events(op_id.to_owned(), None, listener);
 
         let clock = SystemClock;
         let started_ms = clock.now_ms();

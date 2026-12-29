@@ -35,7 +35,7 @@ impl DaemonClient {
                 "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit",
             ));
         }
-        self.core
+        self.core()?
             .submit_in_context(
                 capability.to_owned(),
                 args_json.to_owned(),
@@ -50,29 +50,33 @@ impl DaemonClient {
     /// that checks coverage, omissions, chunk contiguity, and envelope collisions, leaving
     /// unresolved or partial `output_artifact` pointers intact.
     pub fn hydrated_operation(&self, id: &str) -> CliResult<OperationRecord> {
-        self.core.operation(id.to_owned()).map_err(core_err_to_cli)
+        self.core()?
+            .operation(id.to_owned())
+            .map_err(core_err_to_cli)
     }
 
     /// Reads an Operation record without requesting output hydration.
     pub fn operation_raw(&self, id: &str) -> CliResult<OperationRecord> {
-        self.core
+        self.core()?
             .operation_raw(id.to_owned())
             .map_err(core_err_to_cli)
     }
 
     /// Looks up a persisted Intent by key, reconciling it first when still `sent`.
     pub fn lookup_intent(&self, key: &str) -> CliResult<Option<IntentRecord>> {
-        self.core.lookup(key.to_owned()).map_err(core_err_to_cli)
+        self.core()?.lookup(key.to_owned()).map_err(core_err_to_cli)
     }
 
     /// Reconciles all persisted `sent` Intents by key at their recorded authority.
     pub fn reconcile_intents(&self) -> CliResult<Vec<ReconcileResult>> {
-        self.core.reconcile().map_err(core_err_to_cli)
+        self.core()?.reconcile().map_err(core_err_to_cli)
     }
 
     /// Requests cancellation of an in-flight Operation.
     pub fn cancel_operation(&self, op_id: &str) -> CliResult<CancelStatus> {
-        self.core.cancel(op_id.to_owned()).map_err(core_err_to_cli)
+        self.core()?
+            .cancel(op_id.to_owned())
+            .map_err(core_err_to_cli)
     }
 
     /// Answers a waiting Operation's open interaction attempt.
@@ -82,25 +86,27 @@ impl DaemonClient {
         attempt: &str,
         args_json: &str,
     ) -> CliResult<Submission> {
-        self.core
+        self.core()?
             .answer(op_id.to_owned(), attempt.to_owned(), args_json.to_owned())
             .map_err(core_err_to_cli)
     }
 
     /// Reverses a settled Operation through its declared compensation.
     pub fn undo_operation(&self, op_id: &str) -> CliResult<Submission> {
-        self.core.undo(op_id.to_owned()).map_err(core_err_to_cli)
+        self.core()?.undo(op_id.to_owned()).map_err(core_err_to_cli)
     }
 
     /// Fails an in-flight Operation, recording its consequence.
     pub fn abandon_operation(&self, op_id: &str, consequence: &str) -> CliResult<Submission> {
-        self.core
+        self.core()?
             .abandon(op_id.to_owned(), consequence.to_owned())
             .map_err(core_err_to_cli)
     }
 
     /// Triggers a recurring Operation to run its next read now.
     pub fn trigger_operation(&self, op_id: &str) -> CliResult<Submission> {
-        self.core.trigger(op_id.to_owned()).map_err(core_err_to_cli)
+        self.core()?
+            .trigger(op_id.to_owned())
+            .map_err(core_err_to_cli)
     }
 }

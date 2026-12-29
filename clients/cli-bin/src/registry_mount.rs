@@ -1,6 +1,8 @@
 //! Startup context resolution and dynamic registry command loading helpers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::path::Path;
 
 use clap::{ArgMatches, Command};
@@ -37,6 +39,7 @@ pub(crate) fn mount_dynamic_registry(
 }
 
 /// Collects every static top-level command name and alias mounted on `root`.
+#[cfg(test)]
 pub(crate) fn collect_static_names(root: &Command) -> HashSet<String> {
     let mut names = HashSet::new();
     names.insert("help".to_owned());

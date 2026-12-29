@@ -99,7 +99,7 @@ pub(crate) fn cmd_converge(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<
     if sub.get_flag("tree") {
         let client = open_daemon(ctx)?;
         let tree = client
-            .core()
+            .core()?
             .fleet_convergence_tree(None)
             .map_err(core_err_to_cli)?;
         if ctx.opts.format.is_structured() {
@@ -192,7 +192,7 @@ pub(crate) fn cmd_converge(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<
     if sub.get_flag("dry-run") {
         let client = open_daemon(ctx)?;
         let tree = client
-            .core()
+            .core()?
             .fleet_convergence_tree(None)
             .map_err(core_err_to_cli)?;
         if !allow_quarantined
@@ -289,7 +289,7 @@ pub(crate) fn cmd_quarantine(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResul
 pub(crate) fn cmd_decisions(ctx: &mut CliCtx<'_>) -> CliResult<()> {
     let client = open_daemon(ctx)?;
     let tree = client
-        .core()
+        .core()?
         .fleet_convergence_tree(None)
         .map_err(core_err_to_cli)?;
     if ctx.opts.format.is_structured() {
@@ -354,7 +354,7 @@ fn answer_decision(ctx: &mut CliCtx<'_>, sub: &ArgMatches, approve: bool) -> Cli
         Some(k) => k.to_owned(),
         None => {
             let tree = client
-                .core()
+                .core()?
                 .fleet_convergence_tree(None)
                 .map_err(core_err_to_cli)?;
             tree.decisions

@@ -397,3 +397,99 @@ fn extract_interaction_prompt_reads_attempt_and_kind() {
     assert_eq!(prompt.purpose, "Enter MFA code");
     assert!(prompt.secret);
 }
+
+#[test]
+fn open_probe_and_view_all_pages_do_not_create_sqlite_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = test_paths(dir.path(), "sw.sock");
+    let clock: Arc<dyn HostClock> = Arc::new(SystemClock);
+    let fake = FakeDaemon::start(
+        paths.socket.to_string_lossy().into_owned(),
+        repo_root(),
+        fake_setup(),
+        clock,
+    )
+    .expect("start fake");
+
+    let client = DaemonClient::open(&paths).expect("open");
+    assert!(
+        !paths.store.exists(),
+        "DaemonClient::open must not create client.sqlite"
+    );
+
+    let info = client.probe().expect("probe");
+    assert!(!info.id.is_empty());
+    assert!(!paths.store.exists(), "probe must not create client.sqlite");
+
+    let machines = client
+        .view_all_pages("machines", &HashMap::new())
+        .expect("machines view");
+    assert_eq!(machines.name, "machines");
+    assert!(!machines.cached);
+    assert!(
+        !paths.store.exists(),
+        "view_all_pages must not create client.sqlite"
+    );
+
+    fake.stop();
+
+    // Invalid context is rejected eagerly without touching disk.
+    let mut bad_paths = test_paths(dir.path(), "bad.sock");
+    bad_paths.context_name = "INVALID CONTEXT!".to_owned();
+    let err = DaemonClient::open(&bad_paths).expect_err("invalid context");
+    assert_eq!(err.code, "SW_ARGUMENTS_INVALID");
+    assert!(!bad_paths.store.exists());
+
+    // Empty View name and reserved argument keys are rejected without touching disk.
+    let err = client
+        .view_with("", HashMap::new(), None, None, None)
+        .expect_err("empty view name");
+    assert_eq!(err.code, "SW_ARGUMENTS_INVALID");
+    for reserved in ["", "cursor", "rows", "bytes"] {
+        let err = client
+            .view_with(
+                "machines",
+                HashMap::from([(reserved.to_owned(), "1".to_owned())]),
+                None,
+                None,
+                None,
+            )
+            .expect_err("reserved arg");
+        assert_eq!(err.code, "SW_ARGUMENTS_INVALID");
+    }
+    assert!(!paths.store.exists());
+}
+
+#[test]
+fn view_falls_back_to_existing_offline_sqlite_cache_when_daemon_unreachable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = test_paths(dir.path(), "sw.sock");
+    let clock: Arc<dyn HostClock> = Arc::new(SystemClock);
+    let fake = FakeDaemon::start(
+        paths.socket.to_string_lossy().into_owned(),
+        repo_root(),
+        fake_setup(),
+        clock,
+    )
+    .expect("start fake");
+
+    // Populate the offline cache via Core directly.
+    let seed_client = DaemonClient::open(&paths).expect("open seed");
+    let live = seed_client
+        .core()
+        .expect("core")
+        .view("machines".to_owned(), None, None, None)
+        .expect("live view");
+    assert!(!live.cached);
+    assert!(paths.store.exists());
+    drop(seed_client);
+    fake.stop();
+
+    // A fresh DaemonClient falls back to the existing SQLite cache when swd is unreachable.
+    let offline_client = DaemonClient::open(&paths).expect("open offline");
+    let cached = offline_client
+        .view("machines", None, None, None)
+        .expect("cached view");
+    assert!(cached.cached);
+    assert_eq!(cached.name, "machines");
+}

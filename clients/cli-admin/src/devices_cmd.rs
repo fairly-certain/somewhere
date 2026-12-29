@@ -114,7 +114,7 @@ pub(crate) fn command() -> Command {
 /// Dispatches `devices <sub>`.
 pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let client = open_daemon(ctx)?;
-    let core = client.core();
+    let core = client.core()?;
     match matches.subcommand() {
         Some(("seats", _)) => {
             let raw = core.devices_seats_json().map_err(core_err_to_cli)?;

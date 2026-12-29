@@ -153,7 +153,7 @@ where
             let _ = writeln!(ctx.io.stderr, "{line}");
         }
         if let Some(op_authority) = op.authority.as_deref().filter(|s| !s.is_empty()) {
-            let local_authority = client.core().probe().ok().map(|p| p.id);
+            let local_authority = client.probe().ok().map(|p| p.id);
             if local_authority.as_deref() != Some(op_authority) {
                 let relayed = format!(
                     "{op_authority} owns it and decided it; this daemon follows it from its replica"
@@ -206,7 +206,7 @@ where
 {
     let (tx, rx) = mpsc::channel();
     let listener = Arc::new(ChannelListener { tx });
-    let sub = client.core().events(op_id.to_owned(), None, listener);
+    let sub = client.core()?.events(op_id.to_owned(), None, listener);
 
     let clock = SystemClock;
     let poll = Duration::from_millis(50);

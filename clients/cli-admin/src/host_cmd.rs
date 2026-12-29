@@ -209,7 +209,7 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
             match sub.subcommand() {
                 Some(("status", _)) => {
                     let raw = client
-                        .core()
+                        .core()?
                         .host_tailscale_status_json()
                         .map_err(core_err_to_cli)?;
                     let val: Value = serde_json::from_str(&raw)
@@ -218,7 +218,7 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
                 }
                 Some(("reauth", _)) => {
                     let raw = client
-                        .core()
+                        .core()?
                         .host_tailscale_reauth()
                         .map_err(core_err_to_cli)?;
                     let val: Value = serde_json::from_str(&raw)

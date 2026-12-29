@@ -2,16 +2,17 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use sw_client_core::http::{self, CONTEXT_HEADER, HttpError, Response};
+use sw_client_core::http::{self, CONTEXT_HEADER, HttpError, Response, escape};
+use sw_client_core::session::Session;
 use sw_client_core::transport::{StreamConnector, UnixStreamConnector};
 use sw_client_core::{
-    Core, DaemonInfo, OutputEnd, OutputListener, OutputQuery, SkewDirection, Submission, ViewPage,
-    assess_version_skew, default_config,
+    Core, CoreError, DaemonInfo, HostClock as _, OutputEnd, OutputListener, OutputQuery,
+    SkewDirection, Submission, SystemClock, ViewPage, assess_version_skew, default_config,
 };
 
 use super::{DaemonClient, core_err_to_cli};
@@ -61,27 +62,19 @@ impl std::fmt::Debug for McpStreamResponse {
 }
 
 impl DaemonClient {
-    /// Opens a [`DaemonClient`] backed by `sw-client-core`'s SQLite store and Unix-socket
-    /// session, applying `paths.effective_context()`.
+    /// Opens a [`DaemonClient`] with a keep-alive Unix-socket session and a lazily initialized
+    /// [`sw_client_core::Core`], validating `paths.effective_context()` without touching disk.
     pub fn open(paths: &DaemonPaths) -> CliResult<Self> {
-        if let Some(parent) = paths.store.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            crate::fs::ensure_dir(parent, 0o700)?;
-        }
-        let mut cfg = default_config(
-            paths.socket.to_string_lossy().into_owned(),
-            paths.store.to_string_lossy().into_owned(),
-            "sw-cli".to_owned(),
-        );
-        cfg.request_timeout_ms =
-            u64::try_from(DEFAULT_REQUEST_TIMEOUT.as_millis()).unwrap_or(15_000);
-        let core = Core::new(cfg).map_err(core_err_to_cli)?;
         let ctx = paths.effective_context();
-        core.set_context((ctx != "default").then(|| ctx.to_owned()))
-            .map_err(core_err_to_cli)?;
+        if !ctx.is_empty() && ctx != "default" && !sw_client_core::context::valid_context_id(ctx) {
+            return Err(CliError::new(
+                "SW_ARGUMENTS_INVALID",
+                format!("invalid context {ctx:?}: must match [a-z0-9][a-z0-9_-]{{0,63}}"),
+            ));
+        }
         Ok(Self {
-            core,
+            session: Arc::new(Session::new(paths.socket.clone(), DEFAULT_REQUEST_TIMEOUT)),
+            core: Arc::new(Mutex::new(None)),
             paths: paths.clone(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
             skew_warned: Arc::new(AtomicBool::new(false)),
@@ -91,6 +84,7 @@ impl DaemonClient {
     /// Returns a clone with an overridden unary request timeout.
     pub fn with_timeout(&self, timeout: Duration) -> Self {
         Self {
+            session: Arc::new(Session::new(self.paths.socket.clone(), timeout)),
             core: Arc::clone(&self.core),
             paths: self.paths.clone(),
             timeout,
@@ -98,9 +92,31 @@ impl DaemonClient {
         }
     }
 
-    /// Returns the underlying [`sw_client_core::Core`].
-    pub fn core(&self) -> &Arc<Core> {
-        &self.core
+    /// Returns the lazily initialized [`sw_client_core::Core`], opening `client.sqlite` on
+    /// first use.
+    pub fn core(&self) -> CliResult<Arc<Core>> {
+        let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(core) = guard.as_ref() {
+            return Ok(Arc::clone(core));
+        }
+        if let Some(parent) = self.paths.store.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::fs::ensure_dir(parent, 0o700)?;
+        }
+        let mut cfg = default_config(
+            self.paths.socket.to_string_lossy().into_owned(),
+            self.paths.store.to_string_lossy().into_owned(),
+            "sw-cli".to_owned(),
+        );
+        cfg.request_timeout_ms =
+            u64::try_from(DEFAULT_REQUEST_TIMEOUT.as_millis()).unwrap_or(15_000);
+        let core = Core::new(cfg).map_err(core_err_to_cli)?;
+        let ctx = self.paths.effective_context();
+        core.set_context((ctx != "default").then(|| ctx.to_owned()))
+            .map_err(core_err_to_cli)?;
+        *guard = Some(Arc::clone(&core));
+        Ok(core)
     }
 
     /// Returns the configured [`DaemonPaths`].
@@ -110,7 +126,10 @@ impl DaemonClient {
 
     /// Probes `/v1/daemon`, emitting a version-skew warning to stderr at most once.
     pub fn probe(&self) -> CliResult<DaemonInfo> {
-        let info = self.core.probe().map_err(core_err_to_cli)?;
+        let info = self
+            .session
+            .negotiate(SystemClock.now_ms())
+            .map_err(core_err_to_cli)?;
         let mut stderr = std::io::stderr();
         self.warn_version_skew_once(&info, &mut stderr);
         Ok(info)
@@ -118,7 +137,10 @@ impl DaemonClient {
 
     /// Probes `/v1/daemon`, emitting any version-skew warning to `err_out`.
     pub fn probe_with_err(&self, err_out: &mut dyn Write) -> CliResult<DaemonInfo> {
-        let info = self.core.probe().map_err(core_err_to_cli)?;
+        let info = self
+            .session
+            .negotiate(SystemClock.now_ms())
+            .map_err(core_err_to_cli)?;
         self.warn_version_skew_once(&info, err_out);
         Ok(info)
     }
@@ -143,9 +165,7 @@ impl DaemonClient {
         rows: Option<u32>,
         bytes: Option<u32>,
     ) -> CliResult<ViewPage> {
-        self.core
-            .view(name.to_owned(), cursor.map(str::to_owned), rows, bytes)
-            .map_err(core_err_to_cli)
+        self.view_with(name, HashMap::new(), cursor, rows, bytes)
     }
 
     /// Fetches one page of a subject-scoped View.
@@ -157,18 +177,18 @@ impl DaemonClient {
         rows: Option<u32>,
         bytes: Option<u32>,
     ) -> CliResult<ViewPage> {
-        self.core
-            .view_of(
-                name.to_owned(),
-                subject.to_owned(),
-                cursor.map(str::to_owned),
-                rows,
-                bytes,
-            )
-            .map_err(core_err_to_cli)
+        self.view_with(
+            name,
+            HashMap::from([("subject".to_owned(), subject.to_owned())]),
+            cursor,
+            rows,
+            bytes,
+        )
     }
 
-    /// Fetches one page of a View with arbitrary query arguments.
+    /// Fetches one page of a View with arbitrary query arguments over the keep-alive session,
+    /// falling back to the offline SQLite View cache only when `swd` is unreachable and a store
+    /// already exists on disk.
     pub fn view_with(
         &self,
         name: &str,
@@ -177,15 +197,96 @@ impl DaemonClient {
         rows: Option<u32>,
         bytes: Option<u32>,
     ) -> CliResult<ViewPage> {
-        self.core
-            .view_with(
-                name.to_owned(),
-                args,
-                cursor.map(str::to_owned),
-                rows,
-                bytes,
-            )
-            .map_err(core_err_to_cli)
+        if name.is_empty() {
+            return Err(CliError::new("SW_ARGUMENTS_INVALID", "a View has a name"));
+        }
+        let mut sorted_args: Vec<(&str, &str)> =
+            args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        sorted_args.sort_unstable();
+        if let Some((key, _)) = sorted_args
+            .iter()
+            .find(|(k, _)| k.is_empty() || matches!(*k, "cursor" | "rows" | "bytes"))
+        {
+            return Err(CliError::new(
+                "SW_ARGUMENTS_INVALID",
+                format!("{key:?} is not a View argument"),
+            ));
+        }
+
+        let mut query = Vec::new();
+        for (key, value) in &sorted_args {
+            query.push(format!("{}={}", escape(key), escape(value)));
+        }
+        if let Some(c) = cursor {
+            query.push(format!("cursor={}", escape(c)));
+        }
+        if let Some(r) = rows {
+            query.push(format!("rows={r}"));
+        }
+        if let Some(b) = bytes {
+            query.push(format!("bytes={b}"));
+        }
+        let mut target = format!("/v1/views/{}", escape(name));
+        if !query.is_empty() {
+            target = format!("{target}?{}", query.join("&"));
+        }
+
+        let has_explicit_ctx = args.contains_key("context") || args.contains_key("all_contexts");
+        let ctx = self.paths.effective_context();
+        let mut extra_refs: Vec<(&str, &str)> = Vec::new();
+        if !has_explicit_ctx && ctx != "default" {
+            extra_refs.push((CONTEXT_HEADER, ctx));
+        }
+
+        match self
+            .session
+            .json_with_headers("GET", &target, None, &extra_refs)
+        {
+            Ok((response, _)) => {
+                let view: sw_contract::View =
+                    serde_json::from_slice(&response.body).map_err(|e| {
+                        CliError::new(
+                            "SW_DAEMON_PROTOCOL",
+                            format!("View the daemon returned cannot be read: {e}"),
+                        )
+                    })?;
+                let body = String::from_utf8_lossy(&response.body).into_owned();
+                Ok(ViewPage {
+                    name: if view.view.is_empty() {
+                        name.to_owned()
+                    } else {
+                        view.view
+                    },
+                    cursor: Some(view.cursor.into()),
+                    fold: Some(view.fold.into()),
+                    continuation: view
+                        .omissions
+                        .continuation
+                        .map(String::from)
+                        .filter(|c| !c.is_empty()),
+                    cached: false,
+                    age_ms: 0,
+                    body,
+                })
+            }
+            Err(e @ CoreError::Unreachable { .. }) => {
+                if self.paths.store.exists()
+                    && let Ok(core) = self.core()
+                {
+                    return core
+                        .view_with(
+                            name.to_owned(),
+                            args,
+                            cursor.map(str::to_owned),
+                            rows,
+                            bytes,
+                        )
+                        .map_err(core_err_to_cli);
+                }
+                Err(core_err_to_cli(e))
+            }
+            Err(e) => Err(core_err_to_cli(e)),
+        }
     }
 
     /// Reads every page of a View at a single log cursor and parses all JSON rows.
@@ -302,15 +403,9 @@ impl DaemonClient {
         let headers = self.build_headers(path, extra_headers);
         let header_refs: Vec<(&str, &str)> =
             headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        http::request_with_headers(
-            &self.paths.socket,
-            method,
-            path,
-            body,
-            &header_refs,
-            self.timeout,
-        )
-        .map_err(|e| self.http_err_to_cli(e))
+        self.session
+            .raw_with_headers(method, path, body, &header_refs)
+            .map_err(|e| self.http_err_to_cli(e))
     }
 
     /// Sends a unary `POST /v1/mcp` request over `swd`'s Unix socket.
@@ -391,7 +486,7 @@ impl DaemonClient {
         let (tx, rx) = std::sync::mpsc::channel();
         let listener = Arc::new(ChannelOutputListener { tx });
         let handle = self
-            .core
+            .core()?
             .output(machine.to_owned(), query, listener)
             .map_err(core_err_to_cli)?;
 
@@ -432,7 +527,7 @@ impl DaemonClient {
 
     /// Asks the daemon to give way to the next installed build.
     pub fn give_way(&self) -> CliResult<Submission> {
-        self.core.give_way().map_err(core_err_to_cli)
+        self.core()?.give_way().map_err(core_err_to_cli)
     }
 
     /// Waits until a daemon with a build different from `previous` answers on the socket.
@@ -441,7 +536,7 @@ impl DaemonClient {
         previous: Option<String>,
         deadline_ms: u64,
     ) -> CliResult<Option<DaemonInfo>> {
-        self.core
+        self.core()?
             .wait_for_daemon(previous, deadline_ms)
             .map_err(core_err_to_cli)
     }

@@ -100,6 +100,19 @@ pub fn command() -> Command {
         )
 }
 
+/// Joins a scoped worker handle, converting a thread panic into a structured `SW_INTERNAL` error.
+fn join_scoped<T>(
+    handle: std::thread::ScopedJoinHandle<'_, CliResult<T>>,
+    label: &str,
+) -> CliResult<T> {
+    handle.join().unwrap_or_else(|_| {
+        Err(CliError::new(
+            "SW_INTERNAL",
+            format!("status {label} thread panicked"),
+        ))
+    })
+}
+
 /// Executes `sw status`.
 pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let refresh = matches.get_flag("refresh");
@@ -117,8 +130,6 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let client = open_daemon(ctx)?;
-    let daemon_build = client.probe().ok().and_then(|d| d.build);
-
     let mut machine_args = HashMap::new();
     if refresh {
         machine_args.insert("max_age".to_owned(), "0".to_owned());
@@ -127,10 +138,31 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     if all_contexts {
         machine_args.insert("all_contexts".to_owned(), "true".to_owned());
     }
-    let machines = read_view_unwrapped(&client, "machines", &machine_args)?;
+
+    let empty_args = HashMap::new();
+    let (probe_res, machines_res, providers_res, peers_res, endpoints_res, vpn_res) =
+        std::thread::scope(|s| {
+            let probe_h = s.spawn(|| client.probe());
+            let machines_h = s.spawn(|| read_view_unwrapped(&client, "machines", &machine_args));
+            let providers_h = s.spawn(|| read_provider_rows(&client));
+            let peers_h = s.spawn(|| read_view_unwrapped(&client, "peers", &empty_args));
+            let endpoints_h = s.spawn(|| read_view_unwrapped(&client, "endpoints", &empty_args));
+            let vpn_h = s.spawn(|| read_view_unwrapped(&client, "vpn", &empty_args));
+            (
+                join_scoped(probe_h, "probe"),
+                join_scoped(machines_h, "machines"),
+                join_scoped(providers_h, "providers"),
+                join_scoped(peers_h, "peers"),
+                join_scoped(endpoints_h, "endpoints"),
+                join_scoped(vpn_h, "vpn"),
+            )
+        });
+
+    let daemon_build = probe_res.ok().and_then(|d| d.build);
+    let machines = machines_res?;
 
     let mut warnings = Vec::new();
-    let providers = match read_provider_rows(&client) {
+    let providers = match providers_res {
         Ok(rows) => rows,
         Err(e) => {
             if !is_view_unknown(&e) {
@@ -139,7 +171,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             Vec::new()
         }
     };
-    let peers_rows = match read_view_unwrapped(&client, "peers", &HashMap::new()) {
+    let peers_rows = match peers_res {
         Ok(rows) => rows,
         Err(e) => {
             if !is_view_unknown(&e) {
@@ -148,7 +180,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             Vec::new()
         }
     };
-    let endpoints = match read_view_unwrapped(&client, "endpoints", &HashMap::new()) {
+    let endpoints = match endpoints_res {
         Ok(rows) => rows,
         Err(e) => {
             if !is_view_unknown(&e) {
@@ -157,7 +189,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             Vec::new()
         }
     };
-    let vpn_state = match read_view_unwrapped(&client, "vpn", &HashMap::new()) {
+    let vpn_state = match vpn_res {
         Ok(rows) => rows
             .first()
             .and_then(|r| {

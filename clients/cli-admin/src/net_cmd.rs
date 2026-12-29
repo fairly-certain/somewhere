@@ -404,7 +404,7 @@ pub(crate) fn dispatch_network(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> Cl
 
     let client = crate::helpers::open_daemon(ctx)?;
     let raw = client
-        .core()
+        .core()?
         .host_tailscale_status_json()
         .map_err(sw_client_cli_core::daemon::core_err_to_cli)?;
     let val: Value = serde_json::from_str(&raw)

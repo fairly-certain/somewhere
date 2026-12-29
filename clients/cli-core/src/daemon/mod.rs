@@ -6,12 +6,13 @@ mod intents;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::RngExt as _;
 use serde_json::Value;
+use sw_client_core::session::Session;
 use sw_client_core::{
     Core, CoreError, HostClock as _, OperationRecord, Outcome, ReconcileReason, Refusal,
     SystemClock,
@@ -25,10 +26,12 @@ pub use self::client::{DEFAULT_REQUEST_TIMEOUT, McpStreamResponse, ViewDocument}
 pub use self::follow::{FollowOptions, extract_interaction_prompt};
 pub use self::intents::is_valid_intent_key;
 
-/// Client wrapper over [`sw_client_core::Core`] and Unix-socket HTTP/SSE helpers.
+/// Client wrapper over a pooled [`sw_client_core::session::Session`] and a lazily opened
+/// [`sw_client_core::Core`] (so read-only probes and Views never touch SQLite).
 #[derive(Clone)]
 pub struct DaemonClient {
-    core: Arc<Core>,
+    session: Arc<Session>,
+    core: Arc<Mutex<Option<Arc<Core>>>>,
     paths: DaemonPaths,
     timeout: Duration,
     skew_warned: Arc<AtomicBool>,

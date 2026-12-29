@@ -267,3 +267,94 @@ fn dynamic_leaf_mounts_under_static_group_and_compact_output_flag_preserves_refu
     assert_eq!(env["contract_version"], "v9");
     assert_eq!(env["error"]["code"], "SW_UNKNOWN_COMMAND");
 }
+
+#[test]
+fn static_top_level_names_match_full_root_command() {
+    use std::collections::BTreeSet;
+    let root = build_root_command("sw", Vec::new());
+    let actual: BTreeSet<String> = crate::registry_mount::collect_static_names(&root)
+        .into_iter()
+        .collect();
+    let expected: BTreeSet<String> = crate::fast_path::STATIC_TOP_LEVEL_NAMES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(
+        expected, actual,
+        "STATIC_TOP_LEVEL_NAMES drifted from build_root_command"
+    );
+}
+
+#[test]
+fn version_fast_paths_and_lazy_single_command_help_match_contract() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let expected_ver = sw_client_cli_core::version::current().version;
+
+    // --version and -V fast paths
+    for flag in ["--version", "-V"] {
+        let (code, out, err) = invoke(make_deps("sw", dir.path(), false), &[flag]);
+        assert_eq!(code, 0, "flag {flag} stderr: {err}");
+        assert_eq!(out, format!("sw {expected_ver}\n"));
+
+        let (code, out, err) = invoke(make_deps("somewhere", dir.path(), false), &[flag]);
+        assert_eq!(code, 0, "flag {flag} stderr: {err}");
+        assert_eq!(out, format!("somewhere {expected_ver}\n"));
+    }
+
+    // version, version -o json, version -q, version --help
+    let (code, out, err) = invoke(make_deps("sw", dir.path(), false), &["version"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.starts_with(&format!("sw {expected_ver} (")));
+
+    let (code, out, err) = invoke(
+        make_deps("sw", dir.path(), false),
+        &["version", "-o", "json"],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    let v: Value = serde_json::from_str(&out).expect("json");
+    assert_eq!(v["version"], expected_ver);
+
+    let (code, out, err) = invoke(make_deps("sw", dir.path(), false), &["version", "-q"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(out, format!("{expected_ver}\n"));
+
+    let (code, _out, err) = invoke(
+        make_deps("sw", dir.path(), false),
+        &["version", "-o", "invalid"],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("SW_OUTPUT_INVALID"));
+
+    let (code, out, err) = invoke(make_deps("sw", dir.path(), false), &["version", "--help"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Show Somewhere build and runtime identity"));
+
+    let (code, _out, err) = invoke(make_deps("sw", dir.path(), false), &["version", "--bogus"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("unknown flag: --bogus"));
+
+    let (code, _out, err) = invoke(make_deps("sw", dir.path(), false), &["version", "extra"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("SW_USAGE"));
+
+    // Lazy single-command help paths
+    for (args, needle) in [
+        (&["status", "--help"][..], "Usage: sw status"),
+        (&["ps", "--help"][..], "Usage: sw status"),
+        (&["dev", "push", "--help"][..], "Usage: sw dev push"),
+        (&["admin", "fleet", "--help"][..], "Usage: sw admin fleet"),
+    ] {
+        let (code, out, err) = invoke(make_deps("sw", dir.path(), false), args);
+        assert_eq!(code, 0, "args {args:?} stderr: {err}");
+        assert!(
+            out.contains(needle),
+            "expected {needle:?} in output for {args:?}, got:\n{out}"
+        );
+    }
+
+    // Unknown command suggestions still work identically.
+    let (code, _out, err) = invoke(make_deps("sw", dir.path(), false), &["statuz"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("SW_UNKNOWN_COMMAND"));
+    assert!(err.contains("sw status"));
+}

@@ -277,7 +277,7 @@ pub(crate) fn dispatch_operation(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> 
             };
             let client = open_daemon(ctx)?;
             let res = client
-                .core()
+                .core()?
                 .migrate(id.to_owned(), to_json)
                 .map_err(sw_client_cli_core::daemon::core_err_to_cli)?;
             emit_json_default(

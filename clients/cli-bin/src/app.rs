@@ -13,7 +13,7 @@ use sw_client_cli_core::context::{
     CliCtx, CliIo, DaemonPaths, GlobalOptions, resolve_backend_name,
 };
 use sw_client_cli_core::error::{CliError, CliResult, TrackingWriter};
-use sw_client_cli_core::output::{Format, encode};
+use sw_client_cli_core::output::Format;
 use sw_client_cli_core::process::CommandRunner;
 use sw_client_cli_core::registry::{
     RegistryEntry, run_dynamic_capability, should_skip_registry_mount,
@@ -27,47 +27,19 @@ use crate::errors::{
     collect_subcommand_names, convert_clap_error, emit_error, prescan_global_flags,
     resolve_output_format,
 };
+use crate::fast_path::{
+    STATIC_TOP_LEVEL_NAMES, build_root_command_for, cli_version_str,
+    extract_first_subcommand_token, static_bin_name, try_fast_version, write_version,
+};
 use crate::registry_mount::{
-    collect_command_path, collect_static_names, mount_dynamic_registry, resolve_startup_context,
-    walk_subcommand_path,
+    collect_command_path, mount_dynamic_registry, resolve_startup_context, walk_subcommand_path,
 };
 
-/// Injectable runtime dependencies for [`run_app`].
-pub(crate) struct AppDeps {
-    /// Invoked binary name (`"sw"` or `"somewhere"`).
-    pub(crate) binary_name: String,
-    /// Resolved daemon socket, store, state dir, intents dir, and context.
-    pub(crate) daemon: DaemonPaths,
-    /// Current host vs guest role.
-    pub(crate) role: Role,
-    /// Process runner (`home(process)`).
-    pub(crate) runner: Arc<dyn CommandRunner>,
-    /// Whether to mount dynamic commands from `swd`'s registry View.
-    pub(crate) mount_registry: bool,
-    /// Optional explicit registry cache path (primarily for tests).
-    pub(crate) registry_cache_path: Option<PathBuf>,
-    /// Cooperative cancellation flag wired to signals in production.
-    pub(crate) cancel: Arc<AtomicBool>,
-    /// Working directory used for context directory-prefix matching.
-    pub(crate) cwd: PathBuf,
-    /// Home directory override (hermetic tests set a tempdir).
-    pub(crate) home_dir: Option<PathBuf>,
-    /// `SOMEWHERE_CONTEXT` value, when set.
-    pub(crate) env_context: Option<String>,
-    /// `SOMEWHERE_BACKEND` value, when set.
-    pub(crate) env_backend: Option<String>,
-}
+pub(crate) fn build_root_shell(binary_name: &str) -> Command {
+    let bin = static_bin_name(binary_name);
+    let ver_str = cli_version_str();
 
-/// Builds the complete multicall root [`Command`], optionally including dynamic registry commands.
-pub(crate) fn build_root_command(binary_name: &str, dynamic_commands: Vec<Command>) -> Command {
-    let bin: &'static str = match binary_name {
-        "somewhere" => "somewhere",
-        _ => "sw",
-    };
-    let info = version::current();
-    let ver_str: &'static str = Box::leak(info.version.into_boxed_str());
-
-    let mut root = Command::new(bin)
+    Command::new(bin)
         .about("Manage isolated development workspaces and remote compute")
         .version(ver_str)
         .disable_help_subcommand(false)
@@ -130,7 +102,38 @@ pub(crate) fn build_root_command(binary_name: &str, dynamic_commands: Vec<Comman
                 .global(true)
                 .action(ArgAction::SetTrue)
                 .help("Disable terminal colour"),
-        );
+        )
+}
+
+/// Injectable runtime dependencies for [`run_app`].
+pub(crate) struct AppDeps {
+    /// Invoked binary name (`"sw"` or `"somewhere"`).
+    pub(crate) binary_name: String,
+    /// Resolved daemon socket, store, state dir, intents dir, and context.
+    pub(crate) daemon: DaemonPaths,
+    /// Current host vs guest role.
+    pub(crate) role: Role,
+    /// Process runner (`home(process)`).
+    pub(crate) runner: Arc<dyn CommandRunner>,
+    /// Whether to mount dynamic commands from `swd`'s registry View.
+    pub(crate) mount_registry: bool,
+    /// Optional explicit registry cache path (primarily for tests).
+    pub(crate) registry_cache_path: Option<PathBuf>,
+    /// Cooperative cancellation flag wired to signals in production.
+    pub(crate) cancel: Arc<AtomicBool>,
+    /// Working directory used for context directory-prefix matching.
+    pub(crate) cwd: PathBuf,
+    /// Home directory override (hermetic tests set a tempdir).
+    pub(crate) home_dir: Option<PathBuf>,
+    /// `SOMEWHERE_CONTEXT` value, when set.
+    pub(crate) env_context: Option<String>,
+    /// `SOMEWHERE_BACKEND` value, when set.
+    pub(crate) env_backend: Option<String>,
+}
+
+/// Builds the complete multicall root [`Command`], optionally including dynamic registry commands.
+pub(crate) fn build_root_command(binary_name: &str, dynamic_commands: Vec<Command>) -> Command {
+    let mut root = build_root_shell(binary_name);
 
     for cmd in sw_client_cli_workspace::core_commands() {
         root = root.subcommand(cmd);
@@ -193,7 +196,7 @@ pub(crate) fn build_root_command(binary_name: &str, dynamic_commands: Vec<Comman
     root
 }
 
-fn version_command() -> Command {
+pub(crate) fn version_command() -> Command {
     Command::new("version").about("Show Somewhere build and runtime identity")
 }
 
@@ -208,7 +211,7 @@ fn completion_command() -> Command {
         )
 }
 
-fn internal_command() -> Command {
+pub(crate) fn internal_command() -> Command {
     let mut cmd = Command::new("internal")
         .hide(true)
         .about("Internal release verification, host role, and code generation helpers")
@@ -225,31 +228,59 @@ fn internal_command() -> Command {
 
 /// Runs a full CLI invocation and returns the process exit status.
 pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> i32 {
-    let rewritten = rewrite_shorthand(raw_args);
-    let pre = prescan_global_flags(&rewritten);
-
-    let startup_ctx = resolve_startup_context(
-        pre.context.as_deref(),
-        deps.env_context.as_deref(),
-        pre.config.as_deref(),
-        deps.home_dir.as_deref(),
-        &deps.cwd,
-    );
-    deps.daemon.context_name = startup_ctx.clone();
-    if let Some(explicit) = pre.context.as_deref().filter(|s| !s.trim().is_empty()) {
-        deps.daemon.explicit_context = Some(explicit.trim().to_owned());
+    if matches!(raw_args, [flag] if flag == "--version" || flag == "-V") {
+        let _ = writeln!(
+            io.stdout,
+            "{} {}",
+            static_bin_name(&deps.binary_name),
+            cli_version_str()
+        );
+        return 0;
     }
 
-    let base_root = build_root_command(&deps.binary_name, Vec::new());
-    let static_name_set = collect_static_names(&base_root);
-    let static_names_vec: Vec<&str> = static_name_set.iter().map(String::as_str).collect();
-
-    let (mut root, mut dynamic_map) =
-        if deps.mount_registry && !should_skip_registry_mount(&rewritten, &static_names_vec) {
-            mount_dynamic_registry(base_root, &deps.daemon, deps.registry_cache_path.as_deref())
-        } else {
-            (base_root, BTreeMap::new())
+    let rewritten = rewrite_shorthand(raw_args);
+    if let Some((output_raw, quiet)) = try_fast_version(&rewritten) {
+        let mut tracker = TrackingWriter::new(io.stdout);
+        let format = match resolve_output_format(&output_raw, quiet) {
+            Ok(fmt) => fmt,
+            Err(cli_err) => return emit_error(&mut tracker, io.stderr, None, &cli_err),
         };
+        return match write_version(&mut tracker, &deps.binary_name, format) {
+            Ok(()) => 0,
+            Err(cli_err) => {
+                let structured =
+                    matches!(format, Format::Json | Format::Yaml | Format::Jsonl).then_some(format);
+                emit_error(&mut tracker, io.stderr, structured, &cli_err)
+            }
+        };
+    }
+
+    let pre = prescan_global_flags(&rewritten);
+    let skip_registry =
+        !deps.mount_registry || should_skip_registry_mount(&rewritten, STATIC_TOP_LEVEL_NAMES);
+
+    let (mut root, mut dynamic_map, startup_ctx) = if skip_registry {
+        let cmd = extract_first_subcommand_token(&rewritten)
+            .and_then(|first| build_root_command_for(&deps.binary_name, first))
+            .unwrap_or_else(|| build_root_command(&deps.binary_name, Vec::new()));
+        (cmd, BTreeMap::new(), None)
+    } else {
+        let startup_ctx = resolve_startup_context(
+            pre.context.as_deref(),
+            deps.env_context.as_deref(),
+            pre.config.as_deref(),
+            deps.home_dir.as_deref(),
+            &deps.cwd,
+        );
+        deps.daemon.context_name = startup_ctx.clone();
+        if let Some(explicit) = pre.context.as_deref().filter(|s| !s.trim().is_empty()) {
+            deps.daemon.explicit_context = Some(explicit.trim().to_owned());
+        }
+        let base_root = build_root_command(&deps.binary_name, Vec::new());
+        let (mounted, map) =
+            mount_dynamic_registry(base_root, &deps.daemon, deps.registry_cache_path.as_deref());
+        (mounted, map, Some(startup_ctx))
+    };
 
     let mut argv = Vec::with_capacity(rewritten.len() + 1);
     argv.push(deps.binary_name.clone());
@@ -304,17 +335,32 @@ pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> 
         .filter(|s| !s.trim().is_empty())
         .cloned();
 
-    let final_ctx = resolve_startup_context(
-        context_flag.as_deref(),
-        deps.env_context.as_deref(),
-        config_path.as_deref(),
-        deps.home_dir.as_deref(),
-        &deps.cwd,
-    );
+    let final_ctx = if let Some(prev) = startup_ctx.as_deref()
+        && context_flag.as_deref()
+            == pre
+                .context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        && config_path.as_deref() == pre.config.as_deref().filter(|p| !p.as_os_str().is_empty())
+    {
+        prev.to_owned()
+    } else {
+        resolve_startup_context(
+            context_flag.as_deref(),
+            deps.env_context.as_deref(),
+            config_path.as_deref(),
+            deps.home_dir.as_deref(),
+            &deps.cwd,
+        )
+    };
     deps.daemon.context_name = final_ctx.clone();
     deps.daemon.explicit_context = context_flag.clone();
 
-    if deps.mount_registry && !dynamic_map.is_empty() && final_ctx != startup_ctx {
+    if deps.mount_registry
+        && !dynamic_map.is_empty()
+        && startup_ctx.as_deref() != Some(final_ctx.as_str())
+    {
         let fresh_base = build_root_command(&deps.binary_name, Vec::new());
         let (remounted, map) = mount_dynamic_registry(
             fresh_base,
@@ -544,26 +590,7 @@ where
 }
 
 fn run_version(ctx: &mut CliCtx<'_>) -> CliResult<()> {
-    let info = version::current();
-    match ctx.opts.format {
-        Format::Json | Format::Yaml | Format::Jsonl => {
-            encode(ctx.io.stdout, ctx.opts.format, &info)
-        }
-        Format::Quiet => writeln!(ctx.io.stdout, "{}", info.version)
-            .map_err(|e| CliError::new("SW_IO", e.to_string())),
-        Format::Table => writeln!(
-            ctx.io.stdout,
-            "{} {} (commit: {}, built: {}, {}/{}, {})",
-            ctx.opts.binary_name,
-            info.version,
-            info.commit,
-            info.build_date,
-            info.os,
-            info.arch,
-            info.go_version
-        )
-        .map_err(|e| CliError::new("SW_IO", e.to_string())),
-    }
+    write_version(ctx.io.stdout, &ctx.opts.binary_name, ctx.opts.format)
 }
 
 fn run_completion(ctx: &mut CliCtx<'_>, root: &mut Command, matches: &ArgMatches) -> CliResult<()> {

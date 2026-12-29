@@ -198,7 +198,7 @@ fn cmd_fleet_overview(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<(
     if rows.is_empty() {
         return write_line(&mut *ctx.io.stdout, "no fleet machines found");
     }
-    let self_daemon = client.core().probe().ok().map(|i| i.id);
+    let self_daemon = client.probe().ok().map(|i| i.id);
     let unaccounted = read_unaccounted(&client)?;
     render_fleet_table(
         ctx,
@@ -533,7 +533,7 @@ fn cmd_trust(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         .unwrap_or("");
     let client = open_daemon(ctx)?;
     let tree = client
-        .core()
+        .core()?
         .fleet_convergence_tree(None)
         .map_err(sw_client_cli_core::daemon::core_err_to_cli)?;
     let filtered: Vec<_> = tree
