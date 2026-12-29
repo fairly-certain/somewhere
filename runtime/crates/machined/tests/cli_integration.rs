@@ -45,7 +45,10 @@ fn start_test_server(
     Arc<RegistryStore>,
     RuntimeServer,
 ) {
-    let tmp = TempDir::new().unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("swm-")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|_| TempDir::new().unwrap());
     let state_dir = tmp.path().join("state");
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
