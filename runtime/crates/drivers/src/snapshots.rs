@@ -315,6 +315,7 @@ fn parse_http_response(raw: &[u8]) -> CoreResult<(u16, Vec<u8>)> {
     Ok((status, raw[sep + 4..].to_vec()))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn file_digest(path: &Path) -> CoreResult<SnapshotFile> {
     let mut file = fs::File::open(path)
         .map_err(|err| CoreError::io(format!("open {}", path.display()), err))?;
@@ -328,7 +329,7 @@ fn file_digest(path: &Path) -> CoreResult<SnapshotFile> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn host_compatibility(attempt: &LaunchAttempt) -> CoreResult<SnapshotCompatibility> {
     let host_kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_owned())
