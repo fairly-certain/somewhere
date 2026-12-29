@@ -102,6 +102,10 @@ impl Verb for Bind {
             "Create a directed, both-end-fenced local loopback binding to a running machine or observed service with optional incarnation pinning and redacted L7 tap summaries.",
             "Bind a frontend, test runner, or agent to a specific backend incarnation (mode=pin) or follow clean restarts with transition tracking (mode=follow).",
         )
+        .prerequisite(
+            "running machine or observed service endpoint",
+            Some("Check sw://views/endpoints or sw://views/machines for the target service."),
+        )
         .example(json!({"machine": "int-9709", "service": "api", "consumer_scope": "fe-master", "mode": "pin", "tap": true}))
         .arguments(&[
             ("machine", "Target machine name (managed or observed)."),
@@ -248,6 +252,10 @@ impl Verb for Unbind {
             "Release a directed service binding and close its local loopback listener.",
             "Tear down an active binding created by ingress.bind.v1.",
         )
+        .prerequisite(
+            "active service binding",
+            Some("Check sw://views/bindings for the binding_id to release."),
+        )
         .example(json!({"binding_id": "bnd_1"}))
         .arguments(&[("binding_id", "Active binding ID to release.")])
         .cli(CliHint {
@@ -318,6 +326,10 @@ impl Verb for ObserveBindings {
         Described::new(
             "List active directed service bindings and their incarnation/fan-in status.",
             "Inspect active bindings in sw://views/bindings.",
+        )
+        .prerequisite(
+            "local swd daemon running",
+            Some("Check sw://views/daemon on the local host."),
         )
         .example(json!({}))
         .cli(CliHint {
@@ -439,6 +451,10 @@ impl Verb for Witness {
         Described::new(
             "Probe a bound or addressed service with a fresh nonce and produce an epistemic witness distinguishing Declared, Observed, IndependentlyConfirmed, and Unknown.",
             "Verify which backend incarnation and revision actually answered a request, including shared fan-in and recent redacted tap summaries.",
+        )
+        .prerequisite(
+            "active binding or running target service",
+            Some("Check sw://views/bindings or sw://views/endpoints for the target."),
         )
         .example(json!({"binding_id": "bnd_1", "expected_revision": "rev-abc", "probe_path": "/healthz"}))
         .arguments(crate::binding_types::WITNESS_ARGUMENTS)

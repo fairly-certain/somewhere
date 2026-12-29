@@ -5,6 +5,7 @@ Attach an already-running loopback host listener to the local ingress mux proxy 
 - Effect: idempotent_write; holds a workflow Lease.
 - Use when: Expose a dev server managed outside Somewhere (for example in tmux) at http://<service>--<machine>[.<realm>].sw.localhost:<mux_port>/ without adopting its process lifecycle.
 - Avoid when: Routing a Somewhere-managed machine: declare its route in ~/.config/somewhere/routes instead.
+- Prerequisite, listening loopback TCP port: Verify the port (>= 1024) via ingress.listeners.observe.v1.
 - Arguments:
   - `machine` string, required: Target host label matching [a-z0-9][a-z0-9-]{0,62}.
   - `port` integer, required: Already-listening loopback TCP port (1024..=65535).

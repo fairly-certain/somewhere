@@ -58,6 +58,10 @@ impl Verb for Rebind {
             "Atomically rebind an existing directed service binding in place, preserving its binding_id and listen_port.",
             "Refresh a binding's pinned incarnation after an expected restart, or switch mode/tap/TTL without tearing down its local listener.",
         )
+        .prerequisite(
+            "active service binding",
+            Some("Check sw://views/bindings for the binding_id created by ingress.bind.v1."),
+        )
         .example(json!({"binding_id": "bnd_1", "expected_incarnation": "boot:pid:1234:5678", "ttl_seconds": 14400}))
         .arguments(&[
             ("binding_id", "Active binding ID to rebind in place."),

@@ -4,6 +4,7 @@ Probe a bound or addressed service with a fresh nonce and produce an epistemic w
 
 - Effect: repeatable_read.
 - Use when: Verify which backend incarnation and revision actually answered a request, including shared fan-in and recent redacted tap summaries.
+- Prerequisite, active binding or running target service: Check `sw mcp read bindings` or `sw mcp read endpoints` for the target.
 - Arguments:
   - `binding_id`: Active binding ID to witness (or supply both machine and service).
   - `expected_revision`: Optional revision identifier to compare against the responding service.

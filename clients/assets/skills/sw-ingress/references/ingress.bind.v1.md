@@ -4,6 +4,7 @@ Create a directed, both-end-fenced local loopback binding to a running machine o
 
 - Effect: idempotent_write; holds a workflow Lease.
 - Use when: Bind a frontend, test runner, or agent to a specific backend incarnation (mode=pin) or follow clean restarts with transition tracking (mode=follow).
+- Prerequisite, running machine or observed service endpoint: Check `sw mcp read endpoints` or `sw mcp read machines` for the target service.
 - Arguments:
   - `machine` string, required: Target machine name (managed or observed).
   - `service` string, required

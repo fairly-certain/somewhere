@@ -91,6 +91,10 @@ impl Verb for Attach {
             "Expose a dev server managed outside Somewhere (for example in tmux) at http://<service>--<machine>[.<realm>].sw.localhost:<mux_port>/ without adopting its process lifecycle.",
         )
         .avoid_when("Routing a Somewhere-managed machine: declare its route in ~/.config/somewhere/routes instead.")
+        .prerequisite(
+            "listening loopback TCP port",
+            Some("Verify the port (>= 1024) via ingress.listeners.observe.v1."),
+        )
         .example(json!({
             "machine": "tmux-app",
             "service": "web",
@@ -233,6 +237,10 @@ impl Verb for Detach {
         Described::new(
             "Detach an observed host listener route without killing or signaling its process.",
             "Stop routing http://<service>--<machine>[.<realm>].sw.localhost:<mux_port>/ while leaving the underlying listener running.",
+        )
+        .prerequisite(
+            "attached observed listener route",
+            Some("Check sw://views/endpoints for observed routes attached via ingress.attach.v1."),
         )
         .example(json!({"machine": "tmux-app", "service": "web"}))
         .arguments(&[

@@ -4,6 +4,7 @@ Atomically rebind an existing directed service binding in place, preserving its 
 
 - Effect: idempotent_write; holds a workflow Lease.
 - Use when: Refresh a binding's pinned incarnation after an expected restart, or switch mode/tap/TTL without tearing down its local listener.
+- Prerequisite, active service binding: Check `sw mcp read bindings` for the binding_id created by ingress.bind.v1.
 - Arguments:
   - `binding_id` string, required: Active binding ID to rebind in place.
   - `expected_incarnation`: Optional incarnation required to match the live target before rebinding.

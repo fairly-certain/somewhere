@@ -168,6 +168,10 @@ impl Verb for Enroll {
             "Enroll an existing local host directory as a hostdir machine without copying or isolating files.",
             "Invoked by sw machine enroll to register a local folder with optional realm and routes.",
         )
+        .prerequisite(
+            "existing local directory path",
+            Some("Confirm the target folder exists on the local host before enrolling."),
+        )
         .example(json!({"name": "my-app", "path": "/path/to/my-app"}))
         .arguments(&[
             ("name", "Enrolled machine name ([a-z0-9][a-z0-9-]{0,62})."),
@@ -259,6 +263,10 @@ impl Verb for Detach {
         Described::new(
             "Detach an enrolled host directory and stop its tracked processes without deleting files.",
             "Invoked by sw machine detach to remove an enrolled hostdir record while preserving all folder contents.",
+        )
+        .prerequisite(
+            "enrolled hostdir machine",
+            Some("Check sw://views/machines for the enrolled hostdir name to detach."),
         )
         .example(json!({"name": "my-app"}))
         .arguments(&[("name", "Name of the enrolled host directory to detach.")])

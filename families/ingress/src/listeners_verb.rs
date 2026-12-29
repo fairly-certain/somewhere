@@ -45,6 +45,10 @@ impl Verb for ObserveListeners {
             "Scan local loopback and wildcard listening TCP ports (>= 1024) on demand without reading process argv or environment variables.",
             "Discover running local services to inspect or attach via ingress.attach.v1.",
         )
+        .prerequisite(
+            "local swd daemon running",
+            Some("Check sw://views/daemon on the local host."),
+        )
         .example(json!({}))
         .cli(CliHint {
             path: Some(vec!["ingress".into(), "listeners".into()]),
