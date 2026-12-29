@@ -14,8 +14,8 @@ use sw_core::{Composer, DriverConfig};
 use sw_kernel::policy::{Layer, Policy, Saved};
 use sw_kernel::{
     CapabilityDecl, CapabilityName, Code, ContextId, Effect, EffectCall, EffectError, EffectFuture,
-    Execute, Intent, IntentKey, KernelConfig, OperationId, Principal, Rate, Receipt, Recurrence,
-    Retention, RngIds, SchemaDoc, SourceBudget, ViewRequest, reason,
+    Execute, Intent, IntentKey, KernelConfig, Live, OperationId, OperationState, Principal, Rate,
+    Receipt, Recurrence, Retention, RngIds, SchemaDoc, SourceBudget, ViewRequest, reason,
 };
 
 use crate::readiness::{self, CHECK, Installed, Running, SUBJECT, Store};
@@ -89,15 +89,31 @@ async fn wait_for_failures(
     ctx_b_op: OperationId,
 ) {
     let mut changes = daemon.feed().changes();
-    for _ in 0..40 {
+    for _ in 0..200 {
         let failing = daemon.failing_schedules().await.expect("failing_schedules");
         if failing.iter().any(|s| s.operation == default_op)
             && failing.iter().any(|s| s.operation == ctx_b_op)
         {
             return;
         }
-        clock.advance(SignedDuration::from_secs(1000));
-        daemon.tick();
+        // Only advance the manual clock once neither scheduled operation has an
+        // attempt actively running; jumping past the 600s read timeout mid-attempt
+        // produces SW_EFFECT_TIMEOUT instead of AlwaysFail's diagnostic error.
+        let mut active = false;
+        for op in [default_op, ctx_b_op] {
+            if let Some(read) = daemon.operation(op).await.expect("operation")
+                && matches!(
+                    read.record.state,
+                    OperationState::Live(Live::Accepted | Live::Running)
+                )
+            {
+                active = true;
+            }
+        }
+        if !active {
+            clock.advance(SignedDuration::from_secs(60));
+            daemon.tick();
+        }
         if changes.changed().await.is_err() {
             break;
         }

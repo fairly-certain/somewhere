@@ -698,8 +698,13 @@ for line in sys.stdin:
 }
 
 pub(crate) fn run_reinstall_signed_trust_update_and_rollback_gate() {
-    if cfg!(target_os = "macos") {
-        // Tier-2 untrusted confinement is Linux-only (`bwrap` + cgroup v2).
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    if let Err(why) = sw_extensions::scope::available(runtime_dir.as_deref()) {
+        // Tier-2 untrusted confinement requires Linux `bwrap` + systemd user scope;
+        // skip cleanly on macOS or headless CI containers without a user bus.
+        eprintln!(
+            "skipping reinstall_signed_v1_updates_trust_in_place_and_rolls_back_on_current_failure: {why}"
+        );
         return;
     }
     let rt = tokio::runtime::Builder::new_multi_thread()

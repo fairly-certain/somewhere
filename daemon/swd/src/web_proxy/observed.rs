@@ -364,11 +364,10 @@ impl ObservedStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn auto_discovered_observed_incarnation_is_not_frozen_on_disk_and_refreshes_live() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

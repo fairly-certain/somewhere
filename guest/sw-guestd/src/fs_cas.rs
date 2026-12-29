@@ -95,6 +95,16 @@ fn scan_count_for_test(id: StoreId) -> u64 {
     state.scan_count
 }
 
+#[cfg(test)]
+fn reset_store_for_test(id: StoreId) {
+    // A freshly created temp dir can recycle a `(st_dev, st_ino)` previously deleted by an
+    // earlier test in the same binary; clear any stale cached accounting state before asserting.
+    let mut map = CAS_STORES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(stores) = map.as_mut() {
+        stores.remove(&id);
+    }
+}
+
 pub(crate) fn next_temp_name() -> String {
     let n = CAS_TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
     format!(".sw-cas-{}-{n}.tmp", std::process::id())
@@ -988,6 +998,7 @@ mod tests {
         let home = base.to_str().unwrap();
         let store = open_cas_store(home).unwrap();
         let id = store_id(&store).unwrap();
+        reset_store_for_test(id);
 
         // First put performs one initial shard scan to seed the tracked total.
         // Subsequent puts under the budget must NOT walk all shard directories.
@@ -1030,6 +1041,7 @@ mod tests {
         let home = base.to_str().unwrap();
         let store = open_cas_store(home).unwrap();
         let id = store_id(&store).unwrap();
+        reset_store_for_test(id);
         let budget = 500u64;
 
         let handles: Vec<_> = (0u8..12)
