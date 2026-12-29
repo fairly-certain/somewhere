@@ -56,7 +56,8 @@ fn start_test_server(
     std::fs::create_dir(&sock_dir).unwrap();
     std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
     let socket = sock_dir.join("api.sock");
-    let gid = rustix::process::getegid().as_raw();
+    use std::os::unix::fs::MetadataExt as _;
+    let gid = std::fs::metadata(&sock_dir).unwrap().gid();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store = Arc::new(RegistryStore::open(&state_dir, clock).unwrap());
     let drivers = Arc::new(HostDrivers::fake());

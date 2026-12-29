@@ -71,7 +71,10 @@ pub(crate) fn dispatch(m: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
 fn cmd_machined(sub: &ArgMatches) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = sub;
+        let _ = (
+            sub,
+            std::marker::PhantomData::<sw_machined_server::ServeOptions>,
+        );
         bail!("the Forge host runtime must run as a Linux system service");
     }
     #[cfg(target_os = "linux")]
