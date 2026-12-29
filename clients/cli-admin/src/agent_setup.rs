@@ -191,3 +191,136 @@ fn parse_client_filter(raw: &[String]) -> CliResult<Option<BTreeSet<String>>> {
     }
     Ok(Some(allowed))
 }
+
+/// Dispatches `sw agent grant`: submits `kernel.delegation.grant.v1` with RFC3339 `expires`,
+/// waits until the grant holds its delegation (waiting on `time`) rather than until expiry,
+/// and prints the delegation block as JSON.
+pub(crate) fn dispatch_grant(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    use serde_json::Value;
+    use sw_client_cli_core::daemon::{new_intent_key, refusal_to_cli, submission_outcome_error};
+    use sw_client_cli_core::output::{Format, encode};
+    use sw_client_core::{HostClock as _, Outcome, SystemClock};
+
+    let ceiling = crate::helpers::opt_str(sub, "ceiling").unwrap_or_default();
+    let dur =
+        crate::helpers::parse_duration_str(crate::helpers::opt_str(sub, "expires").unwrap_or(""))?;
+    if dur.is_zero() {
+        return Err(CliError::new(
+            "SW_GRANT_EXPIRY",
+            "--expires is a positive duration such as 2h",
+        ));
+    }
+    let harness = crate::helpers::opt_str(sub, "harness").unwrap_or("claude");
+    let run = crate::helpers::opt_str(sub, "run")
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let k = new_intent_key();
+            let suffix = k.strip_prefix("cli-").unwrap_or(&k).to_ascii_lowercase();
+            format!("agent:{harness}/run-{suffix}")
+        });
+
+    let now_s = SystemClock.now_ms().div_euclid(1000);
+    let expires_s = now_s.saturating_add(i64::try_from(dur.as_secs()).unwrap_or(i64::MAX));
+    let expires_ts = jiff::Timestamp::from_second(expires_s)
+        .map_err(|e| CliError::new("SW_GRANT_EXPIRY", format!("invalid expiry timestamp: {e}")))?
+        .to_string();
+
+    let payload = json!({
+        "run": run,
+        "ceiling": ceiling,
+        "expires": expires_ts,
+    });
+    let args_json = serde_json::to_string(&payload)
+        .map_err(|e| CliError::new("SW_INTENT_ARGUMENTS", e.to_string()))?;
+    let client = crate::helpers::open_daemon(ctx)?;
+    let submission =
+        client.submit_intent(sw_names::KERNEL_DELEGATION_GRANT_V1, &args_json, None, None)?;
+    if let Some(ref refusal) = submission.refusal {
+        if ctx.opts.format.is_structured()
+            && let Ok(val) = serde_json::from_str::<Value>(&refusal.body)
+        {
+            encode(ctx.io.stdout, ctx.opts.format, &val)?;
+        }
+        return Err(refusal_to_cli(
+            refusal,
+            submission.operation.as_ref().map(|o| o.id.as_str()),
+        ));
+    }
+    if submission.outcome != Outcome::Accepted {
+        return Err(submission_outcome_error(
+            &submission.intent.key,
+            submission.outcome,
+            submission.reason,
+            submission.operation.as_ref(),
+            submission.refusal.as_ref(),
+        ));
+    }
+    let mut op = submission.operation.ok_or_else(|| {
+        CliError::new("SW_DAEMON_PROTOCOL", "accepted grant carried no operation")
+    })?;
+    let op_id = op.id.clone();
+
+    let body: Value = loop {
+        let parsed: Value = serde_json::from_str(&op.body).map_err(|e| {
+            CliError::new("SW_DAEMON_PROTOCOL", format!("decode grant operation: {e}"))
+        })?;
+        if op.terminal {
+            if op.state == "succeeded" {
+                break parsed;
+            }
+            let err_obj = parsed.pointer("/result/error");
+            let code = err_obj
+                .and_then(|e| e.get("reason").or_else(|| e.get("code")))
+                .and_then(Value::as_str)
+                .unwrap_or("SW_GRANT_FAILED");
+            let msg = err_obj
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("delegation grant failed");
+            return Err(CliError::new(code.to_owned(), msg).with_operation(&op_id));
+        }
+        if op.state == "waiting" {
+            let waiting_on = parsed.pointer("/waiting/on").and_then(Value::as_str);
+            if waiting_on == Some("time") {
+                break parsed;
+            }
+            return Err(CliError::new(
+                "SW_APPROVAL_REQUIRED",
+                format!("grant {op_id} is waiting for approval"),
+            )
+            .with_operation(&op_id)
+            .with_hint(format!(
+                "Answer it with `sw operation answer {op_id} --once`."
+            )));
+        }
+        SystemClock.sleep_ms(25);
+        op = client.operation_raw(&op_id)?;
+    };
+
+    let granted_by = body
+        .get("decisions")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CliError::new("SW_GRANT_DECISION", format!("{op_id} holds no Decision")))?;
+    let person = body
+        .pointer("/intent/principal")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let out = json!({
+        "principal": run,
+        "operation": op_id,
+        "delegation": {
+            "for": person,
+            "ceiling": ceiling,
+            "expires": expires_ts,
+            "granted_by": granted_by,
+        }
+    });
+    let _ = writeln!(
+        ctx.io.stderr,
+        "Delegated {ceiling} to {run} until {expires_ts}"
+    );
+    encode(ctx.io.stdout, Format::Json, &out)
+}

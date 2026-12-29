@@ -207,7 +207,8 @@ pub(crate) fn aws_command() -> Command {
         )
         .subcommand(
             Command::new("session")
-                .arg(Arg::new("profile").long("profile"))
+                .alias("status")
+                .about("Show the configured session as swd last verified it with AWS STS")
                 .arg(refresh_arg()),
         )
         .subcommand(
@@ -234,13 +235,49 @@ pub(crate) fn dispatch_aws(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliRes
             Ok(())
         }
         Some(("session", sub)) => {
-            let doc = observe_view(
-                ctx,
-                "accounts",
-                flag_bool(sub, "refresh"),
-                &[("account", "aws")],
-            )?;
-            emit_view(ctx, &doc, &[("ACCOUNT", "account"), ("STATE", "state")])
+            let doc = observe_view(ctx, "aws", flag_bool(sub, "refresh"), &[])?;
+            let sessions: Vec<&Value> = doc
+                .rows
+                .iter()
+                .map(|r| r.get("current").unwrap_or(r))
+                .collect();
+            if ctx.opts.format.is_structured() {
+                sw_client_cli_core::output::encode(
+                    ctx.io.stdout,
+                    ctx.opts.format,
+                    &doc.first_page,
+                )?;
+            } else if ctx.opts.format != sw_client_cli_core::output::Format::Quiet {
+                let unwrapped: Vec<Value> = sessions.iter().map(|v| (*v).clone()).collect();
+                crate::helpers::render_view_table(
+                    ctx.io.stdout,
+                    ctx.opts.no_color,
+                    &unwrapped,
+                    &[
+                        ("PROFILE", "profile"),
+                        ("STATE", "state"),
+                        ("EXPIRES", "expires_at"),
+                        ("MESSAGE", "message"),
+                    ],
+                )?;
+            }
+            for s in &sessions {
+                if s.get("state").and_then(Value::as_str) != Some("valid") {
+                    let msg = s
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| s.get("problem").and_then(Value::as_str))
+                        .unwrap_or("AWS session is not valid");
+                    return Err(CliError::new("SW_AWS_SESSION_INVALID", msg));
+                }
+            }
+            if sessions.is_empty() {
+                return Err(CliError::new(
+                    "SW_AWS_SESSION_UNCHECKED",
+                    "swd has not checked the AWS session yet",
+                ));
+            }
+            Ok(())
         }
         Some(("sync", sub)) => {
             let all = flag_bool(sub, "all");

@@ -18,8 +18,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/atomicfile"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/capability"
 )
 
 // Case is what the person does between the two halves.

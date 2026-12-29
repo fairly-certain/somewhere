@@ -13,7 +13,7 @@ SOMEWHERE_GATES_RUN ?=
 # The statechart check below reads these two gates' journals even for a scoped Go run.
 GATES_JOURNAL_TESTS := ^TestTheCLIsProvisionRunsAsAComposite|^TestACancelledCreateStopsTheMachineItBootedAndItsUndoDeletesIt
 swd-rust-gates:
-	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 $(if $(SOMEWHERE_GATES_RUN),-run '$(SOMEWHERE_GATES_RUN)|$(GATES_JOURNAL_TESTS)') ./internal/gates/ ./cmd/sw-eval/
+	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 $(if $(SOMEWHERE_GATES_RUN),-run '$(SOMEWHERE_GATES_RUN)|$(GATES_JOURNAL_TESTS)') ./internal/gates/
 	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 \
 		cargo test -p sw-scenario --locked --test statechart -- the_gates_journals --nocapture
 	SOMEWHERE_GATES_REQUIRED=1 \

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
 )
 
 // establishCapability is the Operation Intent that establishes a restored daemon's

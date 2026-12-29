@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/extensions/testconn"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // Slice 8 against the Rust forged (rust-r2.md, commit 22): the module lifecycle over the

@@ -17,14 +17,10 @@ var domains = map[string]string{
 var notDomains = map[string]string{
 	"pkg/kernel":          "the kernel's vocabulary as Go clients speak it",
 	"internal/boundary":   "this check",
-	"internal/checktier":  "shared development tooling: selects smoke and targeted checks from a change",
-	"internal/worktree":   "shared development tooling: the agent worktrees and their pre-commit hook caches",
-	"internal/scorecard":  "the quality loop's measurement record and its ratchets, used by tests and forge-scorecard",
-	"internal/lane":       "shared development tooling: the lanes' path-ownership map, read by forge-lane and the pre-commit hook",
-	"internal/landqueue":  "shared development tooling: the local merge queue behind make land",
-	"internal/register":   "shared development tooling: the findings and implementation-log registers, one file an entry, used by forge-register",
+	"internal/scorecard":  "the quality loop's measurement record and its known failures, used by the cut gates",
 	"internal/gates":      "the cut gates' suites against the Rust forged, run by make forged-rust",
-	"internal/drill":      "the service-boundary drill: a client of forged's socket that judges a sleep, a logout or a restart, used by cmd/boundary-drill and the cut gates",
+	"internal/drill":      "the service-boundary drill: a client of forged's socket that judges a sleep, a logout or a restart, used by the cut gates",
+	"internal/gatetypes":  "slim gate-local copies of contract, kernel, capability, wait, and atomicfile types decoupled from clients/cli",
 	"pkg/cli":             "adapter: Cobra commands",
 	"pkg/contract":        "adapter: generated wire types",
 	"internal/dashboard":  "adapter: the web dashboard",
@@ -41,7 +37,6 @@ var notDomains = map[string]string{
 	"internal/atomicfile": "infrastructure: atomic file replacement for runtime sidecar",
 	"pkg/config":          "infrastructure: configuration",
 	"internal/forward":    "infrastructure: SSH ControlMaster sessions",
-	"internal/eval":       "separate tool: the agent evaluation harness behind forge-eval",
 	"internal/netenv":     "infrastructure: host CA bundles, proxy environment, and interface-bound socket dialing",
 	"internal/progress":   "infrastructure: lifecycle stages",
 	"internal/reference":  "infrastructure: ticket and machine references",
@@ -67,6 +62,4 @@ var domainEdges = map[string]string{
 var contractImporters = map[string]string{
 	"internal/gates": "the cut gates decode the Rust forged's answers as the contract's types (rust-r2.md)",
 	"internal/drill": "the drill reads forged's socket by the contract's version and Operation states (durability/unattended-recovery.md)",
-	"cmd/sw-eval":    "the evaluation's composition root reaches forged's socket and MCP export by the contract's headers",
-	"internal/eval":  "the evaluation's MCP client speaks forged's export by the contract's MCP revision and headers",
 }

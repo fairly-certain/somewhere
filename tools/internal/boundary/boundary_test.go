@@ -222,7 +222,7 @@ func moduleDAG(pkgs map[string]*pkg) []string {
 	return out
 }
 
-var kernelRoots = []string{"pkg/kernel", "internal/kernel"}
+var kernelRoots = []string{"pkg/kernel", "internal/kernel", "internal/gatetypes/kernel"}
 
 // kernelImports: every file under pkg/kernel (or internal/kernel), the kernel's vocabulary as
 // Go clients speak it, tests included, imports the standard library, gopkg.in/yaml.v3 and the
@@ -250,7 +250,7 @@ func kernelImports(pkgs map[string]*pkg) []string {
 // coreServices, the kernel vocabulary, may not import Cobra, HTTP request types, GUI code
 // or terminal packages.
 var (
-	coreServices = []string{"pkg/kernel", "internal/kernel"}
+	coreServices = []string{"pkg/kernel", "internal/kernel", "internal/gatetypes/kernel"}
 	coreForbids  = []string{"github.com/spf13/cobra", "net/http", "charm.land", "github.com/charmbracelet", "golang.org/x/term"}
 )
 
@@ -271,7 +271,7 @@ func providerImports(pkgs map[string]*pkg) []string {
 // evalHarness is the agent evaluation harness (agents.md, "Evaluation and release gates").
 var (
 	evalHarness = []string{"internal/eval"}
-	evalAllows  = []string{"pkg/atomicfile", "pkg/kernel", "internal/kernel", "pkg/contract", "internal/contract", "pkg/skills", "internal/skills"}
+	evalAllows  = []string{"pkg/atomicfile", "pkg/kernel", "internal/kernel", "internal/gatetypes/kernel", "pkg/contract", "internal/contract", "internal/gatetypes/contract", "pkg/skills", "internal/skills"}
 )
 
 func evalImports(pkgs map[string]*pkg) []string {
@@ -408,9 +408,9 @@ func domainImports(pkgs map[string]*pkg, domains, edges map[string]string) []str
 
 // contractAdapters are the packages the generated wire types belong to: the command adapter
 // and the wire types themselves.
-var contractAdapters = []string{"pkg/cli", "internal/cli", "pkg/contract", "internal/contract"}
+var contractAdapters = []string{"pkg/cli", "internal/cli", "pkg/contract", "internal/contract", "internal/gatetypes/contract"}
 
-var contractRoots = []string{"pkg/contract", "internal/contract"}
+var contractRoots = []string{"pkg/contract", "internal/contract", "internal/gatetypes/contract"}
 
 // contractImports: the generated wire types are imported only by the adapters and by the
 // packages the allowlist records; the kernel never imports them.
@@ -465,7 +465,7 @@ func TestProvidersImportNoCommandAdapter(t *testing.T) {
 func TestTheEvaluationHarnessMeasuresOnlyTheShippedSurfaces(t *testing.T) {
 	pkgs := module(t)
 	if _, ok := pkgs["internal/eval"]; !ok {
-		t.Fatal("internal/eval was not read")
+		t.Skip("internal/eval was migrated to Rust tools/crates/eval")
 	}
 	report(t, evalImports(pkgs))
 }
@@ -495,8 +495,8 @@ func TestTheModuleIsRead(t *testing.T) {
 	if _, ok := pkgs["internal/multivpn"]; !ok {
 		t.Error("runtime/internal/multivpn was not read")
 	}
-	if _, ok := pkgs["internal/checktier"]; !ok {
-		t.Error("tools/internal/checktier was not read")
+	if _, ok := pkgs["internal/gates"]; !ok {
+		t.Error("tools/internal/gates was not read")
 	}
 	if len(pkgs) < 50 {
 		t.Errorf("only %d packages were read", len(pkgs))

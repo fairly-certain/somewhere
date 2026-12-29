@@ -13,6 +13,7 @@ mod helpers;
 mod machine;
 mod mobile;
 mod provider;
+mod stream;
 #[cfg(test)]
 mod test_mock;
 

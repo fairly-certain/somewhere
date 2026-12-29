@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/atomicfile"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/atomicfile"
 )
 
 // AwayFor is how long the person must stay away so the drill's due wait falls due while

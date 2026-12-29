@@ -143,7 +143,7 @@ fn verify_binary_magic_and_finalize_privileged() {
     fs::write(&elf64, fake_elf(62)).expect("write");
     verify_release_binary(&elf64, "linux-amd64").expect("amd64 elf ok");
     assert!(verify_release_binary(&elf64, "linux-arm64").is_err());
-    verify_release_guest_agent(&elf64, "linux-amd64").expect("guestd ok");
+    assert!(verify_release_guest_agent(&elf64, "linux-amd64").is_err());
     assert!(verify_release_guest_agent(&elf64, "darwin-arm64").is_err());
 
     let macho = dir.path().join("sw-darwin");

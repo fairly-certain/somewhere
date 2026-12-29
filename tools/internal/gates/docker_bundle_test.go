@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // recordedBody is the body of the engine's answer recorded under name.

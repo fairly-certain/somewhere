@@ -161,11 +161,68 @@ pub(crate) fn cmd_list(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     let rows: Vec<ResolvedMachine> = view
         .rows
         .iter()
-        .filter_map(ResolvedMachine::from_view_row)
-        .filter(|m| show_all || m.owner.is_empty() || m.host == "local")
+        .filter_map(|raw| {
+            let m = ResolvedMachine::from_view_row(raw)?;
+            let source = raw
+                .get("source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&m.provider_instance);
+            if show_all || !source.contains('/') {
+                Some(m)
+            } else {
+                None
+            }
+        })
         .collect();
     if ctx.opts.format.is_structured() {
-        let vals: Vec<Value> = rows.iter().map(|r| r.raw.clone()).collect();
+        let vals: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let platform = r.raw.get("platform").and_then(Value::as_str).unwrap_or("");
+                let arch = platform.split_once('-').map_or("", |(_, a)| a);
+                let fleet = r.raw.get("fleet");
+                let title = fleet
+                    .and_then(|f| f.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let sw_version = fleet
+                    .and_then(|f| f.get("sw_version"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r.raw.get("guestd_version").and_then(Value::as_str))
+                    .unwrap_or("");
+                let stuck = fleet
+                    .and_then(|f| f.get("stuck"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".to_owned(), json!(r.external_id));
+                obj.insert("name".to_owned(), json!(r.name));
+                obj.insert("provider".to_owned(), json!(r.provider));
+                obj.insert("state".to_owned(), json!(r.observed));
+                if !arch.is_empty() {
+                    obj.insert("arch".to_owned(), json!(arch));
+                }
+                if !r.address.is_empty() {
+                    obj.insert("address".to_owned(), json!(r.address));
+                }
+                if !title.is_empty() {
+                    obj.insert("title".to_owned(), json!(title));
+                }
+                if !sw_version.is_empty() {
+                    obj.insert("sw_version".to_owned(), json!(sw_version));
+                }
+                if stuck {
+                    obj.insert("stuck".to_owned(), json!(true));
+                }
+                if show_all {
+                    obj.insert("purpose".to_owned(), json!("development"));
+                    obj.insert("host".to_owned(), json!(r.host));
+                }
+                Value::Object(obj)
+            })
+            .collect();
         return write_structured(ctx, &vals);
     }
     if ctx.opts.format == Format::Quiet || ctx.opts.quiet {

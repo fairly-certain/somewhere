@@ -12,11 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // event is one server-sent event: its id, its event name and its data.
@@ -170,35 +169,32 @@ func TestForgeLogsFollowsAMachinesLogFromTheRustForged(t *testing.T) {
 	starts := newStartIntents(t, h)
 	starts.settle(t, starts.submit(t, "wake-int-9313", "fake/int-9313"))
 	appendLog(t, h, "fake/int-9313", "mis", "2026-11-07T09:00:00Z INFO mis started", "2026-11-07T09:00:01Z ERROR a failure")
-	// The CLI's own home: the harness's forge.yaml configures the fake kind, which the CLI's
+	// The CLI's own home: the harness's config configures the fake kind, which the CLI's
 	// configuration does not know.
-	t.Setenv("HOME", t.TempDir())
-
+	home := t.TempDir()
+	bin, err := cliBinary()
+	if err != nil {
+		t.Fatalf("build somewhere CLI: %v", err)
+	}
 	var out, errs bytes.Buffer
-	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: h.Socket, ContextName: "default"})
-	root.SetArgs([]string{"logs", "int-9313", "mis", "--filter", "error"})
-	root.SetOut(&out)
-	root.SetErr(&errs)
-	if err := root.Execute(); err != nil {
-		t.Fatalf("forge logs: %v\n%s", err, errs.String())
+	if err := runSomewhere(t.Context(), bin, cliEnv(home, h.Socket, "", ""), &out, &errs, "logs", "int-9313", "mis", "--filter", "error"); err != nil {
+		t.Fatalf("somewhere logs: %v\n%s", err, errs.String())
 	}
 	if !strings.Contains(out.String(), "a failure") || strings.Contains(out.String(), "mis started") {
-		t.Fatalf("forge logs --filter error printed:\n%s", out.String())
+		t.Fatalf("somewhere logs --filter error printed:\n%s", out.String())
 	}
 	if !strings.Contains(errs.String(), "continue with --cursor") {
-		t.Fatalf("forge logs did not print the cursor to continue from:\n%s", errs.String())
+		t.Fatalf("somewhere logs did not print the cursor to continue from:\n%s", errs.String())
 	}
 
 	followed := &syncBuffer{}
 	var followErrs bytes.Buffer
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	follow := cli.NewRootCommand(cli.Dependencies{Out: followed, ErrOut: &followErrs, DaemonSocket: h.Socket, ContextName: "default"})
-	follow.SetArgs([]string{"logs", "fake/int-9313", "mis", "--follow", "-o", "json"})
-	follow.SetOut(followed)
-	follow.SetErr(&followErrs)
 	done := make(chan error, 1)
-	go func() { done <- follow.ExecuteContext(ctx) }()
+	go func() {
+		done <- runSomewhere(ctx, bin, cliEnv(home, h.Socket, "", ""), followed, &followErrs, "logs", "fake/int-9313", "mis", "--follow", "-o", "json")
+	}()
 	waitFor := func(text string) {
 		t.Helper()
 		if !wait.For(10*time.Second, func() bool { return strings.Contains(followed.String(), text) }) {

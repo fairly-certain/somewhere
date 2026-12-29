@@ -13,11 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // fakeConfig configures one fake instance holding two stopped machines.
@@ -124,25 +123,29 @@ func operationID(t *testing.T, data []byte) string {
 	return op.ID
 }
 
-// forge daemon status, the CLI's own command, names the Rust daemon's ID, epoch and build.
+// sw daemon status, the Rust CLI's own command, names the Rust daemon's ID, epoch and build.
 func TestForgeDaemonStatusNamesTheRustDaemon(t *testing.T) {
 	h := gates.Start(t, gates.Options{Config: fakeConfig})
 	daemon := daemonID(t, h)
-	t.Setenv("HOME", h.Home)
+	bin, err := cliBinary()
+	if err != nil {
+		t.Fatalf("build somewhere CLI: %v", err)
+	}
 	var out, errs bytes.Buffer
-	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: h.Socket, ContextName: "default"})
-	root.SetArgs([]string{"daemon", "status", "-o", "json"})
-	root.SetOut(&out)
-	root.SetErr(&errs)
-	if err := root.Execute(); err != nil {
-		t.Fatalf("forge daemon status: %v\n%s", err, errs.String())
+	if err := runSomewhere(t.Context(), bin, cliEnv(h.Home, h.Socket, "", ""), &out, &errs, "daemon", "status", "-o", "json"); err != nil {
+		t.Fatalf("somewhere daemon status: %v\n%s", err, errs.String())
 	}
-	var status cli.DaemonStatus
+	var status struct {
+		Daemon string `json:"daemon"`
+		Build  string `json:"build"`
+		Epoch  int64  `json:"epoch"`
+		Socket string `json:"socket"`
+	}
 	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
-		t.Fatalf("forge daemon status -o json: %v\n%s", err, out.String())
+		t.Fatalf("somewhere daemon status -o json: %v\n%s", err, out.String())
 	}
-	if status.Running == nil || status.Running.Daemon != daemon || status.Running.Epoch != 1 || !strings.HasPrefix(status.Running.Build, "swd ") {
-		t.Fatalf("forge daemon status read %+v (unreachable %q)", status.Running, status.Unreachable)
+	if status.Daemon != daemon || status.Epoch != 1 || !strings.HasPrefix(status.Build, "swd ") {
+		t.Fatalf("somewhere daemon status read %+v", status)
 	}
 }
 
@@ -227,7 +230,8 @@ func optimisedBinaryReportsItsBuildAndRegistry(t *testing.T, forged, profile str
 		"host-bases":     {"machine.base.history.v1", "machine.base.select.v1", "machine.base.status.v1"},
 		"host-gateway":   {"gateway.start.v1", "gateway.status.v1", "gateway.stop.v1"},
 		"host-setup":     {"host.setup.apply.v1", "host.setup.check.v1"},
-		"ingress":        {"ingress.fork-share.undo.v1", "ingress.fork-share.v1", "ingress.grant.revoke.v1", "ingress.grant.v1", "ingress.grants.sweep.v1", "ingress.observe.v1", "ingress.persona.clear.v1", "ingress.persona.set.v1", "ingress.personas.observe.v1", "ingress.pin.v1", "ingress.poll.v1", "ingress.revoke.v1", "ingress.share.v1", "ingress.shares.sweep.v1", "ingress.unpin.v1"},
+		"hostdir":        {"guest.upgrade.v1", "inventory.observe.v1", "inventory.poll.v1", "machine.adopt.v1", "machine.detach.v1", "machine.enroll.v1", "machine.exec.v1", "machine.forward.v1", "machine.reap.v1", "machine.recipe.run.v1", "machine.resize.v1", "machine.service.ensure.v1", "machine.service.inspect.v1", "machine.service.ready.v1", "machine.service.stop.v1", "machine.transfer.plan.v1", "machine.transfer.resume.v1", "machine.transfer.v1", "machine.url.v1", "workspace.capsule.v1", "workspace.eval.v1", "workspace.git.observe.v1", "workspace.git.poll.v1", "workspace.list.v1", "workspace.outline.v1", "workspace.patch.v1", "workspace.read.v1", "workspace.revert.v1", "workspace.run.v1", "workspace.search.v1", "workspace.sync.plan.v1", "workspace.sync.v1"},
+		"ingress":        {"ingress.attach.v1", "ingress.bind.v1", "ingress.bindings.observe.v1", "ingress.bindings.sweep.v1", "ingress.detach.v1", "ingress.fork-share.undo.v1", "ingress.fork-share.v1", "ingress.grant.revoke.v1", "ingress.grant.v1", "ingress.grants.sweep.v1", "ingress.listeners.observe.v1", "ingress.observe.v1", "ingress.persona.clear.v1", "ingress.persona.set.v1", "ingress.personas.observe.v1", "ingress.pin.v1", "ingress.poll.v1", "ingress.rebind.v1", "ingress.revoke.v1", "ingress.share.v1", "ingress.shares.sweep.v1", "ingress.unbind.v1", "ingress.unpin.v1", "ingress.witness.v1"},
 		"kernel":         {"kernel.approval.save.v1", "kernel.delegation.grant.v1"},
 		"network":        {"network.verify.v1"},
 		"pipelines":      {"pipelines.observe.v1"},

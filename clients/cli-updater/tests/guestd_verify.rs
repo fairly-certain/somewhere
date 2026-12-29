@@ -26,168 +26,16 @@ const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 const EM_RISCV: u16 = 243;
 const PT_LOAD: u32 = 1;
-const PT_INTERP: u32 = 3;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHF_STRINGS: u64 = 0x20;
-
-fn read_u16(bytes: &[u8], off: usize) -> Result<u16, String> {
-    let slice = bytes
-        .get(off..off + 2)
-        .ok_or_else(|| "truncated ELF u16".to_owned())?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32(bytes: &[u8], off: usize) -> Result<u32, String> {
-    let slice = bytes
-        .get(off..off + 4)
-        .ok_or_else(|| "truncated ELF u32".to_owned())?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64(bytes: &[u8], off: usize) -> Result<u64, String> {
-    let slice = bytes
-        .get(off..off + 8)
-        .ok_or_else(|| "truncated ELF u64".to_owned())?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
-}
-
-fn cstr_at(table: &[u8], off: usize) -> &str {
-    let Some(slice) = table.get(off..) else {
-        return "";
-    };
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    std::str::from_utf8(&slice[..end]).unwrap_or("")
-}
-
-/// Strict static Linux ELF64 verifier matching Go's `version.VerifyGuestAgentFile`.
-fn verify_static_guest_agent_elf(path: &Path) -> Result<(), String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" {
-        return Err("cannot read ELF guest agent binary".to_owned());
-    }
-    if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
-        return Err("guest agent must be a 64-bit little-endian ELF binary".to_owned());
-    }
-    let e_type = read_u16(&bytes, 16)?;
-    let e_machine = read_u16(&bytes, 18)?;
-    if e_machine != EM_X86_64 && e_machine != EM_AARCH64 {
-        return Err(format!(
-            "unsupported guest agent ELF architecture {e_machine}"
-        ));
-    }
-    if e_type != ET_EXEC && e_type != ET_DYN {
-        return Err(format!(
-            "guest agent must be an ELF executable (got type={e_type})"
-        ));
-    }
-
-    let e_phoff = read_u64(&bytes, 32)? as usize;
-    let e_shoff = read_u64(&bytes, 40)? as usize;
-    let e_phentsize = read_u16(&bytes, 54)? as usize;
-    let e_phnum = read_u16(&bytes, 56)? as usize;
-    let e_shentsize = read_u16(&bytes, 58)? as usize;
-    let e_shnum = read_u16(&bytes, 60)? as usize;
-    let e_shstrndx = read_u16(&bytes, 62)? as usize;
-
-    let mut has_load = false;
-    for i in 0..e_phnum {
-        let base = e_phoff + i * e_phentsize;
-        let p_type = read_u32(&bytes, base)?;
-        match p_type {
-            PT_LOAD => has_load = true,
-            PT_INTERP => {
-                return Err("guest agent must be statically linked (found PT_INTERP)".into());
-            }
-            _ => {}
-        }
-    }
-    if !has_load {
-        return Err("guest agent ELF binary has no loadable segment".to_owned());
-    }
-
-    // Check section headers for Go buildinfo, dynamic needed entries, and `.sw.guestd`.
-    if e_shstrndx >= e_shnum {
-        return Err("invalid ELF section string table index".to_owned());
-    }
-    let shstr_base = e_shoff + e_shstrndx * e_shentsize;
-    let shstr_off = read_u64(&bytes, shstr_base + 24)? as usize;
-    let shstr_size = read_u64(&bytes, shstr_base + 32)? as usize;
-    let shstr = bytes
-        .get(shstr_off..shstr_off + shstr_size)
-        .ok_or_else(|| "truncated .shstrtab".to_owned())?;
-
-    let mut identity_found = false;
-    for i in 0..e_shnum {
-        let base = e_shoff + i * e_shentsize;
-        let name_off = read_u32(&bytes, base)? as usize;
-        let name = cstr_at(shstr, name_off);
-        if name == ".go.buildinfo" || name == ".gopclntab" {
-            return Err("unexpected Go binary; expected Rust sw-guestd".to_owned());
-        }
-        if name == IDENTITY_SECTION {
-            let flags = read_u64(&bytes, base + 8)?;
-            if flags & SHF_ALLOC == 0 || flags & (SHF_WRITE | SHF_EXECINSTR) != 0 {
-                return Err(format!(
-                    "{IDENTITY_SECTION} identity section must be read-only allocated data"
-                ));
-            }
-            let off = read_u64(&bytes, base + 24)? as usize;
-            let size = read_u64(&bytes, base + 32)? as usize;
-            if size == 0 || size > 4096 {
-                return Err(format!(
-                    "{IDENTITY_SECTION} identity section has invalid size {size}"
-                ));
-            }
-            let data = bytes
-                .get(off..off + size)
-                .ok_or_else(|| "truncated identity section".to_owned())?;
-            let trimmed = match data.iter().rposition(|&b| b != 0) {
-                Some(idx) => &data[..=idx],
-                None => &[],
-            };
-            if trimmed != IDENTITY_PAYLOAD {
-                return Err(format!(
-                    "unexpected guest agent identity {:?}",
-                    String::from_utf8_lossy(trimmed)
-                ));
-            }
-            identity_found = true;
-        }
-    }
-    if !identity_found {
-        return Err(format!("missing {IDENTITY_SECTION} identity section"));
-    }
-
-    // Reject DT_NEEDED entries in PT_DYNAMIC if present.
-    for i in 0..e_phnum {
-        let base = e_phoff + i * e_phentsize;
-        if read_u32(&bytes, base)? == PT_DYNAMIC {
-            let off = read_u64(&bytes, base + 8)? as usize;
-            let filesz = read_u64(&bytes, base + 32)? as usize;
-            let mut cursor = off;
-            while cursor + 16 <= off + filesz {
-                let tag = read_u64(&bytes, cursor)?;
-                if tag == 0 {
-                    break;
-                }
-                if tag == 1 {
-                    return Err(
-                        "guest agent must be statically linked (found DT_NEEDED)".to_owned()
-                    );
-                }
-                cursor += 16;
-            }
-        }
-    }
-    Ok(())
-}
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
 
 #[derive(Default)]
 struct ElfFixtureSpec {
@@ -196,6 +44,7 @@ struct ElfFixtureSpec {
     machine: u16,
     omit_load: bool,
     add_interp: bool,
+    add_dt_needed: bool,
     add_go_section: bool,
     omit_identity: bool,
     identity_data: Option<Vec<u8>>,
@@ -228,18 +77,36 @@ fn build_elf64_fixture(spec: ElfFixtureSpec) -> Vec<u8> {
         .unwrap_or_else(|| [IDENTITY_PAYLOAD, &[0]].concat());
 
     let mut phdrs: Vec<[u8; 56]> = Vec::new();
-    let push_phdr = |phdrs: &mut Vec<[u8; 56]>, p_type: u32, p_flags: u32| {
-        let mut ph = [0u8; 56];
-        ph[0..4].copy_from_slice(&p_type.to_le_bytes());
-        ph[4..8].copy_from_slice(&p_flags.to_le_bytes());
-        phdrs.push(ph);
-    };
+    let push_phdr =
+        |phdrs: &mut Vec<[u8; 56]>, p_type: u32, p_flags: u32, p_offset: usize, p_filesz: usize| {
+            let mut ph = [0u8; 56];
+            ph[0..4].copy_from_slice(&p_type.to_le_bytes());
+            ph[4..8].copy_from_slice(&p_flags.to_le_bytes());
+            ph[8..16].copy_from_slice(&(p_offset as u64).to_le_bytes());
+            ph[32..40].copy_from_slice(&(p_filesz as u64).to_le_bytes());
+            phdrs.push(ph);
+        };
     if !spec.omit_load {
-        push_phdr(&mut phdrs, PT_LOAD, 4);
+        push_phdr(&mut phdrs, PT_LOAD, 4, 0, 0);
     }
     if spec.add_interp {
-        push_phdr(&mut phdrs, PT_INTERP, 4);
+        push_phdr(&mut phdrs, PT_INTERP, 4, 0, 0);
     }
+
+    let mut dyn_bytes = Vec::new();
+    if spec.add_dt_needed {
+        dyn_bytes.extend_from_slice(&DT_NEEDED.to_le_bytes());
+        dyn_bytes.extend_from_slice(&1u64.to_le_bytes());
+        dyn_bytes.extend_from_slice(&DT_NULL.to_le_bytes());
+        dyn_bytes.extend_from_slice(&0u64.to_le_bytes());
+    }
+    let dyn_phdr_idx = if spec.add_dt_needed {
+        let idx = phdrs.len();
+        push_phdr(&mut phdrs, PT_DYNAMIC, 6, 0, dyn_bytes.len());
+        Some(idx)
+    } else {
+        None
+    };
 
     let mut shstrtab = vec![0u8];
     let mut add_name = |name: &str| -> u32 {
@@ -272,6 +139,11 @@ fn build_elf64_fixture(spec: ElfFixtureSpec) -> Vec<u8> {
     let go_off = shstr_off + body_len;
     if spec.add_go_section {
         body_len += go_data.len();
+    }
+    let dyn_off = shstr_off + body_len;
+    if let Some(idx) = dyn_phdr_idx {
+        phdrs[idx][8..16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        body_len += dyn_bytes.len();
     }
     let shoff = data_start + body_len;
 
@@ -349,6 +221,7 @@ fn build_elf64_fixture(spec: ElfFixtureSpec) -> Vec<u8> {
     if spec.add_go_section {
         out.extend_from_slice(go_data);
     }
+    out.extend_from_slice(&dyn_bytes);
     for sh in &shdrs {
         out.extend_from_slice(sh);
     }
@@ -376,8 +249,8 @@ fn built_guestd_passes_updater_verification_and_reports_version_json() {
     } else {
         "linux-amd64"
     };
-    verify_release_guest_agent(path, platform).expect("updater accepts built sw-guestd");
-    verify_static_guest_agent_elf(path).expect("built sw-guestd is a valid static Rust ELF64");
+    verify_release_guest_agent(path, platform)
+        .expect("production verify_release_guest_agent accepts built static Rust sw-guestd");
 
     let out = Command::new(path)
         .arg("--version")
@@ -425,11 +298,12 @@ fn verify_release_guest_agent_rejects_non_elf_wrong_arch_and_non_linux() {
 }
 
 #[test]
-fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
+fn verify_release_guest_agent_rejects_dynamic_and_forged_fixtures() {
     let dir = TempDir::new().expect("tempdir");
     let cases = [
         (
             "valid amd64 PIE",
+            "linux-amd64",
             ElfFixtureSpec {
                 machine: EM_X86_64,
                 elf_type: ET_DYN,
@@ -439,6 +313,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "valid arm64 EXEC",
+            "linux-arm64",
             ElfFixtureSpec {
                 machine: EM_AARCH64,
                 elf_type: ET_EXEC,
@@ -448,6 +323,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "unsupported arch",
+            "linux-amd64",
             ElfFixtureSpec {
                 machine: EM_RISCV,
                 ..ElfFixtureSpec::default()
@@ -456,6 +332,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "big endian",
+            "linux-amd64",
             ElfFixtureSpec {
                 data: ELFDATA2MSB,
                 ..ElfFixtureSpec::default()
@@ -464,6 +341,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "relocatable object",
+            "linux-amd64",
             ElfFixtureSpec {
                 elf_type: ET_REL,
                 ..ElfFixtureSpec::default()
@@ -472,6 +350,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "no load segment",
+            "linux-amd64",
             ElfFixtureSpec {
                 omit_load: true,
                 ..ElfFixtureSpec::default()
@@ -480,6 +359,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "dynamic interpreter",
+            "linux-amd64",
             ElfFixtureSpec {
                 add_interp: true,
                 ..ElfFixtureSpec::default()
@@ -487,7 +367,17 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
             Some("PT_INTERP"),
         ),
         (
+            "dynamic needed entry",
+            "linux-amd64",
+            ElfFixtureSpec {
+                add_dt_needed: true,
+                ..ElfFixtureSpec::default()
+            },
+            Some("DT_NEEDED"),
+        ),
+        (
             "go binary with marker",
+            "linux-amd64",
             ElfFixtureSpec {
                 add_go_section: true,
                 ..ElfFixtureSpec::default()
@@ -496,6 +386,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "missing identity section",
+            "linux-amd64",
             ElfFixtureSpec {
                 omit_identity: true,
                 ..ElfFixtureSpec::default()
@@ -504,6 +395,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "wrong identity value",
+            "linux-amd64",
             ElfFixtureSpec {
                 identity_data: Some(b"other-app:forged:protocol=1\0".to_vec()),
                 ..ElfFixtureSpec::default()
@@ -512,6 +404,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "writable identity section",
+            "linux-amd64",
             ElfFixtureSpec {
                 section_flags: SHF_ALLOC | SHF_WRITE,
                 ..ElfFixtureSpec::default()
@@ -520,6 +413,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "executable identity section",
+            "linux-amd64",
             ElfFixtureSpec {
                 section_flags: SHF_ALLOC | SHF_EXECINSTR,
                 ..ElfFixtureSpec::default()
@@ -528,6 +422,7 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
         (
             "non-allocated identity section",
+            "linux-amd64",
             ElfFixtureSpec {
                 section_flags: SHF_STRINGS,
                 ..ElfFixtureSpec::default()
@@ -536,14 +431,16 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
         ),
     ];
 
-    for (name, spec, want_err) in cases {
+    for (name, platform, spec, want_err) in cases {
         let path = dir.path().join(name.replace(' ', "_"));
         fs::write(&path, build_elf64_fixture(spec)).expect("write fixture");
-        let res = verify_static_guest_agent_elf(&path);
+        let res = verify_release_guest_agent(&path, platform);
         match want_err {
             None => assert!(res.is_ok(), "{name} rejected: {res:?}"),
             Some(substr) => {
-                let err = res.expect_err(&format!("{name} unexpectedly accepted"));
+                let err = res
+                    .expect_err(&format!("{name} unexpectedly accepted"))
+                    .to_string();
                 assert!(
                     err.contains(substr),
                     "{name}: got {err:?}, want substring {substr:?}"
@@ -555,8 +452,9 @@ fn static_guest_agent_elf_validator_rejects_dynamic_and_forged_fixtures() {
     let script = dir.path().join("script");
     fs::write(&script, b"#!/bin/sh\necho hi\n").expect("write script");
     assert!(
-        verify_static_guest_agent_elf(&script)
+        verify_release_guest_agent(&script, "linux-amd64")
             .expect_err("non-ELF accepted")
+            .to_string()
             .contains("cannot read ELF")
     );
 }

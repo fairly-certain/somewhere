@@ -2,15 +2,17 @@
 //! `reconcile`, `give-way`, `socket`, `store`, `ping`, `enroll`, `peers`, `revoke`, `repair`, `compact`).
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use serde_json::json;
+use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::daemon::FollowOptions;
 use sw_client_cli_core::error::{CliError, CliResult};
-use sw_client_cli_core::output::encode;
+use sw_client_cli_core::output::{Format, encode};
 use sw_client_cli_core::process::CommandSpec;
+use sw_client_cli_core::table::HumanTable;
 
 use crate::daemon_units;
 use crate::helpers::{
-    emit_json_default, emit_view, flag_bool, open_daemon, opt_str, submit_and_emit, write_line,
+    emit_json_default, emit_operation, flag_bool, many_str, open_daemon, opt_str, write_line,
 };
 
 /// Builds the `daemon` command tree.
@@ -59,7 +61,13 @@ pub(crate) fn command() -> Command {
         .subcommand(
             Command::new("enroll")
                 .about("Enroll another Somewhere daemon peer")
-                .arg(Arg::new("role").long("role").required(true))
+                .arg(
+                    Arg::new("role")
+                        .long("role")
+                        .action(ArgAction::Append)
+                        .required(true)
+                        .help("A role to approve: authority, catalogue; repeat for both"),
+                )
                 .arg(Arg::new("peer").long("peer"))
                 .arg(Arg::new("name").long("name"))
                 .arg(
@@ -138,46 +146,30 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         }
         Some(("uninstall", _)) => crate::daemon_maint::cmd_uninstall(ctx),
         Some(("logs", sub)) => cmd_logs(ctx, sub),
-        Some(("peers", _)) => {
-            let doc = crate::helpers::observe_view(ctx, "peers", false, &[])?;
-            emit_view(
-                ctx,
-                &doc,
-                &[("DAEMON", "daemon"), ("ROLE", "role"), ("STATE", "state")],
-            )
-        }
+        Some(("peers", _)) => cmd_peers(ctx),
         Some(("enroll", sub)) => {
             let mut payload = json!({
-                "roles": [opt_str(sub, "role").unwrap_or("authority")]
+                "roles": many_str(sub, "role")
             });
             if let Some(p) = opt_str(sub, "peer") {
                 payload["peer"] = json!(p);
             }
             if let Some(n) = opt_str(sub, "name") {
-                payload["name"] = json!(n);
+                payload["display_name"] = json!(n);
             }
             if flag_bool(sub, "new-identity") {
                 payload["identity"] = json!("new");
             }
-            submit_and_emit(
-                ctx,
-                sw_names::KERNEL_DAEMON_ENROLL_V1,
-                &payload,
-                None,
-                false,
-            )?;
-            Ok(())
+            submit_peer_write(ctx, sw_names::KERNEL_DAEMON_ENROLL_V1, "enroll", &payload)
         }
         Some(("revoke", sub)) => {
             let id = opt_str(sub, "daemon-id").unwrap_or_default();
-            submit_and_emit(
+            submit_peer_write(
                 ctx,
                 sw_names::KERNEL_DAEMON_REVOKE_V1,
+                "revoke",
                 &json!({ "daemon": id }),
-                None,
-                false,
-            )?;
-            Ok(())
+            )
         }
         Some(("repair", sub)) => crate::daemon_maint::cmd_repair(ctx, flag_bool(sub, "dry-run")),
         Some(("compact", sub)) => crate::daemon_maint::cmd_compact(
@@ -187,6 +179,167 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         ),
         _ => Err(CliError::new("SW_USAGE", "choose a daemon subcommand")),
     }
+}
+
+fn submit_peer_write(
+    ctx: &mut CliCtx<'_>,
+    capability: &str,
+    verb: &str,
+    payload: &Value,
+) -> CliResult<()> {
+    let client = open_daemon(ctx)?;
+    let args_json = serde_json::to_string(payload)
+        .map_err(|e| CliError::new("SW_INTENT_ARGUMENTS", e.to_string()))?;
+    let opts = FollowOptions {
+        non_interactive: ctx.opts.non_interactive,
+        quiet: ctx.opts.quiet,
+        timeout: None,
+        poll_interval_ms: 50,
+    };
+    let cancel = std::sync::Arc::clone(&ctx.cancel);
+    let op = client.submit_and_follow(
+        capability,
+        &args_json,
+        None,
+        None,
+        opts,
+        &mut ctx.io,
+        cancel.as_ref(),
+    )?;
+    if ctx.opts.format.is_structured() {
+        return emit_operation(ctx, &op);
+    }
+    if ctx.opts.format == Format::Quiet {
+        return Ok(());
+    }
+    let body: Value = serde_json::from_str(&op.body)
+        .map_err(|e| CliError::new("SW_DAEMON_PROTOCOL", format!("decode operation: {e}")))?;
+    let peer = body
+        .pointer("/result/machine/peer")
+        .or_else(|| body.pointer("/result/peer"))
+        .ok_or_else(|| {
+            CliError::new(
+                "SW_DAEMON_PROTOCOL",
+                format!("{capability} settled with no peer result"),
+            )
+        })?;
+    let daemon_id = peer.get("daemon").and_then(Value::as_str).unwrap_or("-");
+    let prefix = if verb == "revoke" {
+        "Revoked"
+    } else {
+        "Enrolled"
+    };
+    write_line(
+        ctx.io.stdout,
+        &format!("{prefix} {daemon_id}: {}", describe_peer(peer)),
+    )
+}
+
+fn cmd_peers(ctx: &mut CliCtx<'_>) -> CliResult<()> {
+    let client = open_daemon(ctx)?;
+    let self_id = client.probe_with_err(ctx.io.stderr)?.id;
+    let doc = client.view_all_pages("peers", &Default::default())?;
+    if ctx.opts.format.is_structured() {
+        return encode(ctx.io.stdout, ctx.opts.format, &doc.first_page);
+    }
+    if ctx.opts.format == Format::Quiet {
+        for row in &doc.rows {
+            write_line(
+                ctx.io.stdout,
+                row.get("daemon").and_then(Value::as_str).unwrap_or("-"),
+            )?;
+        }
+        return Ok(());
+    }
+    let mut self_state =
+        "not enrolled: run sw daemon enroll --role authority --role catalogue once its tailnet node has joined"
+            .to_owned();
+    for p in &doc.rows {
+        let is_self = p.get("self").and_then(Value::as_bool) == Some(true);
+        let is_q = p.get("quarantined").is_some_and(Value::is_object);
+        if p.get("daemon").and_then(Value::as_str) == Some(self_id.as_str()) && is_self && !is_q {
+            self_state = format!("enrolled, {}", describe_peer(p));
+        }
+    }
+    write_line(
+        ctx.io.stdout,
+        &format!("This daemon: {self_id}, {self_state}"),
+    )?;
+    if doc.rows.is_empty() {
+        return write_line(ctx.io.stdout, "No daemon is enrolled here.");
+    }
+    let mut table = HumanTable::new(
+        ctx.opts.no_color,
+        ["DAEMON", "NAME", "NODE", "LOGIN", "ROLES", "STATE"],
+    );
+    for p in &doc.rows {
+        let roles = p
+            .get("roles")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        table.add_row([
+            p.get("daemon")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_owned(),
+            p.get("display_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-")
+                .to_owned(),
+            p.get("node")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_owned(),
+            p.get("login")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-")
+                .to_owned(),
+            roles,
+            peer_state(p),
+        ]);
+    }
+    table
+        .render(ctx.io.stdout)
+        .map_err(|e| CliError::new("SW_IO", e.to_string()))
+}
+
+fn describe_peer(p: &Value) -> String {
+    if let Some(q) = p.get("quarantined").filter(|v| v.is_object()) {
+        let presented = q.get("presented").and_then(Value::as_str).unwrap_or("-");
+        let held_by = q.get("held_by").and_then(Value::as_str).unwrap_or("-");
+        return format!("quarantined: {presented} claimed it, held by {held_by}");
+    }
+    let epoch = p.get("epoch").and_then(Value::as_i64).unwrap_or(0);
+    let node = p.get("node").and_then(Value::as_str).unwrap_or("-");
+    format!("epoch {epoch}, tailscale:{node}, {}", peer_state(p))
+}
+
+fn peer_state(p: &Value) -> String {
+    if let Some(q) = p.get("quarantined").filter(|v| v.is_object()) {
+        let since = q.get("since").and_then(Value::as_str).unwrap_or("-");
+        return format!("quarantined since {since}");
+    }
+    if let Some(revoked) = p
+        .get("revoked_at")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("revoked {revoked}");
+    }
+    let enrolled = p.get("enrolled_at").and_then(Value::as_str).unwrap_or("-");
+    if p.get("self").and_then(Value::as_bool) == Some(true) {
+        return format!("this daemon, enrolled {enrolled}");
+    }
+    format!("enrolled {enrolled}")
 }
 
 fn cmd_status(ctx: &mut CliCtx<'_>) -> CliResult<()> {

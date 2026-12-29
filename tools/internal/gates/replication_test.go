@@ -12,10 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // pairFake is forge.yaml's fake instance holding one stopped machine, name.
@@ -328,28 +327,27 @@ func TestForgeLogsFollowsAMachineOnTheOtherHost(t *testing.T) {
 		}
 	}
 
+	home := t.TempDir()
+	bin, err := cliBinary()
+	if err != nil {
+		t.Fatalf("build somewhere CLI: %v", err)
+	}
 	var out, errs bytes.Buffer
-	root := cli.NewRootCommand(cli.Dependencies{Out: &out, ErrOut: &errs, DaemonSocket: p.A.Socket, ContextName: "default"})
-	root.SetArgs([]string{"logs", "int-9299", "mis", "--filter", "error"})
-	root.SetOut(&out)
-	root.SetErr(&errs)
-	if err := root.Execute(); err != nil {
-		t.Fatalf("forge logs on A: %v\n%s", err, errs.String())
+	if err := runSomewhere(t.Context(), bin, cliEnv(home, p.A.Socket, "", ""), &out, &errs, "logs", "int-9299", "mis", "--filter", "error"); err != nil {
+		t.Fatalf("somewhere logs on A: %v\n%s", err, errs.String())
 	}
 	if !strings.Contains(out.String(), "a failure on B") || strings.Contains(out.String(), "mis started") {
-		t.Fatalf("forge logs --filter error on A printed:\n%s", out.String())
+		t.Fatalf("somewhere logs --filter error on A printed:\n%s", out.String())
 	}
 
 	followed := &syncBuffer{}
 	var followErrs bytes.Buffer
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	follow := cli.NewRootCommand(cli.Dependencies{Out: followed, ErrOut: &followErrs, DaemonSocket: p.A.Socket, ContextName: "default"})
-	follow.SetArgs([]string{"logs", "fake/int-9299", "mis", "--follow", "-o", "json"})
-	follow.SetOut(followed)
-	follow.SetErr(&followErrs)
 	done := make(chan error, 1)
-	go func() { done <- follow.ExecuteContext(ctx) }()
+	go func() {
+		done <- runSomewhere(ctx, bin, cliEnv(home, p.A.Socket, "", ""), followed, &followErrs, "logs", "fake/int-9299", "mis", "--follow", "-o", "json")
+	}()
 	waitFor := func(text string) {
 		t.Helper()
 		if !wait.For(15*time.Second, func() bool { return strings.Contains(followed.String(), text) }) {

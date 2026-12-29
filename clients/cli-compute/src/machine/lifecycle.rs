@@ -13,6 +13,9 @@ use crate::helpers::{
     read_view, render_operation_outcome, resolve_machine, submit_intent_cmd, write_line,
     write_structured,
 };
+use crate::stream::{
+    StreamOptions, emit_lifecycle_frame, render_lifecycle_outcome, submit_and_stream_cmd,
+};
 
 fn lifecycle_shared_args(cmd: Command) -> Command {
     cmd.arg(Arg::new("name").required(true).value_name("NAME"))
@@ -299,13 +302,27 @@ pub(crate) fn cmd_lifecycle(
     }
     let key = sub.get_one::<String>("key").map(String::as_str);
     let no_wait = sub.get_flag("no-wait");
-    let op = submit_intent_cmd(ctx, capability, &Value::Object(args), key, no_wait, None)?;
-    render_operation_outcome(ctx, &op, |ctx, op| {
-        write_line(
-            &mut *ctx.io.stdout,
-            format!("{} {} ({})", capability, machine_arg, op.id),
-        )
-    })
+    let action_verb = match capability {
+        sw_names::MACHINE_CREATE_V1 => "create",
+        sw_names::MACHINE_PROVISION_V1 => "provision",
+        sw_names::MACHINE_REFRESH_V1 => "refresh",
+        _ => capability,
+    };
+    let announce = format!("{action_verb} {raw_name}");
+    let target_label = raw_name.to_owned();
+    let op = submit_and_stream_cmd(
+        ctx,
+        capability,
+        &Value::Object(args),
+        StreamOptions {
+            key,
+            no_wait,
+            announce_stdout: false,
+            announce_label: &announce,
+        },
+        |io, format, _event, data| emit_lifecycle_frame(io, format, &target_label, data),
+    )?;
+    render_lifecycle_outcome(ctx, capability, &machine_arg, no_wait, &op)
 }
 
 fn parse_optional_duration_safe(

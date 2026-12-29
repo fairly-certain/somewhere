@@ -17,8 +17,8 @@ package testconn
 import (
 	"encoding/json"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/capability"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
 )
 
 // The connector's bundle, capabilities and permitted destination.

@@ -8,9 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
+
+// findingName is how findings.md names a finding.
+var findingName = regexp.MustCompile(`^F[0-9]+$`)
 
 // Known failures (development-loop-plan.md, phase 7 item 5): a failure that an open finding
 // explains, recorded and reported by every run without failing it, so one known miss does not
@@ -99,17 +103,6 @@ func LoadKnownFailures(path, findings string) (KnownFailures, error) {
 // "ID" to its field without regard to case, which DisallowUnknownFields does not refuse.
 var knownKeys = []string{"id", "kind", "finding", "reason", "at_most"}
 
-// CountKnownFailures decodes the known-failures JSON document in data and returns its entry
-// count without inspecting the findings directory on disk, so a historical commit's blob can
-// be counted from git.
-func CountKnownFailures(data []byte) (int, error) {
-	known, err := decodeKnown(data)
-	if err != nil {
-		return 0, err
-	}
-	return len(known), nil
-}
-
 // decodeKnown decodes the list strictly: one JSON array and nothing after it, which
 // json.Unmarshal refuses as it reads the raw entries, and each entry's members spelt exactly.
 func decodeKnown(data []byte) (KnownFailures, error) {
@@ -167,25 +160,6 @@ func (k KnownFailures) Metric(key string) (KnownFailure, bool) {
 	return KnownFailure{}, false
 }
 
-// Validate refuses an entry whose metric has no threshold in th, since nothing could fail it
-// and nothing would ever show the entry is stale, and one whose at_most is not past the limit,
-// since it would hold nothing.
-func (k KnownFailures) Validate(th Thresholds) error {
-	for _, e := range k {
-		t, ok := th[e.ID]
-		if e.Kind != KnownMetric {
-			continue
-		}
-		if !ok {
-			return fmt.Errorf("%s: the known failure %s names a metric with no threshold", e.ID, e.Finding)
-		}
-		if worseBy(t, *e.AtMost) <= 0 {
-			return fmt.Errorf("%s: at_most %g is not past the limit %g, so the entry holds nothing", e.ID, *e.AtMost, t.Limit)
-		}
-	}
-	return nil
-}
-
 // Judge is the one rule every consumer of the list applies to a line it holds: key's line of
 // value against limit, in the direction better. The entry is met, so the fix has come and the
 // entry must go, only when value meets the bare limit with no noise band, since only then would
@@ -219,29 +193,4 @@ func (e KnownFailure) worse(value float64, better Better) bool {
 		return value < *e.AtMost
 	}
 	return value > *e.AtMost
-}
-
-// Apply marks the verdicts of the listed metrics by Judge against the threshold's limit. A held
-// line is Known: recorded, reported, and not failed, whether the check's noise band would pass it
-// or not. A met line fails with MeetsLimit, so the entry is removed with the fix. A line that
-// failed for another cause, such as a RAM disk, still fails. verdicts is not changed.
-func (k KnownFailures) Apply(verdicts []Verdict) []Verdict {
-	out := make([]Verdict, len(verdicts))
-	for i, v := range verdicts {
-		out[i] = v
-		if v.Status == Untracked || v.Status == Fail && v.Cause != PastLimit {
-			continue
-		}
-		e, ok, held := k.Judge(v.Line.Key(), v.Line.Value, v.Threshold.Limit, v.Threshold.Better)
-		switch {
-		case !ok:
-		case e.worse(v.Line.Value, v.Threshold.Better):
-			out[i].Status, out[i].Cause, out[i].Known = Fail, WorseThanKnown, e
-		case held:
-			out[i].Status, out[i].Cause, out[i].Known = Known, "", e
-		default:
-			out[i].Status, out[i].Cause, out[i].Known = Fail, MeetsLimit, e
-		}
-	}
-	return out
 }

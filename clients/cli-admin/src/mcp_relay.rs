@@ -26,7 +26,71 @@ use crate::mcp_names::{
 
 pub(crate) const MCP_PROFILE_HEADER: &str = "X-Sw-MCP-Profile";
 pub(crate) const DELEGATION_HEADER: &str = "Sw-Delegation";
+pub(crate) const MCP_PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
+pub(crate) const MCP_METHOD_HEADER: &str = "Mcp-Method";
+pub(crate) const MCP_NAME_HEADER: &str = "Mcp-Name";
 pub(crate) const MAX_MCP_MESSAGE_BYTES: usize = 8 << 20;
+
+/// Encodes a value for the `Mcp-Name` header: plain printable ASCII without surrounding
+/// whitespace or `=?base64?` prefix, otherwise RFC-style `=?base64?<std>?=`.
+pub(crate) fn encode_mcp_header(value: &str) -> String {
+    use base64::Engine as _;
+    let plain = !value.is_empty()
+        && value.trim() == value
+        && !value.starts_with("=?base64?")
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b));
+    if plain {
+        value.to_owned()
+    } else {
+        format!(
+            "=?base64?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(value.as_bytes())
+        )
+    }
+}
+
+/// Builds the mirrored Streamable HTTP headers (`Mcp-Method`, `MCP-Protocol-Version`,
+/// `Mcp-Name`, optional `Sw-Delegation` and `X-Sw-MCP-Profile`) from a JSON-RPC body.
+pub(crate) fn mcp_request_headers(
+    body: &[u8],
+    delegation: &str,
+    profile: &str,
+) -> Vec<(&'static str, String)> {
+    let mut out = vec![("Accept", "application/json, text/event-stream".to_owned())];
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+        if !method.is_empty() {
+            out.push((MCP_METHOD_HEADER, method.to_owned()));
+        }
+        if let Some(proto) = val
+            .pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((MCP_PROTOCOL_VERSION_HEADER, proto.to_owned()));
+        }
+        match method {
+            "tools/call" | "prompts/get" => {
+                if let Some(name) = val.pointer("/params/name").and_then(Value::as_str) {
+                    out.push((MCP_NAME_HEADER, encode_mcp_header(name)));
+                }
+            }
+            "resources/read" => {
+                if let Some(uri) = val.pointer("/params/uri").and_then(Value::as_str) {
+                    out.push((MCP_NAME_HEADER, encode_mcp_header(uri)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !delegation.is_empty() {
+        out.push((DELEGATION_HEADER, delegation.to_owned()));
+    }
+    if !profile.is_empty() {
+        out.push((MCP_PROFILE_HEADER, profile.to_owned()));
+    }
+    out
+}
 
 /// Relays MCP JSON-RPC lines from `stdin` to `swd` and flushes each response immediately to
 /// `stdout` before reading the next line.
@@ -232,13 +296,11 @@ fn execute_mcp_post(
     is_tools_list: bool,
     safe_enabled: bool,
 ) -> Option<Vec<u8>> {
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    if !delegation.is_empty() {
-        headers.push((DELEGATION_HEADER, delegation));
-    }
-    if !profile.is_empty() {
-        headers.push((MCP_PROFILE_HEADER, profile));
-    }
+    let owned_headers = mcp_request_headers(body, delegation, profile);
+    let headers: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
     let res = client.mcp_post(body, &headers);
     let id_val = req_id_val?;
     match res {

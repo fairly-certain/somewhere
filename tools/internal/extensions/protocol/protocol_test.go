@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/tools/internal/extensions/protocol"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
 )
 
 // Frames split only on LF: a CR stays in its frame, and a frame past the bound is

@@ -1,6 +1,5 @@
 //! Hidden legacy commands: `connect`, `env`, `readiness`.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -9,7 +8,7 @@ use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::process::{CommandSpec, look_path};
 
-use crate::helpers::{emit_structured_or, open_daemon, opt_str, read_view_unwrapped, writeln_out};
+use crate::helpers::{emit_structured_or, open_daemon, opt_str, writeln_out};
 
 /// Builds the hidden `connect` clap command.
 pub fn connect_command() -> Command {
@@ -154,17 +153,134 @@ pub fn run_readiness(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()
         .map(String::as_str)
         .unwrap_or("");
     let client = open_daemon(ctx)?;
-    let mut args = HashMap::new();
-    args.insert("subject".to_owned(), subject.to_owned());
-    let rows = read_view_unwrapped(&client, "readiness", &args)?;
-    emit_structured_or(ctx, &rows, |ctx| {
-        for r in &rows {
-            let step = r.get("step").and_then(Value::as_str).unwrap_or("step");
+    let page = client.view_of("readiness", subject, None, Some(1000), Some(1 << 20))?;
+    let view: Value = serde_json::from_str(&page.body)
+        .map_err(|e| CliError::new("SW_DAEMON_PROTOCOL", format!("view readiness: {e}")))?;
+    emit_structured_or(ctx, &view, |ctx| render_readiness(ctx.io.stdout, &view))
+}
+
+fn render_readiness(out: &mut dyn std::io::Write, view: &Value) -> CliResult<()> {
+    let mut checked = std::collections::HashSet::new();
+    if let Some(rows) = view.get("rows").and_then(Value::as_array) {
+        for r in rows {
+            let step = r.get("step").and_then(Value::as_str).unwrap_or("");
             let holds = r.get("holds").and_then(Value::as_bool).unwrap_or(false);
             let detail = r.get("detail").and_then(Value::as_str).unwrap_or("");
+            let freshness = r.get("freshness").and_then(Value::as_str).unwrap_or("");
+            checked.insert(step_slug(step));
             let mark = if holds { "✓" } else { "✗" };
-            writeln_out(ctx, &format!("{mark} {step}: {detail}"))?;
+            let stale = if !freshness.is_empty() && freshness != "current" {
+                format!(" ({freshness})")
+            } else {
+                String::new()
+            };
+            writeln!(out, "{mark} {step}: {detail}{stale}")
+                .map_err(|e| CliError::new("SW_IO", format!("write stdout: {e}")))?;
+            if let Some(fix) = r.get("fix").filter(|v| !v.is_null()) {
+                writeln!(out, "  fix: {}", describe_action(fix))
+                    .map_err(|e| CliError::new("SW_IO", format!("write stdout: {e}")))?;
+            }
         }
-        Ok(())
-    })
+    }
+    if let Some(coverage) = view.get("coverage").and_then(Value::as_array) {
+        for entry in coverage {
+            let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
+            let Some((_, step)) = source.split_once('/') else {
+                continue;
+            };
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            if checked.contains(step) || status == "checked" {
+                continue;
+            }
+            let detail = match entry.get("detail").and_then(Value::as_str) {
+                Some(d) => format!(": {d}"),
+                None => String::new(),
+            };
+            writeln!(out, "? {step} {status}{detail}")
+                .map_err(|e| CliError::new("SW_IO", format!("write stdout: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// Formats a step name as a lower-case hyphen-separated capability/coverage segment,
+/// matching Go's `kernel.StepSlug`.
+fn step_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut hyphen = false;
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || (ch.is_ascii_digit() && !out.is_empty()) {
+            if hyphen && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch);
+            hyphen = false;
+        } else {
+            hyphen = true;
+        }
+    }
+    out
+}
+
+fn describe_action(action: &Value) -> String {
+    let kind = action.get("kind").and_then(Value::as_str).unwrap_or("");
+    let title = action.get("title").and_then(Value::as_str).unwrap_or("");
+    let args = action
+        .get("args")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    if kind == "copy"
+        && let Some(arr) = args
+    {
+        return arr[0].as_str().unwrap_or("").to_owned();
+    }
+    if kind == "operation"
+        && let Some(cap) = action.get("capability").and_then(Value::as_str)
+    {
+        return format!("{title} ({cap})");
+    }
+    if kind == "interaction"
+        && let Some(op) = action.get("operation").and_then(Value::as_str)
+    {
+        let attempt = action
+            .get("arguments")
+            .and_then(|a| a.get("attempt"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return format!("{title} ({op} {attempt})");
+    }
+    if let Some(arr) = args {
+        let joined = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!("{title}: {joined}");
+    }
+    title.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_renders_rows_fixes_staleness_and_unchecked_coverage() {
+        let view: Value = serde_json::from_str(
+            r#"{"rows":[
+                {"step":"profile","holds":true,"detail":"in place","fix":null,"freshness":"current"},
+                {"step":"root helper","holds":false,"detail":"not running","fix":{"kind":"interaction","title":"Answer","operation":"op_01M6GZ0NM81S1D9JQ8GS4GHR61","arguments":{"attempt":"attempt-2"}},"freshness":"stale"}
+            ],
+            "coverage":[
+                {"source":"vpn/profile","status":"checked","freshness":"current","complete":true},
+                {"source":"vpn/split-dns","status":"unchecked","freshness":"unknown","complete":false,"detail":"Not checked yet."}
+            ]}"#,
+        )
+        .expect("valid view json");
+        let mut stdout = Vec::new();
+        render_readiness(&mut stdout, &view).expect("render readiness");
+        let got = String::from_utf8(stdout).expect("utf8");
+        let want = "✓ profile: in place\n✗ root helper: not running (stale)\n  fix: Answer (op_01M6GZ0NM81S1D9JQ8GS4GHR61 attempt-2)\n? split-dns unchecked: Not checked yet.\n";
+        assert_eq!(got, want);
+    }
 }

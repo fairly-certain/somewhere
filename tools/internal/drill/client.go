@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
 )
 
 // Client reads the daemon through its socket, as any local client does.

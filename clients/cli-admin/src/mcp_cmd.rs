@@ -14,7 +14,7 @@ use sw_client_core::{HostClock as _, SystemClock};
 
 use crate::helpers::{delegation_arg, key_arg, marshal_compact_json, opt_str, parse_duration_str};
 use crate::mcp_names::{validate_mcp_profile, validate_tool_name_mode};
-use crate::mcp_relay::{DELEGATION_HEADER, MCP_PROFILE_HEADER, relay_mcp};
+use crate::mcp_relay::{mcp_request_headers, relay_mcp};
 
 const MCP_REVISION: &str = "2026-07-28";
 const MCP_TASKS_EXT: &str = "io.modelcontextprotocol/tasks";
@@ -357,13 +357,11 @@ fn call_mcp(
         "method": method,
         "params": params
     }))?;
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    if !delegation.is_empty() {
-        headers.push((DELEGATION_HEADER, delegation));
-    }
-    if !profile.is_empty() {
-        headers.push((MCP_PROFILE_HEADER, profile));
-    }
+    let owned_headers = mcp_request_headers(&body, delegation, profile);
+    let headers: Vec<(&str, &str)> = owned_headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
     let resp = client.mcp_post(&body, &headers)?;
     let envelope: Value = serde_json::from_slice(&resp.body).map_err(|e| {
         CliError::new(
@@ -372,6 +370,30 @@ fn call_mcp(
         )
     })?;
     if let Some(err_obj) = envelope.get("error") {
+        if let Some(data) = err_obj.get("data") {
+            let typed = data.get("error").unwrap_or(data);
+            if let Some(reason) = typed
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let msg = typed.get("message").and_then(Value::as_str).unwrap_or("");
+                let stripped = msg.strip_prefix(&format!("{reason}: ")).unwrap_or(msg);
+                let what = match params.get("uri").and_then(Value::as_str) {
+                    Some(uri) if !uri.is_empty() => format!("{method} {uri}"),
+                    _ => method.to_owned(),
+                };
+                let mut err = CliError::new(reason.to_owned(), format!("{what}: {stripped}"));
+                if let Some(hint) = typed
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    err = err.with_hint(hint);
+                }
+                return Err(err);
+            }
+        }
         let code = err_obj
             .get("code")
             .and_then(Value::as_i64)

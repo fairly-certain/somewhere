@@ -198,8 +198,10 @@ pub(crate) fn cmd_tunnel(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
                 )
             })?
     };
-    let client = open_daemon(ctx)?;
-    let machine = resolve_machine(&client, &resolved, None)?;
+    let machine = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(&client, &resolved, None)?
+    };
     let args = json!({
         "machine": machine.machine,
         "guest_port": port,

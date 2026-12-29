@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // gateDouble stands in for a live gate's *testing.T: Fatalf ends the body's goroutine, as

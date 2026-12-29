@@ -9,6 +9,7 @@
 
 mod check;
 mod cli;
+mod descriptors;
 mod known;
 mod marks;
 mod polls;
@@ -54,6 +55,7 @@ impl ScorecardError {
 
 pub use crate::check::{check, missing, retry, stale};
 pub use crate::cli::run_cli;
+pub use crate::descriptors::{DescriptorCounts, count_descriptors};
 pub use crate::known::{
     FINDINGS_DIR, KNOWN_FAILURES_FILE, KnownFailure, KnownFailures, KnownKind,
     METRIC_KNOWN_FAILURES, count_known_failures, findings_for, known_failures_beside,

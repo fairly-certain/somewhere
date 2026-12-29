@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/drill"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // The service-boundary drill (F52) proven against forged-harness in its own home, never
@@ -80,7 +80,7 @@ func notJudgedLaunchd(t *testing.T, rows []drill.Row) {
 
 // waitRead polls until the drill's due wait has read more than runs times and waits for a
 // next read after the harness clock's now, so it owes no second read for the time away.
-func waitRead(t *testing.T, h *gates.Harness, paths drill.Paths, key string, runs int64) {
+func waitRead(t *testing.T, h *gates.Harness, paths drill.Paths, key string, runs int64) int64 {
 	t.Helper()
 	c := drill.Dial(paths.Socket)
 	c.Key = key
@@ -98,6 +98,7 @@ func waitRead(t *testing.T, h *gates.Harness, paths drill.Paths, key string, run
 	}) {
 		t.Fatalf("the due wait never read after the return to wait for a later read: %+v %v %v, next at %v, the clock at %s", r, ok, err, r.NextAt, now)
 	}
+	return r.Runs
 }
 
 // clockNow is the harness's clock.
@@ -151,10 +152,17 @@ func TestTheServiceBoundaryDrillJudgesARestartOnTheHarness(t *testing.T) {
 		t.Fatalf("before: %v\n%s", err, out.String())
 	}
 	wait, _ := before.Wait()
+	// Let the due wait's first read settle and schedule its next read before simulating a
+	// restart: readiness.check.daemon.v1 runs host diagnostic probes, so an immediate kill
+	// catches the first run mid-flight (counting a restart and leaving no next-read scheduled).
+	runs := wait.Runs
+	if wait.State != "waiting" || wait.NextAt == nil {
+		runs = waitRead(t, h, paths, before.WaitKey, wait.Runs)
+	}
 
 	// The host restarts: the daemon is gone for an hour and comes back with nothing connected.
 	h.RestartUnattended("2026-11-11T10:00:00Z", "daemon.overdue")
-	waitRead(t, h, paths, before.WaitKey, wait.Runs)
+	waitRead(t, h, paths, before.WaitKey, runs)
 
 	out.Reset()
 	o, rows, err := drill.After(context.Background(), paths, drill.Restart, &out)

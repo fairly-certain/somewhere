@@ -1,15 +1,14 @@
 //! Ported tests from `tools/internal/scorecard/scorecard_test.go` and `marks_test.go`.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use sw_scorecard::{
     Better, Cause, HostLimit, Line, METRIC_COMPUTE_BRIEF_BYTES_150_PROVIDERS,
     METRIC_COMPUTE_BRIEF_BYTES_DEFAULT, RUN_DEV_LOOP, RUN_FULL, RUN_QUICK, RUN_RUST, Status,
-    Threshold, Thresholds, append_lines, check, count_marks, filesystem_of, load_thresholds,
-    missing, ratchet, read_lines, retry, throttle_notes, write_thresholds,
+    Threshold, Thresholds, append_lines, check, filesystem_of, load_thresholds, missing, ratchet,
+    read_lines, retry, throttle_notes, write_thresholds,
 };
 
 fn make_line(metric: &str, run: &str, value: f64) -> Line {
@@ -711,22 +710,5 @@ fn ram_disk_latency_fails_and_throttled_runner_and_retry() {
     let fs_name = filesystem_of(dir.path());
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(!fs_name.is_empty());
-    }
-}
-
-#[test]
-fn scorecard_go_counter_files_count_no_mark() {
-    let dir = repo_root().join("tools/internal/scorecard");
-    for name in [
-        "marks.go",
-        "rustlex.go",
-        "swiftlex.go",
-        "polls.go",
-        "marks_test.go",
-    ] {
-        let text = fs::read(dir.join(name)).expect("read go file");
-        let mut counts = BTreeMap::new();
-        count_marks(name, &text, &mut counts).expect("count_marks");
-        assert!(counts.is_empty(), "{name}: counted {counts:?}");
     }
 }

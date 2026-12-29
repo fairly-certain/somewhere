@@ -26,11 +26,14 @@ mod mcp_names;
 mod mcp_relay;
 mod net_cmd;
 mod operation_cmd;
+mod operation_extra;
 mod qrterm;
 mod seat_cmd;
 mod secrets_cmd;
 mod skills_cmd;
 mod skills_install;
+mod vpn_multi;
+mod vpn_status;
 
 use clap::{ArgMatches, Command};
 use sw_client_cli_core::context::CliCtx;

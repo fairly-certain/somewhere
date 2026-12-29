@@ -1,18 +1,16 @@
 package gates_test
 
 import (
+	"bytes"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/clierror"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // ledgerEffects is the fake instance's truth ledger: how many times each effect ran.
@@ -26,15 +24,6 @@ func ledgerEffects(t *testing.T, h *gates.Harness) map[string]int {
 		t.Fatalf("the ledger: %d %v %s", status, err, data)
 	}
 	return ledger.Effects
-}
-
-// errorReason is the Forge reason a CLI error carries.
-func errorReason(err error) string {
-	var forge *clierror.Error
-	if errors.As(err, &forge) {
-		return forge.Code
-	}
-	return ""
 }
 
 // forge operation undo through the Rust forged over the fake lifecycle (S15 locally), as
@@ -69,7 +58,7 @@ func TestTheCLIsUndoOfACreateDeletesTheMachine(t *testing.T) {
 		t.Fatalf("the create records compensation %v and %s", after.Compensation, after.State)
 	}
 	if again := forge(h, intents, "operation", "undo", create.ID, "-o", "json"); again.err != nil || !strings.Contains(again.stdout, reverse.ID) {
-		t.Fatalf("a second undo: %v\n%s", again.err, again.stdout)
+		t.Fatalf("a second undo: %v\n%s\n%s", again.err, again.stdout, again.stderr)
 	}
 	if deletes := ledgerEffects(t, h)["delete"]; deletes != 1 {
 		t.Fatalf("a second undo deleted again: %d deletions", deletes)
@@ -79,8 +68,9 @@ func TestTheCLIsUndoOfACreateDeletesTheMachine(t *testing.T) {
 	}
 	wake := byKey(t, h, "wake-int-9313")
 	refused := forge(h, intents, "operation", "undo", wake.ID, "-o", "json")
-	if refused.err == nil || !strings.Contains(refused.err.Error(), "SW_UNDO_NO_COMPENSATION") || !strings.Contains(refused.stdout, `"remaining_effect"`) {
-		t.Fatalf("undo of a wake: %v\n%s", refused.err, refused.stdout)
+	combined := refused.stdout + refused.stderr
+	if refused.err == nil || !strings.Contains(combined, "SW_UNDO_NO_COMPENSATION") || !strings.Contains(refused.stdout, `"remaining_effect"`) {
+		t.Fatalf("undo of a wake: %v\n%s\n%s", refused.err, refused.stdout, refused.stderr)
 	}
 }
 
@@ -170,19 +160,27 @@ func installCheckRefusesWhatTheStorePins(t *testing.T, forged string) {
 	}
 	runningStage(t, h, create.ID, "build")
 
-	t.Setenv("HOME", h.Home)
-	err := cli.CheckDaemonBuild(t.Context(), h.Home, forged)
-	if errorReason(err) != "SW_DAEMON_BUILD_PINNED" || !strings.Contains(err.Error(), create.ID+" pins machine.create.v1, which this build does not register") {
-		t.Fatalf("the install check: %v", err)
+	bin, err := cliBinary()
+	if err != nil {
+		t.Fatalf("build somewhere CLI: %v", err)
+	}
+	env := cliEnv(h.Home, h.Socket, h.Store, h.State)
+	var out, errs bytes.Buffer
+	checkErr := runSomewhere(t.Context(), bin, env, &out, &errs, "daemon", "install", "--check-only", "--build", forged)
+	combined := out.String() + errs.String()
+	if checkErr == nil || !strings.Contains(combined, "SW_DAEMON_BUILD_PINNED") || !strings.Contains(combined, create.ID+" pins machine.create.v1, which this build does not register") {
+		t.Fatalf("the install check: err=%v output=%s", checkErr, combined)
 	}
 	if r := forge(h, intents, "operation", "abandon", create.ID, "--consequence", "int-9405 stays half made; delete it by hand."); r.err != nil {
 		t.Fatalf("abandon: %v\n%s", r.err, r.stderr)
 	}
 	if !wait.ForEvery(10*time.Second, 50*time.Millisecond, func() bool {
-		err = cli.CheckDaemonBuild(t.Context(), h.Home, forged)
-		return err == nil
+		out.Reset()
+		errs.Reset()
+		checkErr = runSomewhere(t.Context(), bin, env, &out, &errs, "daemon", "install", "--check-only", "--build", forged)
+		return checkErr == nil
 	}) {
-		t.Fatalf("the install check after the abandon: %v", err)
+		t.Fatalf("the install check after the abandon: err=%v output=%s", checkErr, out.String()+errs.String())
 	}
 }
 

@@ -14,9 +14,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
 	"github.com/fairly-certain/somewhere/tools/internal/extensions/protocol"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/capability"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
 )
 
 // BodyLimit bounds the body the connector reads: what lies past it is never fetched.

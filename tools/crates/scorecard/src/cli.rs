@@ -104,10 +104,14 @@ pub fn run_cli(
     let Some((verb, rest)) = args.split_first() else {
         let _ = writeln!(
             err,
-            "usage: sw-scorecard check|retry|ratchet [--thresholds FILE] SCORECARD"
+            "usage: sw-scorecard check|retry|ratchet|descriptor-counts [--thresholds FILE] SCORECARD"
         );
         return Ok(2);
     };
+
+    if verb == "descriptor-counts" {
+        return crate::descriptors::run_descriptor_counts(rest, out, err);
+    }
 
     let mut flags = match parse_flags(rest, err) {
         Ok(f) => f,
@@ -249,7 +253,7 @@ pub fn run_cli(
         other => {
             let _ = writeln!(
                 err,
-                "sw-scorecard: unknown command {other:?}; use check, retry or ratchet"
+                "sw-scorecard: unknown command {other:?}; use check, retry, ratchet or descriptor-counts"
             );
             Ok(2)
         }

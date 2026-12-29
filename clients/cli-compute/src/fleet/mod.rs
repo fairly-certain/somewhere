@@ -1,22 +1,28 @@
 //! `sw fleet` command group (hidden legacy top-level).
 
 pub(crate) mod converge;
+mod render;
 
 use std::collections::HashMap;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::daemon::{DaemonClient, is_terminal_state, operation_failure_error};
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::Format;
 use sw_client_cli_core::shorthand::parse_go_duration;
 use sw_client_cli_core::table::HumanTable;
 use sw_client_core::fleet_convergence::{PEERS_VIEW, PeerRow};
 
-use crate::helpers::{
-    host_arg, key_arg, no_wait_arg, open_daemon, read_view, render_operation_outcome,
-    resolve_machine, submit_intent_cmd, unwrap_view_row, write_line, write_structured,
+use self::render::{
+    local_host_name, read_unaccounted, render_fleet_table, resolve_machine_for_fleet,
 };
+use crate::helpers::{
+    host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value, parse_operation_body,
+    read_view, unwrap_view_row, write_line, write_structured,
+};
+use crate::stream::{StreamOptions, submit_and_stream_cmd, write_jsonl_frame};
 
 /// Builds the `sw fleet` clap command tree.
 pub(crate) fn command() -> Command {
@@ -103,9 +109,9 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
     match matches.subcommand() {
         Some(("status", _)) | Some(("list", _)) | None => cmd_fleet_overview(ctx, matches),
         Some(("peers", _)) => cmd_peers(ctx),
-        Some(("wake", sub)) => cmd_fleet_action(ctx, sw_names::MACHINE_START_V1, sub),
-        Some(("sleep", sub)) => cmd_fleet_action(ctx, sw_names::MACHINE_STOP_V1, sub),
-        Some(("adopt", sub)) => cmd_fleet_action(ctx, sw_names::MACHINE_ADOPT_V1, sub),
+        Some(("wake", sub)) => cmd_fleet_action(ctx, "wake", sw_names::MACHINE_START_V1, sub),
+        Some(("sleep", sub)) => cmd_fleet_action(ctx, "sleep", sw_names::MACHINE_STOP_V1, sub),
+        Some(("adopt", sub)) => cmd_fleet_action(ctx, "adopt", sw_names::MACHINE_ADOPT_V1, sub),
         Some(("converge", sub)) => converge::cmd_converge(ctx, sub),
         Some(("quarantine", sub)) => converge::cmd_quarantine(ctx, sub),
         Some(("decisions", _)) => converge::cmd_decisions(ctx),
@@ -183,35 +189,39 @@ fn cmd_fleet_overview(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<(
     if rows.is_empty() {
         return write_line(&mut *ctx.io.stdout, "no fleet machines found");
     }
-    let mut table = HumanTable::new(ctx.opts.no_color, ["HOST", "MACHINE", "STATE", "PROVIDER"]);
-    for raw in &rows {
+    let self_daemon = client.core().probe().ok().map(|i| i.id);
+    let peer_names = read_peer_display_names(&client);
+    let unaccounted = read_unaccounted(&client)?;
+    let local_name = local_host_name(ctx);
+    render_fleet_table(
+        ctx,
+        &rows,
+        &view.first_page,
+        &unaccounted,
+        self_daemon.as_deref(),
+        &peer_names,
+        &local_name,
+    )
+}
+
+fn read_peer_display_names(client: &DaemonClient) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(view) = read_view(client, PEERS_VIEW, false, HashMap::new()) else {
+        return out;
+    };
+    for raw in &view.rows {
         let cur = unwrap_view_row(raw);
-        let host = cur
-            .get("host")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| raw.get("owner").and_then(Value::as_str))
-            .unwrap_or("local");
-        let machine = cur.get("machine").and_then(Value::as_str).unwrap_or("-");
-        let state = cur
-            .get("observed")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                cur.get("fleet")
-                    .and_then(|f| f.get("state"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("unknown");
-        let provider = cur
-            .get("fleet")
-            .and_then(|f| f.get("provider"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        table.add_row([host, machine, state, provider]);
+        if let Ok(peer) = serde_json::from_value::<PeerRow>(cur.clone())
+            && peer.quarantined.is_none()
+            && let Some(display) = peer.display_name.as_deref()
+        {
+            let first = display.split('.').next().unwrap_or("").trim();
+            if !first.is_empty() {
+                out.insert(peer.daemon, first.to_owned());
+            }
+        }
     }
-    table
-        .render(&mut *ctx.io.stdout)
-        .map_err(|e| CliError::new("SW_IO", e.to_string()))
+    out
 }
 
 fn cmd_peers(ctx: &mut CliCtx<'_>) -> CliResult<()> {
@@ -254,7 +264,12 @@ fn cmd_peers(ctx: &mut CliCtx<'_>) -> CliResult<()> {
         .map_err(|e| CliError::new("SW_IO", e.to_string()))
 }
 
-fn cmd_fleet_action(ctx: &mut CliCtx<'_>, capability: &str, sub: &ArgMatches) -> CliResult<()> {
+fn cmd_fleet_action(
+    ctx: &mut CliCtx<'_>,
+    action: &str,
+    capability: &str,
+    sub: &ArgMatches,
+) -> CliResult<()> {
     let target = sub
         .get_one::<String>("machine")
         .map(String::as_str)
@@ -262,20 +277,72 @@ fn cmd_fleet_action(ctx: &mut CliCtx<'_>, capability: &str, sub: &ArgMatches) ->
     let host = sub.get_one::<String>("host").map(String::as_str);
     let key = sub.get_one::<String>("key").map(String::as_str);
     let no_wait = sub.get_flag("no-wait");
-    let client = open_daemon(ctx)?;
-    let m = resolve_machine(&client, target, host)?;
+    let local_name = local_host_name(ctx);
+    let (m, host_label) = {
+        let client = open_daemon(ctx)?;
+        resolve_machine_for_fleet(&client, target, host, &local_name)?
+    };
     let mut args = serde_json::Map::new();
     args.insert("machine".to_owned(), json!(m.machine));
+    if !m.provider_instance.is_empty() {
+        args.insert("instance".to_owned(), json!(m.provider_instance));
+    }
     if let Some(g) = m.generation {
         args.insert("resource_generation".to_owned(), json!(g));
     }
-    let op = submit_intent_cmd(ctx, capability, &Value::Object(args), key, no_wait, None)?;
-    render_operation_outcome(ctx, &op, |ctx, op| {
-        write_line(
-            &mut *ctx.io.stdout,
-            format!("{capability} {} ({})", m.machine, op.id),
-        )
-    })
+    let announce = format!("{action} {} on {host_label}", m.machine);
+    let op = submit_and_stream_cmd(
+        ctx,
+        capability,
+        &Value::Object(args),
+        StreamOptions {
+            key,
+            no_wait,
+            announce_stdout: true,
+            announce_label: &announce,
+        },
+        |io, format, _event, data| write_jsonl_frame(io, format, data),
+    )?;
+    if ctx.opts.format == Format::Jsonl && !no_wait {
+        if is_terminal_state(&op.state) && op.state != "succeeded" {
+            return Err(operation_failure_error(&op));
+        }
+        return Ok(());
+    }
+    if ctx.opts.format.is_structured() {
+        return write_structured(ctx, &parse_operation_body(&op));
+    }
+    if ctx.opts.format == Format::Quiet || ctx.opts.quiet {
+        return write_line(&mut *ctx.io.stdout, &op.id);
+    }
+    if no_wait {
+        return Ok(());
+    }
+    if is_terminal_state(&op.state) && op.state != "succeeded" {
+        return Err(operation_failure_error(&op));
+    }
+    let res = operation_result_value(&op);
+    let changed = res
+        .get("machine")
+        .and_then(|m| m.get("changed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let state = res
+        .get("machine")
+        .and_then(|m| m.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status = if action == "adopt" {
+        format!("adopted, {state}")
+    } else if !changed {
+        format!("already {state}")
+    } else {
+        "done".to_owned()
+    };
+    write_line(
+        &mut *ctx.io.stdout,
+        format!("{action} {} on {host_label}: {status}", m.name),
+    )
 }
 
 fn cmd_pair(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {

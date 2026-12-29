@@ -99,7 +99,10 @@ pub fn extract_interaction_prompt(op: &OperationRecord) -> Option<InteractionPro
         })
         .unwrap_or("")
         .to_owned();
-    let interaction = val.get("interaction");
+    let interaction = val.get("interaction").filter(|v| !v.is_null());
+    if attempt.is_empty() && interaction.is_none() {
+        return None;
+    }
     let kind = interaction
         .and_then(|i| i.get("kind"))
         .and_then(Value::as_str)
@@ -549,6 +552,37 @@ fn read_secret_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_interaction_prompt_ignores_composite_child_waits() {
+        let child_wait = OperationRecord {
+            id: "op_1".to_owned(),
+            capability: Some("machine.create.v1".to_owned()),
+            state: "waiting".to_owned(),
+            cursor: None,
+            epoch: Some(1),
+            cancel_requested: false,
+            terminal: false,
+            authority: None,
+            body: r#"{"waiting":{"subjects":[{"subject":"operation:op_child_1"}]}}"#.to_owned(),
+        };
+        assert!(extract_interaction_prompt(&child_wait).is_none());
+
+        let ask_wait = OperationRecord {
+            id: "op_2".to_owned(),
+            capability: Some("machine.create.v1".to_owned()),
+            state: "waiting".to_owned(),
+            cursor: None,
+            epoch: Some(1),
+            cancel_requested: false,
+            terminal: false,
+            authority: None,
+            body: r#"{"waiting":{"subjects":[{"subject":"attempt:op_2/attempt-1"}]}}"#.to_owned(),
+        };
+        let prompt = extract_interaction_prompt(&ask_wait).expect("ask prompt");
+        assert_eq!(prompt.attempt, "attempt-1");
+        assert!(prompt.kind.is_empty());
+    }
 
     #[test]
     fn is_secret_prompt_detects_flag_and_sensitive_kinds() {

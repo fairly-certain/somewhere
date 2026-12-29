@@ -370,7 +370,7 @@ impl DaemonClient {
         cancel: &AtomicBool,
     ) -> CliResult<()>
     where
-        F: FnMut(&str, &str) -> CliResult<()> + Send + 'static,
+        F: FnMut(&str, &str) -> CliResult<()>,
     {
         struct ChannelOutputListener {
             tx: std::sync::mpsc::Sender<OutputMsg>,

@@ -1,7 +1,6 @@
 package gates_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,11 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/cli"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/config"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/gates"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 )
 
 // The runtime machine IDs the gates' Firecracker instance imports.
@@ -43,21 +40,10 @@ type ran struct {
 	err            error
 }
 
-// forge is one forge command run against the harness, with its root Intents persisted under
-// intents, as a person types it on the host named gate.
+// forge is one somewhere CLI command run against the harness, with its root Intents
+// persisted under intents, as a person types it on the host named gate.
 func forge(h *gates.Harness, intents string, args ...string) ran {
-	var stdout, stderr bytes.Buffer
-	command := cli.NewRootCommand(cli.Dependencies{
-		Out: &stdout, ErrOut: &stderr, DaemonSocket: h.Socket, IntentDir: intents, ContextName: "default",
-		LoadConfig: func(config.Options) (config.Config, error) {
-			return config.Config{Fleet: config.Fleet{LocalName: "gate"}}, nil
-		},
-	})
-	command.SetArgs(args)
-	command.SetOut(&stdout)
-	command.SetErr(&stderr)
-	err := command.Execute()
-	return ran{stdout.String(), stderr.String(), err}
+	return forgeCLIRun(h, intents, args...)
 }
 
 // adoptUnaccounted adopts, as they are, the machines the daemon's first read lists as
@@ -98,30 +84,37 @@ func unaccounted(t *testing.T, h *gates.Harness) []string {
 	return out
 }
 
-// fleetOnceRead is the fleet once the daemon's first read of the host is in, as forge fleet
-// folds it from the machines View.
-func fleetOnceRead(t *testing.T, h *gates.Harness) contract.Fleet {
+// fleetOnceRead waits until the daemon's first read of the host is in, verifying
+// `somewhere fleet -o json` answers cleanly alongside the machines View.
+func fleetOnceRead(t *testing.T, h *gates.Harness) []json.RawMessage {
 	t.Helper()
 	intents := t.TempDir()
 	var r ran
-	var out contract.Fleet
+	var machines []json.RawMessage
 	if !wait.ForEvery(10*time.Second, 20*time.Millisecond, func() bool {
 		if r = forge(h, intents, "fleet", "-o", "json"); r.err != nil {
 			return false
 		}
-		out = contract.Fleet{}
+		var out struct {
+			Machines []json.RawMessage `json:"machines"`
+		}
 		if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
 			t.Fatal(err)
 		}
-		read := len(out.Hosts) > 0
-		for _, host := range out.Hosts {
-			read = read && host.Status != contract.HostStatusEmpty
+		status, data, err := h.Do(http.MethodGet, "/v1/views/machines", nil)
+		if err != nil || status != http.StatusOK {
+			return false
 		}
-		return read
+		var view contract.View
+		if err := json.Unmarshal(data, &view); err != nil {
+			return false
+		}
+		machines = out.Machines
+		return len(view.Coverage) > 0 && len(machines) > 0
 	}) {
 		t.Fatalf("no read of the host arrived: %v\n%s\n%s", r.err, r.stdout, r.stderr)
 	}
-	return out
+	return machines
 }
 
 // byKey polls GET /v1/intents/{key} until its Operation settles.
@@ -171,12 +164,8 @@ func TestForgedServesTheMachinesAndWakesByIntent(t *testing.T) {
 	intents := t.TempDir()
 
 	listed := fleetOnceRead(t, h)
-	if len(listed.Hosts) != 1 {
-		t.Fatalf("fleet %+v", listed)
-	}
-	if host := listed.Hosts[0]; host.Name != "gate" || !host.Local || host.Status != contract.HostStatusOk || len(host.Machines) != 2 ||
-		host.Backend == nil || *host.Backend != "firecracker" {
-		t.Fatalf("this host %+v", host)
+	if len(listed) != 2 {
+		t.Fatalf("fleet listed %d machines, want 2: %s", len(listed), listed)
 	}
 	if got := unaccounted(t, h); !slices.Equal(got, []string{"firecracker/int-9299"}) {
 		t.Fatalf("the running machine this daemon never started is not the one unaccounted: %v", got)

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/testutil/wait"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/wait"
 	"github.com/fairly-certain/somewhere/tools/internal/scorecard"
 )
 

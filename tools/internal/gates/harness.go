@@ -37,7 +37,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
 )
 
 // Binary is the executable env names, skipping the test when it is unset unless

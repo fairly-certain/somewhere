@@ -14,9 +14,10 @@ use crate::agent_setup;
 use crate::daemon_units;
 use crate::helpers::{
     delegation_arg, emit_json_default, emit_view, flag_bool, key_arg, no_wait_arg, observe_view,
-    opt_str, parse_duration_str, refresh_arg, submit_and_emit, user_home, write_line,
+    opt_str, refresh_arg, submit_and_emit, user_home, write_line,
 };
 pub(crate) use crate::ingress_cmd::{command as ingress_command, dispatch as dispatch_ingress};
+use crate::vpn_multi;
 
 /// Canonical root `sw-netd` control socket on macOS.
 pub const NETD_ROOT_SOCKET_DARWIN: &str = "/var/run/somewhere/netd/control.sock";
@@ -140,6 +141,9 @@ pub(crate) fn vpn_command() -> Command {
     Command::new("vpn")
         .about("Manage VPN profiles, connections, setup, and the split-tunnel gateway")
         .subcommand(Command::new("status").arg(refresh_arg()))
+        .subcommand(vpn_multi::list_command())
+        .subcommand(vpn_multi::default_command())
+        .subcommand(vpn_multi::multi_start_command())
         .subcommand(
             Command::new("connect")
                 .arg(Arg::new("profile"))
@@ -194,6 +198,10 @@ pub(crate) fn vpn_command() -> Command {
 /// Dispatches `vpn`.
 pub(crate) fn dispatch_vpn(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     match matches.subcommand() {
+        Some(("status", sub)) => crate::vpn_status::dispatch_status(ctx, sub),
+        Some(("list", sub)) => vpn_multi::dispatch_list(ctx, sub),
+        Some(("default", sub)) => vpn_multi::dispatch_default(ctx, sub),
+        Some(("multi-start", sub)) => vpn_multi::dispatch_multi_start(ctx, sub),
         Some(("connect", sub)) | Some(("up", sub)) => {
             let mut payload = json!({ "profile": opt_str(sub, "profile") });
             if let Some(a) = opt_str(sub, "attempt") {
@@ -449,25 +457,7 @@ pub(crate) fn agent_command() -> Command {
 /// Dispatches `agent <sub>`.
 pub(crate) fn dispatch_agent(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     match matches.subcommand() {
-        Some(("grant", sub)) => {
-            let ceiling = opt_str(sub, "ceiling").unwrap_or_default();
-            let dur = parse_duration_str(opt_str(sub, "expires").unwrap_or("1h"))?;
-            let harness = opt_str(sub, "harness").unwrap_or("claude");
-            let run = opt_str(sub, "run").map(str::to_owned).unwrap_or_else(|| {
-                format!(
-                    "agent:{harness}/run-{}",
-                    sw_client_cli_core::daemon::new_intent_key()
-                )
-            });
-            submit_and_emit(
-                ctx,
-                sw_names::KERNEL_DELEGATION_GRANT_V1,
-                &json!({ "run": run, "ceiling": ceiling, "expires_seconds": dur.as_secs() }),
-                None,
-                false,
-            )?;
-            Ok(())
-        }
+        Some(("grant", sub)) => agent_setup::dispatch_grant(ctx, sub),
         Some(("setup", sub)) => agent_setup::dispatch_setup(ctx, sub),
         _ => Err(CliError::new("SW_USAGE", "choose agent grant or setup")),
     }

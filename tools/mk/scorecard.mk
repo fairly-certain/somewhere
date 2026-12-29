@@ -34,7 +34,7 @@ p7-run: swd-debug
 		[ $$status -ne 0 ] || break; [ $$status -eq 1 ] || { failed "the retry check" $$status; break; }; \
 		run=$$((run + 1)); \
 	done; \
-	{ { [ "$(P7_KIND)" != quick ] || $(GO) -C tools test -count=1 -run 'TestQuality' -v ./internal/scorecard/; } && \
+	{ { [ "$(P7_KIND)" != quick ] || cargo run --quiet --locked -p sw-scorecard -- descriptor-counts --registry "$$tmp/registry.json" --commit "$(SCORECARD_COMMIT)" --out "$(abspath $(SCORECARD))"; } && \
 		{ [ "$(P7_KIND)" != full ] || (SOMEWHERE_SCORECARD_RUN=full cargo test -p sw-core --locked --test step -- --nocapture); }; } >"$$log" 2>&1; status=$$?; \
 	grep -E '(P7|quality|kernel) \||^(--- |ok |FAIL)' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the $(if $(filter quick,$(P7_KIND)),descriptor counts,step loop's p99)" $$status; }; \
 	cargo run --quiet --locked -p sw-scorecard -- check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" --complete "$(P7_KIND)" "$(abspath $(SCORECARD))" || failed "the scorecard check" $$?; \
@@ -149,9 +149,7 @@ mutants-diff:
 descriptor-counts: swd-debug
 	@mkdir -p "$(dir $(abspath $(SCORECARD)))"; tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	SOMEWHERE_SCORECARD="$(abspath $(SCORECARD))" SOMEWHERE_SCORECARD_COMMIT="$(SCORECARD_COMMIT)" SOMEWHERE_SKILLS_REGISTRY="$$tmp/registry.json" \
-		$(GO) -C tools test -count=1 -run '^TestQualityDescriptorCoverage$$' -v ./internal/scorecard/ >"$$tmp/log" 2>&1; status=$$?; \
-	grep -E 'quality \||^(--- |ok |FAIL)' "$$tmp/log"; [ $$status -eq 0 ] || { cat "$$tmp/log"; exit $$status; }
+	cargo run --quiet --locked -p sw-scorecard -- descriptor-counts --registry "$$tmp/registry.json" --commit "$(SCORECARD_COMMIT)" --out "$(abspath $(SCORECARD))"
 
 LOCAL_SCORECARD ?= $(CURDIR)/tools/bin/scorecard-local.jsonl
 scorecard-local:

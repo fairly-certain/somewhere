@@ -268,6 +268,280 @@ pub fn verify_release_binary(path: &Path, platform: &str) -> CliResult<()> {
     verify_architecture(path, platform)
 }
 
+const GUEST_AGENT_IDENTITY_SECTION: &str = ".sw.guestd";
+const GUEST_AGENT_IDENTITY_PAYLOAD: &[u8] = b"somewhere:sw-guestd:protocol=1";
+const MAX_IDENTITY_SECTION_BYTES: usize = 4096;
+
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const SHF_WRITE: u64 = 0x1;
+const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+
+fn read_u16_le(bytes: &[u8], off: usize) -> CliResult<u16> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF header offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "truncated ELF u16"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> CliResult<u32> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF header offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "truncated ELF u32"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> CliResult<u64> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF header offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "truncated ELF u64"))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn elf_offset(raw: u64) -> CliResult<usize> {
+    usize::try_from(raw)
+        .map_err(|_| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF offset overflows usize"))
+}
+
+fn elf_cstr(table: &[u8], off: usize) -> &str {
+    let Some(slice) = table.get(off..) else {
+        return "";
+    };
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    std::str::from_utf8(&slice[..end]).unwrap_or("")
+}
+
+fn read_bounded_binary(path: &Path) -> CliResult<Vec<u8>> {
+    let file = File::open(path).map_err(|e| {
+        CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            format!("cannot read {}", path.display()),
+        )
+        .with_cause(e)
+    })?;
+    let max_read = MAX_COMPONENT_BINARY_BYTES.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(max_read).read_to_end(&mut bytes).map_err(|e| {
+        CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            format!("cannot read {}", path.display()),
+        )
+        .with_cause(e)
+    })?;
+    if bytes.len() as u64 > MAX_COMPONENT_BINARY_BYTES {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            "guest agent binary exceeds maximum allowed size",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Strict pure-Rust verifier for a static Linux ELF64 `sw-guestd` artifact.
+fn verify_static_guest_agent_elf(path: &Path, platform: &str) -> CliResult<()> {
+    let bytes = read_bounded_binary(path)?;
+    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            "cannot read ELF guest agent binary",
+        ));
+    }
+    if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            "guest agent must be a 64-bit little-endian ELF binary",
+        ));
+    }
+    let e_type = read_u16_le(&bytes, 16)?;
+    let e_machine = read_u16_le(&bytes, 18)?;
+    if e_machine != EM_X86_64 && e_machine != EM_AARCH64 {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_MISMATCH",
+            format!("unsupported guest agent ELF architecture {e_machine}"),
+        ));
+    }
+    let want_machine = if platform == "linux-amd64" {
+        EM_X86_64
+    } else {
+        EM_AARCH64
+    };
+    if e_machine != want_machine {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_MISMATCH",
+            "Linux ELF arch mismatch",
+        ));
+    }
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            format!("guest agent must be an ELF executable (got type={e_type})"),
+        ));
+    }
+
+    let e_phoff = elf_offset(read_u64_le(&bytes, 32)?)?;
+    let e_shoff = elf_offset(read_u64_le(&bytes, 40)?)?;
+    let e_phentsize = usize::from(read_u16_le(&bytes, 54)?);
+    let e_phnum = usize::from(read_u16_le(&bytes, 56)?);
+    let e_shentsize = usize::from(read_u16_le(&bytes, 58)?);
+    let e_shnum = usize::from(read_u16_le(&bytes, 60)?);
+    let e_shstrndx = usize::from(read_u16_le(&bytes, 62)?);
+
+    let mut has_load = false;
+    for i in 0..e_phnum {
+        let base = i
+            .checked_mul(e_phentsize)
+            .and_then(|off| e_phoff.checked_add(off))
+            .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF phdr overflow"))?;
+        match read_u32_le(&bytes, base)? {
+            PT_LOAD => has_load = true,
+            PT_INTERP => {
+                return Err(CliError::new(
+                    "SW_UPDATE_BINARY_INVALID",
+                    "guest agent must be statically linked (found PT_INTERP)",
+                ));
+            }
+            PT_DYNAMIC => {
+                let dyn_off = elf_offset(read_u64_le(&bytes, base + 8)?)?;
+                let dyn_filesz = elf_offset(read_u64_le(&bytes, base + 32)?)?;
+                let dyn_end = dyn_off.checked_add(dyn_filesz).ok_or_else(|| {
+                    CliError::new("SW_UPDATE_BINARY_INVALID", "ELF PT_DYNAMIC overflow")
+                })?;
+                if dyn_end > bytes.len() {
+                    return Err(CliError::new(
+                        "SW_UPDATE_BINARY_INVALID",
+                        "truncated ELF PT_DYNAMIC segment",
+                    ));
+                }
+                let mut cursor = dyn_off;
+                while cursor.saturating_add(16) <= dyn_end {
+                    let tag = read_u64_le(&bytes, cursor)?;
+                    if tag == DT_NULL {
+                        break;
+                    }
+                    if tag == DT_NEEDED {
+                        return Err(CliError::new(
+                            "SW_UPDATE_BINARY_INVALID",
+                            "guest agent must be statically linked (found DT_NEEDED)",
+                        ));
+                    }
+                    cursor += 16;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_load {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            "guest agent ELF binary has no loadable segment",
+        ));
+    }
+
+    if e_shnum == 0 || e_shstrndx >= e_shnum {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            "invalid ELF section string table index",
+        ));
+    }
+    let shstr_base = e_shstrndx
+        .checked_mul(e_shentsize)
+        .and_then(|off| e_shoff.checked_add(off))
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF shdr overflow"))?;
+    let shstr_off = elf_offset(read_u64_le(&bytes, shstr_base + 24)?)?;
+    let shstr_size = elf_offset(read_u64_le(&bytes, shstr_base + 32)?)?;
+    let shstr_end = shstr_off
+        .checked_add(shstr_size)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF .shstrtab overflow"))?;
+    let shstr = bytes
+        .get(shstr_off..shstr_end)
+        .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "truncated .shstrtab"))?;
+
+    let mut identity_found = false;
+    for i in 0..e_shnum {
+        let base = i
+            .checked_mul(e_shentsize)
+            .and_then(|off| e_shoff.checked_add(off))
+            .ok_or_else(|| CliError::new("SW_UPDATE_BINARY_INVALID", "ELF shdr overflow"))?;
+        let name_off = usize::try_from(read_u32_le(&bytes, base)?).unwrap_or(usize::MAX);
+        let name = elf_cstr(shstr, name_off);
+        if name == ".go.buildinfo" || name == ".gopclntab" {
+            return Err(CliError::new(
+                "SW_UPDATE_BINARY_INVALID",
+                "unexpected Go binary; expected Rust sw-guestd",
+            ));
+        }
+        if name == GUEST_AGENT_IDENTITY_SECTION {
+            let flags = read_u64_le(&bytes, base + 8)?;
+            if flags & SHF_ALLOC == 0 || flags & (SHF_WRITE | SHF_EXECINSTR) != 0 {
+                return Err(CliError::new(
+                    "SW_UPDATE_BINARY_INVALID",
+                    format!(
+                        "{GUEST_AGENT_IDENTITY_SECTION} identity section must be read-only allocated data"
+                    ),
+                ));
+            }
+            let off = elf_offset(read_u64_le(&bytes, base + 24)?)?;
+            let size = elf_offset(read_u64_le(&bytes, base + 32)?)?;
+            if size == 0 || size > MAX_IDENTITY_SECTION_BYTES {
+                return Err(CliError::new(
+                    "SW_UPDATE_BINARY_INVALID",
+                    format!(
+                        "{GUEST_AGENT_IDENTITY_SECTION} identity section has invalid size {size}"
+                    ),
+                ));
+            }
+            let end = off.checked_add(size).ok_or_else(|| {
+                CliError::new("SW_UPDATE_BINARY_INVALID", "identity section overflow")
+            })?;
+            let data = bytes.get(off..end).ok_or_else(|| {
+                CliError::new("SW_UPDATE_BINARY_INVALID", "truncated identity section")
+            })?;
+            let trimmed = match data.iter().rposition(|&b| b != 0) {
+                Some(idx) => &data[..=idx],
+                None => &[],
+            };
+            if !data.ends_with(&[0]) || trimmed != GUEST_AGENT_IDENTITY_PAYLOAD {
+                return Err(CliError::new(
+                    "SW_UPDATE_BINARY_INVALID",
+                    format!(
+                        "unexpected guest agent identity {:?}",
+                        String::from_utf8_lossy(trimmed)
+                    ),
+                ));
+            }
+            identity_found = true;
+        }
+    }
+    if !identity_found {
+        return Err(CliError::new(
+            "SW_UPDATE_BINARY_INVALID",
+            format!("missing {GUEST_AGENT_IDENTITY_SECTION} identity section"),
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies a Linux guest control agent (`sw-guestd`).
 pub fn verify_release_guest_agent(path: &Path, platform: &str) -> CliResult<()> {
     if platform != "linux-amd64" && platform != "linux-arm64" {
@@ -276,7 +550,7 @@ pub fn verify_release_guest_agent(path: &Path, platform: &str) -> CliResult<()> 
             "guest control artifacts require Linux amd64 or arm64",
         ));
     }
-    verify_architecture(path, platform)
+    verify_static_guest_agent_elf(path, platform)
 }
 
 /// Verifies any host release component (`somewhere`, `sw`, `sw-guestd`, or companions).

@@ -1,7 +1,6 @@
 //! `sw logs` command: streams machine raw output via `DaemonClient::stream_output`.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
@@ -126,22 +125,20 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
 
     let as_json = matches!(ctx.opts.format, Format::Json | Format::Jsonl);
     let width = components.iter().map(String::len).max().unwrap_or(0);
-    let collected: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let last_cursors: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let buf_ref = Arc::clone(&collected);
-    let cur_ref = Arc::clone(&last_cursors);
+    let mut collected: VecDeque<String> = VecDeque::new();
+    let mut last_cursors: Option<String> = None;
+    let cancel = std::sync::Arc::clone(&ctx.cancel);
+    let stdout = &mut *ctx.io.stdout;
 
     client.stream_output(
         &machine,
         query,
-        move |kind, frame| {
+        |kind, frame| {
             let parsed: Value = serde_json::from_str(frame).unwrap_or(Value::Null);
             match kind {
                 "cursor" | "behind" => {
-                    if let Some(c) = parsed.get("cursors")
-                        && let Ok(mut guard) = cur_ref.lock()
-                    {
-                        *guard = Some(c.to_string());
+                    if let Some(c) = parsed.get("cursors") {
+                        last_cursors = Some(c.to_string());
                     }
                 }
                 "line" => {
@@ -162,10 +159,14 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
                     } else {
                         format!("{comp:<width$} | {msg}")
                     };
-                    if let Ok(mut guard) = buf_ref.lock() {
-                        guard.push_back(line);
-                        if tail > 0 && !follow && guard.len() > tail {
-                            let _ = guard.pop_front();
+                    if follow {
+                        writeln!(stdout, "{line}")
+                            .and_then(|()| stdout.flush())
+                            .map_err(|e| CliError::new("SW_IO", e.to_string()))?;
+                    } else {
+                        collected.push_back(line);
+                        if tail > 0 && collected.len() > tail {
+                            let _ = collected.pop_front();
                         }
                     }
                 }
@@ -173,24 +174,19 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             }
             Ok(())
         },
-        &ctx.cancel,
+        cancel.as_ref(),
     )?;
 
-    let lines: Vec<String> = collected
-        .lock()
-        .map(|g| g.iter().cloned().collect())
-        .unwrap_or_default();
-    for line in &lines {
-        writeln_out(ctx, line)?;
-    }
-    if !follow
-        && let Ok(guard) = last_cursors.lock()
-        && let Some(cur) = guard.as_deref()
-    {
-        if as_json {
-            writeln_out(ctx, &format!("{{\"cursors\":{cur}}}"))?;
-        } else {
-            writeln_err(ctx, &format!("continue with --cursor '{cur}'"))?;
+    if !follow {
+        for line in &collected {
+            writeln_out(ctx, line)?;
+        }
+        if let Some(cur) = last_cursors.as_deref() {
+            if as_json {
+                writeln_out(ctx, &format!("{{\"cursors\":{cur}}}"))?;
+            } else {
+                writeln_err(ctx, &format!("continue with --cursor '{cur}'"))?;
+            }
         }
     }
     Ok(())

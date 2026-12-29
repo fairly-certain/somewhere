@@ -13,8 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/contract"
-	"github.com/fairly-certain/somewhere/tools/internal/checktier"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/contract"
 )
 
 // The kill gate's scenarios without a live engine: each serves an instance of its own whose
@@ -177,8 +176,12 @@ func TestTheKillGatesWidthComesFromTheHostOrTheSetting(t *testing.T) {
 	for _, s := range killScenarios {
 		names = append(names, s.name)
 	}
-	if !slices.Equal(names, checktier.KillScenarios) {
-		t.Fatalf("the gate's scenarios %v are not the targeted map's %v (cli/internal/checktier/targets.go)", names, checktier.KillScenarios)
+	wantScenarios := []string{
+		"create", "restore", "start", "stop", "checkpoint", "delete", "delete-running",
+		"revert", "revert-running", "fork", "retire", "pool-reset", "pool-fill",
+	}
+	if !slices.Equal(names, wantScenarios) {
+		t.Fatalf("the gate's scenarios %v are not %v", names, wantScenarios)
 	}
 	chosen, err := chooseScenarios("create, stop")
 	if err != nil || len(chosen) != 2 || chosen[0].name != "stop" || chosen[1].name != "create" {

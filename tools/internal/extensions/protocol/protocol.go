@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/capability"
-	"github.com/fairly-certain/somewhere/clients/cli/pkg/kernel"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/capability"
+	"github.com/fairly-certain/somewhere/tools/internal/gatetypes/kernel"
 )
 
 // Version is the host protocol this build speaks.

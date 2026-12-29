@@ -3,15 +3,17 @@
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
-use sw_client_cli_core::daemon::FollowOptions;
+use sw_client_cli_core::daemon::{FollowOptions, refusal_to_cli};
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::encode;
+use sw_client_cli_core::table::HumanTable;
 
 use crate::helpers::{
     emit_json_default, emit_operation, emit_view, flag_bool, key_arg, many_str, no_wait_arg,
     observe_view, open_daemon, opt_str, parse_json_object, refresh_arg, submit_and_emit,
     write_line,
 };
+use crate::operation_extra;
 
 /// Builds the `operation` command tree.
 pub(crate) fn operation_command() -> Command {
@@ -42,7 +44,13 @@ pub(crate) fn operation_command() -> Command {
         .subcommand(
             Command::new("cancel")
                 .about("Request cancellation of an Operation")
-                .arg(Arg::new("id").required(true)),
+                .arg(Arg::new("id").required(true))
+                .arg(
+                    Arg::new("wait")
+                        .long("wait")
+                        .action(ArgAction::SetTrue)
+                        .help("Wait until the Operation settles"),
+                ),
         )
         .subcommand(
             Command::new("answer")
@@ -51,12 +59,28 @@ pub(crate) fn operation_command() -> Command {
                 .arg(Arg::new("attempt").long("attempt"))
                 .arg(Arg::new("once").long("once").action(ArgAction::SetTrue))
                 .arg(Arg::new("always").long("always").action(ArgAction::SetTrue))
-                .arg(Arg::new("reject").long("reject").action(ArgAction::SetTrue)),
+                .arg(Arg::new("reject").long("reject").action(ArgAction::SetTrue))
+                .arg(
+                    Arg::new("wait")
+                        .long("wait")
+                        .action(ArgAction::SetTrue)
+                        .help("Follow the Operation until it settles"),
+                ),
         )
+        .subcommand(operation_extra::resume_command())
+        .subcommand(operation_extra::export_command())
+        .subcommand(operation_extra::steer_command())
+        .subcommand(operation_extra::queue_command())
         .subcommand(
             Command::new("undo")
                 .about("Undo a settled Operation")
-                .arg(Arg::new("id").required(true)),
+                .arg(Arg::new("id").required(true))
+                .arg(
+                    Arg::new("wait")
+                        .long("wait")
+                        .action(ArgAction::SetTrue)
+                        .help("Wait until the reverse Operation settles"),
+                ),
         )
         .subcommand(
             Command::new("abandon")
@@ -160,54 +184,71 @@ pub(crate) fn dispatch_operation(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> 
         }
         Some(("cancel", sub)) => {
             let id = opt_str(sub, "id").unwrap_or_default();
-            let status = open_daemon(ctx)?.cancel_operation(id)?;
-            emit_json_default(ctx, &json!({ "id": id, "status": format!("{status:?}") }))
-        }
-        Some(("answer", sub)) => {
-            let id = opt_str(sub, "id").unwrap_or_default();
-            let reply = resolve_answer_reply(
-                flag_bool(sub, "once"),
-                flag_bool(sub, "always"),
-                flag_bool(sub, "reject"),
-            )?;
+            let wait = flag_bool(sub, "wait");
             let client = open_daemon(ctx)?;
-            let attempt = match opt_str(sub, "attempt").filter(|s| !s.trim().is_empty()) {
-                Some(a) => a.trim().to_owned(),
-                None => {
-                    let decisions = client.view_all_pages("decisions", &Default::default())?;
-                    decisions
-                        .rows
-                        .iter()
-                        .find(|r| r.get("operation").and_then(Value::as_str) == Some(id))
-                        .and_then(|r| {
-                            r.get("answer_key")
-                                .or_else(|| r.get("attempt"))
-                                .and_then(Value::as_str)
-                        })
-                        .map(str::to_owned)
-                        .ok_or_else(|| {
-                            CliError::new(
-                                "SW_DECISION_NONE",
-                                format!("{id} waits on no ask in the decisions queue"),
-                            )
-                        })?
-                }
-            };
-            let payload = json!({ "reply": reply }).to_string();
-            let res = client.answer_operation(id, &attempt, &payload)?;
+            let status = client.cancel_operation(id)?;
+            if let Some(ref refusal) = status.refusal {
+                emit_structured_refusal(ctx, refusal)?;
+                return Err(refusal_to_cli(refusal, None));
+            }
+            if wait {
+                let cancel = std::sync::Arc::clone(&ctx.cancel);
+                let opts = FollowOptions {
+                    non_interactive: ctx.opts.non_interactive,
+                    quiet: ctx.opts.quiet,
+                    timeout: None,
+                    poll_interval_ms: 50,
+                };
+                let op = client.follow_operation(id, opts, &mut ctx.io, cancel.as_ref())?;
+                return emit_operation(ctx, &op);
+            }
+            if let Some(op) = status.operation {
+                return emit_operation(ctx, &op);
+            }
             emit_json_default(
                 ctx,
-                &json!({
-                    "id": id,
-                    "attempt": attempt,
-                    "reply": reply,
-                    "outcome": format!("{:?}", res.outcome),
-                }),
+                &json!({ "id": id, "status": format!("{:?}", status.outcome) }),
             )
         }
+        Some(("resume", sub)) => operation_extra::dispatch_resume(ctx, sub),
+        Some(("export", sub)) => operation_extra::dispatch_export(ctx, sub),
+        Some(("steer", sub)) => operation_extra::dispatch_steer_or_queue(
+            ctx,
+            sub,
+            sw_names::KERNEL_OPERATION_STEER_V1,
+            "steer",
+        ),
+        Some(("queue", sub)) => operation_extra::dispatch_steer_or_queue(
+            ctx,
+            sub,
+            sw_names::KERNEL_OPERATION_QUEUE_V1,
+            "queue",
+        ),
+        Some(("answer", sub)) => operation_extra::dispatch_answer(ctx, sub),
         Some(("undo", sub)) => {
             let id = opt_str(sub, "id").unwrap_or_default();
-            let res = open_daemon(ctx)?.undo_operation(id)?;
+            let wait = flag_bool(sub, "wait");
+            let client = open_daemon(ctx)?;
+            let res = client.undo_operation(id)?;
+            if let Some(ref refusal) = res.refusal {
+                emit_structured_refusal(ctx, refusal)?;
+                return Err(refusal_to_cli(refusal, None));
+            }
+            if let Some(op) = res.operation {
+                if wait {
+                    let cancel = std::sync::Arc::clone(&ctx.cancel);
+                    let opts = FollowOptions {
+                        non_interactive: ctx.opts.non_interactive,
+                        quiet: ctx.opts.quiet,
+                        timeout: None,
+                        poll_interval_ms: 50,
+                    };
+                    let settled =
+                        client.follow_operation(&op.id, opts, &mut ctx.io, cancel.as_ref())?;
+                    return emit_operation(ctx, &settled);
+                }
+                return emit_operation(ctx, &op);
+            }
             emit_json_default(
                 ctx,
                 &json!({ "id": id, "outcome": format!("{:?}", res.outcome) }),
@@ -217,6 +258,10 @@ pub(crate) fn dispatch_operation(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> 
             let id = opt_str(sub, "id").unwrap_or_default();
             let consequence = opt_str(sub, "consequence").unwrap_or_default();
             let res = open_daemon(ctx)?.abandon_operation(id, consequence)?;
+            if let Some(ref refusal) = res.refusal {
+                emit_structured_refusal(ctx, refusal)?;
+                return Err(refusal_to_cli(refusal, None));
+            }
             emit_json_default(
                 ctx,
                 &json!({ "id": id, "outcome": format!("{:?}", res.outcome) }),
@@ -279,15 +324,58 @@ pub(crate) fn generations_command() -> Command {
 /// Dispatches `generations`.
 pub(crate) fn dispatch_generations(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let doc = observe_view(ctx, "generations", flag_bool(matches, "refresh"), &[])?;
-    emit_view(
-        ctx,
-        &doc,
-        &[
-            ("OPERATION", "operation"),
-            ("REGISTRY", "registry"),
-            ("STATE", "state"),
-        ],
-    )
+    if ctx.opts.format.is_structured() {
+        return encode(ctx.io.stdout, ctx.opts.format, &doc.first_page);
+    }
+    if doc.rows.is_empty() {
+        return write_line(ctx.io.stdout, "(none)");
+    }
+    let mut table = HumanTable::new(ctx.opts.no_color, ["CAPABILITY", "OPERATIONS", "MIGRATION"]);
+    for row in &doc.rows {
+        let cap = row
+            .get("capability")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned();
+        let ops = row
+            .get("operations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let ids: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|o| o.get("id").and_then(Value::as_str))
+                    .collect();
+                if ids.is_empty() {
+                    "-".to_owned()
+                } else {
+                    ids.join(", ")
+                }
+            })
+            .unwrap_or_else(|| "-".to_owned());
+        let mig = match row.get("migration") {
+            Some(Value::Null) | None => "-".to_owned(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        };
+        table.add_row([cap, ops, mig]);
+    }
+    table
+        .render(ctx.io.stdout)
+        .map_err(|e| CliError::new("SW_IO", e.to_string()))
+}
+
+pub(crate) fn emit_structured_refusal(
+    ctx: &mut CliCtx<'_>,
+    refusal: &sw_client_core::Refusal,
+) -> CliResult<()> {
+    if ctx.opts.format.is_structured() && !refusal.body.trim().is_empty() {
+        if let Ok(val) = serde_json::from_str::<Value>(&refusal.body) {
+            encode(ctx.io.stdout, ctx.opts.format, &val)?;
+        } else {
+            write_line(ctx.io.stdout, &refusal.body)?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds the `ownership` command tree.
