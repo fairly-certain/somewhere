@@ -1,0 +1,30 @@
+[package]
+name = "sw-client-cli-updater"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Self-update, rollback, release signing/verification, component receipts, and dev push/reset commands."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+flate2.workspace = true
+jiff.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json"] }
+rustix = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ssh-key.workspace = true
+sw-client-cli-core = { path = "../cli-core" }
+sw-client-core = { path = "../core" }
+sw-digest = { path = "../../core/digest" }
+tar.workspace = true
+tempfile.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -23,7 +23,22 @@ type CIScope struct {
 // out. Every other code change runs it: Go code branches on runtime.GOOS beyond its _darwin
 // files, and the Mac's race tests, installer test, build-all and signing check cover every Go
 // change.
-var macCrates = []string{"boundary-drill", "swd", "sw-extensions", "sw-family-accounts", "sw-family-secrets", "sw-federation", "sw-provider-apple", "sw-scorecard"}
+var macCrates = []string{
+	"boundary-drill",
+	"sw-client-cli",
+	"sw-client-cli-admin",
+	"sw-client-cli-compute",
+	"sw-client-cli-core",
+	"sw-client-cli-updater",
+	"sw-client-cli-workspace",
+	"sw-extensions",
+	"sw-family-accounts",
+	"sw-family-secrets",
+	"sw-federation",
+	"sw-provider-apple",
+	"sw-scorecard",
+	"swd",
+}
 
 // codePath is a path that runs the code jobs, the rule the changes job of somewhere-ci.yml has
 // kept since before it called forge-checks: every path but the documents under docs/ and the

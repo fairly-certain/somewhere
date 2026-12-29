@@ -49,6 +49,13 @@ sw-client-core = ["sw-contract", "sw-digest", "sw-names", "sw-store"]
 # Async sovereign iroh WAN bridge for mobile and non-Tailscale clients (Track F / W4-04):
 # sits outside [runtime_free] and feeds sw-client-core's synchronous StreamConnector seam.
 sw-client-remote = ["sw-client-core"]
+# Rust multicall CLI (`somewhere` / `sw`) built directly on sw-client-core with zero forge-core edges (Rule 5b).
+sw-client-cli-core = ["sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-names"]
+sw-client-cli-workspace = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-names"]
+sw-client-cli-compute = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-names"]
+sw-client-cli-admin = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-names"]
+sw-client-cli-updater = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-names"]
+sw-client-cli = ["sw-client-cli-admin", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-updater", "sw-client-cli-workspace", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-names"]
 sw-digest = []
 # sw-core: module lifecycle is capabilities, which register through the compose seam;
 # sw-contract: the BundleManifest a bundle's manifest decodes as; sw-digest: a manifest's
@@ -188,7 +195,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own

@@ -224,6 +224,13 @@ var crateTargets = map[string]Target{
 	"sw-testcloud":   {},
 	"sw-testconn":    {},
 	"boundary-drill": {},
+	// Rust multicall CLI crates under clients/cli-*.
+	"sw-client-cli-core":      {},
+	"sw-client-cli-workspace": {},
+	"sw-client-cli-compute":   {},
+	"sw-client-cli-admin":     {},
+	"sw-client-cli-updater":   {},
+	"sw-client-cli":           {},
 }
 
 // namesPackages are the Go packages that generate or hold the capability-name constants: a

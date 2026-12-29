@@ -1,0 +1,279 @@
+//! `sw daemon` (`status`, `install`, `uninstall`, `start`, `stop`, `restart`, `logs`,
+//! `reconcile`, `give-way`, `socket`, `store`, `ping`, `enroll`, `peers`, `revoke`, `repair`, `compact`).
+
+use clap::{Arg, ArgAction, ArgMatches, Command};
+use serde_json::json;
+use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::error::{CliError, CliResult};
+use sw_client_cli_core::output::encode;
+use sw_client_cli_core::process::CommandSpec;
+
+use crate::daemon_units;
+use crate::helpers::{
+    emit_json_default, emit_view, flag_bool, open_daemon, opt_str, submit_and_emit, write_line,
+};
+
+/// Builds the `daemon` command tree.
+pub(crate) fn command() -> Command {
+    Command::new("daemon")
+        .about("Install, control, and inspect swd, the Somewhere daemon")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(Command::new("status").about("Show daemon build, socket, and running state"))
+        .subcommand(
+            Command::new("install")
+                .about("Install swd behind its socket")
+                .arg(Arg::new("build").long("build").help("Local swd build path")),
+        )
+        .subcommand(
+            Command::new("uninstall").about("Stop swd and remove its unit or launchd agent"),
+        )
+        .subcommand(Command::new("start").about("Start swd via the init system"))
+        .subcommand(Command::new("stop").about("Stop swd via the init system"))
+        .subcommand(Command::new("restart").about("Restart swd via the init system"))
+        .subcommand(
+            Command::new("logs")
+                .about("Show swd logs")
+                .arg(Arg::new("tail").long("tail").default_value("100"))
+                .arg(
+                    Arg::new("follow")
+                        .short('f')
+                        .long("follow")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(Command::new("reconcile").about("Reconcile all persisted sent Intents by key"))
+        .subcommand(
+            Command::new("give-way")
+                .about("Ask the running swd to give way to the next installed build"),
+        )
+        .subcommand(Command::new("socket").about("Print the resolved swd Unix socket path"))
+        .subcommand(Command::new("store").about("Print the resolved client SQLite store path"))
+        .subcommand(Command::new("ping").about("Probe swd on its Unix socket"))
+        .subcommand(
+            Command::new("enroll")
+                .about("Enroll another Somewhere daemon peer")
+                .arg(Arg::new("role").long("role").required(true))
+                .arg(Arg::new("peer").long("peer"))
+                .arg(Arg::new("name").long("name"))
+                .arg(
+                    Arg::new("new-identity")
+                        .long("new-identity")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(Command::new("peers").about("List enrolled daemon peers"))
+        .subcommand(
+            Command::new("revoke")
+                .about("Revoke an enrolled daemon peer")
+                .arg(Arg::new("daemon-id").required(true)),
+        )
+        .subcommand(
+            Command::new("repair")
+                .about("Run daemon diagnostics and repair checks")
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue),
+                ),
+        )
+        .subcommand(
+            Command::new("compact")
+                .about("Compact the daemon store and prune stale artifacts")
+                .arg(Arg::new("artifact-max-age-days").long("artifact-max-age-days"))
+                .arg(Arg::new("artifact-max-mb").long("artifact-max-mb")),
+        )
+}
+
+/// Dispatches `daemon <sub>`.
+pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
+    match matches.subcommand() {
+        Some(("socket", _)) => {
+            let s = ctx.daemon.socket.display().to_string();
+            if ctx.opts.format.is_structured() {
+                return encode(ctx.io.stdout, ctx.opts.format, &json!({ "socket": s }));
+            }
+            write_line(ctx.io.stdout, &s)
+        }
+        Some(("store", _)) => {
+            let s = ctx.daemon.store.display().to_string();
+            if ctx.opts.format.is_structured() {
+                return encode(ctx.io.stdout, ctx.opts.format, &json!({ "store": s }));
+            }
+            write_line(ctx.io.stdout, &s)
+        }
+        Some(("ping", _)) | Some(("status", _)) => cmd_status(ctx),
+        Some(("reconcile", _)) => {
+            let client = open_daemon(ctx)?;
+            let results = client.reconcile_intents()?;
+            let summary: Vec<_> = results
+                .iter()
+                .map(|r| json!({ "key": r.intent.key, "outcome": format!("{:?}", r.outcome) }))
+                .collect();
+            if ctx.opts.format.is_structured() {
+                return encode(ctx.io.stdout, ctx.opts.format, &summary);
+            }
+            write_line(
+                ctx.io.stdout,
+                &format!("Reconciled {} intent(s).", summary.len()),
+            )
+        }
+        Some(("give-way", _)) => {
+            let client = open_daemon(ctx)?;
+            let sub = client.give_way()?;
+            let val = json!({ "outcome": format!("{:?}", sub.outcome) });
+            emit_json_default(ctx, &val)
+        }
+        Some(("start", _)) => run_service_cmd(ctx, "start"),
+        Some(("stop", _)) => run_service_cmd(ctx, "stop"),
+        Some(("restart", _)) => run_service_cmd(ctx, "restart"),
+        Some(("install", sub)) => daemon_units::cmd_install(ctx, opt_str(sub, "build")),
+        Some(("uninstall", _)) => crate::daemon_maint::cmd_uninstall(ctx),
+        Some(("logs", sub)) => cmd_logs(ctx, sub),
+        Some(("peers", _)) => {
+            let doc = crate::helpers::observe_view(ctx, "peers", false, &[])?;
+            emit_view(
+                ctx,
+                &doc,
+                &[("DAEMON", "daemon"), ("ROLE", "role"), ("STATE", "state")],
+            )
+        }
+        Some(("enroll", sub)) => {
+            let mut payload = json!({
+                "roles": [opt_str(sub, "role").unwrap_or("authority")]
+            });
+            if let Some(p) = opt_str(sub, "peer") {
+                payload["peer"] = json!(p);
+            }
+            if let Some(n) = opt_str(sub, "name") {
+                payload["name"] = json!(n);
+            }
+            if flag_bool(sub, "new-identity") {
+                payload["identity"] = json!("new");
+            }
+            submit_and_emit(
+                ctx,
+                sw_names::KERNEL_DAEMON_ENROLL_V1,
+                &payload,
+                None,
+                false,
+            )?;
+            Ok(())
+        }
+        Some(("revoke", sub)) => {
+            let id = opt_str(sub, "daemon-id").unwrap_or_default();
+            submit_and_emit(
+                ctx,
+                sw_names::KERNEL_DAEMON_REVOKE_V1,
+                &json!({ "daemon": id }),
+                None,
+                false,
+            )?;
+            Ok(())
+        }
+        Some(("repair", sub)) => crate::daemon_maint::cmd_repair(ctx, flag_bool(sub, "dry-run")),
+        Some(("compact", sub)) => crate::daemon_maint::cmd_compact(
+            ctx,
+            opt_str(sub, "artifact-max-age-days"),
+            opt_str(sub, "artifact-max-mb"),
+        ),
+        _ => Err(CliError::new("SW_USAGE", "choose a daemon subcommand")),
+    }
+}
+
+fn cmd_status(ctx: &mut CliCtx<'_>) -> CliResult<()> {
+    let client = open_daemon(ctx)?;
+    let info = client.probe_with_err(ctx.io.stderr)?;
+    let val = json!({
+        "daemon": info.id,
+        "build": info.build,
+        "epoch": info.epoch,
+        "contract": info.contract,
+        "socket": ctx.daemon.socket.display().to_string(),
+    });
+    if ctx.opts.format.is_structured() {
+        return encode(ctx.io.stdout, ctx.opts.format, &val);
+    }
+    write_line(
+        ctx.io.stdout,
+        &format!(
+            "Daemon: {} {} at epoch {} (socket {})",
+            info.id,
+            info.build.as_deref().unwrap_or("-"),
+            info.epoch.map_or_else(|| "-".to_owned(), |e| e.to_string()),
+            ctx.daemon.socket.display()
+        ),
+    )
+}
+
+fn run_service_cmd(ctx: &mut CliCtx<'_>, action: &str) -> CliResult<()> {
+    let spec = if cfg!(target_os = "macos") {
+        let uid = daemon_units::current_uid(ctx)?;
+        let service = daemon_units::launchd_service(uid);
+        match action {
+            "start" => CommandSpec::new("launchctl").args(["kickstart", &service]),
+            "stop" => CommandSpec::new("launchctl").args(["kill", "TERM", &service]),
+            "restart" => CommandSpec::new("launchctl").args(["kickstart", "-k", &service]),
+            "disable" => CommandSpec::new("launchctl").args(["bootout", &service]),
+            _ => {
+                return Err(CliError::new(
+                    "SW_DAEMON_SERVICE",
+                    format!("unsupported launchd action {action}"),
+                ));
+            }
+        }
+    } else {
+        CommandSpec::new("systemctl")
+            .arg("--user")
+            .arg(action)
+            .arg(daemon_units::DAEMON_SERVICE_UNIT)
+    };
+    let out = ctx.runner.run(&spec)?;
+    if !out.success {
+        return Err(CliError::new(
+            "SW_DAEMON_SERVICE",
+            format!(
+                "service {action} failed ({}): {}",
+                out.code,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    write_line(ctx.io.stdout, &format!("swd {action} completed."))
+}
+
+fn cmd_logs(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let tail = opt_str(sub, "tail").unwrap_or("100");
+    let follow = flag_bool(sub, "follow");
+    if cfg!(target_os = "macos") {
+        let log_path = ctx.daemon.state_dir.join("swd.log");
+        let text = std::fs::read_to_string(&log_path)
+            .map_err(|e| CliError::new("SW_LOGS_READ", format!("{}: {e}", log_path.display())))?;
+        let n: usize = tail.parse().unwrap_or(100);
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(n);
+        for line in &lines[start..] {
+            write_line(ctx.io.stdout, line)?;
+        }
+        return Ok(());
+    }
+    let mut spec = CommandSpec::new("journalctl").args([
+        "--user",
+        "-u",
+        daemon_units::DAEMON_SERVICE_UNIT,
+        "-n",
+        tail,
+        "--no-pager",
+    ]);
+    if follow {
+        spec = spec.arg("-f");
+    }
+    let code = ctx.runner.run_interactive(&spec)?;
+    if code != 0 {
+        return Err(CliError::new(
+            "SW_LOGS_READ",
+            format!("journalctl exited {code}"),
+        ));
+    }
+    Ok(())
+}

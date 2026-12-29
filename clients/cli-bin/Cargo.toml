@@ -1,0 +1,29 @@
+[package]
+name = "sw-client-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Multicall Rust CLI binary (`somewhere` / `sw`) built directly on sw-client-core."
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "somewhere"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+sw-client-cli-admin = { path = "../cli-admin" }
+sw-client-cli-compute = { path = "../cli-compute" }
+sw-client-cli-core = { path = "../cli-core" }
+sw-client-cli-updater = { path = "../cli-updater" }
+sw-client-cli-workspace = { path = "../cli-workspace" }
+
+[dev-dependencies]
+serde_json.workspace = true
+sw-digest = { path = "../../core/digest" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -11,6 +11,12 @@ exclude = ["fuzz"]
 members = [
     "clients/core",
     "clients/remote",
+    "clients/cli-core",
+    "clients/cli-workspace",
+    "clients/cli-compute",
+    "clients/cli-admin",
+    "clients/cli-updater",
+    "clients/cli-bin",
     "guest/sw-guestd",
     "guest/sw-emu-bridge",
     "guest/guest-protocol",
@@ -90,6 +96,9 @@ anyhow = "=1.0.104" # context on errors in binaries and tests only; forge-bounda
 axum = { version = "=0.8.9", default-features = false } # forge-transport: the HTTP server over the Unix socket, its extractors and server-sent events; each member names its features
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] } # forge-transport: the MCP export's requestState and the Mcp-Name header's base64 form; forge-federation: the macOS Tailscale app's LocalAPI takes its same-user proof as HTTP basic authentication; already in the graph through hyper-util
 bytes = { version = "=1.12.1", default-features = false, features = ["std"] } # sw-federation-iroh & sw-client-remote: zero-copy QUIC stream chunks over iroh; already in the graph through hyper and axum
+clap = { version = "=4.6.7", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions", "wrap_help"] } # sw-client-cli*: CLI command tree, flags, help formatting, and suggestions; already in Cargo.lock
+clap_complete = "=4.6.12" # sw-client-cli: shell completion script generation for bash, zsh, and fish
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] } # sw-client-cli*: pure-Rust gzip compression/decompression for release archives, bundles, and fs sync without C zlib
 form_urlencoded = "=1.2.3" # sw-transport: the query of a sw:// resource URI in the MCP export; already in the graph through axum and url 2.5.9
 futures-util = { version = "=0.3.34", default-features = false } # forge-transport: stream::unfold turns a stream's pull loop into the response body's Stream; already in the graph through axum
 glob = "=0.3.4" # repo tools: glob pattern matching for dep-info and cache discovery; already in Cargo.lock
@@ -121,13 +130,17 @@ rusqlite = { version = "=0.41.1", features = ["bundled"] } # SQLite, bundled so 
 schemars = "=0.8.22" # forge-contract-gen: the JSON Schema model typify 0.8 reads
 schemars1 = { package = "schemars", version = "=1.2.3" } # forge-verb: a verb's input and output schemas derived from its types; 0.8.22 sorts `required` and cannot reproduce the schemas admission pins, 1.2.3 can; never preserve_order, which would turn on serde_json's and reorder every object forged prints
 serde = { version = "=1.0.230", features = ["derive"] } # the one serialisation framework
+semver = "=1.0.28" # sw-client-cli*: release version parsing and anti-rollback epoch comparison; already in Cargo.lock
+shlex = "=2.0.1" # sw-client-cli*: POSIX shell quoting for command previews and remote wrappers; already in Cargo.lock
+similar = "=2.7.0" # sw-client-cli*: unified diffs for fs patch and skill drift reporting; already in Cargo.lock
 serde-saphyr = "=2.0.0" # strict YAML: the contract for its generator, the client fixture loader, and later the scenario and policy loaders
-ssh-key = { version = "=0.6.7", default-features = false, features = ["ed25519", "std"] } # forge-extensions: OpenSSH signatures (ssh-keygen -Y sign) over a third party's bundle, verified against the operator's allowed_signers (K4); RustCrypto, ed25519 keys only; it brings sha2 0.10 beside the workspace's 0.11
+ssh-key = { version = "=0.6.7", default-features = false, features = ["ed25519", "rand_core", "std"] } # forge-extensions & sw-client-cli-updater: OpenSSH signatures (SSHSIG) verified and signed against release/bundle signers; RustCrypto ed25519 only
 serde_ignored = "=0.1.14" # the strict fixture decode: any member a generated type ignored fails the test
 serde_json = "=1.0.157" # wire and store encodings
 sha2 = "=0.11.1" # SHA-256 for the one digest
 signal-hook = "=0.4.7" # sw-tools-core: safe Unix SIGINT/SIGTERM/SIGHUP flag registration for sw-checks and sw-land process-group cleanup
 syn = { version = "=3.0.10", features = ["full"] } # forge-contract-gen: parses typify's output for printing; forge-boundary: parses the surface crates for their public API listings
+tar = "=0.4.47" # sw-client-cli*: streaming tar archive creation and extraction for release installs, bundles, and fs sync
 tempfile = "=3.27.0" # real store files in tests, so a reopen is a real close and open
 thiserror = "=2.0.21" # typed library errors
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] } # forge-federation: the tailnet listener's TLS handshakes on tokio; already in the graph through reqwest
@@ -137,9 +150,11 @@ tracing = "=0.1.44" # the logging facade; only binaries install a subscriber
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] } # forged.log, levelled and timestamped; only forged installs a subscriber
 typify = { version = "=0.8.0", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
 ulid = { version = "=3.0.0", default-features = false } # forge-kernel: prefixed Crockford ULIDs from the time and random bits the kernel is given
+unicode-width = "=0.2.3" # sw-client-cli-core: terminal display width calculation for table alignment and truncation; already in Cargo.lock
 uniffi = { version = "=0.32.2", default-features = false } # the client core's Swift bindings
 url = { version = "=2.5.9", default-features = false, features = ["std"] } # sw-federation-iroh & sw-client-remote: validated operator-configured custom relay URLs; already in the graph through reqwest and iroh
 walkdir = "=2.5.0" # repo tools and CLI: directory tree traversal for worktree budgets, caches, and registers; already in Cargo.lock
+zeroize = { version = "=1.9.1", features = ["derive"] } # sw-client-cli* & runtime: deterministic memory scrubbing for passwords, tokens, and credentials; already in Cargo.lock
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

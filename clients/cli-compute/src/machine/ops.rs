@@ -1,0 +1,538 @@
+//! `machine ssh`, `ssh-config`, `exec`, `cp`, `url`, `wait`, `open`, `top`, `kill`,
+//! `service`, and `component`.
+
+use clap::{Arg, ArgAction, ArgMatches, Command};
+use serde_json::{Value, json};
+use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::error::{CliError, CliResult};
+use sw_client_cli_core::process::CommandSpec;
+
+use crate::helpers::{
+    host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value, parse_optional_duration,
+    parse_remote_path, render_operation_outcome, resolve_machine, submit_intent_cmd, write_line,
+    write_structured,
+};
+use crate::machine::default_machine_username;
+
+pub(crate) fn ssh_command() -> Command {
+    Command::new("ssh")
+        .about("Open an interactive SSH session to a machine")
+        .arg(Arg::new("machine").required(true))
+        .arg(host_arg())
+        .arg(Arg::new("command").last(true).num_args(0..))
+}
+
+pub(crate) fn ssh_config_command() -> Command {
+    Command::new("ssh-config")
+        .about("Print (or install) the SSH client configuration that reaches machines by name")
+        .arg(Arg::new("write").long("write").action(ArgAction::SetTrue))
+}
+
+pub(crate) fn exec_command() -> Command {
+    Command::new("exec")
+        .about("Run a command inside a machine through swd")
+        .arg(Arg::new("machine").required(true))
+        .arg(Arg::new("cwd").long("cwd"))
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .help("Timeout in seconds or Go duration (e.g. 30s, 2m)"),
+        )
+        .arg(key_arg())
+        .arg(no_wait_arg())
+        .arg(Arg::new("command").last(true).required(true).num_args(1..))
+}
+
+pub(crate) fn cp_command() -> Command {
+    Command::new("cp")
+        .about("Copy a file between this host and a running machine (or between two machines)")
+        .arg(Arg::new("source").required(true))
+        .arg(Arg::new("destination").required(true))
+        .arg(Arg::new("mode").long("mode"))
+        .arg(Arg::new("resume").long("resume").action(ArgAction::SetTrue))
+        .arg(Arg::new("network-scope").long("network-scope"))
+        .arg(
+            Arg::new("no-network")
+                .long("no-network")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .help("Timeout in seconds or Go duration (e.g. 10m)"),
+        )
+        .arg(key_arg())
+        .arg(no_wait_arg())
+}
+
+pub(crate) fn url_command() -> Command {
+    Command::new("url")
+        .about("Resolve a preview URL for a machine")
+        .arg(Arg::new("name").required(true))
+        .arg(
+            Arg::new("port")
+                .long("port")
+                .value_parser(clap::value_parser!(u16))
+                .default_value("30000"),
+        )
+        .arg(Arg::new("open").long("open").action(ArgAction::SetTrue))
+        .arg(Arg::new("token").long("token").action(ArgAction::SetTrue))
+        .arg(Arg::new("wait").long("wait"))
+        .arg(host_arg())
+        .arg(key_arg())
+        .arg(no_wait_arg())
+}
+
+pub(crate) fn wait_command() -> Command {
+    Command::new("wait")
+        .about("Wait for a machine HTTP endpoint to respond 2xx/3xx")
+        .arg(Arg::new("name").required(true))
+        .arg(
+            Arg::new("port")
+                .long("port")
+                .value_parser(clap::value_parser!(u16))
+                .default_value("30000"),
+        )
+        .arg(Arg::new("path").long("path").action(ArgAction::Append))
+        .arg(
+            Arg::new("timeout")
+                .long("timeout")
+                .help("Maximum wait in seconds or Go duration (e.g. 2m)"),
+        )
+        .arg(Arg::new("interval").long("interval").default_value("2s"))
+        .arg(host_arg())
+}
+
+pub(crate) fn open_command() -> Command {
+    Command::new("open")
+        .about("Open or copy a machine repository through swd")
+        .arg(Arg::new("name").required(true))
+        .arg(Arg::new("repository"))
+        .arg(Arg::new("editor").long("editor"))
+        .arg(Arg::new("action").long("action"))
+        .arg(Arg::new("all").long("all").action(ArgAction::SetTrue))
+        .arg(Arg::new("plain").long("plain").action(ArgAction::SetTrue))
+}
+
+pub(crate) fn top_command() -> Command {
+    Command::new("top")
+        .about("Show the processes using the most memory inside a machine")
+        .arg(Arg::new("machine"))
+        .arg(
+            Arg::new("limit")
+                .long("limit")
+                .value_parser(clap::value_parser!(usize))
+                .default_value("10"),
+        )
+        .arg(Arg::new("all").long("all").action(ArgAction::SetTrue))
+}
+
+pub(crate) fn kill_command() -> Command {
+    Command::new("kill")
+        .about("Send SIGTERM (or SIGKILL with --force) to one process inside a machine")
+        .arg(Arg::new("machine").required(true))
+        .arg(
+            Arg::new("pid")
+                .required(true)
+                .value_parser(clap::value_parser!(u32)),
+        )
+        .arg(Arg::new("force").long("force").action(ArgAction::SetTrue))
+}
+
+pub(crate) fn service_command() -> Command {
+    Command::new("service")
+        .about("Inspect or control a service inside a machine")
+        .arg(Arg::new("machine").required(true))
+        .arg(Arg::new("action").required(true))
+        .arg(Arg::new("component").default_value("all"))
+        .arg(
+            Arg::new("lines")
+                .long("lines")
+                .value_parser(clap::value_parser!(usize))
+                .default_value("80"),
+        )
+}
+
+pub(crate) fn component_command() -> Command {
+    Command::new("component")
+        .about("Start, stop, or restart a stack component inside a machine")
+        .arg(Arg::new("machine").required(true))
+        .arg(Arg::new("action").required(true))
+        .arg(Arg::new("component").required(true))
+}
+
+pub(crate) fn cmd_ssh(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("machine")
+        .map(String::as_str)
+        .unwrap_or("");
+    let host = sub.get_one::<String>("host").map(String::as_str);
+    let client = open_daemon(ctx)?;
+    let m = resolve_machine(&client, target, host)?;
+    let user = default_machine_username(&m.provider);
+    let dest = if user == "-" {
+        m.address.clone()
+    } else {
+        format!(
+            "{user}@{}",
+            if m.address.is_empty() {
+                &m.name
+            } else {
+                &m.address
+            }
+        )
+    };
+    let mut spec = CommandSpec::new("ssh").arg(dest);
+    if let Some(cmd) = sub.get_many::<String>("command") {
+        spec = spec.args(cmd.cloned());
+    }
+    let code = ctx.runner.run_interactive(&spec)?;
+    if code != 0 {
+        return Err(CliError::new(
+            "SW_SSH_FAILED",
+            format!("ssh exited with status {code}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd_ssh_config(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let write = sub.get_flag("write");
+    let backend = ctx.opts.backend.as_deref().unwrap_or("firecracker");
+    let payload = json!({
+        "backend": backend,
+        "needed": backend == "apple",
+        "written": false,
+        "requested_write": write,
+    });
+    if ctx.opts.format.is_structured() {
+        return write_structured(ctx, &payload);
+    }
+    write_line(
+        &mut *ctx.io.stdout,
+        format!("no SSH configuration is needed for the {backend} backend"),
+    )
+}
+
+pub(crate) fn cmd_exec(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("machine")
+        .map(String::as_str)
+        .unwrap_or("");
+    let argv: Vec<String> = sub
+        .get_many::<String>("command")
+        .map(|vals| vals.cloned().collect())
+        .unwrap_or_default();
+    let timeout = parse_optional_duration(sub, "timeout")?;
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(&client, target, None)?
+    };
+    let mut args = serde_json::Map::new();
+    args.insert("machine".to_owned(), json!(m.machine));
+    args.insert("argv".to_owned(), json!(argv));
+    if let Some(cwd) = sub.get_one::<String>("cwd") {
+        let dir = cwd.trim();
+        if !dir.is_empty() {
+            args.insert("dir".to_owned(), json!(dir));
+        }
+    }
+    if let Some(dur) = timeout {
+        let secs = dur.as_secs().clamp(1, 86_400);
+        args.insert("timeout_seconds".to_owned(), json!(secs));
+    }
+    let op = submit_intent_cmd(
+        ctx,
+        sw_names::MACHINE_EXEC_V1,
+        &Value::Object(args),
+        sub.get_one::<String>("key").map(String::as_str),
+        sub.get_flag("no-wait"),
+        timeout,
+    )?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        let res = operation_result_value(op);
+        if let Some(out) = res.get("stdout").and_then(Value::as_str) {
+            ctx.io
+                .stdout
+                .write_all(out.as_bytes())
+                .map_err(|e| CliError::new("SW_IO", e.to_string()))?;
+        }
+        if let Some(err) = res.get("stderr").and_then(Value::as_str) {
+            let _ = ctx.io.stderr.write_all(err.as_bytes());
+        }
+        let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+        if status != 0 {
+            let code = i32::try_from(status).unwrap_or(1);
+            return Err(CliError::new(
+                "SW_EXEC_FAILED",
+                format!("command exited with status {code}"),
+            )
+            .with_exit_code(code)
+            .with_quiet());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let src = sub
+        .get_one::<String>("source")
+        .map(String::as_str)
+        .unwrap_or("");
+    let dst = sub
+        .get_one::<String>("destination")
+        .map(String::as_str)
+        .unwrap_or("");
+    let (src_m, src_p) = parse_remote_path(src);
+    let (dst_m, dst_p) = parse_remote_path(dst);
+    let (machine_ref, direction, local_path, remote_path) = match (src_m, dst_m) {
+        (None, Some(m)) => (m, "upload", src_p, dst_p),
+        (Some(m), None) => (m, "download", dst_p, src_p),
+        (None, None) => {
+            return Err(CliError::new(
+                "SW_CP_TARGET_INVALID",
+                "at least one of <source> or <destination> must be a remote <machine>:<path>",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::new(
+                "SW_CP_UNSUPPORTED",
+                "direct cross-machine transfer via machine.transfer.v1 requires a local staging path",
+            ));
+        }
+    };
+    if remote_path.trim().is_empty() || local_path.trim().is_empty() {
+        return Err(CliError::new(
+            "SW_CP_TARGET_INVALID",
+            "both local and remote paths must not be empty",
+        ));
+    }
+    let timeout = parse_optional_duration(sub, "timeout")?;
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(&client, machine_ref, None)?
+    };
+    let mut args = serde_json::Map::new();
+    args.insert("machine".to_owned(), json!(m.machine));
+    args.insert("direction".to_owned(), json!(direction));
+    args.insert("local_path".to_owned(), json!(local_path));
+    args.insert("remote_path".to_owned(), json!(remote_path));
+    if let Some(mode_raw) = sub.get_one::<String>("mode") {
+        let parsed = u32::from_str_radix(mode_raw.trim(), 8).map_err(|_| {
+            CliError::new(
+                "SW_CP_MODE_INVALID",
+                format!("--mode {mode_raw:?} must be an octal permission such as 0644 or 0755"),
+            )
+        })?;
+        if parsed > 0o777 {
+            return Err(CliError::new(
+                "SW_CP_MODE_INVALID",
+                format!("--mode {mode_raw:?} must be <= 0777"),
+            ));
+        }
+        args.insert("mode".to_owned(), json!(parsed));
+    }
+    let scope = if sub.get_flag("no-network") {
+        Some("local_only")
+    } else {
+        sub.get_one::<String>("network-scope").map(String::as_str)
+    };
+    if let Some(s) = scope {
+        args.insert("network_scope".to_owned(), json!(s));
+    }
+    let op = submit_intent_cmd(
+        ctx,
+        sw_names::MACHINE_TRANSFER_V1,
+        &Value::Object(args),
+        sub.get_one::<String>("key").map(String::as_str),
+        sub.get_flag("no-wait"),
+        timeout,
+    )?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        write_line(
+            &mut *ctx.io.stdout,
+            format!("copied {src} -> {dst} ({})", op.id),
+        )
+    })
+}
+
+pub(crate) fn cmd_url(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("name")
+        .map(String::as_str)
+        .unwrap_or("");
+    let port = sub.get_one::<u16>("port").copied().unwrap_or(30000);
+    let wait = parse_optional_duration(sub, "wait")?;
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(
+            &client,
+            target,
+            sub.get_one::<String>("host").map(String::as_str),
+        )?
+    };
+    let mut args = serde_json::Map::new();
+    args.insert("machine".to_owned(), json!(m.machine));
+    args.insert("port".to_owned(), json!(port));
+    if !m.provider_instance.is_empty() {
+        args.insert("instance".to_owned(), json!(m.provider_instance));
+    }
+    let op = submit_intent_cmd(
+        ctx,
+        sw_names::MACHINE_URL_V1,
+        &Value::Object(args),
+        sub.get_one::<String>("key").map(String::as_str),
+        sub.get_flag("no-wait"),
+        wait,
+    )?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        let res = operation_result_value(op);
+        let url = res.get("url").and_then(Value::as_str).unwrap_or("");
+        write_line(&mut *ctx.io.stdout, url)
+    })
+}
+
+pub(crate) fn cmd_wait(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("name")
+        .map(String::as_str)
+        .unwrap_or("");
+    let port = sub.get_one::<u16>("port").copied().unwrap_or(30000);
+    let timeout = parse_optional_duration(sub, "timeout")?;
+    let _interval = parse_optional_duration(sub, "interval")?;
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(
+            &client,
+            target,
+            sub.get_one::<String>("host").map(String::as_str),
+        )?
+    };
+    let args = json!({ "machine": m.machine, "port": port });
+    let op = submit_intent_cmd(
+        ctx,
+        sw_names::MACHINE_SERVICE_READY_V1,
+        &args,
+        None,
+        false,
+        timeout,
+    )?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        write_line(
+            &mut *ctx.io.stdout,
+            format!("ready {}:{} ({})", m.machine, port, op.id),
+        )
+    })
+}
+
+pub(crate) fn cmd_open(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("name")
+        .map(String::as_str)
+        .unwrap_or("");
+    let client = open_daemon(ctx)?;
+    let m = resolve_machine(&client, target, None)?;
+    write_line(
+        &mut *ctx.io.stdout,
+        format!("open {} (host {})", m.machine, m.host),
+    )
+}
+
+pub(crate) fn cmd_top(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("machine")
+        .map(String::as_str)
+        .unwrap_or("base");
+    let limit = sub.get_one::<usize>("limit").copied().unwrap_or(10);
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(&client, target, None)?
+    };
+    let args = json!({
+        "machine": m.machine,
+        "argv": ["ps", "-eo", "pid,rss,comm", "--sort=-rss"],
+    });
+    let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, None)?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        let res = operation_result_value(op);
+        let stdout = res.get("stdout").and_then(Value::as_str).unwrap_or("");
+        for line in stdout.lines().take(limit + 1) {
+            write_line(&mut *ctx.io.stdout, line)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn cmd_kill(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("machine")
+        .map(String::as_str)
+        .unwrap_or("");
+    let pid = sub.get_one::<u32>("pid").copied().unwrap_or(0);
+    let sig = if sub.get_flag("force") {
+        "-KILL"
+    } else {
+        "-TERM"
+    };
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(&client, target, None)?
+    };
+    let args = json!({
+        "machine": m.machine,
+        "argv": ["kill", sig, pid.to_string()],
+    });
+    let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, None)?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        write_line(
+            &mut *ctx.io.stdout,
+            format!("sent {sig} to pid {pid} on {} ({})", m.machine, op.id),
+        )
+    })
+}
+
+pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("machine")
+        .map(String::as_str)
+        .unwrap_or("");
+    let action = sub
+        .get_one::<String>("action")
+        .map(String::as_str)
+        .unwrap_or("status");
+    let component = sub
+        .get_one::<String>("component")
+        .map(String::as_str)
+        .unwrap_or("all");
+    let m = {
+        let client = open_daemon(ctx)?;
+        resolve_machine(&client, target, None)?
+    };
+    let cap = match action {
+        "stop" => sw_names::MACHINE_SERVICE_STOP_V1,
+        "start" | "restart" => sw_names::MACHINE_SERVICE_ENSURE_V1,
+        _ => sw_names::MACHINE_SERVICE_INSPECT_V1,
+    };
+    let op = submit_intent_cmd(
+        ctx,
+        cap,
+        &json!({ "machine": m.machine, "component": component, "action": action }),
+        None,
+        false,
+        None,
+    )?;
+    render_operation_outcome(ctx, &op, |ctx, op| {
+        write_line(
+            &mut *ctx.io.stdout,
+            format!("service {action} {component} on {} ({})", m.machine, op.id),
+        )
+    })
+}
+
+pub(crate) fn cmd_component(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    cmd_service(ctx, sub)
+}
+
+#[cfg(test)]
+#[path = "ops_tests.rs"]
+mod tests;

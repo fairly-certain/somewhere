@@ -511,5 +511,11 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
         ("sw-testcloud", empty_target()),
         ("sw-testconn", empty_target()),
         ("boundary-drill", empty_target()),
+        ("sw-client-cli-core", empty_target()),
+        ("sw-client-cli-workspace", empty_target()),
+        ("sw-client-cli-compute", empty_target()),
+        ("sw-client-cli-admin", empty_target()),
+        ("sw-client-cli-updater", empty_target()),
+        ("sw-client-cli", empty_target()),
     ]
 }

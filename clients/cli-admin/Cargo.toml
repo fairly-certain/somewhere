@@ -1,0 +1,35 @@
+[package]
+name = "sw-client-cli-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Administration, daemon, host, devices, seat, MCP, skills, config, dashboard, secrets, ingress, pool, and VPN CLI command groups."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
+base64.workspace = true
+clap.workspace = true
+jiff.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-client-cli-core = { path = "../cli-core" }
+sw-client-core = { path = "../core" }
+sw-config = { path = "../../core/config" }
+sw-contract = { path = "../../core/contract" }
+sw-digest = { path = "../../core/digest" }
+sw-names = { path = "../../core/names" }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+sw-client-core = { path = "../core", features = ["fake-daemon"] }
+
+[lints]
+workspace = true

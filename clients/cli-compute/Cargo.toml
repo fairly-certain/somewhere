@@ -1,0 +1,33 @@
+[package]
+name = "sw-client-cli-compute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Provider, machine, mobile, fleet, and compute CLI command groups."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+jiff.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+shlex.workspace = true
+sw-client-cli-core = { path = "../cli-core" }
+sw-client-core = { path = "../core" }
+sw-config = { path = "../../core/config" }
+sw-contract = { path = "../../core/contract" }
+sw-digest = { path = "../../core/digest" }
+sw-names = { path = "../../core/names" }
+thiserror.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+sw-client-core = { path = "../core", features = ["fake-daemon"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -20,13 +20,19 @@ pub struct CIScope {
 /// Crates with macOS-specific cfg blocks.
 pub const MAC_CRATES: &[&str] = &[
     "boundary-drill",
-    "swd",
+    "sw-client-cli",
+    "sw-client-cli-admin",
+    "sw-client-cli-compute",
+    "sw-client-cli-core",
+    "sw-client-cli-updater",
+    "sw-client-cli-workspace",
     "sw-extensions",
     "sw-family-accounts",
     "sw-family-secrets",
     "sw-federation",
     "sw-provider-apple",
     "sw-scorecard",
+    "swd",
 ];
 
 fn code_path(p: &str) -> bool {
