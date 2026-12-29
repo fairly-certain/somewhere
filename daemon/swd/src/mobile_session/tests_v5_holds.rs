@@ -381,10 +381,90 @@ fn policy_and_mutation_classification_for_v5_tools() {
     assert!(auth(&ctrl_only, "act_and_observe", json!({ "text": "OK" })).is_err());
     assert!(auth(&both, "act_and_observe", json!({ "text": "OK" })).is_ok());
 
-    // act with observe=true requires observe too.
+    // act with observe=true, non-empty expect, or include_screenshot=true requires observe too.
     assert!(auth(&ctrl_only, "act", json!({ "text": "OK" })).is_ok());
+    assert!(auth(&ctrl_only, "act", json!({ "text": "OK", "expect": {} })).is_ok());
     assert!(auth(&ctrl_only, "act", json!({ "text": "OK", "observe": true })).is_err());
+    assert!(
+        auth(
+            &ctrl_only,
+            "act",
+            json!({ "text": "OK", "expect": { "text": "Done" } }),
+        )
+        .is_err()
+    );
+    assert!(
+        auth(
+            &ctrl_only,
+            "act",
+            json!({ "text": "OK", "observe": false, "expect": { "absent_text": "Loading" } }),
+        )
+        .is_err()
+    );
+    assert!(
+        auth(
+            &ctrl_only,
+            "act",
+            json!({ "text": "OK", "include_screenshot": true }),
+        )
+        .is_err()
+    );
     assert!(auth(&both, "act", json!({ "text": "OK", "observe": true })).is_ok());
+    assert!(
+        auth(
+            &both,
+            "act",
+            json!({ "text": "OK", "expect": { "text": "Done" } }),
+        )
+        .is_ok()
+    );
+
+    // Non-display-aware tools reject display_id > 0 before dispatch.
+    for tool in [
+        "tap",
+        "swipe",
+        "type_text",
+        "press_key",
+        "launch_app",
+        "open_url",
+        "device_info",
+        "get_logs",
+        "app_state",
+        "device_control",
+    ] {
+        let mut req = json!({ "display_id": 2 });
+        if tool == "launch_app" {
+            req["package"] = json!("com.example.app");
+        } else if tool == "open_url" {
+            req["url"] = json!("https://example.com/");
+        } else if tool == "device_control" {
+            req["action"] = json!("theme");
+        }
+        assert_eq!(
+            auth(&both, tool, req).unwrap_err().0,
+            "ToolUnsupported",
+            "tool {tool} must reject display_id > 0"
+        );
+    }
+    assert!(auth(&both, "ui_tree", json!({ "display_id": 2 })).is_ok());
+    assert!(auth(&both, "act", json!({ "display_id": 2, "text": "OK" })).is_ok());
+    assert!(
+        auth(
+            &both,
+            "act_and_observe",
+            json!({ "display_id": 2, "text": "OK" })
+        )
+        .is_ok()
+    );
+    assert!(auth(&both, "wait_for", json!({ "display_id": 2, "text": "OK" })).is_ok());
+    assert!(
+        auth(
+            &both,
+            "virtual_display",
+            json!({ "action": "list", "display_id": 2 })
+        )
+        .is_ok()
+    );
 
     // device_control gating.
     assert!(auth(&obs_only, "device_control", json!({ "action": "list" })).is_ok());
@@ -1439,4 +1519,79 @@ async fn local_backend_omits_v5_tools_and_returns_unsupported_when_hydraulics_ab
     assert_eq!(dev["ok"], true);
     assert_eq!(dev["controller"], "agent");
     h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_reply_too_large_preserves_dispatched_flag() {
+    struct OversizedBackend {
+        mark_dispatched: bool,
+    }
+
+    impl MobileToolBackend for OversizedBackend {
+        fn execute<'a>(
+            &'a self,
+            _grant: &'a MobileSessionGrant,
+            _tool: &'a str,
+            _request: &'a Value,
+            tracker: Arc<DispatchTracker>,
+        ) -> EffectFuture<'a, Result<Value, super::ToolBackendError>> {
+            let mark = self.mark_dispatched;
+            Box::pin(async move {
+                if mark {
+                    tracker.mark_dispatched();
+                }
+                let huge = "x".repeat(super::MANAGED_SESSION_MAX_REPLY_BYTES + 1024);
+                Ok(json!({ "ok": true, "payload": huge }))
+            })
+        }
+
+        fn on_revoke<'a>(
+            &'a self,
+            _grant: &'a MobileSessionGrant,
+            _reason: &'a str,
+        ) -> EffectFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let dir = temp_sock_dir();
+    let mgr = MobileSessionManager::new(base_clock());
+
+    let h1 = mgr
+        .open_session(
+            dir.path(),
+            local_grant("emulator-5554"),
+            Arc::new(OversizedBackend {
+                mark_dispatched: true,
+            }),
+        )
+        .unwrap();
+    let r1 = send_json(
+        h1.socket_path(),
+        &tool_call_msg("tap", "emulator-5554", 1, json!({ "x": 1, "y": 2 })),
+    )
+    .await;
+    assert_eq!(r1["ok"], false);
+    assert_eq!(r1["error_kind"], "SessionReplyTooLarge");
+    assert_eq!(r1["dispatched"], true);
+    h1.shutdown().await.unwrap();
+
+    let h2 = mgr
+        .open_session(
+            dir.path(),
+            local_grant("emulator-5556"),
+            Arc::new(OversizedBackend {
+                mark_dispatched: false,
+            }),
+        )
+        .unwrap();
+    let r2 = send_json(
+        h2.socket_path(),
+        &tool_call_msg("device_info", "emulator-5556", 1, json!({})),
+    )
+    .await;
+    assert_eq!(r2["ok"], false);
+    assert_eq!(r2["error_kind"], "SessionReplyTooLarge");
+    assert_eq!(r2["dispatched"], false);
+    h2.shutdown().await.unwrap();
 }

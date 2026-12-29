@@ -94,13 +94,13 @@ async fn handle_connection(mut stream: UnixStream, owner_uid: u32, runtime: Arc<
         Ok(Some(line)) => line,
         Ok(None) => return,
         Err(reply) => {
-            let _ = write_reply(&mut stream, &reply).await;
+            let _ = write_reply(&mut stream, &reply, Some(false)).await;
             return;
         }
     };
 
-    let reply = dispatch_request(&runtime, &line).await;
-    let _ = write_reply(&mut stream, &reply).await;
+    let (reply, dispatched_on_overflow) = dispatch_request(&runtime, &line).await;
+    let _ = write_reply(&mut stream, &reply, dispatched_on_overflow).await;
 }
 
 async fn read_bounded_line(
@@ -143,27 +143,44 @@ async fn read_bounded_line(
     }
 }
 
-async fn dispatch_request(runtime: &Arc<SessionRuntime>, line: &str) -> Value {
+async fn dispatch_request(runtime: &Arc<SessionRuntime>, line: &str) -> (Value, Option<bool>) {
     let req = match policy::parse_wire_request(line) {
         Ok(req) => req,
-        Err(err) => return error_reply(err.error_kind, &err.message, Some(false)),
+        Err(err) => {
+            return (
+                error_reply(err.error_kind, &err.message, Some(false)),
+                Some(false),
+            );
+        }
     };
 
     match req {
         WireRequest::SessionInfo => match runtime.check_live() {
             Ok(()) => {
                 let v5_tools = runtime.backend.supported_v5_tools();
-                session_info_reply_with_v5(&runtime.grant, runtime.fence, &v5_tools)
+                (
+                    session_info_reply_with_v5(&runtime.grant, runtime.fence, &v5_tools),
+                    Some(false),
+                )
             }
-            Err(msg) => error_reply("SessionRevoked", &msg, Some(false)),
+            Err(msg) => (
+                error_reply("SessionRevoked", &msg, Some(false)),
+                Some(false),
+            ),
         },
         WireRequest::ToolCall(tc) => dispatch_tool_call(runtime, tc).await,
     }
 }
 
-async fn dispatch_tool_call(runtime: &Arc<SessionRuntime>, tc: policy::ToolCallRequest) -> Value {
+async fn dispatch_tool_call(
+    runtime: &Arc<SessionRuntime>,
+    tc: policy::ToolCallRequest,
+) -> (Value, Option<bool>) {
     if let Err(msg) = runtime.check_live() {
-        return error_reply("SessionRevoked", &msg, Some(false));
+        return (
+            error_reply("SessionRevoked", &msg, Some(false)),
+            Some(false),
+        );
     }
 
     if let Err((kind, msg)) = policy::authorize_tool_call(
@@ -176,28 +193,40 @@ async fn dispatch_tool_call(runtime: &Arc<SessionRuntime>, tc: policy::ToolCallR
         tc.fence,
         &tc.request,
     ) {
-        return error_reply(kind, &msg, Some(false));
+        return (error_reply(kind, &msg, Some(false)), Some(false));
     }
 
     if runtime.remaining_ttl() <= SignedDuration::ZERO {
-        return error_reply("SessionRevoked", "managed session expired", Some(false));
+        return (
+            error_reply("SessionRevoked", "managed session expired", Some(false)),
+            Some(false),
+        );
     }
 
     let mut cancel_rx = runtime.cancel_rx.clone();
     if *cancel_rx.borrow() {
-        return error_reply(
-            "SessionRevoked",
-            "managed session revoked before dispatch",
+        return (
+            error_reply(
+                "SessionRevoked",
+                "managed session revoked before dispatch",
+                Some(false),
+            ),
             Some(false),
         );
     }
 
     let _in_flight = InFlightGuard::enter(&runtime.in_flight);
     if let Err(msg) = runtime.check_live() {
-        return error_reply("SessionRevoked", &msg, Some(false));
+        return (
+            error_reply("SessionRevoked", &msg, Some(false)),
+            Some(false),
+        );
     }
     if runtime.remaining_ttl() <= SignedDuration::ZERO {
-        return error_reply("SessionRevoked", "managed session expired", Some(false));
+        return (
+            error_reply("SessionRevoked", "managed session expired", Some(false)),
+            Some(false),
+        );
     }
 
     let live_rt = Arc::clone(runtime);
@@ -207,10 +236,18 @@ async fn dispatch_tool_call(runtime: &Arc<SessionRuntime>, tc: policy::ToolCallR
     let outcome = tokio::select! {
         biased;
         _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
-            return revoked_during_call(&tracker, "managed session revoked during execution");
+            let dispatched = tracker.is_dispatched();
+            return (
+                revoked_during_call(&tracker, "managed session revoked during execution"),
+                Some(dispatched),
+            );
         }
         _ = wait_for_expiry(&runtime.clock, runtime.expires_at) => {
-            return revoked_during_call(&tracker, "managed session expired during execution");
+            let dispatched = tracker.is_dispatched();
+            return (
+                revoked_during_call(&tracker, "managed session expired during execution"),
+                Some(dispatched),
+            );
         }
         res = runtime.backend.execute(
             &runtime.grant,
@@ -221,18 +258,27 @@ async fn dispatch_tool_call(runtime: &Arc<SessionRuntime>, tc: policy::ToolCallR
     };
 
     if let Err(msg) = runtime.check_live() {
-        return revoked_during_call(&tracker, &msg);
+        let dispatched = tracker.is_dispatched();
+        return (revoked_during_call(&tracker, &msg), Some(dispatched));
     }
 
+    let tracker_dispatched = tracker.is_dispatched();
     match outcome {
-        Ok(val) => ensure_ok_object(val),
+        Ok(val) => {
+            let reply_dispatched =
+                tracker_dispatched || val.get("dispatched").and_then(Value::as_bool) == Some(true);
+            (ensure_ok_object(val), Some(reply_dispatched))
+        }
         Err(err) => {
-            let dispatched = if tracker.is_dispatched() {
+            let dispatched = if tracker_dispatched {
                 err.dispatched_override().unwrap_or(true)
             } else {
                 false
             };
-            error_reply(err.error_kind(), &err.message(), Some(dispatched))
+            (
+                error_reply(err.error_kind(), &err.message(), Some(dispatched)),
+                Some(dispatched),
+            )
         }
     }
 }
@@ -288,7 +334,11 @@ fn ensure_ok_object(val: Value) -> Value {
     }
 }
 
-async fn write_reply(stream: &mut UnixStream, reply: &Value) -> std::io::Result<()> {
+async fn write_reply(
+    stream: &mut UnixStream,
+    reply: &Value,
+    dispatched_on_overflow: Option<bool>,
+) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(reply).unwrap_or_else(|_| {
         b"{\"ok\":false,\"error_kind\":\"SessionUnavailable\",\"message\":\"failed encoding reply\"}"
             .to_vec()
@@ -297,7 +347,7 @@ async fn write_reply(stream: &mut UnixStream, reply: &Value) -> std::io::Result<
         let too_large = error_reply(
             "SessionReplyTooLarge",
             "managed session reply exceeded maximum allowed size",
-            None,
+            dispatched_on_overflow,
         );
         bytes = serde_json::to_vec(&too_large).unwrap_or_else(|_| {
             b"{\"ok\":false,\"error_kind\":\"SessionReplyTooLarge\",\"message\":\"reply too large\"}"

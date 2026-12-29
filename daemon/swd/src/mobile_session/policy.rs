@@ -296,6 +296,26 @@ pub fn authorize_tool_call(
             ),
         ));
     }
+    let display_id = obj.get("display_id").and_then(Value::as_u64).unwrap_or(0);
+    if display_id > 0
+        && !matches!(
+            tool,
+            "ui_tree"
+                | "act"
+                | "act_and_observe"
+                | "wait_for"
+                | "wait_idle"
+                | "wait_change"
+                | "virtual_display"
+        )
+    {
+        return Err((
+            "ToolUnsupported",
+            format!(
+                "tool '{tool}' does not support virtual display_id > 0 in managed session mode"
+            ),
+        ));
+    }
     match tool {
         "list_devices" => Ok(()),
         "device_info" | "ui_tree" | "screenshot" | "wait_for" | "wait_idle" | "wait_change"
@@ -303,8 +323,15 @@ pub fn authorize_tool_call(
         "tap" | "swipe" | "type_text" | "press_key" => require_cap(grant, "control", tool),
         "act" => {
             require_cap(grant, "control", tool)?;
-            if obj.get("observe").and_then(Value::as_bool) == Some(true) {
-                require_cap(grant, "observe", "act (observe=true)")?;
+            let has_expect = obj
+                .get("expect")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.values().any(|v| v.as_str().is_some_and(|s| !s.is_empty())));
+            let needs_observe = obj.get("observe").and_then(Value::as_bool) == Some(true)
+                || has_expect
+                || obj.get("include_screenshot").and_then(Value::as_bool) == Some(true);
+            if needs_observe {
+                require_cap(grant, "observe", "act (observe/expect/include_screenshot)")?;
             }
             Ok(())
         }
