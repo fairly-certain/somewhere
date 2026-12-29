@@ -57,7 +57,7 @@ func (ExecRunner) Run(ctx context.Context, command Command) (Result, error) {
 	if strings.TrimSpace(command.Name) == "" {
 		return Result{}, fmt.Errorf("runner: executable name is required")
 	}
-	cmd := exec.CommandContext(ctx, command.Name, command.Args...) //nolint:forbidigo // home(process): runner is the runtime home of child processes
+	cmd := exec.CommandContext(ctx, command.Name, command.Args...)
 	cmd.Dir = command.Dir
 	cmd.Env = buildEnvironment(command.CleanEnv, command.Env, command.UnsetEnv)
 	cmd.Stdin = command.Stdin

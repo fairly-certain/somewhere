@@ -1,6 +1,6 @@
 // Package boundary checks the import boundaries core-and-federation.md, "Structure and
 // ownership", says are enforced by import checks rather than contributor memory, over the
-// three Go modules beside the Rust forged (clients/cli, runtime, tools): the inter-module
+// two Go modules beside the Rust forged (runtime, tools): the inter-module
 // dependency DAG, the kernel vocabulary's dependencies, what providers may not import, what
 // the evaluation harness may import, which domain packages import each other, and who
 // imports the generated wire types.
@@ -23,8 +23,8 @@ import (
 	"testing"
 )
 
-// goModules lists the three Go module directories relative to the repository root.
-var goModules = []string{"clients/cli", "runtime", "tools"}
+// goModules lists the two Go module directories relative to the repository root.
+var goModules = []string{"runtime", "tools"}
 
 // pkg is one package directory across the repository's Go modules: its import path relative
 // to its module, its owning module directory, and the imports of its non-test and test files.
@@ -43,7 +43,7 @@ var (
 	readErr  error
 )
 
-// module reads every package across clients/cli, runtime, and tools once.
+// module reads every package across runtime and tools once.
 func module(t *testing.T) map[string]*pkg {
 	t.Helper()
 	read.Do(func() { readPkgs, readErr = readModules() })
@@ -194,20 +194,13 @@ func packages(pkgs map[string]*pkg) []*pkg {
 }
 
 // moduleDAG enforces the one-way inter-module dependency graph:
-//   - clients/cli is a pure leaf: zero imports from runtime, tools, or tailscale.com/* (even in tests).
-//   - runtime may import clients/cli only: zero imports from tools.
-//   - tools may import clients/cli only: zero imports from runtime.
+//   - runtime may not import tools.
+//   - tools may not import runtime.
 func moduleDAG(pkgs map[string]*pkg) []string {
 	var out []string
 	for _, p := range packages(pkgs) {
 		for _, raw := range sorted(p.allRaw()) {
 			switch p.mod {
-			case "clients/cli":
-				if strings.HasPrefix(raw, "github.com/fairly-certain/somewhere/runtime") ||
-					strings.HasPrefix(raw, "github.com/fairly-certain/somewhere/tools") ||
-					strings.HasPrefix(raw, "tailscale.com/") {
-					out = append(out, fmt.Sprintf("clients/cli/%s imports %s: clients/cli must be a pure leaf module", p.path, raw))
-				}
 			case "runtime":
 				if strings.HasPrefix(raw, "github.com/fairly-certain/somewhere/tools") {
 					out = append(out, fmt.Sprintf("runtime/%s imports %s: runtime must not import tools", p.path, raw))
@@ -482,23 +475,16 @@ func TestOnlyAdaptersImportTheWireTypes(t *testing.T) {
 	report(t, contractImports(module(t), contractImporters))
 }
 
-// TestTheModuleIsRead guards the reader: it finds the kernel vocabulary with its YAML
-// import, the CLI's Cobra import and packages from all three Go modules.
+// TestTheModuleIsRead guards the reader: it finds packages from both Go modules.
 func TestTheModuleIsRead(t *testing.T) {
 	pkgs := module(t)
-	if kernel, ok := pkgs["pkg/kernel"]; !ok || !kernel.imports["gopkg.in/yaml.v3"] {
-		t.Errorf("pkg/kernel was not read with its imports: %+v", kernel)
-	}
-	if p, ok := pkgs["pkg/cli"]; !ok || !p.imports["github.com/spf13/cobra"] {
-		t.Error("pkg/cli was not read with its Cobra import")
-	}
 	if _, ok := pkgs["internal/multivpn"]; !ok {
 		t.Error("runtime/internal/multivpn was not read")
 	}
 	if _, ok := pkgs["internal/gates"]; !ok {
 		t.Error("tools/internal/gates was not read")
 	}
-	if len(pkgs) < 50 {
+	if len(pkgs) < 20 {
 		t.Errorf("only %d packages were read", len(pkgs))
 	}
 }

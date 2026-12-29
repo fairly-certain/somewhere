@@ -347,11 +347,6 @@ mod tests {
         );
         assert!(res.expect("handled"));
         assert!(names_root.join("core/names/src/generated.rs").is_file());
-        assert!(
-            names_root
-                .join("clients/cli/pkg/capability/names.gen.go")
-                .is_file()
-        );
     }
 
     #[test]

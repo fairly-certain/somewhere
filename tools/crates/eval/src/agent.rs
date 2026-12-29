@@ -21,8 +21,7 @@ pub const META_DECISION: &str = "dev.fairlycertain.somewhere/decision";
 /// MCP tool name that reads Views and evidence by URI.
 pub const VIEW_TOOL: &str = "view.read";
 
-/// MCP protocol revision and header names matching `daemon/transport/src/mcp/mod.rs` and
-/// `clients/cli/pkg/contract/local.go`.
+/// MCP protocol revision and header names matching `daemon/transport/src/mcp/mod.rs`.
 pub(crate) const MCP_REVISION: &str = "2026-07-28";
 pub(crate) const MCP_TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 pub(crate) const MCP_META_KEY: &str = "dev.fairlycertain.somewhere/key";

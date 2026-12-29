@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 
-CHECKER = pathlib.Path(__file__).resolve().parents[2] / "clients/cli/pkg/assets/runtime/kernel/features.py"
+CHECKER = pathlib.Path(__file__).resolve().parents[2] / "clients/assets/runtime/kernel/features.py"
 
 
 class KernelFeaturesTest(unittest.TestCase):

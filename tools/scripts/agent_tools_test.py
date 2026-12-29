@@ -10,7 +10,7 @@ import unittest
 import tomllib
 
 
-GUEST = Path(__file__).resolve().parents[2] / "clients/cli/pkg/assets/provision/guest"
+GUEST = Path(__file__).resolve().parents[2] / "clients/assets/provision/guest"
 
 
 class AgentToolsTest(unittest.TestCase):

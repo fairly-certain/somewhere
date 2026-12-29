@@ -25,7 +25,7 @@ valid_version() {
 }
 
 # A local build installed by somewhere update --from: dev-<UTC stamp>-<hex commit>.
-# It matches version.IsLocalBuild in the Go updater.
+# It matches version::is_local_build in the Rust updater.
 valid_local_build() {
   [[ "$1" =~ ^dev-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7,40}$ ]]
 }

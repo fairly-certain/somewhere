@@ -24,7 +24,7 @@ pub(crate) const METRIC_COUNT_GO: &str = "devloop.tests.count.go";
 pub(crate) const METRIC_COUNT_GATES: &str = "devloop.tests.count.gates";
 
 const GATES_DIRS: &[&str] = &["tools/internal/gates/", "cli/internal/gates/"];
-const GO_MODULE_DIRS: &[&str] = &["clients/cli/", "runtime/", "tools/", "cli/"];
+const GO_MODULE_DIRS: &[&str] = &["runtime/", "tools/", "cli/"];
 
 /// Physical lines, test counts, and file counts per language bucket.
 #[derive(Debug, Clone, Default)]

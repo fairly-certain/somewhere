@@ -11,8 +11,8 @@ fn main() {
     emit("cargo:rerun-if-env-changed=SOMEWHERE_VERSION");
     emit("cargo:rerun-if-env-changed=SOMEWHERE_COMMIT");
     emit("cargo:rerun-if-env-changed=SOMEWHERE_BUILD_DATE");
-    emit("cargo:rerun-if-changed=../../../clients/cli/pkg/assets/host/install-runtime-linux.sh");
-    emit("cargo:rerun-if-changed=../../../clients/cli/pkg/assets/host/prerequisites-linux.sh");
+    emit("cargo:rerun-if-changed=../../../clients/assets/host/install-runtime-linux.sh");
+    emit("cargo:rerun-if-changed=../../../clients/assets/host/prerequisites-linux.sh");
 
     let pkg = std::env::var("CARGO_PKG_RUST_VERSION").unwrap_or_else(|_| "1.100".to_owned());
     emit(&format!(

@@ -70,7 +70,7 @@ fn rename_changes_both_paths() {
         root.path(),
         &["init", "-q", "-b", "main", repo.to_str().unwrap()],
     );
-    let asset = repo.join("clients/cli/pkg/assets/provision/docs");
+    let asset = repo.join("clients/assets/provision/docs");
     std::fs::create_dir_all(&asset).expect("mkdir");
     sw_tools_core::atomic::write_atomic(
         &asset.join("deployment.md"),
@@ -89,13 +89,13 @@ fn rename_changes_both_paths() {
         &repo,
         &[
             "mv",
-            "clients/cli/pkg/assets/provision/docs/deployment.md",
+            "clients/assets/provision/docs/deployment.md",
             "docs/moved/x.md",
         ],
     );
 
     let want = vec![
-        "clients/cli/pkg/assets/provision/docs/deployment.md".to_owned(),
+        "clients/assets/provision/docs/deployment.md".to_owned(),
         "docs/moved/x.md".to_owned(),
     ];
     let tracer = Tracer::disabled();
@@ -601,8 +601,8 @@ fn host_goos_maps_macos_to_darwin_and_darwin_plan_excludes_guestd_and_cross_comp
         },
     ];
     let packages = vec![Package {
-        dir: "clients/cli/pkg/foo".to_owned(),
-        path: "example.com/cli/pkg/foo".to_owned(),
+        dir: "tools/internal/foo".to_owned(),
+        path: "github.com/fairly-certain/somewhere/tools/internal/foo".to_owned(),
         imports: Vec::new(),
         deps: Vec::new(),
     }];
@@ -613,7 +613,7 @@ fn host_goos_maps_macos_to_darwin_and_darwin_plan_excludes_guestd_and_cross_comp
             changed: vec![
                 "Cargo.toml".to_owned(),
                 "daemon/sw-guestd/src/main.rs".to_owned(),
-                "clients/cli/pkg/foo/foo.go".to_owned(),
+                "tools/internal/foo/foo.go".to_owned(),
             ],
             crates,
             packages,

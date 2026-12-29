@@ -126,14 +126,6 @@ build-all: build-cross
 
 build-cross:
 	mkdir -p dist/darwin-arm64 dist/linux-arm64 dist/linux-amd64
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/somewhere" ./cmd/somewhere
-	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.somewhere dist/darwin-arm64/somewhere && codesign --verify --strict dist/darwin-arm64/somewhere; fi
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw" ./cmd/sw
-	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw dist/darwin-arm64/sw && codesign --verify --strict dist/darwin-arm64/sw; fi
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/somewhere" ./cmd/somewhere
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw" ./cmd/sw
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/somewhere" ./cmd/somewhere
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw" ./cmd/sw
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-netd" ./cmd/sw-netd
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-netd dist/darwin-arm64/sw-netd && codesign --verify --strict dist/darwin-arm64/sw-netd; fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-netd" ./cmd/sw-netd
@@ -203,7 +195,7 @@ openvpn:
 
 # A manual feedback check, not a replacement for pre-push or release gates.
 quick: fmt vet
-	$(GO) -C clients/cli test -timeout=60s -p=2 -parallel=2 ./pkg/config ./pkg/output ./pkg/clierror ./pkg/role
+	cargo test --locked -p sw-client-cli-core -p sw-client-cli
 	$(MAKE) cli-smoke
 
 # The CLI's black-box check: the built binary with a temporary home and configuration.

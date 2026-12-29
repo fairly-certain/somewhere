@@ -456,7 +456,7 @@ ${GIT_IDENTITY_EXPORTS}; \
 if [ ! -f '${REPO_DIR}/.git/forge-remote-base' ]; then echo '__NEED_FULL_SYNC__'; exit 42; fi; \
 cd '${REPO_DIR}'; \
 git checkout -- . ; \
-git clean -fd -e target -e tools/bin -e clients/cli/bin -e runtime/bin >/dev/null; \
+git clean -fd -e target -e tools/bin -e clients/bin -e runtime/bin >/dev/null; \
 ${branch_setup}\
 printf '%s\n' '${persisted_base_sha}' > .git/forge-remote-base; \
 if [ '${has_wt}' -eq 1 ]; then git apply --allow-empty /tmp/forge-dev-worktree.patch; rm -f /tmp/forge-dev-worktree.patch; fi; \

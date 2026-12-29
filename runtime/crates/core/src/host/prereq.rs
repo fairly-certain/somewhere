@@ -1,5 +1,5 @@
 //! Ubuntu 24.04 package prerequisite checks and APT transaction safety analyzer
-//! (`runtime/internal/hostprereq` and `clients/cli/pkg/assets/host/prerequisites-linux.sh`).
+//! (`clients/assets/host/prerequisites-linux.sh`).
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

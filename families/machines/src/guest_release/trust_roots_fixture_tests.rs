@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::super::verify_signed_manifest;
 
 const SHARED_FIXTURE_JSON: &str =
-    include_str!("../../../../clients/cli/pkg/updater/testdata/trust_roots_fixtures.json");
+    include_str!("../../../../clients/assets/trust_roots_fixtures.json");
 
 #[derive(Deserialize)]
 struct FixtureFile {

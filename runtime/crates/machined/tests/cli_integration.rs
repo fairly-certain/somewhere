@@ -17,9 +17,9 @@ use sw_machined_store::RegistryStore;
 use tempfile::TempDir;
 
 const EMBEDDED_INSTALLER: &[u8] =
-    include_bytes!("../../../../clients/cli/pkg/assets/host/install-runtime-linux.sh");
+    include_bytes!("../../../../clients/assets/host/install-runtime-linux.sh");
 const EMBEDDED_PREREQS: &[u8] =
-    include_bytes!("../../../../clients/cli/pkg/assets/host/prerequisites-linux.sh");
+    include_bytes!("../../../../clients/assets/host/prerequisites-linux.sh");
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_sw-machined")

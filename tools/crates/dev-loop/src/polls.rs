@@ -20,7 +20,6 @@ pub(crate) fn poll_lines(
         "-z",
         "--full-name",
         "--",
-        ":(top)clients/cli/*.go",
         ":(top)runtime/*.go",
         ":(top)tools/*.go",
         ":(top)cli/*.go",

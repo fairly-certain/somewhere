@@ -36,7 +36,7 @@ pub const MAC_CRATES: &[&str] = &[
 ];
 
 fn code_path(p: &str) -> bool {
-    if p.starts_with("clients/cli/pkg/assets/")
+    if p.starts_with("clients/assets/")
         || p.starts_with("clients/web/")
         || p.starts_with(".agents/")
         || (p.starts_with(FIXTURES) && p.as_bytes().get(FIXTURES.len()) == Some(&b'/'))

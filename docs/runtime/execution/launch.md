@@ -12,7 +12,7 @@ until the conversion gates pass.
 
 ## Reserve the host account
 
-First [define the machine](../../../runtime/internal/machined/README.md#define-a-bootstrap-machine).
+First [define the machine](cold-machines.md#create-and-start).
 
 ```sh
 sw-machined host runtime prepare-identity "$machine_id"

@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           # Kept disabled here: this repo is public while somewhere-net is private, and
           # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
           cache: false
@@ -53,7 +53,6 @@ jobs:
         with:
           name: fuzz-failures
           path: |
-            clients/cli/**/testdata/fuzz/**
             runtime/**/testdata/fuzz/**
             tools/**/testdata/fuzz/**
           if-no-files-found: ignore
@@ -115,9 +114,8 @@ jobs:
           echo "${shim_dir}" >> "${GITHUB_PATH}"
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           # Read-only mutants job; never downloads somewhere-net.

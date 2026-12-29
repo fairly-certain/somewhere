@@ -6,18 +6,15 @@ secrets.env
 .env
 # Release jobs stage platform binaries here before Go records the checkout state.
 /dist/
-clients/cli/bin/
-clients/cli/dist/
-clients/cli/coverage.out
+clients/bin/
+clients/dist/
 runtime/bin/
 runtime/dist/
 runtime/coverage.out
 tools/bin/
 tools/dist/
 tools/coverage.out
-# go build in a cmd dir writes the binary beside the source; make builds into tools/bin or clients/cli/bin.
-/clients/cli/somewhere
-/clients/cli/sw
+# go build in a cmd dir writes the binary beside the source; make builds into tools/bin or clients/bin.
 /tools/cmd/sw-dev-loop/sw-dev-loop
 /tools/sw-dev-loop
 # The Rust workspace's build output.

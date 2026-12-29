@@ -9,7 +9,7 @@ This implementation does not convert existing Incus machines.
 
 Use a management service that advertises `root-disks`. Prepare
 [owned storage](storage.md) and import the checked artifacts first.
-Create a [bootstrap definition](../../../runtime/internal/machined/README.md#define-a-bootstrap-machine) with explicit
+Create a [bootstrap definition](../execution/cold-machines.md#create-and-start) with explicit
 CPU, RAM and disk limits. Then prepare its root by machine ID:
 
 ```sh
@@ -52,7 +52,7 @@ immutable. Root clones retain the exact snapshot origin identity.
 
 The runtime records a clone's GUID before expanding its block capacity.
 It refuses shrinking, an unexpected GUID, or another snapshot origin.
-The [guest growth service](../../../clients/cli/pkg/assets/runtime/image/grow.sh) expands
+The [guest growth service](../../../clients/assets/runtime/image/grow.sh) expands
 ext4 inside the guest after boot. Host preparation does not run a guest
 filesystem repair or resize command.
 

@@ -56,7 +56,7 @@ Check [Apple disk generations](machines/apple-container.md) or [Linux storage](r
 ## Development structure and verification
 
 Keep CLI adapters thin and domain behaviour in its owning package. Use the shared process boundary and generated app contract.
-Read [CLI architecture](../clients/cli/README.md), [Desktop app architecture](https://github.com/fairly-certain/somewhere-desktop/blob/main/docs/architecture.md), [client boundaries](../clients/core/README.md) or the [API contract](../contract/README.md) for the affected area.
+Read [CLI binary](../clients/cli-bin/src/main.rs), [Desktop app architecture](https://github.com/fairly-certain/somewhere-desktop/blob/main/docs/architecture.md), [client boundaries](../clients/core/README.md) or the [API contract](../contract/README.md) for the affected area.
 The [contributor guide](contributing/README.md) owns checks and commit policy. [Runners](contributing/github-actions-runner.md) owns CI and signing prerequisites.
 
 ## Check tiers

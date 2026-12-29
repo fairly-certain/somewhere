@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use sw_checks::{
-    AST_GREP_CACHE, CARGO_CONFIG, CLI_MODULE, Crate, DIST_CONFIG, DepInfo, FIXTURES,
-    FORGED_RUST_RUNS, FULL_IMPORTERS_ENV, GoTime, Group, Inputs, KILL_GATE, KILL_SCENARIOS,
-    LockChange, LockDep, MAC_CRATES, MAC_GATE, MOLD_FLAG, MOLD_INSTALL, Package, Plan, REGISTERS,
-    REMEASURE_SECONDS, RUNTIME_MODULE, SCORECARD_CHAIN, SCORECARD_FILE, SWEEP_CHAIN, SWEEP_CRATE,
-    SWEEP_REPORTS, TOOLS_MODULE, TestTarget, Tier, Tools, all_crate_targets, choose, choose_ci,
-    crate_target, diff_lock, gate_runs, go_times, linker_preflight, linker_preflight_with_env,
-    lock_key, measure_go_times, parse_metadata, parse_resolve, rule_for, runs_tests_of,
-    rust_test_command, slow_packages, unit_name, with_dev, wrapper_preflight,
+    AST_GREP_CACHE, CARGO_CONFIG, Crate, DIST_CONFIG, DepInfo, FIXTURES, FORGED_RUST_RUNS,
+    FULL_IMPORTERS_ENV, GoTime, Group, Inputs, KILL_GATE, KILL_SCENARIOS, LockChange, LockDep,
+    MAC_CRATES, MAC_GATE, MOLD_FLAG, MOLD_INSTALL, Package, Plan, REGISTERS, REMEASURE_SECONDS,
+    RUNTIME_MODULE, SCORECARD_CHAIN, SCORECARD_FILE, SWEEP_CHAIN, SWEEP_CRATE, SWEEP_REPORTS,
+    TOOLS_MODULE, TestTarget, Tier, Tools, all_crate_targets, choose, choose_ci, crate_target,
+    diff_lock, gate_runs, go_times, linker_preflight, linker_preflight_with_env, lock_key,
+    measure_go_times, parse_metadata, parse_resolve, rule_for, runs_tests_of, rust_test_command,
+    slow_packages, unit_name, with_dev, wrapper_preflight,
 };
 
 fn repo_root() -> PathBuf {
@@ -106,26 +106,14 @@ fn test_crates() -> Vec<Crate> {
 fn test_packages() -> Vec<Package> {
     vec![
         Package {
+            path: format!("{TOOLS_MODULE}/internal/gatetypes"),
+            dir: "tools/internal/gatetypes".into(),
+            ..Default::default()
+        },
+        Package {
             path: format!("{TOOLS_MODULE}/internal/gates"),
             dir: "tools/internal/gates".into(),
-            imports: vec![format!("{CLI_MODULE}/pkg/kernel")],
-            ..Default::default()
-        },
-        Package {
-            path: format!("{CLI_MODULE}/pkg/kernel"),
-            dir: "clients/cli/pkg/kernel".into(),
-            ..Default::default()
-        },
-        Package {
-            path: format!("{CLI_MODULE}/pkg/cli"),
-            dir: "clients/cli/pkg/cli".into(),
-            imports: vec![format!("{CLI_MODULE}/pkg/kernel")],
-            ..Default::default()
-        },
-        Package {
-            path: format!("{CLI_MODULE}/cmd/somewhere"),
-            dir: "clients/cli/cmd/somewhere".into(),
-            imports: vec![format!("{CLI_MODULE}/pkg/cli")],
+            imports: vec![format!("{TOOLS_MODULE}/internal/gatetypes")],
             ..Default::default()
         },
         Package {
@@ -139,23 +127,13 @@ fn test_packages() -> Vec<Package> {
             ..Default::default()
         },
         Package {
-            path: format!("{CLI_MODULE}/pkg/skills/generate"),
-            dir: "clients/cli/pkg/skills/generate".into(),
-            ..Default::default()
-        },
-        Package {
             path: format!("{TOOLS_MODULE}/cmd/sw-eval"),
             dir: "tools/cmd/sw-eval".into(),
-            imports: vec![
-                format!("{CLI_MODULE}/pkg/cli"),
-                format!("{TOOLS_MODULE}/internal/eval"),
-            ],
+            imports: vec![format!("{TOOLS_MODULE}/internal/eval")],
             deps: vec![
-                format!("{CLI_MODULE}/pkg/cli"),
-                format!("{CLI_MODULE}/pkg/kernel"),
+                format!("{TOOLS_MODULE}/internal/gatetypes"),
                 format!("{TOOLS_MODULE}/internal/eval"),
                 format!("{TOOLS_MODULE}/internal/scorecard"),
-                format!("{CLI_MODULE}/pkg/skills/generate"),
             ],
         },
         Package {
@@ -165,13 +143,8 @@ fn test_packages() -> Vec<Package> {
             deps: vec![format!("{TOOLS_MODULE}/internal/scorecard")],
         },
         Package {
-            path: format!("{CLI_MODULE}/pkg/capability"),
-            dir: "clients/cli/pkg/capability".into(),
-            ..Default::default()
-        },
-        Package {
-            path: format!("{CLI_MODULE}/pkg/skills/names"),
-            dir: "clients/cli/pkg/skills/names".into(),
+            path: format!("{RUNTIME_MODULE}/internal/multivpn"),
+            dir: "runtime/internal/multivpn".into(),
             ..Default::default()
         },
     ]
@@ -442,35 +415,21 @@ fn make_files_and_lint_files_are_placed() {
 
 #[test]
 fn go_changes_importers_and_cross_os_vet() {
-    let smoke = choose_for(Tier::Smoke, &["clients/cli/pkg/kernel/intent.go"]);
+    let smoke = choose_for(Tier::Smoke, &["tools/internal/gatetypes/types.go"]);
     assert_has(
         &smoke,
         &[
-            "(cd clients/cli && go vet ./pkg/kernel)",
-            "(cd clients/cli && go test ./pkg/kernel ./pkg/cli)",
-            "(cd tools && go test ./internal/gates)",
-            "golangci-lint@v2 run --config ../../.golangci.yml ./pkg/kernel)",
+            "(cd tools && go vet ./internal/gatetypes)",
+            "(cd tools && go test ./internal/gatetypes ./internal/gates)",
+            "golangci-lint@v2 run --config ../.golangci.yml ./internal/gatetypes)",
         ],
     );
-    assert_has_not(
-        &smoke,
-        &[
-            "go test ./...",
-            "./cmd/somewhere",
-            "cargo check",
-            "GOOS=darwin",
-        ],
-    );
+    assert_has_not(&smoke, &["go test ./...", "cargo check", "GOOS=darwin"]);
 
-    let targeted = choose_for(Tier::Targeted, &["clients/cli/pkg/kernel/intent.go"]);
+    let targeted = choose_for(Tier::Targeted, &["tools/internal/gatetypes/types.go"]);
     assert_has(
         &targeted,
-        &[
-            "(cd clients/cli && GOOS=darwin go vet ./...)",
-            "(cd runtime && GOOS=darwin go vet ./...)",
-            "(cd tools && GOOS=darwin go vet ./...)",
-            "make go-boundary",
-        ],
+        &["(cd tools && GOOS=darwin go vet ./...)", "make go-boundary"],
     );
     let gates = choose_for(
         Tier::Targeted,
@@ -489,8 +448,8 @@ fn go_changes_importers_and_cross_os_vet() {
             .contains(&concat!("SOMEWHERE_DOCKER_", "LIVE=1 make live-docker-kill").to_owned())
     );
 
-    let gomod = choose_for(Tier::Smoke, &["clients/cli/go.mod"]);
-    assert!(commands(&gomod).contains(&"(cd clients/cli && go test ./...)".to_owned()));
+    let gomod = choose_for(Tier::Smoke, &["tools/go.mod"]);
+    assert!(commands(&gomod).contains(&"(cd tools && go test ./...)".to_owned()));
 }
 
 #[test]
@@ -585,7 +544,7 @@ fn steps_are_grouped_and_ordered() {
         Tier::Targeted,
         &[
             "families/pools/src/reset.rs",
-            "clients/cli/pkg/kernel/intent.go",
+            "tools/internal/gatetypes/types.go",
             "tools/scripts/install.sh",
             &f192,
             "docs/somewhere-development-reference.md",
@@ -625,30 +584,23 @@ fn steps_are_grouped_and_ordered() {
 fn smoke_leaves_slow_importers_to_targeted() {
     let mut times = BTreeMap::new();
     times.insert(
-        "clients/cli/pkg/cli".into(),
+        "tools/internal/gates".into(),
         GoTime {
             seconds: 30.4,
             commit: "c".into(),
         },
     );
     times.insert(
-        "clients/cli/pkg/kernel".into(),
+        "tools/internal/gatetypes".into(),
         GoTime {
             seconds: 500.0,
-            commit: "c".into(),
-        },
-    );
-    times.insert(
-        "tools/internal/gates".into(),
-        GoTime {
-            seconds: 30.0,
             commit: "c".into(),
         },
     );
 
     let mut inputs = Inputs {
         base: "base".into(),
-        changed: vec!["clients/cli/pkg/kernel/intent.go".into()],
+        changed: vec!["tools/internal/gatetypes/types.go".into()],
         crates: test_crates(),
         packages: test_packages(),
         goos: "linux".into(),
@@ -657,17 +609,11 @@ fn smoke_leaves_slow_importers_to_targeted() {
         ..Default::default()
     };
     let smoke = choose(Tier::Smoke, &inputs);
-    assert_has(
-        &smoke,
-        &[
-            "(cd clients/cli && go test ./pkg/kernel)",
-            "(cd tools && go test ./internal/gates)",
-        ],
-    );
+    assert_has(&smoke, &["(cd tools && go test ./internal/gatetypes)"]);
     assert_said(
         &smoke,
         &format!(
-            "Go: importers over the 30 s budget, left to targeted: clients/cli/pkg/cli (30 s); {FULL_IMPORTERS_ENV}=1 runs them in smoke"
+            "Go: importers over the 30 s budget, left to targeted: tools/internal/gates (30 s); {FULL_IMPORTERS_ENV}=1 runs them in smoke"
         ),
     );
 
@@ -675,7 +621,7 @@ fn smoke_leaves_slow_importers_to_targeted() {
     let full = choose(Tier::Smoke, &inputs);
     assert_has(
         &full,
-        &["(cd clients/cli && go test ./pkg/kernel ./pkg/cli)"],
+        &["(cd tools && go test ./internal/gatetypes ./internal/gates)"],
     );
     assert_said(
         &full,
@@ -694,31 +640,31 @@ fn gotimes_table_and_measurement() {
     }
 
     let s1 = format!(
-        r#"{{"Action":"run","Package":"{CLI_MODULE}/pkg/cli","Test":"TestA"}}
-{{"Action":"pass","Package":"{CLI_MODULE}/pkg/cli","Test":"TestA","Elapsed":3}}
-{{"Action":"pass","Package":"{CLI_MODULE}/pkg/cli","Elapsed":29.84}}
+        r#"{{"Action":"run","Package":"{TOOLS_MODULE}/internal/gates","Test":"TestA"}}
+{{"Action":"pass","Package":"{TOOLS_MODULE}/internal/gates","Test":"TestA","Elapsed":3}}
+{{"Action":"pass","Package":"{TOOLS_MODULE}/internal/gates","Elapsed":29.84}}
 {{"Action":"fail","Package":"{RUNTIME_MODULE}/internal/baseinputs","Elapsed":78.66}}
-{{"Action":"skip","Package":"{CLI_MODULE}/cmd/none","Elapsed":0}}
+{{"Action":"skip","Package":"{TOOLS_MODULE}/cmd/none","Elapsed":0}}
 # comment
 "#
     );
     let s2 = format!(
         r#"{{"Action":"pass","Package":"{RUNTIME_MODULE}/internal/baseinputs","Elapsed":61.04}}
-{{"Action":"pass","Package":"{CLI_MODULE}/pkg/cli","Elapsed":31}}
+{{"Action":"pass","Package":"{TOOLS_MODULE}/internal/gates","Elapsed":31}}
 "#
     );
     let mut c1 = Cursor::new(s1.as_bytes());
     let mut c2 = Cursor::new(s2.as_bytes());
     let mut runs: Vec<&mut dyn std::io::Read> = vec![&mut c1, &mut c2];
     let measured = measure_go_times("abc", &mut runs).expect("measure");
-    assert_eq!(measured["clients/cli/pkg/cli"].seconds, 29.8);
+    assert_eq!(measured["tools/internal/gates"].seconds, 29.8);
     assert_eq!(measured["runtime/internal/baseinputs"].seconds, 61.0);
 
     let mut slow_in = Cursor::new(s1.as_bytes());
     let slow = slow_packages(&mut slow_in, REMEASURE_SECONDS).expect("slow");
     assert_eq!(
         slow,
-        vec!["clients/cli/pkg/cli", "runtime/internal/baseinputs"]
+        vec!["runtime/internal/baseinputs", "tools/internal/gates"]
     );
 }
 
@@ -771,10 +717,10 @@ fn ci_scope_rules() {
             true,
             true,
         ),
-        (vec!["clients/cli/pkg/assets/skills/x/SKILL.md"], true, true),
+        (vec!["clients/assets/skills/x/SKILL.md"], true, true),
         (vec!["core/contract/src/lib.rs"], true, true),
         (vec!["providers/compute/apple/src/lib.rs"], true, true),
-        (vec!["clients/cli/pkg/kernel/intent.go"], true, true),
+        (vec!["tools/internal/gatetypes/types.go"], true, true),
         (vec!["Cargo.lock"], true, true),
     ] {
         let inputs = Inputs {

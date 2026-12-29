@@ -83,7 +83,7 @@ Run `sw --help` for installed commands and `sw config explain KEY` for a setting
 
 Coding agents connect over MCP (`somewhere mcp serve --profile coding`) or the CLI (`sw fs ...`) to read, outline, search, batch-evaluate, atomically patch+verify, and run parallel commands inside running machines via the typed `workspace.*` capabilities without shell quoting overhead.
 
-Somewhere bundles 11 Agent Skills generated from `swd`'s Describe View: `sw-workspace`, `sw-machines`, `sw-claims`, `sw-work`, `sw-compute`, `sw-ingress`, `sw-secrets`, `sw-vpn`, `sw-accounts`, `sw-daemon`, and `sw-agent`. Run `sw skills list` to inspect them. Guest guidance ships inside the CLI (`clients/cli/pkg/assets/provision/guest/guest-AGENTS.md`) and is synced into running guests with `sw machine sync-docs <machine>`.
+Somewhere bundles 11 Agent Skills generated from `swd`'s Describe View: `sw-workspace`, `sw-machines`, `sw-claims`, `sw-work`, `sw-compute`, `sw-ingress`, `sw-secrets`, `sw-vpn`, `sw-accounts`, `sw-daemon`, and `sw-agent`. Run `sw skills list` to inspect them. Guest guidance ships inside the CLI (`clients/assets/provision/guest/guest-AGENTS.md`) and is synced into running guests with `sw machine sync-docs <machine>`.
 
 ## Documentation
 
@@ -93,7 +93,7 @@ See the [contribution terms](CONTRIBUTING.md), [security policy](SECURITY.md), a
 
 ## Repository development
 
-The root Rust workspace holds the daemon (`daemon/swd`), kernel (`core/`), compute and network providers (`providers/`), domain families (`families/`), client core (`clients/core`), and static musl guest daemon (`guest/sw-guestd`). Go modules live in `clients/cli`, `runtime`, and `tools`. The [Pi Roam plugin](clients/pi-roam/README.md) lives in `clients/pi-roam`.
+The root Rust workspace holds the daemon (`daemon/swd`), kernel (`core/`), compute and network providers (`providers/`), domain families (`families/`), client core (`clients/core`), the multicall CLI (`clients/cli-*` with shared assets in `clients/assets/`), and static musl guest daemon (`guest/sw-guestd`). Go modules live in `runtime` and `tools`. The [Pi Roam plugin](clients/pi-roam/README.md) lives in `clients/pi-roam`.
 
 ```sh
 make hooks

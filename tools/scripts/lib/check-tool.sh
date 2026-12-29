@@ -9,10 +9,9 @@
 # When main contains the Rust crate (tools/crates/<crate>/Cargo.toml) and cargo is installed,
 # main's committed tree is exported with git archive into somewhere/build/<key> and compiled
 # with cargo --locked into a shared cached target directory under somewhere/cargo-target.
-# Otherwise (older commits or Go-only synthetic test repositories), main's tools/ (with
-# clients/cli/ beside it when present) is built with Go using GOWORK=off, GOFLAGS=-mod=readonly,
-# and GOENV=off. git runs with no system or global configuration and no replace objects, so no
-# setting changes the tree exported.
+# Otherwise (older commits or Go-only synthetic test repositories), main's tools/ is built
+# with Go using GOWORK=off, GOFLAGS=-mod=readonly, and GOENV=off. git runs with no system or
+# global configuration and no replace objects, so no setting changes the tree exported.
 set -euo pipefail
 
 common="${1:?usage: check-tool.sh COMMON_GIT_DIR TOOL}"
@@ -86,11 +85,7 @@ tree="$(safe_git rev-parse --verify --quiet "$main:tools")" || {
   echo "check-tool: main ($main) has no tools/" >&2
   exit 1
 }
-cli_tree="$(safe_git rev-parse --verify --quiet "$main:clients/cli" 2>/dev/null || true)"
 key="$tree"
-if [[ -n "$cli_tree" ]]; then
-  key="${tree:0:20}-${cli_tree:0:20}"
-fi
 echo "check-tool: $tool from main at ${main:0:12}" >&2
 build="$cache_root/build/$key"
 bin="$cache_root/bin/$tool-$key"
@@ -102,20 +97,11 @@ if [[ ! -d "$build" ]]; then
   mkdir -p "$cache_root/build"
   partial="$(mktemp -d "$cache_root/build/.partial.XXXXXX")"
   trap 'rm -rf "$partial"' EXIT
-  if [[ -n "$cli_tree" ]]; then
-    mkdir -p "$partial/tools" "$partial/clients/cli"
-    safe_git archive --format=tar "$tree" | tar -x -C "$partial/tools"
-    safe_git archive --format=tar "$cli_tree" | tar -x -C "$partial/clients/cli"
-  else
-    safe_git archive --format=tar "$tree" | tar -x -C "$partial"
-  fi
+  safe_git archive --format=tar "$tree" | tar -x -C "$partial"
   mv "$partial" "$build" 2>/dev/null || rm -rf "$partial"
   trap - EXIT
 fi
 build_dir="$build"
-if [[ -n "$cli_tree" ]]; then
-  build_dir="$build/tools"
-fi
 go="${GO:-go}"
 gocache="$("$go" env GOCACHE)"
 gomodcache="$("$go" env GOMODCACHE)"

@@ -25,7 +25,7 @@ endif
 endif
 endif
 export GOPRIVATE ?= github.com/fairly-certain/*
-GO_MODULES := clients/cli runtime tools
+GO_MODULES := runtime tools
 GOLANGCI_LINT_VERSION ?= v2.15.0
 GITLEAKS_VERSION ?= v8.30.1
 ACTIONLINT_VERSION ?= v1.7.12
@@ -43,8 +43,8 @@ SCCACHE_VERSION ?= 0.19.0
 NEXTEST_VERSION ?= 0.9.152
 # cargo-mutants for the weekly mutants report (mutants-kernel); not needed elsewhere.
 MUTANTS_VERSION ?= 27.1.0
-BINARY ?= clients/cli/bin/somewhere
-SHIM_BINARY ?= clients/cli/bin/sw
+BINARY ?= clients/bin/somewhere
+SHIM_BINARY ?= clients/bin/sw
 MACHINED_BINARY ?= runtime/bin/sw-machined
 # The toolchain's own gofmt: a gofmt on PATH from another Go release formats
 # some literals differently and would pass code this toolchain rejects. It and SHELL_FILES
@@ -54,20 +54,18 @@ GOFMT = $(eval GOFMT := $(shell $(GO) env GOROOT)/bin/gofmt)$(GOFMT)
 VERSION ?= dev
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
-MODULE_CLI := github.com/fairly-certain/somewhere/clients/cli
 MODULE_RUNTIME := github.com/fairly-certain/somewhere/runtime
-LDFLAGS := -X $(MODULE_CLI)/pkg/version.Version=$(VERSION) -X $(MODULE_CLI)/pkg/version.Commit=$(COMMIT) -X $(MODULE_CLI)/pkg/version.BuildDate=$(BUILD_DATE)
 RUNTIME_LDFLAGS := -X $(MODULE_RUNTIME)/internal/version.Version=$(VERSION) -X $(MODULE_RUNTIME)/internal/version.Commit=$(COMMIT) -X $(MODULE_RUNTIME)/internal/version.BuildDate=$(BUILD_DATE)
 # forged's version: a release's VERSION, else dev-<commit time in UTC>-<commit> from
 # tools/scripts/build-version.sh, the stamp the app's bundled forged carries, so forge daemon
 # install and the app order a local forged by its commit.
 DAEMON_VERSION ?= $(if $(filter dev,$(VERSION)),$(shell tools/scripts/build-version.sh 2>/dev/null || echo dev),$(VERSION))
-SHELL_FILES = $(eval SHELL_FILES := $(shell find tools/scripts clients/cli/pkg/assets/host clients/cli/pkg/assets/provision clients/cli/pkg/assets/skills runtime/internal/workvpn -type f -name '*.sh' | LC_ALL=C sort))$(SHELL_FILES)
+SHELL_FILES = $(eval SHELL_FILES := $(shell find tools/scripts clients/assets/host clients/assets/provision clients/assets/skills runtime/internal/workvpn -type f -name '*.sh' | LC_ALL=C sort))$(SHELL_FILES)
 
 # Shared by more than one of the files under tools/mk/.
 TOOLS_CARGO_TARGET_DIR = $(or $(CARGO_TARGET_DIR),target)
 SWD_DEBUG := target/debug/swd
-SKILLS_CATALOGUE := clients/cli/pkg/skills/generate/catalogue.yaml
+SKILLS_CATALOGUE := clients/assets/skills-catalogue.yaml
 PRINT_REGISTRY = $(SWD_DEBUG) --print-registry --config $(SKILLS_CATALOGUE) --store "$$tmp/swd.db" --socket "$$tmp/swd.sock"
 
 SWD_HARNESS := target/debug/swd-harness
@@ -172,4 +170,4 @@ PRE_PUSH_LINUX := $(if $(filter Linux,$(shell uname -s)),guestd-rust)
 pre-push: fmt tidy-check ast-grep contract-check compat-check skills-check names-check rust swd-rust client-core $(PRE_PUSH_LINUX) test-race test-installer vet lint workflow-lint workflow-audit image-lint spellcheck doc-links dead-code shell-syntax shellcheck secret-scan vulncheck drift-static statecharts scorecard-local registers-check build-all cli-smoke
 
 clean:
-	rm -rf clients/cli/bin clients/cli/dist clients/cli/coverage.out runtime/bin runtime/dist runtime/coverage.out tools/bin tools/dist tools/coverage.out dist
+	rm -rf clients/bin clients/dist runtime/bin runtime/dist runtime/coverage.out tools/bin tools/dist tools/coverage.out dist

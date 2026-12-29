@@ -3,12 +3,14 @@
 id: no-forge-cli-hints
 language: go
 severity: error
-message: stale `forge <verb>` CLI hint in non-test Go code under clients/cli
+message: stale `forge <verb>` CLI hint in non-test Go code
 note: Use `sw <verb>` (or the active binary name) instead of the legacy `forge <verb>` name in operator-facing hints and error messages.
 files:
-  - "clients/cli/**/*.go"
+  - "runtime/**/*.go"
+  - "tools/**/*.go"
 ignores:
-  - "clients/cli/**/*_test.go"
+  - "runtime/**/*_test.go"
+  - "tools/**/*_test.go"
 rule:
   any:
     - kind: interpreted_string_literal

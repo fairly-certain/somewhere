@@ -3,7 +3,7 @@
 `sw-guestd` here is the Rust guest control agent (the retired Go wrapper in
 `cli/cmd/sw-guestd` has been removed). It speaks guest control protocol version 1
 matching the host client and protocol reference in
-[`cli/internal/guestcontrol`](../../runtime/internal/guestcontrol/README.md), and protocol
+[`runtime/crates/guest`](../../runtime/crates/guest/src/lib.rs), and protocol
 version 2, the multiplexed workspace calls of the
 [fast agent workspace plan](../../docs/cli/exec.md). The
 core plan
@@ -18,7 +18,7 @@ binary.
 
 ## Behaviour
 
-The agent follows the [protocol README](../../runtime/internal/guestcontrol/README.md):
+The agent follows the [guest control crate](../../runtime/crates/guest/src/lib.rs):
 
 - It runs as a root service under the guest's init. It refuses PID 1 and the host vsock
   context, disables process dumps for itself and its commands, listens on vsock port 1024 and
@@ -157,7 +157,7 @@ warnings` and `cargo test` for this crate, and the musl build. The workspace lin
 one override: unsafe code is denied rather than forbidden, each module that calls `libc`
 allows it in `main.rs`, and every `unsafe` block carries its `// SAFETY:` comment. It then runs the Go package's guest control
 checks against that build through `SOMEWHERE_GUESTD_BINARY`, in
-[`external_agent_linux_test.go`](../../runtime/internal/guestcontrol/external_agent_linux_test.go):
+[`external_agent.rs`](../../runtime/crates/guest/tests/external_agent.rs):
 
 - the scenarios of the Go agent's own tests: binary streams, selected PATH and environment,
   exit status, input failure, cancellation, detached work, signals, terminal resizing,

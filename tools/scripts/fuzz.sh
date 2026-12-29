@@ -11,7 +11,7 @@ pattern="${FUZZ:-^Fuzz}"
 failed=0
 ran=0
 
-for mod in clients/cli runtime tools; do
+for mod in runtime tools; do
   while IFS= read -r package; do
     while IFS= read -r target; do
       [[ "$target" =~ $pattern ]] || continue

@@ -421,7 +421,6 @@ mod tests {
         for want_true in [
             "cli/pkg/a_test.go",
             "cli/internal/gates/g.go",
-            "clients/cli/pkg/a_test.go",
             "runtime/pkg/a_test.go",
             "tools/pkg/a_test.go",
             "tools/internal/gates/g.go",
@@ -429,7 +428,6 @@ mod tests {
             assert!(poll_test_code(want_true), "poll_test_code({want_true:?})");
         }
         for want_false in [
-            "clients/cli/pkg/a.go",
             "runtime/pkg/a.go",
             "tools/testdata/a_test.go",
             "daemon/foo/a_test.go",
@@ -442,7 +440,6 @@ mod tests {
 
         for imp in [
             "github.com/fairly-certain/somewhere/cli/internal/testutil/wait",
-            "github.com/fairly-certain/somewhere/clients/cli/internal/testutil/wait",
             "github.com/fairly-certain/somewhere/runtime/internal/testutil/wait",
             "github.com/fairly-certain/somewhere/tools/internal/testutil/wait",
         ] {

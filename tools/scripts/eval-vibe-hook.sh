@@ -69,7 +69,7 @@ tools_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo_root="$(cd "$tools_dir/.." && pwd)"
 # shellcheck source=lib/portable.sh
 . "$tools_dir/scripts/lib/portable.sh"
-skills="$repo_root/clients/cli/pkg/assets/skills"
+skills="$repo_root/clients/assets/skills"
 project="$SOMEWHERE_EVAL_HOME/project"
 vibe="$(command -v vibe)"
 

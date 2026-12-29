@@ -74,7 +74,7 @@ The installed management service must advertise `guest-execution`. Build the
 bootstrap image with `build-image --forge ./dist/linux-amd64/sw-machined` on
 amd64, or select the arm64 binary on arm64. The image installs that executable
 at `/usr/local/bin/somewhere` for file and directory transfers. Rebuild older
-images before qualifying uploads. Follow the [bootstrap image build guide](../../../clients/cli/pkg/assets/runtime/image/README.md).
+images before qualifying uploads. Follow the [bootstrap image build guide](../../../clients/assets/runtime/image/README.md).
 
 File contents stay in the guest command stream. They do not enter runtime state,
 logs or HTTP headers. The client discards receiver stdout and stderr. It reports

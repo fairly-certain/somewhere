@@ -23,21 +23,20 @@ use crate::helpers::{flag_bool, opt_str, parse_duration_str, write_line};
 const DEFAULT_LISTEN: &str = "127.0.0.1:7070";
 
 const FLEET_HTML: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/fleet/assets/templates/fleet.html");
+    include_bytes!("../../assets/dashboard/features/fleet/assets/templates/fleet.html");
 const LAYOUT_HTML: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/fleet/assets/templates/layout.html");
+    include_bytes!("../../assets/dashboard/features/fleet/assets/templates/layout.html");
 const FLEET_JS: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/fleet/assets/static/app.js");
-const APP_CSS: &[u8] = include_bytes!("../../cli/internal/dashboard/httpui/assets/app.css");
+    include_bytes!("../../assets/dashboard/features/fleet/assets/static/app.js");
+const APP_CSS: &[u8] = include_bytes!("../../assets/dashboard/httpui/assets/app.css");
 const MACHINES_HTML: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/machines/assets/page.html");
+    include_bytes!("../../assets/dashboard/features/machines/assets/page.html");
 const WORKBENCH_CSS: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/machines/assets/workbench.css");
+    include_bytes!("../../assets/dashboard/features/machines/assets/workbench.css");
 const MACHINES_JS: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/machines/assets/main.js");
-const LOGS_JS: &[u8] =
-    include_bytes!("../../cli/internal/dashboard/features/logs/assets/client.js");
-const SETUP_HTML: &[u8] = include_bytes!("../../cli/internal/dashboard/features/setup/page.html");
+    include_bytes!("../../assets/dashboard/features/machines/assets/main.js");
+const LOGS_JS: &[u8] = include_bytes!("../../assets/dashboard/features/logs/assets/client.js");
+const SETUP_HTML: &[u8] = include_bytes!("../../assets/dashboard/features/setup/page.html");
 
 #[derive(Clone)]
 struct DashboardState {

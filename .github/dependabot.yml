@@ -1,11 +1,10 @@
 version: 2
 
 updates:
-  # Go modules (clients/cli, runtime, tools). Grouped so Tailscale or Charm bumps arrive
+  # Go modules (runtime, tools). Grouped so Tailscale or Charm bumps arrive
   # as one reviewable PR instead of one per transitive package.
   - package-ecosystem: gomod
     directories:
-      - /clients/cli
       - /runtime
       - /tools
     schedule:

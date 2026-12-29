@@ -73,7 +73,7 @@ impl ToolList {
 
 /// Returns the repository's generated skills asset directory.
 pub fn default_skills_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../clients/cli/pkg/assets/skills")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../clients/assets/skills")
 }
 
 /// Loads every skill directory under `root`, failing loudly if the directory or any `SKILL.md`
@@ -161,7 +161,7 @@ pub struct SkillsSurface {
 }
 
 impl SkillsSurface {
-    /// Creates a `SkillsSurface` loading the generated skills from `clients/cli/pkg/assets/skills`
+    /// Creates a `SkillsSurface` loading the generated skills from `clients/assets/skills`
     /// and invoking `sw` with `HOME` set to `home`.
     pub fn new(home: impl Into<PathBuf>, delegation: impl Into<String>) -> Self {
         let (skills, load_error) = match load_skills(&default_skills_dir()) {

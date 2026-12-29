@@ -44,7 +44,8 @@ PROVIDER_EVAL_BIN := target/provider-eval/bin
 provider-eval:
 	env -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR cargo build -p sw-conform -p sw-broker --locked --release --bin sw-conform --bin sw-broker
 	mkdir -p $(PROVIDER_EVAL_BIN)
-	$(GO) -C clients/cli build -o "$(abspath $(PROVIDER_EVAL_BIN))/somewhere" ./cmd/somewhere
+	cargo build --locked -p sw-client-cli --bin somewhere
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/debug/somewhere" "$(abspath $(PROVIDER_EVAL_BIN))/somewhere"
 	ln -sf somewhere "$(abspath $(PROVIDER_EVAL_BIN))/sw"
 	cargo build --locked --quiet -p sw-testcloud --bin sw-testcloud
 	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/debug/sw-testcloud" "$(abspath $(PROVIDER_EVAL_BIN))/sw-testcloud"

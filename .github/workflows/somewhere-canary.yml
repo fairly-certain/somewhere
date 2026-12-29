@@ -100,9 +100,8 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: false
@@ -213,9 +212,8 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: false
@@ -223,7 +221,7 @@ jobs:
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
         run: bash .github/scripts/download-net.sh
-      - name: Build native Go binaries
+      - name: Build native Go networking daemons
         env:
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
@@ -232,16 +230,8 @@ jobs:
           printf 'BUILD_DATE=%s\n' "${BUILD_DATE}" >>"${GITHUB_ENV}"
           out_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}"
           mkdir -p "${out_dir}"
-          ldflags="-X github.com/fairly-certain/somewhere/clients/cli/pkg/version.Version=${TAG} -X github.com/fairly-certain/somewhere/clients/cli/pkg/version.Commit=${COMMIT} -X github.com/fairly-certain/somewhere/clients/cli/pkg/version.BuildDate=${BUILD_DATE}"
-          CGO_ENABLED=0 GOOS="${MATRIX_GOOS}" GOARCH="${MATRIX_GOARCH}" go -C clients/cli build \
-            -trimpath \
-            -ldflags "${ldflags}" \
-            -o "${PWD}/${out_dir}/somewhere" ./cmd/somewhere
-          CGO_ENABLED=0 GOOS="${MATRIX_GOOS}" GOARCH="${MATRIX_GOARCH}" go -C clients/cli build \
-            -trimpath \
-            -ldflags "${ldflags}" \
-            -o "${PWD}/${out_dir}/sw" ./cmd/sw
-          runtime_bins=(sw-netd sw-vpnd sw-machined)
+          ldflags="-X github.com/fairly-certain/somewhere/runtime/internal/version.Version=${TAG} -X github.com/fairly-certain/somewhere/runtime/internal/version.Commit=${COMMIT} -X github.com/fairly-certain/somewhere/runtime/internal/version.BuildDate=${BUILD_DATE}"
+          runtime_bins=(sw-netd sw-vpnd)
           for bin in "${runtime_bins[@]}"; do
             CGO_ENABLED=0 GOOS="${MATRIX_GOOS}" GOARCH="${MATRIX_GOARCH}" go -C runtime build \
               -trimpath \
@@ -260,10 +250,11 @@ jobs:
         run: |
           out_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}"
           SOMEWHERE_VERSION="${TAG}" SOMEWHERE_COMMIT="${COMMIT}" SOMEWHERE_BUILD_DATE="${BUILD_DATE}" \
-            cargo build -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin swd --bin sw-broker --bin sw-conform
-          for bin in swd sw-broker sw-conform; do
+            cargo build -p sw-client-cli -p sw-machined -p swd -p sw-broker -p sw-conform --locked --profile dist --config .cargo/dist.toml --bin somewhere --bin sw-machined --bin swd --bin sw-broker --bin sw-conform
+          for bin in somewhere sw-machined swd sw-broker sw-conform; do
             install -m 0755 "target/dist/${bin}" "${out_dir}/${bin}"
           done
+          install -m 0755 "target/dist/somewhere" "${out_dir}/sw"
       - name: Build Linux guest control agent and Docker provider
         if: matrix.goos == 'linux'
         env:
@@ -407,11 +398,11 @@ jobs:
         run: |
           payload="$("./dist/linux-${MATRIX_GOARCH}/sw-machined" host runtime release-info --output json)"
           if command -v sha256sum >/dev/null 2>&1; then
-            installer_sha="$(sha256sum clients/cli/pkg/assets/host/install-runtime-linux.sh)"
-            prerequisites_sha="$(sha256sum clients/cli/pkg/assets/host/prerequisites-linux.sh)"
+            installer_sha="$(sha256sum clients/assets/host/install-runtime-linux.sh)"
+            prerequisites_sha="$(sha256sum clients/assets/host/prerequisites-linux.sh)"
           else
-            installer_sha="$(shasum -a 256 clients/cli/pkg/assets/host/install-runtime-linux.sh)"
-            prerequisites_sha="$(shasum -a 256 clients/cli/pkg/assets/host/prerequisites-linux.sh)"
+            installer_sha="$(shasum -a 256 clients/assets/host/install-runtime-linux.sh)"
+            prerequisites_sha="$(shasum -a 256 clients/assets/host/prerequisites-linux.sh)"
           fi
           jq -e \
             --arg version "${TAG}" --arg commit "${COMMIT}" --arg arch "${MATRIX_GOARCH}" \
@@ -485,9 +476,8 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: false

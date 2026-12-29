@@ -1,0 +1,20 @@
+// Read as run.go by the mark counts' test: two debt marks, a home counted as an exemption, a
+// capability-literal home counted as an exemption, and the same text where golangci-lint or
+// ast-grep honours no directive, none of which counts.
+package run
+
+func run() {
+	time.Sleep(time.Second) //nolint:forbidigo // debt(time): waits for the child
+	_ = os.WriteFile("x", nil, 0o600) //nolint:forbidigo,gosec // debt(files): the cache entry
+	_ = exec.Command("git") //nolint:forbidigo // home(process): the runner itself
+	// reason = "debt(time): a Rust reason in a Go comment"
+	// //nolint:forbidigo // debt(time): an example inside a comment
+	/* //nolint:forbidigo // debt(time): an example inside a block comment */
+	_ = "//nolint:forbidigo // ok(time): an exemption in a string"
+	_ = "//nolint:forbidigo // debt(time): in a string"
+	_ = `//nolint:forbidigo // debt(time): in a raw string`
+	// ast-grep-ignore: no-capability-literal-go -- home(names): a bundle's own capability
+	_ = "testconn.compiled.probe.v1"
+	/* ast-grep-ignore: no-capability-literal-go -- debt(names): in a block comment */
+	_ = "// ast-grep-ignore: no-capability-literal-go -- debt(names): in a string"
+}

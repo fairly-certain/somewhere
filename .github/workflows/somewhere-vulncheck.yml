@@ -22,9 +22,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: false

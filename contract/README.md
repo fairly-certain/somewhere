@@ -22,7 +22,7 @@ For VPN connect requests, pass the code in the request body or via CLI stdin. An
 ## Changing the contract
 
 1. Update `openapi.yaml`. Keep OpenAPI 3.0 and use `format: int64` for counters that require the full range. Quote YAML keys such as `on`, `off`, `yes`, and `no`.
-2. Run `make contract` to regenerate the [Go types and VPN server](../clients/cli/pkg/contract) and update the [JSON samples](samples). Run `cargo run --locked -p sw-contract-gen` to regenerate the [Rust wire types](../core/contract/src/generated.rs) and daemon routes.
+2. Run `make contract` (or `cargo run --locked -p sw-contract-gen`) to regenerate the [Rust wire types](../core/contract/src/generated.rs) and daemon routes, and update the [JSON samples](samples).
 3. Run `make contract-check rust-contract-check compat-check`. Review the generated diff, fixtures, and compatibility cases. The [kernel design fixtures](../docs/proposals/forge/core-platform/fixtures/README.md) and [version-skew fixtures](compat) cover different parts of the contract.
 
 Adding an optional field can preserve compatibility. Changes to path or field semantics and new enum cases require a version review and coordinated updates to the schema, generators, and tests. The compatibility fixtures show what existing readers can decode. Check the relevant client and daemon negotiation when changing which versions can talk to each other.

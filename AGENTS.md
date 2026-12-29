@@ -78,7 +78,7 @@ Inspect time decomposition and friction counters, keep raw run artifacts out of 
 
 | Task | Read before acting |
 | --- | --- |
-| Create, inspect, wake, or refresh machines | [Machine operations](docs/machines/operations.md), [sw-machines skill](clients/cli/pkg/assets/skills/sw-machines/SKILL.md) |
+| Create, inspect, wake, or refresh machines | [Machine operations](docs/machines/operations.md), [sw-machines skill](clients/assets/skills/sw-machines/SKILL.md) |
 | Linux base refresh and host mirrors | [Base refresh](docs/machines/base-refresh.md), [host Git mirrors](docs/machines/git-mirror.md) |
 | Local email capture | [Mailpit](docs/development/mailpit.md) |
 | Change docs or distribute guest guides | [Documentation maintenance](docs/contributing/documentation.md) |

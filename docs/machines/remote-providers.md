@@ -342,8 +342,8 @@ Use this end-to-end checklist when building an external Bundle Protocol 2 comput
 3. **Configure `conform.yaml` and pass `sw provider conform`**:
    - Declare `configuration` (plus optional `spec`, `seeded`, `no_partial`, brokered `credentials` environment-variable mappings, and test `roots`) in `conform.yaml`.
    - Run `sw provider conform <dir>`: builds the bundle executable, writes `manifest.json` and `schemas.json`, and runs `sw-conform` (including `Line::FileTransfer` capability truthfulness, unsafe-path refusal, stopped-machine `NotRunning`, and round-trip integrity) with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
-4. **Wire cross-lane CLI registration** (required for in-tree providers under `providers/compute/<kind>/` and enforced in `make smoke` by [`wiring_test.go`](../../tools/internal/checktier/wiring_test.go)):
-   - Add `<kind>` to `defaultMachineUsername` in [`clients/cli/pkg/cli/machine.go`](../../clients/cli/pkg/cli/machine.go) (and to `isLocalComputeProvider` when `residency: "local"` and allocatable).
+4. **Wire cross-lane CLI registration** (required for in-tree providers under `providers/compute/<kind>/` and enforced in `make smoke` by [`checktier_tests.rs`](../../tools/crates/checks/tests/checktier_tests.rs)):
+   - Add `<kind>` to `default_machine_username` in [`clients/cli-compute/src/machine/mod.rs`](../../clients/cli-compute/src/machine/mod.rs) (and to `is_local_compute_provider` when `residency: "local"` and allocatable).
    - An out-of-tree kind needs no CLI change: `sw machine inspect` shows its user as `-`, and `sw` builds no SSH target for it, rather than guess a user.
 5. **Install the bundle and register instances**:
    ```bash

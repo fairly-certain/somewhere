@@ -4,7 +4,7 @@ Status: **built on `main`** (`E0–E4` landed 19–20 November 2026 in `f5e4187d
 `CLI G3` switched onto `machine-summary` in `710a46250`). Proposed 15 November 2026 and revised
 16 November 2026: one **claim** primitive replaces edges and attributes, and one generic walk
 replaces compiled traversals, answering [F39](findings.md) and powering the
-[CLI plan](../../../../clients/cli/README.md)'s machine views. The file keeps its original name, `edges.md`, so
+[CLI guide](../../../cli/README.md)'s machine views. The file keeps its original name, `edges.md`, so
 historical links hold.
 
 ## Bottom line
@@ -91,7 +91,7 @@ The ticket-per-machine model holds most of the time and fails in these cases:
 | Observers: Git, the code host, the ticket source | Plugins that forged runs. The Git observer reaches the guest through compute's `run` | Git and tracker knowledge stay out of the core. A guest has no daemon, so it cannot own the data |
 | The claim vocabulary and named walks | Plugins and domain families, as data in their manifests | No compiled crate names Git or tickets. A new type or walk is a bundle change |
 | The writer stamp and the claim type check at bundle load | The kernel and `daemon/extensions`, changed once in E0 ([the kernel change](#the-kernel-change)) | "Only the writer replaces what it wrote" needs an identity no writer can claim for itself, compiled family or bundle. A type must be checked when its bundle loads, where capability schemas are checked today |
-| Root, depth, type filter, byte budget and columns | The CLI and the apps ([CLI plan](../../../../clients/cli/README.md), decision 13) | Control at the client level sits here. A client chooses what to see; it encodes no relation |
+| Root, depth, type filter, byte budget and columns | The CLI and the apps ([CLI guide](../../../cli/README.md), decision 13) | Control at the client level sits here. A client chooses what to see; it encodes no relation |
 | Not the kernel | — | The kernel holds the nouns and their mechanisms, and its size is already [F83](findings.md). Claims are built from its fold, wake index, digest, Intents and compiled-fold interface |
 | Not a client | — | A store in a client is a store each client keeps differently, as the two title stores show |
 
@@ -416,4 +416,4 @@ source's tracker kind from [facts and offers](facts-and-offers.md).
    sessions).
 2. E0 and E1, beside track F's F1.
 3. The CLI plan's machine views read the `machine-summary` named walk
-   ([CLI plan](../../../../clients/cli/README.md), decision 13).
+   ([CLI guide](../../../cli/README.md), decision 13).

@@ -14,22 +14,17 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 repo="$work/repo"
-mkdir -p "$repo/tools/internal/demo" "$repo/tools/internal" "$repo/tools/cmd" "$repo/tools/scripts/git-hooks" "$repo/tools/scripts/lib" "$repo/clients/cli/pkg"
+mkdir -p "$repo/tools/internal/demo" "$repo/tools/internal" "$repo/tools/cmd" "$repo/tools/scripts/git-hooks" "$repo/tools/scripts/lib"
 cd "$repo"
 git init -q -b main
 real_root="$(cd "$(dirname "$hook")/../../.." && pwd)"
 real_tools="$real_root/tools"
-real_cli_mod="$real_root/clients/cli"
 typos_version="$(sed -n 's/^TYPOS_VERSION ?= //p' "$real_root/Makefile")"
 printf 'GOLANGCI_LINT_VERSION ?= v0\nGITLEAKS_VERSION ?= v0\nACTIONLINT_VERSION ?= v0\nZIZMOR_VERSION ?= 0\nTYPOS_VERSION ?= %s\n' "$typos_version" >Makefile
 printf 'package demo\n\nfunc A() int { return 1 }\n' >tools/internal/demo/a.go
-# The hook builds forge-lane from the primary checkout's tools/, here this repository's: copy the
-# tool, the packages it needs and the module files from the checkout under test, and the hooks.
+# The hook builds sw-lane from the primary checkout's tools/: copy the module files and hooks.
 cp "$real_tools/go.mod" "$real_tools/go.sum" tools/
-cp "$real_cli_mod/go.mod" "$real_cli_mod/go.sum" clients/cli/
 cp -R "$real_tools/internal/lane" tools/internal/
-cp -R "$real_cli_mod/pkg/runner" "$real_cli_mod/pkg/atomicfile" clients/cli/pkg/
-cp -R "$real_tools/cmd/sw-lane" tools/cmd/
 cp "$hook" tools/scripts/git-hooks/pre-commit.sh
 cp "$real_tools/scripts/lib/check-tool.sh" tools/scripts/lib/check-tool.sh
 ln -s pre-commit.sh tools/scripts/git-hooks/pre-commit
@@ -315,7 +310,21 @@ else
   echo "pre-commit hook: ast-grep not installed; ast-grep case skipped" >&2
 fi
 
-# 8. The lane check, with the map built into forge-lane (cli/internal/lane/lanes.toml).
+# 8. The lane check, with the map built into sw-lane (tools/internal/lane/lanes.toml).
+#    Provision the Rust sw-lane crate into the test repo so check-tool.sh builds it from main.
+if command -v cargo >/dev/null 2>&1; then
+  mkdir -p core tools/crates
+  cp -R "$real_root/core/compute" "$real_root/core/kernel-types" "$real_root/core/digest" core/
+  cp -R "$real_root/tools/crates/core" "$real_root/tools/crates/lane" tools/crates/
+  cp "$real_root/clippy.toml" .
+  {
+    printf '[workspace]\nresolver = "3"\nmembers = [\n  "crates/demo",\n  "core/compute",\n  "core/kernel-types",\n  "core/digest",\n  "tools/crates/core",\n  "tools/crates/lane",\n]\n\n'
+    sed -n '/^\[workspace\.package\]/,$p' "$real_root/Cargo.toml"
+  } >Cargo.toml
+  cp "$real_root/Cargo.lock" Cargo.lock
+  cargo metadata --offline --format-version=1 >/dev/null
+  git add -A && git commit -q --no-verify -m "add sw-lane crate"
+fi
 #    a. No lane recorded, as in the primary checkout, passes whatever is staged.
 mkdir -p core/kernel
 printf '# kernel\n' >core/kernel/README.md
@@ -361,7 +370,7 @@ SOMEWHERE_AGENT_LANE=orchestrator "$hook" 2>"$work/err" || fail "the orchestrato
 grep -q 'SOMEWHERE_AGENT_LANE=orchestrator overrides the worktree.s lane file, interfaces; the claim is recorded' "$work/err" || fail "the claim should be said: $(cat "$work/err")"
 tail -n 1 "$gitdir/somewhere/lane-exceptions.jsonl" | grep -q '"kind":"claim",.*"lane":"orchestrator","lane_file":"interfaces","paths":\["AGENTS.md"\]' || fail "the claim is not recorded"
 git reset -q
-rm -rf "$gitdir/sw-lane" core docs AGENTS.md
+rm -rf "$gitdir/sw-lane" core/kernel docs AGENTS.md
 
 #    h. In a worktree whose core.hooksPath is relative, as `make hooks` once set it, the hook is
 #       the worktree's copy, but sw-lane and its map come from the primary checkout: a lane's
@@ -432,22 +441,21 @@ mkdir -p "$work/wt/core/kernel" && printf '# kernel\n' >"$work/wt/core/kernel/RE
 git -C "$work/wt" add core/kernel/README.md
 git config --unset core.hooksPath
 
-#    i. When the primary checkout's Go code does not build, a checkout with no lane commits with
+#    i. When the primary checkout's sw-lane code does not build, a checkout with no lane commits with
 #       no build at all, and a lane's commit fails, naming the error.
 #       The tool is built from the committed tree, so the break is committed (with no hook).
-printf 'this is not Go\n' >>tools/internal/lane/lane.go
+printf 'this is not Rust\n' >>tools/crates/lane/src/lib.rs
 git -c core.hooksPath=/dev/null commit -q -am "break the lane tool"
 printf '# a note\n' >note2.md
 git add note2.md
-"$hook" 2>"$work/err" || fail "no lane should not need the primary's Go code to build: $(cat "$work/err")"
-if grep -q 'does not build' "$work/err"; then fail "the hook built forge-lane for a checkout with no lane"; fi
-if (cd "$work/wt" && "$hook" 2>"$work/err"); then fail "a lane's commit must fail when forge-lane does not build"; fi
+"$hook" 2>"$work/err" || fail "no lane should not need the primary's lane tool to build: $(cat "$work/err")"
+if grep -q 'does not build' "$work/err"; then fail "the hook built sw-lane for a checkout with no lane"; fi
+if (cd "$work/wt" && "$hook" 2>"$work/err"); then fail "a lane's commit must fail when sw-lane does not build"; fi
 grep -q "lane: the primary checkout's tools/ (.*) does not build sw-lane" "$work/err" || fail "the build failure should be said: $(cat "$work/err")"
-grep -q 'lane.go:.*' "$work/err" || fail "the build error should be named: $(cat "$work/err")"
+grep -q 'lib.rs' "$work/err" || fail "the build error should be named: $(cat "$work/err")"
 git reset -q && rm note2.md
 git reset -q --hard HEAD~1
-#       An untracked go.work in the primary's tools/ does not enter the build: the tool is built
-#       from the committed tree with GOWORK=off.
+#       An untracked go.work in the primary's tools/ does not affect the lane check.
 printf 'go 1.24\nuse ./nowhere\n' >tools/go.work
 mkdir -p "$work/wt/core/kernel" && printf '# kernel\n' >"$work/wt/core/kernel/README.md" && git -C "$work/wt" add core/kernel/README.md
 if (cd "$work/wt" && "$hook" 2>"$work/err"); then fail "a go.work in the primary's tools/ changed the lane check"; fi
@@ -792,29 +800,26 @@ EOF
   if grep -q '^remote-go:' "$rlog"; then fail "guest with ignored tools/go.work must not run remote go: $(cat "$rlog")"; fi
 ) || exit 1
 
-# 13. Split-module layout (no cli/ directory): root Makefile + clients/cli, runtime, tools modules.
+# 13. Split-module layout (no cli/ directory): root Makefile + runtime, tools modules.
 (
   srepo="$work/split-repo"
-  mkdir -p "$srepo/clients/cli/pkg" "$srepo/runtime/pkg" "$srepo/tools/pkg" "$srepo/tools/scripts/lib"
+  mkdir -p "$srepo/runtime/pkg" "$srepo/tools/pkg" "$srepo/tools/scripts/lib"
   cd "$srepo"
   git init -q -b main
   printf 'GOLANGCI_LINT_VERSION ?= v0\nGITLEAKS_VERSION ?= v0\nACTIONLINT_VERSION ?= v0\nZIZMOR_VERSION ?= 0\nTYPOS_VERSION ?= %s\n' "$typos_version" >Makefile
-  printf 'module example.com/clients-cli\n\ngo 1.24\n' >clients/cli/go.mod
   printf 'module example.com/runtime\n\ngo 1.24\n' >runtime/go.mod
   printf 'module example.com/tools\n\ngo 1.24\n' >tools/go.mod
-  printf 'package pkg\n\nfunc A() int { return 1 }\n' >clients/cli/pkg/a.go
   printf 'package pkg\n\nfunc B() int { return 2 }\n' >runtime/pkg/b.go
   printf 'package pkg\n\nfunc C() int { return 3 }\n' >tools/pkg/c.go
   cp "$real_tools/scripts/lib/check-tool.sh" tools/scripts/lib/check-tool.sh
   git add -A && git commit -q -m init
 
-  # Unformatted file in clients/cli + clean files in runtime & tools -> formats clients/cli and passes vet across all 3 modules.
-  printf 'package pkg\n\nfunc   A()   int { return 11 }\n' >clients/cli/pkg/a.go
+  # Unformatted file in tools + clean file in runtime -> formats tools and passes vet across both modules.
   printf 'package pkg\n\nfunc B() int { return 22 }\n' >runtime/pkg/b.go
-  printf 'package pkg\n\nfunc C() int { return 33 }\n' >tools/pkg/c.go
-  git add clients/cli/pkg/a.go runtime/pkg/b.go tools/pkg/c.go
+  printf 'package pkg\n\nfunc   C()   int { return 33 }\n' >tools/pkg/c.go
+  git add runtime/pkg/b.go tools/pkg/c.go
   "$hook" 2>"$work/err" || fail "split-module commit should format and pass vet: $(cat "$work/err")"
-  git show :clients/cli/pkg/a.go | grep -q '^func A() int' || fail "clients/cli file was not formatted and re-staged"
+  git show :tools/pkg/c.go | grep -q '^func C() int' || fail "tools file was not formatted and re-staged"
   git commit -q --no-verify -m split-ok
 
   # Vet error in runtime/ fails with `failed: vet`.

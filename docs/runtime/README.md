@@ -2,7 +2,7 @@
 
 For ordinary Firecracker machine and base operations, start with the [Firecracker guide](../machines/somewhere-firecracker-backend.md). Use `sw-machined host runtime` for the administrative operations and on-disk contracts below. The `sw` CLI handles workspace and machine workflows through `swd`. Check the installed runtime's capabilities and the qualification scope before changing a host.
 
-The current source opens registry schema 72. Earlier schema numbers in these guides identify when capabilities or evidence first appeared. See [protocol and recovery](../../runtime/internal/machined/README.md#protocol-and-recovery) for the current floor.
+The current source opens registry schema 72. Earlier schema numbers in these guides identify when capabilities or evidence first appeared. See [registry upgrade and rollback](artifacts.md#registry-upgrade-and-rollback) and [`REGISTRY_SCHEMA_VERSION`](../../runtime/crates/store/src/db.rs) for the current floor.
 
 ## Set up or diagnose a host
 

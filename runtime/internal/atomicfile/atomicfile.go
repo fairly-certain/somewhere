@@ -37,5 +37,5 @@ func Write(path string, data []byte, mode, dirMode os.FileMode) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temporary, path) //nolint:forbidigo // home(files): atomicfile is the runtime home of atomic file replacement
+	return os.Rename(temporary, path)
 }

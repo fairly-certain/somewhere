@@ -49,10 +49,16 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           # Kept disabled here: this repo is public while somewhere-net is private, and
           # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
           cache: false
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold@2.42.1
+          fallback: none
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
       - name: Download pinned private Go module
         env:
           SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
@@ -95,9 +101,8 @@ jobs:
       - uses: actions/setup-go@v7
         if: steps.base.outputs.base != ''
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
@@ -153,7 +158,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           # Kept disabled here: this repo is public while somewhere-net is private, and
           # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
           cache: false
@@ -294,6 +299,8 @@ jobs:
           tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }}
           fallback: none
       - name: Rust workspace gates
+        env:
+          SOMEWHERE_ALLOW_NO_SYSTEMD_SCOPE: "1"
         run: make rust
 
   # Contract drift, cross-version wire/manifest compatibility, and the cut gates against
@@ -328,9 +335,8 @@ jobs:
           echo "${shim_dir}" >> "${GITHUB_PATH}"
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
@@ -420,14 +426,6 @@ jobs:
           shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
           test -x "${shim_dir}/cargo"
           echo "${shim_dir}" >> "${GITHUB_PATH}"
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: clients/cli/go.mod
-          cache-dependency-path: |
-            clients/cli/go.sum
-            runtime/go.sum
-            tools/go.sum
-          cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       - name: Rust guest agent
         run: make guestd-rust
 
@@ -449,9 +447,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           cache-dependency-path: |
-            clients/cli/go.sum
             runtime/go.sum
             tools/go.sum
           cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
@@ -520,7 +517,7 @@ jobs:
           echo "${shim_dir}" >> "${GITHUB_PATH}"
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           # Kept disabled here: this repo is public while somewhere-net is private, and
           # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
           cache: false

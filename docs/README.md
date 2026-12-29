@@ -9,7 +9,7 @@ Start with the [quickstart](../README.md#quickstart) to install Somewhere and ru
 | Run commands, work with files, or open a checkout | [CLI guide](cli/README.md) |
 | Configure a project or host, or update your installation | [Configuration](cli/config.md), [updates](cli/README.md#configuration-and-host-updates) |
 | Set up MCP, agent logins, or a worker in a guest | [Coding agents](agents/README.md) |
-| Work inside a guest | [Installed guest brief](../clients/cli/pkg/assets/provision/guest/guest-AGENTS.md), [guest task guides](guest) |
+| Work inside a guest | [Installed guest brief](../clients/assets/provision/guest/guest-AGENTS.md), [guest task guides](guest) |
 | Capture development email | [Mailpit](development/mailpit.md) |
 
 ## Operate machines and providers

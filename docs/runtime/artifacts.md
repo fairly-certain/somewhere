@@ -9,9 +9,9 @@ These artifact checks establish provenance and integrity. See the [Firecracker g
 
 ## Build and import
 
-Build with the [bootstrap image recipe](../../clients/cli/pkg/assets/runtime/image/README.md)
-and [kernel recipe](../../clients/cli/pkg/assets/runtime/kernel/README.md). Prepare
-Firecracker and jailer with the [approved VMM catalog](../../runtime/internal/runtimevmm/README.md). Keep their
+Build with the [bootstrap image recipe](../../clients/assets/runtime/image/README.md)
+and [kernel recipe](../../clients/assets/runtime/kernel/README.md). Prepare
+Firecracker and jailer with the [approved VMM catalog](../../runtime/crates/core/src/host/vmm.rs). Keep their
 private output directories and build evidence. Select the approved manifest
 digests from a trusted build or release record.
 
@@ -117,7 +117,7 @@ the saved unit, which runs the old pinned binary, over the store as it is. The
 second is a last resort: with the runtime stopped, it restores the store copy,
 which loses every record written since the copy.
 
-[Machine definitions](../../runtime/internal/machined/README.md#define-a-bootstrap-machine) pin retained artifacts
+[Machine definitions](execution/cold-machines.md#create-and-start) pin retained artifacts
 and preserve explicit resource limits. A definition reserves identity only.
 It does not allocate storage or start a VM.
 

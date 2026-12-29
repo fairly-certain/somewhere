@@ -1,6 +1,6 @@
 # Somewhere CLI
 
-`somewhere` (and its ergonomic interactive shim `sw`) is a thin Go client over `swd`'s Views and Intents (`clients/cli/cmd/somewhere`, `clients/cli/cmd/sw`; see [CLI architecture](../../clients/cli/README.md)). Read the guide matching your task, or return to the [documentation index](../README.md).
+`somewhere` (and its ergonomic interactive shim `sw`) is a thin Rust client over `swd`'s Views and Intents ([`clients/cli-bin/src/main.rs`](../../clients/cli-bin/src/main.rs)). Read the guide matching your task, or return to the [documentation index](../README.md).
 
 ## Guest execution, files and workspaces
 

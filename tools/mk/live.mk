@@ -60,7 +60,8 @@ live-untrusted:
 	cargo build -p swd --locked --features harness --bin swd-harness
 	cargo build -p sw-sdk --locked --example sw-kind-hostile
 	mkdir -p "$(dir $(UNTRUSTED_CLI))"
-	$(GO) -C clients/cli build -o "$(abspath $(UNTRUSTED_CLI))" ./cmd/somewhere
+	cargo build --locked -p sw-client-cli --bin somewhere
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/debug/somewhere" "$(abspath $(UNTRUSTED_CLI))"
 	SOMEWHERE_SWD_HARNESS="$(abspath $(SWD_HARNESS))" SOMEWHERE_HOSTILE_BUNDLE="$(abspath $(HOSTILE_BUNDLE))" SOMEWHERE_CLI="$(abspath $(UNTRUSTED_CLI))" \
 		SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 -timeout 20m -v -run '^TestAnUntrustedBundleProvesItsIsolation$$' ./internal/gates/
 

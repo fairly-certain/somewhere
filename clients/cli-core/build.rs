@@ -24,7 +24,7 @@ fn main() {
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
         return;
     };
-    let assets_root = PathBuf::from(manifest_dir).join("../cli/pkg/assets");
+    let assets_root = PathBuf::from(manifest_dir).join("../assets");
     let out_dir = PathBuf::from(out_dir);
 
     let mut generated = String::new();

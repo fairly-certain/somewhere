@@ -18,7 +18,7 @@ rule:
 # Scripts that run only on Linux.
 ignores:
   # The guest provisioning bundle runs inside the Linux ticket VM.
-  - clients/cli/pkg/assets/provision/guest/**
+  - clients/assets/provision/guest/**
   # The VPN boat runs on the Linux gateway guest.
   # The Linux runtime installer runs on the Linux host only.
-  - clients/cli/pkg/assets/host/install-runtime-linux.sh
+  - clients/assets/host/install-runtime-linux.sh

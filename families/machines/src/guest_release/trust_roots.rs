@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::RELEASE_NAMESPACE;
 
 const OFFICIAL_TRUST_ROOTS_JSON: &str =
-    include_str!("../../../../clients/cli/pkg/updater/official_trust_roots.json");
+    include_str!("../../../../clients/assets/official_trust_roots.json");
 
 #[derive(Debug, Clone, Deserialize)]
 struct TrustRootsConfig {

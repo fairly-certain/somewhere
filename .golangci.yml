@@ -99,11 +99,6 @@ linters:
           - gosec
           - noctx
           - unparam
-      # main is the one place allowed to write directly to the standard streams.
-      - path: cmd/forge/main\.go
-        linters:
-          - forbidigo
-        text: '"write to cmd\.OutOrStdout|`print(ln)?` forbidden'
       # The time class holds test code only; a production polling loop is not a test
       # waiting on real time.
       - path-except: _test\.go
@@ -117,26 +112,22 @@ linters:
           - forbidigo
         text: '"(files|process): '
       # atomicfile is the home of direct file replacement.
-      - path: ^(?:clients/cli/)?(?:internal|pkg)/atomicfile/
+      - path: ^(?:runtime/)?internal/atomicfile/
+        linters:
+          - forbidigo
+        text: '"files: '
+      # gatetypes/atomicfile is the gate-local home of direct file replacement.
+      - path: ^(?:tools/)?internal/gatetypes/atomicfile/
         linters:
           - forbidigo
         text: '"files: '
       # runner is the home of child processes.
-      - path: ^(?:clients/cli/)?(?:internal|pkg)/runner/
+      - path: ^(?:runtime/)?internal/runner/
         linters:
           - forbidigo
         text: '"process: '
 
       # ---- Reviewed false positives --------------------------------------------------
-      # `strings.Contains(keySet, key)` is deliberate keyset membership, not reversed args.
-      - linters:
-          - gocritic
-        path: internal/tui/
-        text: argOrder
-      # The body is closed by the do/PostForm handoff, which bodyclose cannot follow.
-      - linters:
-          - bodyclose
-        path: internal/jenkins/client\.go
       # errcheck v1.30 (golangci-lint v2.15.0) reports a receive from a chan error whose
       # value is dropped, and accepts only an explicit `_ = <-ch`. staticcheck S1005 calls
       # that same blank assignment unnecessary. Each site waits for a goroutine to finish
@@ -145,35 +136,6 @@ linters:
           - staticcheck
         text: 'S1005: unnecessary assignment to the blank identifier'
         source: '_ = <-'
-      # The padded key asserts that Parse trims its input.
-      - linters:
-          - gocritic
-        path: (?:internal|pkg)/output/output_test\.go
-        text: mapKey
-      # RunVMM is the only caller. openBootDirectory checks the root-owned state
-      # tree, loadBootInvocation opens its owned record, and invocation.command
-      # validates IDs and constructs the pinned jailer path and fixed argv. There
-      # is no shell or caller command vector. G702 cannot follow those guards.
-      - linters:
-          - gosec
-        path: internal/machined/boot_log_linux\.go
-        text: 'G702: Command injection via taint analysis'
-        source: 'command := exec.CommandContext\(context.Background\(\), name, args\.\.\.\)'
-      # Retirement derives consumers from the owned SQLite schema. Identifiers
-      # are double-quoted by generationSQLIdentifier; values stay bound parameters.
-      # Operations and owner-ID columns are fixed by this module. The upgrade test
-      # with quoted SQL-like table/column names proves they cannot escape. G201/202
-      # cannot follow that identifier boundary. Only these two expressions qualify.
-      - linters:
-          - gosec
-        path: ^(?:runtime/)?internal/machined/generation_retirement_schema\.go$
-        text: 'G201: SQL string formatting'
-        source: 'query := fmt.Sprintf'
-      - linters:
-          - gosec
-        path: ^(?:runtime/)?internal/machined/generation_retirement_schema\.go$
-        text: 'G202: SQL string concatenation'
-        source: 'rows, err := r.db.QueryContext\(ctx, "SELECT DISTINCT "'
       # ---- end reviewed false positives ------------------------------------------------
 
 

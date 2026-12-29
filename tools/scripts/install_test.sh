@@ -44,13 +44,11 @@ case "${host_os}-${host_arch}" in
     ;;
 esac
 
-cli_dir="$(cd "$script_dir/../../clients/cli" && pwd)"
+repo_root="$(cd "$script_dir/../.." && pwd)"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/somewhere-install-test.XXXXXX")"
 trap 'rm -rf "$test_root"' EXIT
 
 version="v9.9.9"
-module="github.com/fairly-certain/somewhere/clients/cli"
-ldflags="-X ${module}/pkg/version.Version=${version} -X ${module}/pkg/version.Commit=test -X ${module}/pkg/version.BuildDate=2026-01-01T00:00:00Z"
 assets="$test_root/assets"
 wrong_assets="$test_root/wrong-assets"
 symlink_assets="$test_root/symlink-assets"
@@ -58,16 +56,53 @@ unrelated_assets="$test_root/unrelated-assets"
 ambiguous_assets="$test_root/ambiguous-assets"
 mkdir -p "$test_root/build/daemon" "$assets" "$wrong_assets" "$symlink_assets" "$unrelated_assets" "$ambiguous_assets" "$test_root/build/darwin-arm64" "$test_root/build/linux-arm64" "$test_root/build/linux-amd64" "$test_root/build-wrong/$host_os-$host_arch" "$test_root/build-unrelated/linux-arm64" "$test_root/fake-bin"
 
+cargo_target="${CARGO_TARGET_DIR:-$test_root/cargo-target}"
 (
-  cd "$cli_dir"
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$ldflags" -o "$test_root/build/darwin-arm64/somewhere" ./cmd/somewhere
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$ldflags" -o "$test_root/build/linux-arm64/somewhere" ./cmd/somewhere
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o "$test_root/build/linux-amd64/somewhere" ./cmd/somewhere
-  wrong_ldflags="-X ${module}/pkg/version.Version=v9x9x9 -X ${module}/pkg/version.Commit=test -X ${module}/pkg/version.BuildDate=2026-01-01T00:00:00Z"
-  CGO_ENABLED=0 GOOS="$host_os" GOARCH="$host_arch" go build -trimpath -ldflags "$wrong_ldflags" -o "$test_root/build-wrong/$host_os-$host_arch/somewhere" ./cmd/somewhere
-  printf 'package main\nfunc main() {}\n' >"$test_root/unrelated.go"
-  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o "$test_root/build-unrelated/linux-arm64/somewhere" "$test_root/unrelated.go"
+  cd "$repo_root"
+  SOMEWHERE_VERSION="$version" SOMEWHERE_COMMIT="test" SOMEWHERE_BUILD_DATE="2026-01-01T00:00:00Z" \
+    cargo build --locked --target-dir "$cargo_target" -p sw-client-cli --bin somewhere >/dev/null
+  cp "$cargo_target/debug/somewhere" "$test_root/build/${host_os}-${host_arch}/somewhere"
+  SOMEWHERE_VERSION="v9x9x9" SOMEWHERE_COMMIT="test" SOMEWHERE_BUILD_DATE="2026-01-01T00:00:00Z" \
+    cargo build --locked --target-dir "$cargo_target" -p sw-client-cli --bin somewhere >/dev/null
+  cp "$cargo_target/debug/somewhere" "$test_root/build-wrong/${host_os}-${host_arch}/somewhere"
 )
+# Cross-platform companion binaries are verified by executable format and CPU architecture
+# headers (Mach-O ARM64 / ELF x86_64 / ELF aarch64), so write minimal valid headers for any
+# platform other than this host without requiring cross-compilation toolchains.
+python3 - "$test_root" "${host_os}-${host_arch}" <<'PY'
+import pathlib, struct, sys
+
+root = pathlib.Path(sys.argv[1])
+host = sys.argv[2]
+
+def elf64_le(machine: int) -> bytes:
+    header = bytearray(64)
+    header[0:4] = b"\x7fELF"
+    header[4] = 2  # ELFCLASS64
+    header[5] = 1  # ELFDATA2LSB
+    struct.pack_into("<H", header, 18, machine)
+    return bytes(header)
+
+def macho64_arm64() -> bytes:
+    return struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\x00" * 24
+
+payloads = {
+    "darwin-arm64": macho64_arm64(),
+    "linux-arm64": elf64_le(183),
+    "linux-amd64": elf64_le(62),
+}
+for platform, data in payloads.items():
+    if platform == host:
+        continue
+    out = root / "build" / platform / "somewhere"
+    out.write_bytes(data)
+    out.chmod(0o755)
+
+# Mismatched companion: ELF64 x86_64 packaged as linux-arm64 must fail verification.
+bad = root / "build-unrelated" / "linux-arm64" / "somewhere"
+bad.write_bytes(elf64_le(62))
+bad.chmod(0o755)
+PY
 
 tar -C "$test_root/build/darwin-arm64" -czf "$assets/somewhere_darwin_arm64.tar.gz" somewhere
 tar -C "$test_root/build/linux-arm64" -czf "$assets/somewhere_linux_arm64.tar.gz" somewhere
@@ -300,7 +335,7 @@ fi
 unrelated_companion_home="$test_root/unrelated-companion-home"
 if HOME="$unrelated_companion_home" SOMEWHERE_TEST_ASSETS="$unrelated_assets" PATH="$test_root/fake-bin:$PATH" \
   "$script_dir/install.sh" --version "$version" >/dev/null 2>&1; then
-  printf 'installer accepted an unrelated Linux ARM64 Go companion\n' >&2
+  printf 'installer accepted a mismatched Linux ARM64 companion\n' >&2
   exit 1
 fi
 [[ ! -e "$unrelated_companion_home/.local/bin/somewhere" ]]

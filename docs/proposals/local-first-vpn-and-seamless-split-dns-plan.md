@@ -86,7 +86,7 @@ flowchart TB
    - **No persistent `/etc/resolver` files:** On startup, sweep any legacy `/etc/resolver/*` files carrying Somewhere's marker so old installations clean up cleanly.
 
 2. **Linux (`systemd-resolved` D-Bus + Tailscale race protection):**
-   - Reuse the existing D-Bus client in [network_resolver_dbus_linux.go](../../runtime/internal/machined/network_resolver_dbus_linux.go) (passing `(domain, true)` for routing-only domains, with ownership checks and readback).
+   - Use the `systemd-resolved` split-DNS integration in [`runtime/crates/drivers/src/network.rs`](../../runtime/crates/drivers/src/network.rs) (routing-only `~domain` entries via `resolvectl`, or a D-Bus client with ownership checks and readback).
    - **Tailscale parallel-query race:** When both `sw-local0` and `tailscale0` carry the same `~corp.example` routing domain, `systemd-resolved` queries **both in parallel** and takes the first positive answer. Handle explicitly:
      - Detect the active race in diagnostics and avoid advertising overlapping local/Tailscale DNS domains on the same host when Layer 2 is off.
      - When THIS Linux host is both running Layer 1 and sharing Layer 2 to peers, ensure both paths resolve cleanly through the same owning tunnel (and verify no loop via Tailscale policy routing tables).

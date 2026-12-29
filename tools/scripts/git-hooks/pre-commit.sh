@@ -59,7 +59,7 @@ ast_grep_version="$(find_make_var AST_GREP_VERSION || true)"
 ast_grep_runner="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../ast-grep.sh"
 # The toolchain go.mod selects, not a gofmt on PATH from another release.
 gofmt=""
-for mod_dir in "$root/cli" "$root/tools" "$root/clients/cli" "$root/runtime"; do
+for mod_dir in "$root/cli" "$root/tools" "$root/runtime"; do
   if [[ -f "$mod_dir/go.mod" ]]; then
     gofmt="$(cd "$mod_dir" && go env GOROOT)/bin/gofmt"
     break
@@ -128,17 +128,16 @@ while IFS= read -r -d '' file; do staged+=("$file"); done < <(git diff --cached 
 unstaged="$(git diff --name-only)"
 has_unstaged() { grep -Fxq -- "$1" <<<"$unstaged"; }
 
-go_mod_roots=(cli clients/cli runtime tools)
+go_mod_roots=(cli runtime tools)
 go_files=() shell_files=() workflows=() tidy_mods=()
 for file in "${staged[@]}"; do
   case "$file" in
-    cli/*.go | clients/cli/*.go | runtime/*.go | tools/*.go) go_files+=("$file") ;;
+    cli/*.go | runtime/*.go | tools/*.go) go_files+=("$file") ;;
     *.sh) shell_files+=("$file") ;;
     .github/workflows/*.yml) workflows+=("$file") ;;
   esac
   case "$file" in
     cli/go.mod | cli/go.sum) tidy_mods+=(cli) ;;
-    clients/cli/go.mod | clients/cli/go.sum) tidy_mods+=(clients/cli) ;;
     runtime/go.mod | runtime/go.sum) tidy_mods+=(runtime) ;;
     tools/go.mod | tools/go.sum) tidy_mods+=(tools) ;;
   esac
@@ -331,7 +330,7 @@ remote_exec_check() {
   quoted_tool="$(shell_quote "$required_tool")"
   quoted_tree="$(shell_quote "$expected_tree")"
   remote_cmd="command -v $quoted_tool >/dev/null 2>&1 || { printf 'remote-check: %s not found in remote sandbox\n' $quoted_tool >&2; exit 127; }; "
-  remote_cmd+="[ ! -e go.work ] && [ ! -e go.work.sum ] && [ -z \"\$(git ls-files --others -i --exclude-standard -- 'go.work' 'go.work.sum' '*/go.work' '*/go.work.sum' 'clients/cli/go.work' 'clients/cli/go.work.sum')\" ] || { printf 'remote-check: untracked or ignored go.work present in remote sandbox\n' >&2; exit 44; }; "
+  remote_cmd+="[ ! -e go.work ] && [ ! -e go.work.sum ] && [ -z \"\$(git ls-files --others -i --exclude-standard -- 'go.work' 'go.work.sum' '*/go.work' '*/go.work.sum')\" ] || { printf 'remote-check: untracked or ignored go.work present in remote sandbox\n' >&2; exit 44; }; "
   remote_cmd+="tmp_idx=\"\$(mktemp /tmp/sw-idx.XXXXXX)\" || exit 43; "
   remote_cmd+="git_idx=\"\$(git rev-parse --git-path index)\" || { rm -f \"\$tmp_idx\"; exit 43; }; "
   remote_cmd+="cp -p \"\$git_idx\" \"\$tmp_idx\" && GIT_INDEX_FILE=\"\$tmp_idx\" git add -A && remote_tree=\"\$(GIT_INDEX_FILE=\"\$tmp_idx\" git write-tree)\" && rm -f \"\$tmp_idx\" || { rm -f \"\$tmp_idx\"; exit 43; }; "
@@ -368,7 +367,7 @@ worktree_matches_index_with_tree() {
   remote_expected_tree=""
   git diff --quiet || return 1
   [[ -z "$(git ls-files --others --exclude-standard)" ]] || return 1
-  [[ -z "$(git ls-files --others --ignored --exclude-standard -- go.work go.work.sum cli/go.work cli/go.work.sum clients/cli/go.work clients/cli/go.work.sum runtime/go.work runtime/go.work.sum tools/go.work tools/go.work.sum)" ]] || return 1
+  [[ -z "$(git ls-files --others --ignored --exclude-standard -- go.work go.work.sum cli/go.work cli/go.work.sum runtime/go.work runtime/go.work.sum tools/go.work tools/go.work.sum)" ]] || return 1
   local marked tree
   marked="$(git ls-files -v | { grep -E '^([a-z]|S) ' || true; } | sed -n 1p)"
   [[ -z "$marked" ]] || return 1

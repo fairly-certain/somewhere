@@ -86,8 +86,8 @@ func TestTheHomesStayExempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	for file, call := range map[string]string{
-		"../../clients/cli/pkg/atomicfile/atomicfile.go": "os.Rename(",
-		"../../clients/cli/pkg/runner/runner.go":         "exec.CommandContext(",
+		"../../runtime/internal/atomicfile/atomicfile.go": "os.Rename(",
+		"../../runtime/internal/runner/runner.go":         "exec.CommandContext(",
 	} {
 		source, err := os.ReadFile(file)
 		if err != nil {
@@ -97,7 +97,7 @@ func TestTheHomesStayExempt(t *testing.T) {
 			t.Fatalf("%s no longer calls %s, so this test proves nothing; plant another call", file, call)
 		}
 	}
-	if got, output := findings(t, "../../clients/cli", "--config", config, "./pkg/atomicfile", "./pkg/runner"); len(got) != 0 {
+	if got, output := findings(t, "../../runtime", "--config", config, "./internal/atomicfile", "./internal/runner"); len(got) != 0 {
 		t.Fatalf("the homes have findings %q\n%s", got, output)
 	}
 }

@@ -26,7 +26,7 @@ CAPTURES = (
     "docs/proposals/forge/core-platform/fixtures/",
     "testing/scenario/testdata/stores/epoch-0/",
 )
-TRUST_ROOTS = "clients/cli/pkg/updater/official_trust_roots.json"
+TRUST_ROOTS = "clients/assets/official_trust_roots.json"
 INSTALLER = "tools/scripts/install-somewhere.sh"
 # Fingerprint of the dedicated Epoch-0 OpenSSH Ed25519 release key.
 EPOCH_0_FINGERPRINT = "SHA256:LXBA1DsGnAa2woGHlYWwaFYlcQ+Tzu2r8aBE4DNu97k"

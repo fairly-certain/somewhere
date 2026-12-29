@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: clients/cli/go.mod
+          go-version-file: runtime/go.mod
           # This repository is public and somewhere-net is private: see somewhere-ci.yml.
           cache: false
       - name: Install OpenVPN on Linux

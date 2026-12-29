@@ -1,0 +1,91 @@
+// Read as lib.rs by the mark counts' test: three debt marks of two classes and an inner one,
+// a home and an ok counted as exemptions, a test-time debt mark and a test-time ok, a
+// capability-literal debt mark, the phase 6 invariant and flag marks, two timeout bounds, a
+// timeout debt mark and a timeout ok, and the same text where no linter honours it, none of
+// which counts.
+#[expect(clippy::disallowed_methods, reason = "debt(time): waits for the socket to appear")]
+fn wait() {}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "debt(time): the poll's interval"
+)]
+fn poll() {}
+
+#[expect(clippy::disallowed_methods, reason = "debt(spawn): the reader task")]
+fn read() {}
+
+#[expect(clippy::disallowed_methods, reason = "home(files): the atomic writer")]
+fn write() {}
+
+#[expect(clippy::indexing_slicing, reason = "ok(index): the length is checked above")]
+fn first() {}
+
+fn dispatch() {
+    // ast-grep-ignore: no-capability-literal-rust -- debt(names): another family's verb
+    let _ = "machine.start.v1";
+    let _ = "// ast-grep-ignore: no-capability-literal-rust -- debt(names): in a string";
+}
+
+fn checked(n: usize) {
+    // ast-grep-ignore: no-debug-assert-outside-invariant -- debt(invariant): a claim about kernel state
+    debug_assert!(n > 0);
+    // ast-grep-ignore: no-debug-assert-outside-invariant -- ok(invariant): a precondition
+    debug_assert!(n < 9);
+}
+
+// ast-grep-ignore: proptest-names-an-invariant -- ok(invariant): a pure function's property
+proptest! {}
+
+pub struct State {
+    // ast-grep-ignore: no-new-state-flag -- debt(flag): a Phase enum
+    pub done: bool,
+    /// Whether it is live.
+    pub live: bool, // ast-grep-ignore: no-new-state-flag -- ok(flag): independent of the rest
+}
+
+mod inner {
+    #![expect(clippy::indexing_slicing, reason = "debt(index): the table's rows")]
+}
+
+/// A doc comment: #[expect(clippy::disallowed_methods, reason = "debt(time): an example")]
+//! An inner doc comment: reason = "debt(time): an example"
+/* A block comment: #[expect(clippy::disallowed_methods, reason = "debt(time): an example")] */
+#[allow(clippy::disallowed_methods, reason = "debt(time): an allow is not an expect")]
+fn allowed() {}
+
+fn strings() {
+    let _ = "#[expect(clippy::disallowed_methods, reason = \"debt(time): in a string\")]";
+    let _ = r#"#[expect(clippy::disallowed_methods, reason = "debt(time): in a raw string")]"#;
+    let _ = "// ast-grep-ignore: no-real-time-in-tests -- debt(time): in a string";
+    let _ = 'x';
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits() {
+        // ast-grep-ignore: no-real-time-in-tests -- debt(time): a real sleep for the child
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        // ast-grep-ignore: no-real-time-in-tests -- ok(time): tokio's paused clock
+        tokio::time::sleep(std::time::Duration::from_secs(1));
+        /// ast-grep-ignore: no-real-time-in-tests -- ok(time): a doc comment is no suppression
+        /// ast-grep-ignore: no-real-time-in-tests -- debt(time): a doc comment is no suppression
+        /* ast-grep-ignore: no-real-time-in-tests -- debt(time): nor a block comment */
+        let _ = 1;
+    }
+
+    #[tokio::test]
+    async fn bounded() {
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the commit the test waits for
+        tokio::time::timeout(WAIT, changes.changed()).await.unwrap();
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the answer
+        tokio::time::timeout(WAIT, answer).await.unwrap();
+        // ast-grep-ignore: no-real-timeout-in-tests -- debt(timeout): the call is still waiting when dropped
+        assert!(tokio::time::timeout(SHORT, call).await.is_err());
+        // ast-grep-ignore: no-real-timeout-in-tests -- ok(timeout): a real deadline under test
+        assert!(tokio::time::timeout(SHORT, other).await.is_err());
+        /// ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): a doc comment is no suppression
+        let _ = "// ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): in a string";
+    }
+}

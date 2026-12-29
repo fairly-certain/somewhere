@@ -42,7 +42,7 @@ const FETCH_ATTEMPTS: usize = 3;
 const REASON_FETCH_FAILED: Reason = Reason::new("SW_ARTIFACT_FETCH_FAILED");
 
 const TOOLCHAINS_JSON: &str =
-    include_str!("../../../../clients/cli/pkg/assets/provision/guest/toolchains.json");
+    include_str!("../../../../clients/assets/provision/guest/toolchains.json");
 
 const STATUS_INPUT: &str = r#"{"type":"object","properties":{"verify":{"type":"boolean"},"all_architectures":{"type":"boolean"}},"additionalProperties":false}"#;
 const STATUS_OUTPUT: &str = r#"{"type":"object","properties":{"root":{"type":"string"},"bytes":{"type":"integer"},"artifacts":{"type":"array"},"unpinned":{"type":"array"}}}"#;

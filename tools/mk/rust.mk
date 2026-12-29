@@ -3,20 +3,11 @@
 
 .PHONY: contract contract-check compat-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
 
-# The app contract: contract/openapi.yaml generates clients/cli/pkg/contract's types and the
-# gateway's strict HTTP server.
+# The app contract: contract/openapi.yaml generates Rust wire types and daemon routes.
 contract:
-	cd clients/cli/pkg/contract && $(GO) generate ./...
-	$(GO) -C clients/cli test ./pkg/cli -run TestContractSamples -update-samples -count=1
+	cargo run --quiet --locked -p sw-contract-gen
 
-contract-check:
-	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	cp clients/cli/pkg/contract/contract.gen.go clients/cli/pkg/contract/server.gen.go "$$tmp/"; \
-	(cd clients/cli/pkg/contract && $(GO) generate ./...) || exit 1; \
-	for f in contract.gen.go server.gen.go; do \
-		cmp -s "$$tmp/$$f" clients/cli/pkg/contract/$$f || { echo "clients/cli/pkg/contract/$$f was stale; it is now regenerated, review and commit it" >&2; exit 1; }; \
-	done
-	$(GO) -C clients/cli test ./pkg/cli -run TestContractSamples -count=1
+contract-check: rust-contract-check
 	cargo test --locked --quiet -p sw-kernel --test kernel -- registration_refuses_a_reconcilable_write_without_its_interrupted_history
 	cargo test --locked --quiet -p sw-family-machines -p sw-family-vpn --test family -- classes:: recovery::
 
@@ -25,7 +16,6 @@ compat-check:
 	cargo test --locked -p sw-contract --test compat
 	cargo test --locked -p sw-extensions --test compat
 	cargo test --locked -p sw-client-core --test compat
-	$(GO) -C clients/cli test -count=1 -run '^TestCompat' ./pkg/contract/contracttest/
 
 swd-debug:
 	cargo build -p swd --locked --bin swd
@@ -37,7 +27,7 @@ cli-debug:
 skills: swd-debug cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	"$(CLI_DEBUG)" skills generate --registry "$$tmp/registry.json" --dir "$(CURDIR)/clients/cli/pkg/assets/skills"
+	"$(CLI_DEBUG)" skills generate --registry "$$tmp/registry.json" --dir "$(CURDIR)/clients/assets/skills"
 
 skills-registry: swd-debug
 	@test -n "$(OUT)" || { echo "usage: make skills-registry OUT=<path>" >&2; exit 2; }
@@ -49,9 +39,9 @@ skills-check: $(if $(SKILLS_REGISTRY),,swd-debug) cli-debug
 	reg="$(SKILLS_REGISTRY)"; \
 	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
 	"$(CLI_DEBUG)" skills generate --registry "$$reg" --dir "$$tmp/skills" >/dev/null || exit 1; \
-	diff -ru "$$tmp/skills" clients/cli/pkg/assets/skills || { echo "clients/cli/pkg/assets/skills differs from swd's registry: run make skills, review and commit it" >&2; exit 1; }
+	diff -ru "$$tmp/skills" clients/assets/skills || { echo "clients/assets/skills differs from swd's registry: run make skills, review and commit it" >&2; exit 1; }
 
-NAMES_FILES := core/names/src/generated.rs clients/cli/pkg/capability/names.gen.go
+NAMES_FILES := core/names/src/generated.rs
 
 names: swd-debug cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \

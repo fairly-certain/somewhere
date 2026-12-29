@@ -382,7 +382,7 @@ new-package transaction. Bootstrap uses the pinned management-service installer
 at its default socket.
 Somewhere refuses custom-socket bootstrap until separate service review.
 Kernel prerequisites remain separate. Check the Linux/KVM, ZFS,
-networking and filesystem tools in the [runtime runbook](../../runtime/internal/machined/README.md)
+networking and filesystem tools in the [runtime reference](../runtime/README.md)
 before preparing resources. Package readiness leaves kernel and live checks
 explicit. A running compatible manager alone does not prove
 that native guest execution works. Review registry backups and recovery fixtures

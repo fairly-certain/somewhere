@@ -75,11 +75,11 @@ workflow-audit:
 image-lint:
 	@if command -v hadolint >/dev/null 2>&1; then \
 		hadolint --config guest/images/apple-base/.hadolint.yaml guest/images/apple-base/Containerfile && \
-		hadolint clients/cli/pkg/assets/runtime/image/Containerfile clients/cli/pkg/assets/runtime/kernel/Containerfile; \
+		hadolint clients/assets/runtime/image/Containerfile clients/assets/runtime/kernel/Containerfile; \
 	elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then \
 		docker run --rm -i -v "$(CURDIR)/guest/images/apple-base/.hadolint.yaml:/.hadolint.yaml:ro" hadolint/hadolint:$(HADOLINT_VERSION) < guest/images/apple-base/Containerfile && \
-		docker run --rm -i hadolint/hadolint:$(HADOLINT_VERSION) < clients/cli/pkg/assets/runtime/image/Containerfile && \
-		docker run --rm -i hadolint/hadolint:$(HADOLINT_VERSION) < clients/cli/pkg/assets/runtime/kernel/Containerfile; \
+		docker run --rm -i hadolint/hadolint:$(HADOLINT_VERSION) < clients/assets/runtime/image/Containerfile && \
+		docker run --rm -i hadolint/hadolint:$(HADOLINT_VERSION) < clients/assets/runtime/kernel/Containerfile; \
 	else \
 		echo "image-lint needs hadolint (brew install hadolint) or a running Docker daemon" >&2; exit 1; \
 	fi

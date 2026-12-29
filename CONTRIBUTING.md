@@ -35,5 +35,5 @@ By adding `Signed-off-by`, you certify that you wrote the contribution or otherw
 
 4. **Contract & capability changes:**
    - If you change a Rust verb's schema or `describe()`, bless its snapshot with `SOMEWHERE_SCHEMA_BLESS=1 cargo test -p <crate>` and run `make contract names skills`.
-   - Keep `clients/cli` a 100% pure UI consumer of `swd` (`make go-boundary`).
+   - Keep the Rust CLI (`clients/cli-*`) a 100% pure UI consumer of `swd`.
    - Keep core crates free of organisation-specific workflows; build external integrations as Bundle Protocol 2 packs or `@somewhere/provider-sdk` packages.

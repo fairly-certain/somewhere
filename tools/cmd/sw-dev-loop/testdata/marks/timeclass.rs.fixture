@@ -1,0 +1,6 @@
+// Read as timeclass.rs by the mark counts' test: line 4 names the time class under a timeout rule.
+#[tokio::test]
+async fn waits() {
+    // ast-grep-ignore: no-real-timeout-in-tests -- debt(time): the timeout rule's class is timeout
+    tokio::time::timeout(d, f).await.ok();
+}

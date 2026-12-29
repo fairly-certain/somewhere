@@ -52,8 +52,8 @@ paths = [
     # The judge's own code: the lane tool, the merge queue and the other check tools build from
     # these packages too, so no builder lane may change them (closure_test.go in internal/lane
     # holds every package the check tools build from to checks or the orchestrator).
-    "clients/cli/pkg/runner/",
-    "clients/cli/pkg/atomicfile/",
+    "runtime/internal/runner/",
+    "runtime/internal/atomicfile/",
     # The development-loop tools only.
     "tools/cmd/sw-checks/",
     "tools/cmd/sw-dev-loop/",
@@ -70,8 +70,8 @@ paths = [
     "tools/crates/land/",
     "tools/crates/checks/",
     "tools/crates/dev-loop/",
-    # The capability-name generator (phase 5): it writes the shared files below from the registry.
-    "clients/cli/pkg/skills/names/",
+    # The capability-name generator (phase 5): it writes the shared file below from the registry.
+    "clients/cli-core/src/names_gen.rs",
     "tools/testdata/scorecard/",
     "lint/",
     "sgconfig.yml",
@@ -120,8 +120,6 @@ paths = [
     # Every lane that adds or bumps a dependency changes the lock files and go.mod.
     "Cargo.lock",
     "bun.lock",
-    "clients/cli/go.mod",
-    "clients/cli/go.sum",
     "runtime/go.mod",
     "runtime/go.sum",
     "tools/go.mod",
@@ -138,14 +136,11 @@ paths = [
     # Public API snapshot of sw-client-core (Rule 13): updated by core on initial snapshot and
     # by interfaces whenever clients/core changes its public surface (W0-05).
     "testing/boundary/api/sw-client-core.txt",
-    # Generated from contract/openapi.yaml: the lane that changes the contract regenerates them.
-    "clients/cli/pkg/contract/*.gen.go",
     # Generated from the capability registry: a family that changes a verb regenerates them.
-    "clients/cli/pkg/assets/skills/",
+    "clients/assets/skills/",
     # The capability-name constants, generated from the same registry by make names: a
     # family that adds or renames a verb regenerates them.
     "core/names/src/generated.rs",
-    "clients/cli/pkg/capability/names.gen.go",
     # Documentation travels with the change it describes, whatever lane makes it.
     "docs/",
 ]

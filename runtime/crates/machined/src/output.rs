@@ -10,11 +10,11 @@ use sw_machined_core::protocol::Status;
 
 /// Embedded Linux host runtime installer script.
 pub(crate) const EMBEDDED_INSTALL_RUNTIME_LINUX: &[u8] =
-    include_bytes!("../../../../clients/cli/pkg/assets/host/install-runtime-linux.sh");
+    include_bytes!("../../../../clients/assets/host/install-runtime-linux.sh");
 
 /// Embedded Ubuntu 24.04 prerequisite verification/installation script.
 pub(crate) const EMBEDDED_PREREQUISITES_LINUX: &[u8] =
-    include_bytes!("../../../../clients/cli/pkg/assets/host/prerequisites-linux.sh");
+    include_bytes!("../../../../clients/assets/host/prerequisites-linux.sh");
 
 /// Supported output formats matching Go `runtimecli`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

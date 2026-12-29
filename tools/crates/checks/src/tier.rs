@@ -128,8 +128,6 @@ pub struct GoModule {
     pub path: &'static str,
 }
 
-/// CLI Go module path.
-pub const CLI_MODULE: &str = "github.com/fairly-certain/somewhere/clients/cli";
 /// Runtime Go module path.
 pub const RUNTIME_MODULE: &str = "github.com/fairly-certain/somewhere/runtime";
 /// Tools Go module path.
@@ -137,10 +135,6 @@ pub const TOOLS_MODULE: &str = "github.com/fairly-certain/somewhere/tools";
 
 /// All Go modules in deterministic order.
 pub const GO_MODULES: &[GoModule] = &[
-    GoModule {
-        dir: "clients/cli",
-        path: CLI_MODULE,
-    },
     GoModule {
         dir: "runtime",
         path: RUNTIME_MODULE,
@@ -154,7 +148,6 @@ pub const GO_MODULES: &[GoModule] = &[
 /// Returns modules depending on `mod_dir` (including `mod_dir` itself).
 pub(crate) fn go_module_dependants(mod_dir: &str) -> &'static [&'static str] {
     match mod_dir {
-        "clients/cli" => &["clients/cli", "runtime", "tools"],
         "runtime" => &["runtime"],
         "tools" => &["tools"],
         _ => &[],
@@ -345,13 +338,10 @@ pub const SCORECARD_FILES: &str = "tools/testdata/scorecard/";
 /// Open findings directory prefix.
 pub const FINDINGS_FILES: &str = "docs/proposals/forge/core-platform/findings/";
 /// Catalogue configuration file read by `swd --print-registry`.
-pub const NAMES_CATALOGUE: &str = "clients/cli/pkg/skills/generate/catalogue.yaml";
+pub const NAMES_CATALOGUE: &str = "clients/assets/skills-catalogue.yaml";
 
 /// Go packages that generate or hold capability-name constants.
-pub const NAMES_PACKAGES: &[&str] = &[
-    "github.com/fairly-certain/somewhere/clients/cli/pkg/skills/names",
-    "github.com/fairly-certain/somewhere/clients/cli/pkg/capability",
-];
+pub const NAMES_PACKAGES: &[&str] = &[];
 /// Go roots for scripted evaluation scorecard measures.
 pub const EVAL_ROOTS: &[&str] = &[
     "github.com/fairly-certain/somewhere/tools/cmd/sw-eval",
@@ -359,7 +349,6 @@ pub const EVAL_ROOTS: &[&str] = &[
 ];
 /// Go roots for descriptor-count scorecard measures.
 pub const DESCRIPTOR_ROOTS: &[&str] = &[
-    "github.com/fairly-certain/somewhere/clients/cli/pkg/skills/generate",
     "github.com/fairly-certain/somewhere/tools/internal/scorecard",
     "github.com/fairly-certain/somewhere/tools/cmd/sw-scorecard",
 ];
@@ -547,11 +536,6 @@ pub(crate) fn changed_go_module_dirs(go_all: &[String]) -> Vec<String> {
         let sum_file = format!("{}/go.sum", m.dir);
         if go_all.iter().any(|f| f == &mod_file || f == &sum_file) {
             hit.insert(m.dir);
-            if m.dir == "clients/cli" {
-                for other in GO_MODULES {
-                    hit.insert(other.dir);
-                }
-            }
         }
     }
     GO_MODULES

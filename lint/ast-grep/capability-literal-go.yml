@@ -1,7 +1,7 @@
 # A capability name written as a string literal in Go (development-loop-plan.md, phase 5, the
 # Names bullet). Name a capability of forged's built-in registry, or a kernel Operation Intent,
-# by its generated constant in clients/cli/pkg/capability/names.gen.go, such as
-# capability.MachineStartV1: `make names` regenerates it from forged --print-registry,
+# by its generated constant (`make names` regenerates the Rust constants in
+# core/names/src/generated.rs and clients/cli-core/src/names_gen.rs from forged --print-registry),
 # so a renamed verb fails the build of every client that names it.
 #
 # The rule matches a whole literal, quoted or raw, that is the contract's Capability pattern
@@ -13,28 +13,18 @@ id: no-capability-literal-go
 language: go
 severity: error
 message: a capability name is written as a string literal
-note: Use its generated constant, such as capability.MachineStartV1 (clients/cli/pkg/capability/names.gen.go; make names).
+note: Use a generated constant (make names) or annotate a runtime-only capability name with ast-grep-ignore.
 files:
-  - "clients/cli/**/*.go"
   - "runtime/**/*.go"
   - "tools/**/*.go"
 ignores:
   # Tests, fixtures and generated code.
-  - "clients/cli/**/*_test.go"
-  - "clients/cli/**/testdata/**"
-  - "clients/cli/**/*.gen.go"
   - "runtime/**/*_test.go"
   - "runtime/**/testdata/**"
   - "runtime/**/*.gen.go"
   - "tools/**/*_test.go"
   - "tools/**/testdata/**"
   - "tools/**/*.gen.go"
-  # The generator, which writes the constants.
-  - "clients/cli/pkg/skills/names/**"
-  # The Go kernel's own names: it sits below internal/capability in the import graph, so it
-  # cannot take the constants, and internal/capability's names_test.go holds each name it
-  # shares with the registry to its generated constant.
-  - "clients/cli/pkg/kernel/capability.go"
 rule:
   any:
     - kind: interpreted_string_literal

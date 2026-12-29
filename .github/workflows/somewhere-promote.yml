@@ -203,7 +203,7 @@ jobs:
             | select(.key_id as $id | $revoked | index($id) == null)
             | select((.valid_from | fromdateiso8601) <= now and now <= (.valid_until | fromdateiso8601))
             | .allowed_signer
-          ' clients/cli/pkg/updater/official_trust_roots.json >"${signers_file}"
+          ' clients/assets/official_trust_roots.json >"${signers_file}"
 
           # Verify source manifest signature and verifier binary digests before executing the extracted binary.
           ssh-keygen -Y verify -f "${signers_file}" -I release@fairlycertain.dev -n sw-release \
@@ -485,7 +485,7 @@ jobs:
             | select(.key_id as $id | $revoked | index($id) == null)
             | select((.valid_from | fromdateiso8601) <= now and now <= (.valid_until | fromdateiso8601))
             | .allowed_signer
-          ' somewhere/clients/cli/pkg/updater/official_trust_roots.json >"${signers_file}"
+          ' somewhere/clients/assets/official_trust_roots.json >"${signers_file}"
           python3 -B homebrew-tap/scripts/test-render-formula.py
           python3 -B homebrew-tap/scripts/render-formula.py \
             --version "${TARGET_VERSION}" \

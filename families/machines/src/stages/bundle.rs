@@ -16,14 +16,14 @@ macro_rules! bundle_files {
             $(
                 BundleFile {
                     rel: $rel,
-                    bytes: include_bytes!(concat!("../../../../clients/cli/pkg/assets/provision/", $rel)),
+                    bytes: include_bytes!(concat!("../../../../clients/assets/provision/", $rel)),
                 },
             )*
         ]
     };
 }
 
-/// Every file under `clients/cli/pkg/assets/provision/`, sorted lexicographically.
+/// Every file under `clients/assets/provision/`, sorted lexicographically.
 pub(crate) const BUNDLE_FILES: &[BundleFile] = bundle_files![
     "docs/somewhere/browser.md",
     "docs/somewhere/data-and-sandboxes.md",
@@ -169,13 +169,13 @@ mod tests {
     #[test]
     fn embedded_bundle_matches_every_file_on_disk() {
         let disk_root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/cli/pkg/assets/provision");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/assets/provision");
         let mut on_disk = BTreeSet::new();
         collect_files(&disk_root, &disk_root, &mut on_disk);
         let embedded: BTreeSet<String> = BUNDLE_FILES.iter().map(|f| f.rel.to_owned()).collect();
         assert_eq!(
             embedded, on_disk,
-            "BUNDLE_FILES must cover every file under clients/cli/pkg/assets/provision/"
+            "BUNDLE_FILES must cover every file under clients/assets/provision/"
         );
         let digest = bundle_digest();
         assert_eq!(digest.len(), 64);

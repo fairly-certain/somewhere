@@ -417,22 +417,16 @@ fn wiring_checks(b: &mut Planner, in_data: &Inputs<'_>) {
             BUNDLE_ROLE_PARITY_FILES.contains(&f.as_str())
                 || matches!(
                     f.as_str(),
-                    "clients/cli/pkg/cli/init_cmd.go"
-                        | "clients/cli/pkg/cli/machine.go"
-                        | "clients/cli/pkg/cli/provider.go"
-                        | "tools/mk/go.mk"
-                        | "tools/scripts/render-homebrew-formula.sh"
+                    "tools/mk/go.mk" | "tools/scripts/render-homebrew-formula.sh"
                 )
                 || f.starts_with(".github/workflows/")
-                || f.starts_with("clients/cli/pkg/updater/")
+                || f.starts_with("clients/assets/")
+                || f.starts_with("clients/cli-")
                 || f.starts_with("providers/compute/")
                 || f.starts_with("providers/ingress/")
                 || f.starts_with("providers/network/")
                 || f.starts_with("clients/ts/")
                 || f.starts_with("sdk/ts/")
-                || f.starts_with("clients/cli/pkg/cli/")
-                || f.starts_with("clients/cli/pkg/capability/")
-                || f.starts_with("clients/cli/pkg/contract/")
                 || f.starts_with("families/")
                 || f.starts_with("daemon/swd/src/")
         })

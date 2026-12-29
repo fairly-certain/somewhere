@@ -64,7 +64,7 @@ Missing or changed identities fail without a host command fallback.
 This requires a guest agent built with the boot-binding check. Earlier protocol
 1 agents reject the added request field before execution. They do not silently
 accept an unbound command. Rebuild and check the
-[bootstrap image](../../../clients/cli/pkg/assets/runtime/image/README.md) with the current
+[bootstrap image](../../../clients/assets/runtime/image/README.md) with the current
 agent before qualifying this path. A successful older canary ping alone does
 not establish support for boot-bound execution.
 

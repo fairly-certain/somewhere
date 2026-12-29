@@ -557,7 +557,6 @@ def detect_crypto_assets(
                 root / "pkg/driver/openconnect/openconnect_auth.go",
                 root / "pkg/driver/openconnect/openconnect_cstp.go",
                 root / "pkg/driver/proxy/proxy.go",
-                root / "clients/cli/pkg/cli/machine_forward_remote.go",
             ]
             if p.is_file()
         ]
@@ -655,8 +654,8 @@ def detect_crypto_assets(
         sig_locs = [
             str(p.relative_to(root))
             for p in [
-                root / "clients/cli/pkg/updater/official_trust_roots.json",
-                root / "clients/cli/pkg/updater/sshsig.go",
+                root / "clients/assets/official_trust_roots.json",
+                root / "clients/cli-updater/src/sshsig.rs",
                 root / "daemon/extensions/src/signature.rs",
                 root / "families/machines/src/guest_release.rs",
             ]

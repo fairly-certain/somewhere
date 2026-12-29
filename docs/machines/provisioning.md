@@ -21,7 +21,7 @@ refuses a disagreement before the stage runs.
 
 ## Apt packages from the bootstrap image
 
-The [bootstrap image](../../clients/cli/pkg/assets/runtime/image/README.md) installs every apt package a
+The [bootstrap image](../../clients/assets/runtime/image/README.md) installs every apt package a
 guest needs from its dated archive: the OS and service packages, the Compose plugin, the developer
 packages (`build-essential`, `ripgrep`, `fd-find`, `neovim`, `gh`, `glab` and the rest), `adb`, `strace`,
 `sysstat` and the system libraries Playwright's Chromium needs. The base phase therefore makes no request

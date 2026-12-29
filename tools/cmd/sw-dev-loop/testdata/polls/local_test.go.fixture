@@ -1,0 +1,16 @@
+// Read as local_test.go by the polls' test: a value named wait or time is no import, so none
+// of these is a poll.
+package p
+
+import "testing"
+
+type waiter struct{}
+
+func (waiter) For(int, func() bool) bool { return true }
+
+func TestNone(t *testing.T) {
+	var wait waiter
+	wait.For(1, nil)
+	time := struct{ Sleep func(int) }{func(int) {}}
+	time.Sleep(1)
+}

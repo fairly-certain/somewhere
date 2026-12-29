@@ -18,7 +18,6 @@ pub(crate) const SUITE_PREFIX: &str = "devloop.suite.";
 pub(crate) const SUITE_SUFFIX: &str = ".seconds";
 
 const GO_MODULES: &[&str] = &[
-    "github.com/fairly-certain/somewhere/clients/cli/",
     "github.com/fairly-certain/somewhere/runtime/",
     "github.com/fairly-certain/somewhere/tools/",
 ];
@@ -444,7 +443,7 @@ mod tests {
                 r#"{{"Action":"run","Package":"github.com/fairly-certain/somewhere/runtime/internal/machined","Test":"TestX"}}"#, "\n",
                 r#"{{"Action":"pass","Package":"github.com/fairly-certain/somewhere/runtime/internal/machined","Test":"TestX","Elapsed":3}}"#, "\n",
                 r#"{{"Action":"pass","Package":"github.com/fairly-certain/somewhere/runtime/internal/machined","Elapsed":{}}}"#, "\n",
-                r#"{{"Action":"skip","Package":"github.com/fairly-certain/somewhere/clients/cli/cmd/forge","Elapsed":0}}"#, "\n",
+                r#"{{"Action":"skip","Package":"github.com/fairly-certain/somewhere/tools/cmd/forge","Elapsed":0}}"#, "\n",
                 "# a line of go's own\n",
                 r#"{{"Action":"fail","Package":"github.com/fairly-certain/somewhere/tools/internal/gates","Elapsed":4.2}}"#, "\n",
             ),

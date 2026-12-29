@@ -606,8 +606,8 @@ fn firecracker_serves_the_workspace_reads_over_its_own_workspace_calls() {
 #[test]
 fn catalogue_config_is_os_independent() {
     let dir = tempfile::tempdir().expect("a directory");
-    let catalogue = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../clients/cli/pkg/skills/generate/catalogue.yaml");
+    let catalogue =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/assets/skills-catalogue.yaml");
     let composed = compose_config(dir.path(), &catalogue);
     let catalogue =
         super::bootstrap::registry_rows(&composed.composition).expect("printed registry");

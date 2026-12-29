@@ -1,6 +1,6 @@
 //! Safe Linux `/etc/somewhere/role` inspection and installation.
 //!
-//! Mirrors `clients/cli/pkg/role/host_linux.go` with `O_NOFOLLOW`, root ownership
+//! Mirrors `clients/cli-core/src/role.rs` with `O_NOFOLLOW`, root ownership
 //! verification, mode `0644`, single-link regular-file check, `"host\n"` content
 //! check, and atomic non-replacing publication.
 

@@ -1,0 +1,18 @@
+// Read as Store.swift by the mark counts' test: a capability-literal debt mark and an ok
+// counted as an exemption, and the same text where ast-grep honours no suppression, none of
+// which counts.
+enum Store {
+    // ast-grep-ignore: no-capability-literal-swift -- debt(names): replace with Capability.machineStartV1 on the Mac
+    static let start = "machine.start.v1"
+    // ast-grep-ignore: no-capability-literal-swift -- ok(names): a reviewed exception
+    static let probe = "testconn.compiled.probe.v1"
+    /// ast-grep-ignore: no-capability-literal-swift -- debt(names): a doc comment
+    /* ast-grep-ignore: no-capability-literal-swift -- debt(names): a block comment
+       /* nested */ // ast-grep-ignore: no-capability-literal-swift -- debt(names): still inside */
+    static let a = "// ast-grep-ignore: no-capability-literal-swift -- debt(names): in a string"
+    static let b = #"// ast-grep-ignore: no-capability-literal-swift -- debt(names): "raw""#
+    static let c = """
+        // ast-grep-ignore: no-capability-literal-swift -- debt(names): in a multi-line string
+        """
+    static let d = "\(f(")"))// ast-grep-ignore: no-capability-literal-swift -- debt(names): after an interpolation"
+}

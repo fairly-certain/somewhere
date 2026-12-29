@@ -29,14 +29,12 @@ pub(crate) const HARNESS_FILES: &[&str] = &[
     "rust-toolchain",
     DIST_CONFIG,
     "cli/internal/updater/official_trust_roots.json",
-    "clients/cli/internal/updater/official_trust_roots.json",
-    "clients/cli/pkg/updater/official_trust_roots.json",
+    "clients/assets/official_trust_roots.json",
 ];
 
 pub(crate) const HARNESS_FOLDERS: &[&str] = &[
     "cli/internal/assets/provision",
-    "clients/cli/internal/assets/provision",
-    "clients/cli/pkg/assets/provision",
+    "clients/assets/provision",
     "tools/internal/assets/provision",
     "runtime/internal/assets/provision",
     "clients/web",

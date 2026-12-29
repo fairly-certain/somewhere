@@ -13,7 +13,7 @@ pub(crate) const HARNESS_DIRS: &[&str] = &[
     ".pi/agent/skills",
 ];
 
-/// Canonical embedded Somewhere skill names (matches `clients/cli/pkg/assets/skills/`).
+/// Canonical embedded Somewhere skill names (matches `clients/assets/skills/`).
 pub(crate) const MANAGED_SKILLS: &[&str] = &[
     "sw-accounts",
     "sw-agent",
@@ -32,51 +32,51 @@ pub(crate) const MANAGED_SKILLS: &[&str] = &[
 const EMBEDDED_SKILL_FILES: &[(&str, &str)] = &[
     (
         "sw-accounts",
-        include_str!("../../cli/pkg/assets/skills/sw-accounts/SKILL.md"),
+        include_str!("../../assets/skills/sw-accounts/SKILL.md"),
     ),
     (
         "sw-agent",
-        include_str!("../../cli/pkg/assets/skills/sw-agent/SKILL.md"),
+        include_str!("../../assets/skills/sw-agent/SKILL.md"),
     ),
     (
         "sw-claims",
-        include_str!("../../cli/pkg/assets/skills/sw-claims/SKILL.md"),
+        include_str!("../../assets/skills/sw-claims/SKILL.md"),
     ),
     (
         "sw-compute",
-        include_str!("../../cli/pkg/assets/skills/sw-compute/SKILL.md"),
+        include_str!("../../assets/skills/sw-compute/SKILL.md"),
     ),
     (
         "sw-daemon",
-        include_str!("../../cli/pkg/assets/skills/sw-daemon/SKILL.md"),
+        include_str!("../../assets/skills/sw-daemon/SKILL.md"),
     ),
     (
         "sw-ingress",
-        include_str!("../../cli/pkg/assets/skills/sw-ingress/SKILL.md"),
+        include_str!("../../assets/skills/sw-ingress/SKILL.md"),
     ),
     (
         "sw-machines",
-        include_str!("../../cli/pkg/assets/skills/sw-machines/SKILL.md"),
+        include_str!("../../assets/skills/sw-machines/SKILL.md"),
     ),
     (
         "sw-mobile",
-        include_str!("../../cli/pkg/assets/skills/sw-mobile/SKILL.md"),
+        include_str!("../../assets/skills/sw-mobile/SKILL.md"),
     ),
     (
         "sw-secrets",
-        include_str!("../../cli/pkg/assets/skills/sw-secrets/SKILL.md"),
+        include_str!("../../assets/skills/sw-secrets/SKILL.md"),
     ),
     (
         "sw-vpn",
-        include_str!("../../cli/pkg/assets/skills/sw-vpn/SKILL.md"),
+        include_str!("../../assets/skills/sw-vpn/SKILL.md"),
     ),
     (
         "sw-work",
-        include_str!("../../cli/pkg/assets/skills/sw-work/SKILL.md"),
+        include_str!("../../assets/skills/sw-work/SKILL.md"),
     ),
     (
         "sw-workspace",
-        include_str!("../../cli/pkg/assets/skills/sw-workspace/SKILL.md"),
+        include_str!("../../assets/skills/sw-workspace/SKILL.md"),
     ),
 ];
 

@@ -3,7 +3,7 @@
 [files]
 # Dated records of past work quote commit hashes, logs and review text as written.
 # Xcode project files are tool-written and use 24-character hexadecimal object IDs.
-extend-exclude = ["target/", "clients/core/target/", "guest/sw-guestd/target/", "docs/reviews/", "clients/cli/go.sum", "runtime/go.sum", "tools/go.sum", "*.pbxproj", ".gitleaks.toml"]
+extend-exclude = ["target/", "clients/core/target/", "guest/sw-guestd/target/", "docs/reviews/", "runtime/go.sum", "tools/go.sum", "*.pbxproj", ".gitleaks.toml"]
 
 [default]
 # Commit hashes and pseudo-version suffixes ("2e01ba5b00f0") contain letter runs that look like words.
@@ -24,6 +24,12 @@ extend-ignore-re = [
 [type.rust.extend-identifiers]
 # Short variable name for the mise node installation directory in probe_script.rs.
 nd = "nd"
+# Short variable name in daemon/extensions/src/class.rs (not_declared).
+expected_nd = "expected_nd"
+
+[type.rust.extend-words]
+# Short variable/prefix in core/kernel/src/compact/artifacts_guard.rs (ancestor).
+anc = "anc"
 
 [default.extend-identifiers]
 # e2fsprogs' real filesystem creation command, not the word "make".
