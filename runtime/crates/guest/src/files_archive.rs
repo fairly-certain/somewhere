@@ -344,8 +344,22 @@ pub(crate) fn publish_directory_atomic(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = stage_name;
-        sw_machined_core::fs::rename_atomic(stage_path, &dest)?;
-        Ok(())
+        if fs::symlink_metadata(&dest).is_ok() {
+            let backup = parent.join(format!(
+                ".sw-tree-old-{}",
+                sw_machined_core::fs::random_hex_id()
+            ));
+            sw_machined_core::fs::rename_atomic(&dest, &backup)?;
+            if let Err(err) = sw_machined_core::fs::rename_atomic(stage_path, &dest) {
+                let _ = sw_machined_core::fs::rename_atomic(&backup, &dest);
+                return Err(err.into());
+            }
+            let _ = fs::remove_dir_all(&backup);
+            Ok(())
+        } else {
+            sw_machined_core::fs::rename_atomic(stage_path, &dest)?;
+            Ok(())
+        }
     }
 }
 
