@@ -300,16 +300,30 @@ fn cmd_list(ctx: &mut CliCtx<'_>) -> CliResult<()> {
 }
 
 fn cmd_lint(ctx: &mut CliCtx<'_>, dir_opt: Option<&str>) -> CliResult<()> {
-    let dir = match dir_opt {
-        Some(d) => PathBuf::from(d),
-        None => user_home()?.join(".agents").join("skills"),
-    };
-    let names = discover_skill_names(&dir)?;
+    let mut skills: Vec<(String, String)> = Vec::new();
+    if let Some(d) = dir_opt {
+        let dir = PathBuf::from(d);
+        for name in discover_skill_names(&dir)? {
+            let skill_md = dir.join(&name).join("SKILL.md");
+            let text = std::fs::read_to_string(&skill_md)
+                .map_err(|e| CliError::new("SW_SKILLS_LINT_FAILED", e.to_string()))?;
+            skills.push((name, text));
+        }
+    } else {
+        for (rel, bytes) in sw_client_cli_core::assets::SKILLS_FILES {
+            let Some(name) = rel.strip_suffix("/SKILL.md") else {
+                continue;
+            };
+            if name.contains('/') {
+                continue;
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| CliError::new("SW_SKILLS_LINT_FAILED", e.to_string()))?;
+            skills.push((name.to_owned(), text.to_owned()));
+        }
+    }
     let mut problems = Vec::new();
-    for name in &names {
-        let skill_md = dir.join(name).join("SKILL.md");
-        let text = std::fs::read_to_string(&skill_md)
-            .map_err(|e| CliError::new("SW_SKILLS_LINT_FAILED", e.to_string()))?;
+    for (name, text) in &skills {
         if !text.starts_with("---\n") {
             problems.push(format!("{name}: SKILL.md missing YAML frontmatter"));
         } else if !text.contains(&format!("name: {name}")) {
@@ -319,7 +333,7 @@ fn cmd_lint(ctx: &mut CliCtx<'_>, dir_opt: Option<&str>) -> CliResult<()> {
     if ctx.opts.format.is_structured() {
         encode(ctx.io.stdout, ctx.opts.format, &problems)?;
     } else if problems.is_empty() {
-        write_line(ctx.io.stdout, &format!("{} skills valid", names.len()))?;
+        write_line(ctx.io.stdout, &format!("{} skills valid", skills.len()))?;
     } else {
         for p in &problems {
             write_line(ctx.io.stdout, p)?;
