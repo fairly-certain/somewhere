@@ -151,7 +151,7 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 typify = { version = "=0.8.0", default-features = false } # forge-contract-gen: Rust types from the contract's JSON Schema; never linked into the daemon
 ulid = { version = "=3.0.0", default-features = false } # forge-kernel: prefixed Crockford ULIDs from the time and random bits the kernel is given
 unicode-width = "=0.2.3" # sw-client-cli-core: terminal display width calculation for table alignment and truncation; already in Cargo.lock
-uniffi = { version = "=0.32.2", default-features = false } # the client core's Swift bindings
+uniffi = { version = "=0.33.0", default-features = false } # the client core's Swift bindings
 url = { version = "=2.5.9", default-features = false, features = ["std"] } # sw-federation-iroh & sw-client-remote: validated operator-configured custom relay URLs; already in the graph through reqwest and iroh
 walkdir = "=2.5.0" # repo tools and CLI: directory tree traversal for worktree budgets, caches, and registers; already in Cargo.lock
 zeroize = { version = "=1.9.1", features = ["derive"] } # sw-client-cli* & runtime: deterministic memory scrubbing for passwords, tokens, and credentials; already in Cargo.lock
