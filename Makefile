@@ -8,7 +8,10 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 OHM_DEV_GOALS := rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep \
 	rust-power-loss rust-deny rust-boundary rust-contract-check client-core swd-debug \
 	skills skills-check skills-registry names names-check contract-check compat-check \
-	check smoke targeted dev-install conform-mock
+	check smoke targeted dev-install conform-mock worktree-add worktree-remove \
+	worktree-list worktree-prune sccache-setup sccache-unset sccache-setup-check \
+	lane-show finding-new log-new registers-generate registers-lint registers-check \
+	scorecard-check scorecard-ratchet eval-quick
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifneq ($(DEV_PROFILE),dist)
@@ -60,6 +63,7 @@ DAEMON_VERSION ?= $(if $(filter dev,$(VERSION)),$(shell tools/scripts/build-vers
 SHELL_FILES = $(eval SHELL_FILES := $(shell find tools/scripts clients/cli/pkg/assets/host clients/cli/pkg/assets/provision clients/cli/pkg/assets/skills runtime/internal/workvpn -type f -name '*.sh' | LC_ALL=C sort))$(SHELL_FILES)
 
 # Shared by more than one of the files under tools/mk/.
+TOOLS_CARGO_TARGET_DIR = $(or $(CARGO_TARGET_DIR),target)
 SWD_DEBUG := target/debug/swd
 SKILLS_CATALOGUE := clients/cli/pkg/skills/generate/catalogue.yaml
 PRINT_REGISTRY = $(SWD_DEBUG) --print-registry --config $(SKILLS_CATALOGUE) --store "$$tmp/swd.db" --socket "$$tmp/swd.sock"
@@ -145,13 +149,13 @@ MAYBE_REMOTE_EXEC = \
 # packages, skipping ast-grep, lint, spelling and reverse dependants.
 check:
 	@$(MAYBE_REMOTE_EXEC); \
-	mkdir -p tools/bin && $(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
-	exec tools/bin/sw-checks check $(CHECKS_FLAGS)
+	cargo build --locked --quiet -p sw-checks --bin sw-checks || exit $$?; \
+	exec "$(TOOLS_CARGO_TARGET_DIR)/debug/sw-checks" check $(CHECKS_FLAGS)
 
 smoke targeted:
 	@$(MAYBE_REMOTE_EXEC); \
-	mkdir -p tools/bin && $(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
-	exec tools/bin/sw-checks $@ $(CHECKS_FLAGS)
+	cargo build --locked --quiet -p sw-checks --bin sw-checks || exit $$?; \
+	exec "$(TOOLS_CARGO_TARGET_DIR)/debug/sw-checks" $@ $(CHECKS_FLAGS)
 
 # pre-push is the full local gate, a superset of CI's deterministic Linux checks. Beyond its
 # own list it runs what CI's client-core, guestd-rust, database-rollback, scorecard and lint

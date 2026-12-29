@@ -23,7 +23,7 @@ GO_CACHE_BUDGET_GB ?= 15
 GO_MOD_CACHE_BUDGET_GB ?= 15
 DOCKER_VOLUMES ?=
 worktree-add:
-	$(GO) -C tools run ./cmd/sw-worktree add --lane "$(LANE)" --name "$(NAME)"$(if $(REMOTE), --remote)
+	cargo run --quiet --locked -p sw-worktree -- add --lane "$(LANE)" --name "$(NAME)"$(if $(REMOTE), --remote)
 	@if [ -n "$(REMOTE)" ]; then \
 		common="$$(git rev-parse --path-format=absolute --git-common-dir)" || exit $$?; \
 		primary="$$(dirname "$$common")"; \
@@ -32,7 +32,7 @@ worktree-add:
 		(cd "$$wt" && bash "$$primary/tools/scripts/remote-dev.sh" up --provider "$(REMOTE)") || rc=$$?; \
 		if [ "$$rc" -ne 0 ]; then \
 			echo "worktree-add: remote-dev.sh up failed (exit $$rc); rolling back worktree $(LANE)-$(NAME)" >&2; \
-			$(GO) -C tools run ./cmd/sw-worktree remove "$(LANE)-$(NAME)" || true; \
+			cargo run --quiet --locked -p sw-worktree -- remove "$(LANE)-$(NAME)" || true; \
 			exit "$$rc"; \
 		fi; \
 	fi
@@ -52,22 +52,22 @@ worktree-remove:
 				fi; \
 			fi ;; \
 	esac
-	$(GO) -C tools run ./cmd/sw-worktree remove $(if $(filter 1,$(FORCE)),--force) "$(NAME)"
+	cargo run --quiet --locked -p sw-worktree -- remove $(if $(filter 1,$(FORCE)),--force) "$(NAME)"
 worktree-list:
-	$(GO) -C tools run ./cmd/sw-worktree list
+	cargo run --quiet --locked -p sw-worktree -- list
 worktree-prune:
 	$(if $(filter-out 1,$(DRY_RUN)),$(error DRY_RUN must be 1 or unset; it is "$(DRY_RUN)"))
 	$(if $(filter-out 0,$(DOCKER_VOLUMES)),$(error DOCKER_VOLUMES must be 0 or unset; it is "$(DOCKER_VOLUMES)"))
-	$(GO) -C tools run ./cmd/sw-worktree prune --target-budget-gb "$(TARGET_BUDGET_GB)" --primary-target-budget-gb "$(PRIMARY_TARGET_BUDGET_GB)" --total-target-budget-gb "$(TOTAL_TARGET_BUDGET_GB)" --incremental-days "$(INCREMENTAL_DAYS)" --go-cache-budget-gb "$(GO_CACHE_BUDGET_GB)" --go-mod-cache-budget-gb "$(GO_MOD_CACHE_BUDGET_GB)" $(if $(filter 0,$(DOCKER_VOLUMES)),--docker-volumes=false) $(if $(filter 1,$(DRY_RUN)),--dry-run)
+	cargo run --quiet --locked -p sw-worktree -- prune --target-budget-gb "$(TARGET_BUDGET_GB)" --primary-target-budget-gb "$(PRIMARY_TARGET_BUDGET_GB)" --total-target-budget-gb "$(TOTAL_TARGET_BUDGET_GB)" --incremental-days "$(INCREMENTAL_DAYS)" --go-cache-budget-gb "$(GO_CACHE_BUDGET_GB)" --go-mod-cache-budget-gb "$(GO_MOD_CACHE_BUDGET_GB)" $(if $(filter 0,$(DOCKER_VOLUMES)),--docker-volumes=false) $(if $(filter 1,$(DRY_RUN)),--dry-run)
 sccache-setup sccache-unset:
 	$(if $(filter-out 1,$(DRY_RUN)),$(error DRY_RUN must be 1 or unset; it is "$(DRY_RUN)"))
-	$(GO) -C tools run ./cmd/sw-worktree $@ $(if $(filter 1,$(DRY_RUN)),--dry-run)
+	cargo run --quiet --locked -p sw-worktree -- $@ $(if $(filter 1,$(DRY_RUN)),--dry-run)
 sccache-setup-check:
-	$(GO) -C tools run ./cmd/sw-worktree sccache-check
+	cargo run --quiet --locked -p sw-worktree -- sccache-check
 
 PATHS ?=
 lane-show:
-	$(GO) -C tools run ./cmd/sw-lane show $(PATHS)
+	cargo run --quiet --locked -p sw-lane -- show $(PATHS)
 
 OWNER ?=
 NEED ?=
@@ -93,15 +93,15 @@ land land-check:
 SECTION ?=
 SLICE ?=
 finding-new:
-	$(GO) -C tools run ./cmd/sw-register new-finding --section "$(SECTION)"
+	cargo run --quiet --locked -p sw-register -- new-finding --section "$(SECTION)"
 log-new:
-	$(GO) -C tools run ./cmd/sw-register new-log --slice "$(SLICE)"
+	cargo run --quiet --locked -p sw-register -- new-log --slice "$(SLICE)"
 registers-generate:
-	$(GO) -C tools run ./cmd/sw-register generate
+	cargo run --quiet --locked -p sw-register -- generate
 registers-lint:
-	$(GO) -C tools run ./cmd/sw-register lint $(if $(BASE),--base $(BASE))
+	cargo run --quiet --locked -p sw-register -- lint $(if $(BASE),--base $(BASE))
 registers-check:
-	$(GO) -C tools run ./cmd/sw-register check
+	cargo run --quiet --locked -p sw-register -- check
 
 .PHONY: remote-stress remote-targeted provider-matrix remote-dev-up remote-dev-run remote-dev-status remote-dev-down
 PROVIDER ?= boat-dev

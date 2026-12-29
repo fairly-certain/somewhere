@@ -95,6 +95,26 @@ exit 0
 		t.Fatal(err)
 	}
 
+	// Fake `cargo` that writes a tiny local target/debug/sw-checks script.
+	fakeCargo := filepath.Join(mockBin, "cargo")
+	cargoScript := `#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "build" ]; then
+  target_dir="${CARGO_TARGET_DIR:-target}"
+  mkdir -p "$target_dir/debug"
+  cat >"$target_dir/debug/sw-checks" <<'CHK'
+#!/usr/bin/env bash
+echo "local-checks-ran:$*"
+CHK
+  chmod +x "$target_dir/debug/sw-checks"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeCargo, []byte(cargoScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	return repoDir, cliDir, mockBin
 }
 
@@ -174,6 +194,13 @@ func TestMakefileRemoteAutoModesAndFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(noForgeBin, "go"), fakeGoBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeCargoBytes, err := os.ReadFile(filepath.Join(mockBin, "cargo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noForgeBin, "cargo"), fakeCargoBytes, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// Strip any real `forge` directory if present by keeping standard system dirs after noForgeBin,

@@ -472,7 +472,8 @@ func TestTheTiersExecTheirBinary(t *testing.T) {
 			recipe = append(recipe, r)
 		}
 		text := strings.Join(recipe, "\n")
-		if !strings.Contains(text, "exec tools/bin/sw-checks $@") || strings.Contains(text, "go run") || strings.Contains(text, "$(GO) run") {
+		if (!strings.Contains(text, `exec "$(TOOLS_CARGO_TARGET_DIR)/debug/sw-checks" $@`) && !strings.Contains(text, "exec tools/bin/sw-checks $@")) ||
+			strings.Contains(text, "cargo run") || strings.Contains(text, "go run") || strings.Contains(text, "$(GO) run") {
 			t.Errorf("the smoke and targeted recipe does not exec the built sw-checks:\n%s", text)
 		}
 		return

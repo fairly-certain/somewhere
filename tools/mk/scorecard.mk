@@ -30,14 +30,14 @@ p7-run: swd-debug
 		SOMEWHERE_SCORECARD_ATTEMPT="$$attempt" $(GO) -C tools test -p 1 -count=1 -timeout $(P7_TIMEOUT) -run 'TestP7' -v ./internal/gates/ -args $(P7_FLAG) >"$$log" 2>&1; status=$$?; \
 		grep -E '(P7|quality|kernel) \||^(--- |ok |FAIL)' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the P7 measurements" $$status; break; }; \
 		[ $$run -lt $(P7_RUNS) ] || break; \
-		$(GO) -C tools run ./cmd/sw-scorecard retry --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" "$(abspath $(SCORECARD))"; status=$$?; \
+		cargo run --quiet --locked -p sw-scorecard -- retry --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" "$(abspath $(SCORECARD))"; status=$$?; \
 		[ $$status -ne 0 ] || break; [ $$status -eq 1 ] || { failed "the retry check" $$status; break; }; \
 		run=$$((run + 1)); \
 	done; \
 	{ { [ "$(P7_KIND)" != quick ] || $(GO) -C tools test -count=1 -run 'TestQuality' -v ./internal/scorecard/; } && \
 		{ [ "$(P7_KIND)" != full ] || (SOMEWHERE_SCORECARD_RUN=full cargo test -p sw-core --locked --test step -- --nocapture); }; } >"$$log" 2>&1; status=$$?; \
 	grep -E '(P7|quality|kernel) \||^(--- |ok |FAIL)' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the $(if $(filter quick,$(P7_KIND)),descriptor counts,step loop's p99)" $$status; }; \
-	$(GO) -C tools run ./cmd/sw-scorecard check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" --complete "$(P7_KIND)" "$(abspath $(SCORECARD))" || failed "the scorecard check" $$?; \
+	cargo run --quiet --locked -p sw-scorecard -- check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" --complete "$(P7_KIND)" "$(abspath $(SCORECARD))" || failed "the scorecard check" $$?; \
 	exit $$worst
 
 EVAL_STATE ?= $(CURDIR)/tools/bin/eval-state
@@ -60,10 +60,10 @@ statecharts:
 	./tools/scripts/statecharts.sh
 
 scorecard-check:
-	$(GO) -C tools run ./cmd/sw-scorecard check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" "$(abspath $(SCORECARD))"
+	cargo run --quiet --locked -p sw-scorecard -- check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" "$(abspath $(SCORECARD))"
 
 scorecard-ratchet:
-	$(GO) -C tools run ./cmd/sw-scorecard ratchet --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" "$(abspath $(SCORECARD))"
+	cargo run --quiet --locked -p sw-scorecard -- ratchet --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" "$(abspath $(SCORECARD))"
 
 DEV_LOOP_SCORECARD ?= $(CURDIR)/tools/bin/dev-loop-scorecard.jsonl
 DEV_LOOP_HISTORY ?= $(CURDIR)/tools/bin/dev-loop-history.jsonl
@@ -74,7 +74,8 @@ DEV_LOOP_SUITE_RUNS ?= 2
 DEV_LOOP_LANDS ?= $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/forge/lands.jsonl
 dev-loop-measures:
 	@mkdir -p "$(dir $(DEV_LOOP_SCORECARD))" "$(dir $(DEV_LOOP_HISTORY))"; rm -f "$(DEV_LOOP_SCORECARD)"; \
-	$(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-dev-loop" ./cmd/sw-dev-loop || exit $$?; \
+	cargo build --locked --quiet -p sw-dev-loop --bin sw-dev-loop || exit $$?; \
+	dev_loop_bin="$(TOOLS_CARGO_TARGET_DIR)/debug/sw-dev-loop"; \
 	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; suites=; \
 	if [ "$(DEV_LOOP_SUITES)" != 0 ]; then \
 		NEXTEST_VERSION="$(NEXTEST_VERSION)" tools/scripts/nextest.sh --quiet || { echo "dev-loop-measures: the suite times need cargo-nextest; install it, or set DEV_LOOP_SUITES=0" >&2; exit 2; }; \
@@ -94,10 +95,10 @@ dev-loop-measures:
 			suites="$$suites --rust-junit $$tmp/rust-$$run.xml --go-json $$tmp/go-$$run.json"; run=$$((run + 1)); \
 		done; \
 	fi; \
-	"$(CURDIR)/tools/bin/sw-dev-loop" --commit "$(SCORECARD_COMMIT)" --runs "$(DEV_LOOP_RUNS)" \
+	"$$dev_loop_bin" --commit "$(SCORECARD_COMMIT)" --runs "$(DEV_LOOP_RUNS)" \
 		$(if $(filter 0,$(DEV_LOOP_SMOKE)),--smoke=false) $(if $(wildcard $(DEV_LOOP_LANDS)),--lands "$(DEV_LOOP_LANDS)") $(if $(wildcard $(DEV_LOOP_HISTORY)),--history "$(DEV_LOOP_HISTORY)") \
 		--thresholds "$(SCORECARD_THRESHOLDS)" $$suites "$(DEV_LOOP_SCORECARD)" || exit $$?; \
-	$(GO) -C tools run ./cmd/sw-scorecard check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" \
+	cargo run --quiet --locked -p sw-scorecard -- check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" \
 		$(if $(filter 0,$(DEV_LOOP_SMOKE) $(DEV_LOOP_SUITES)),,--complete dev-loop) "$(abspath $(DEV_LOOP_SCORECARD))"; status=$$?; \
 	cat "$(DEV_LOOP_SCORECARD)" >>"$(DEV_LOOP_HISTORY)"; exit $$status
 
@@ -119,15 +120,16 @@ mutants-kernel:
 		{ echo "mutants-kernel: the copies link with mold, as .cargo/config.toml does, and no ld.mold is on PATH: install it with \`sudo apt install mold\`" >&2; exit 2; }
 	@mkdir -p tools/bin; rm -f "$(MUTANTS_SCORECARD)" "$(MUTANTS_MISSED)"; \
 	rm -rf "$(MUTANTS_DIR)/mutants.out" "$(MUTANTS_DIR)/mutants.out.old" "$(MUTANTS_DIR)/tmp"; mkdir -p "$(MUTANTS_DIR)/tmp" || exit 1; \
-	$(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-dev-loop" ./cmd/sw-dev-loop || exit $$?; \
+	cargo build --locked --quiet -p sw-dev-loop --bin sw-dev-loop || exit $$?; \
+	dev_loop_bin="$(TOOLS_CARGO_TARGET_DIR)/debug/sw-dev-loop"; \
 	echo "mutants-kernel: cargo-mutants $(MUTANTS_VERSION), $(MUTANTS_JOBS) jobs, into $(MUTANTS_DIR)$(if $(MUTANTS_ARGS), with $(MUTANTS_ARGS): a trial)"; \
 	($(if $(MUTANTS_RUSTFLAGS),RUSTFLAGS="$${RUSTFLAGS:+$$RUSTFLAGS }$(MUTANTS_RUSTFLAGS)") TMPDIR="$(MUTANTS_DIR)/tmp" nice -n 10 cargo mutants --config .config/mutants.toml -p sw-kernel \
 		--jobs $(MUTANTS_JOBS) --jobserver-tasks $(MUTANTS_JOBSERVER_TASKS) --output "$(MUTANTS_DIR)" --colors never $(MUTANTS_ARGS)); status=$$?; \
 	rm -rf "$(MUTANTS_DIR)/tmp"; \
 	case $$status in 0|2|3) ;; *) echo "mutants-kernel: cargo-mutants exited $$status: no report (4 is a failing baseline)" >&2; exit $$status ;; esac; \
-	"$(CURDIR)/tools/bin/sw-dev-loop" mutants --commit "$(SCORECARD_COMMIT)" $(if $(MUTANTS_ARGS),--trial) --missed "$(MUTANTS_MISSED)" \
+	"$$dev_loop_bin" mutants --commit "$(SCORECARD_COMMIT)" $(if $(MUTANTS_ARGS),--trial) --missed "$(MUTANTS_MISSED)" \
 		"$(MUTANTS_DIR)/mutants.out/outcomes.json" "$(MUTANTS_SCORECARD)" || exit $$?; \
-	$(GO) -C tools run ./cmd/sw-scorecard check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" \
+	cargo run --quiet --locked -p sw-scorecard -- check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" \
 		$(if $(MUTANTS_ARGS),,--complete mutants) "$(abspath $(MUTANTS_SCORECARD))"; status=$$?; \
 	cat "$(MUTANTS_SCORECARD)" >>"$(MUTANTS_HISTORY)"; exit $$status
 

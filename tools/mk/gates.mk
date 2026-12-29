@@ -7,7 +7,7 @@ GATES_STORES := target/gates-stores
 
 swd-rust:
 	rm -rf "$(GATES_STORES)" && mkdir -p "$(GATES_STORES)"
-	$(GO) -C tools run ./cmd/sw-land harness -- $(MAKE) -C "$(CURDIR)" --no-print-directory swd-rust-gates
+	cargo run --quiet --locked -p sw-land -- harness -- $(MAKE) -C "$(CURDIR)" --no-print-directory swd-rust-gates
 
 SOMEWHERE_GATES_RUN ?=
 # The statechart check below reads these two gates' journals even for a scoped Go run.
@@ -46,7 +46,8 @@ provider-eval:
 	mkdir -p $(PROVIDER_EVAL_BIN)
 	$(GO) -C clients/cli build -o "$(abspath $(PROVIDER_EVAL_BIN))/somewhere" ./cmd/somewhere
 	ln -sf somewhere "$(abspath $(PROVIDER_EVAL_BIN))/sw"
-	$(GO) -C tools build -o "$(abspath $(PROVIDER_EVAL_BIN))/sw-testcloud" ./cmd/sw-testcloud
+	cargo build --locked --quiet -p sw-testcloud --bin sw-testcloud
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/debug/sw-testcloud" "$(abspath $(PROVIDER_EVAL_BIN))/sw-testcloud"
 	install -m 0755 target/release/sw-conform $(PROVIDER_EVAL_BIN)/sw-conform
 	install -m 0755 target/release/sw-broker $(PROVIDER_EVAL_BIN)/sw-broker
 	SOMEWHERE_BIN="$(abspath $(PROVIDER_EVAL_BIN))/somewhere" SOMEWHERE_TESTCLOUD="$(abspath $(PROVIDER_EVAL_BIN))/sw-testcloud" \

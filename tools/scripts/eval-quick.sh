@@ -29,9 +29,11 @@ if [ "${#eval_tmpdir}" -gt 40 ]; then
   export TMPDIR=/tmp
 fi
 
-eval_bin="${SOMEWHERE_EVAL_BIN:-$cli_dir/bin/sw-eval}"
+repo_root="$(cd "$cli_dir/.." && pwd)"
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+eval_bin="${SOMEWHERE_EVAL_BIN:-$target_dir/debug/sw-eval}"
 if [ -z "${SOMEWHERE_EVAL_BIN:-}" ]; then
-  (cd "$cli_dir" && "$GO" build -buildvcs=false -o "$eval_bin" ./cmd/sw-eval)
+  (cd "$repo_root" && cargo build --locked --quiet -p sw-eval --bin sw-eval)
 fi
 
 if [ -n "$SOMEWHERE_EVAL_HOOK" ]; then

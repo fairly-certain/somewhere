@@ -92,8 +92,8 @@ if [[ "$lane_branch" == lane/*/* && "$lane_branch" != lane/orchestrator/* ]]; th
 # no sw-lane, as before the check existed.
 build_lane_tool() {
   local out
-  if [[ ! -f "$primary_tools/cmd/sw-lane/main.go" ]]; then
-    say "lane: skipped: the primary checkout's tools/ ($primary_tools) has no cmd/sw-lane, as before the check"
+  if [[ ! -f "$primary_tools/cmd/sw-lane/main.go" && ! -f "$primary_tools/crates/lane/Cargo.toml" ]]; then
+    say "lane: skipped: the primary checkout's tools/ ($primary_tools) has no sw-lane, as before the check"
     return 2
   fi
   # Built from the primary checkout's committed tree, not its working tree, with no go.work

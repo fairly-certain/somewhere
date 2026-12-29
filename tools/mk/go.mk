@@ -23,13 +23,14 @@ test:
 # smoke's importer budget reads (tools/internal/checktier/gotimes.json, ImporterBudgetSeconds).
 LOADAVG = $$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | xargs)
 go-test-times:
-	@mkdir -p tools/bin && $(GO) -C tools build -buildvcs=false -o "$(CURDIR)/tools/bin/sw-checks" ./cmd/sw-checks || exit $$?; \
+	@mkdir -p tools/bin && cargo build --locked --quiet -p sw-checks --bin sw-checks || exit $$?; \
+	checks_bin="$(TOOLS_CARGO_TARGET_DIR)/debug/sw-checks"; \
 	start="$(LOADAVG)"; status=0; \
 	: >tools/bin/go-test-times.jsonl; \
 	for mod in $(GO_MODULES); do \
 		$(GO) -C "$$mod" test -count=1 -json ./... >>tools/bin/go-test-times.jsonl || status=$$?; \
 	done; \
-	slow="$$(tools/bin/sw-checks go-test-times --slow 5 <tools/bin/go-test-times.jsonl)" || exit $$?; \
+	slow="$$("$$checks_bin" go-test-times --slow 5 <tools/bin/go-test-times.jsonl)" || exit $$?; \
 	: >tools/bin/go-test-times-again.jsonl; \
 	if [ -n "$$slow" ]; then \
 		echo "go-test-times: again: $$slow"; \
@@ -45,7 +46,7 @@ go-test-times:
 			fi; \
 		done; \
 	fi; \
-	tools/bin/sw-checks go-test-times --commit "$$(git rev-parse --short HEAD)" --load "start $$start, end $(LOADAVG)" \
+	"$$checks_bin" go-test-times --commit "$$(git rev-parse --short HEAD)" --load "start $$start, end $(LOADAVG)" \
 		--out tools/internal/checktier/gotimes.json tools/bin/go-test-times.jsonl tools/bin/go-test-times-again.jsonl || exit $$?; \
 	if [ $$status -ne 0 ]; then echo "go-test-times: go test failed; the table is written, see tools/bin/go-test-times*.jsonl" >&2; exit $$status; fi
 
