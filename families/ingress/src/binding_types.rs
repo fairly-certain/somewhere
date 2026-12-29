@@ -279,6 +279,42 @@ pub struct WitnessRequest {
     pub wiretap_session_id: Option<String>,
 }
 
+/// Argument descriptions advertised by `ingress.witness.v1`.
+pub(crate) const WITNESS_ARGUMENTS: &[(&str, &str)] = &[
+    (
+        "binding_id",
+        "Active binding ID to witness (or supply both machine and service).",
+    ),
+    (
+        "machine",
+        "Target machine name (managed or observed) when binding_id is omitted.",
+    ),
+    (
+        "service",
+        "Target service label when binding_id is omitted.",
+    ),
+    (
+        "probe_path",
+        "Optional HTTP path to probe on the target (default \"/\").",
+    ),
+    (
+        "probe",
+        "Whether to send a live nonce probe request (default true).",
+    ),
+    (
+        "expected_revision",
+        "Optional revision identifier to compare against the responding service.",
+    ),
+    (
+        "fixture_ref",
+        "Optional fixture reference identifier to verify against the response.",
+    ),
+    (
+        "wiretap_session_id",
+        "Optional external wiretap session identifier.",
+    ),
+];
+
 /// One local loopback/wildcard TCP listener discovered on demand by `ingress.listeners.observe.v1`.
 ///
 /// Never exposes process argv or environment variables.

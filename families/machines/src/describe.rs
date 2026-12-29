@@ -6,7 +6,9 @@
 use serde_json::json;
 use sw_kernel_types::describe::{Describe, Prerequisite, arguments};
 
-use crate::describe_request::{machine_cli, machine_gen_args as gen_args, with_request};
+use crate::describe_request::{
+    machine_cli, machine_gen_args as gen_args, stage_args, with_create, with_request,
+};
 
 const MACHINE: &str = "Its provider/name, as the machines View names it.";
 const INSTANCE: &str = "The provider instance ID; the host's own when absent.";
@@ -353,10 +355,10 @@ pub(crate) fn of(capability: &str) -> Describe {
                 detail: Some("No row of the machines View names it.".into()),
             }];
             d.example = Some(json!({"machine": "apple/int-9313", "branch": "INT-9313"}));
-            d.arguments = arguments(&with(&[(
-                "dry_run",
-                "Report the plan without changing anything.",
-            )]));
+            d.arguments = arguments(&with_create(
+                REQUEST,
+                &[("dry_run", "Report the plan without changing anything.")],
+            ));
         }
         crate::lifecycle::PROVISION => {
             d.summary = "Provision an existing machine for a branch: credentials, repositories, build and services.".into();
@@ -610,12 +612,7 @@ pub(crate) fn of(capability: &str) -> Describe {
                 d.example = Some(
                     json!({"machine": "apple/int-9313", "operation": "create", "branch": "INT-9313"}),
                 );
-                let mut stage: Vec<(&str, &str)> = REQUEST
-                    .iter()
-                    .map(|&(name, meaning)| (name, if name == "machine" { meaning } else { STAGE }))
-                    .collect();
-                stage.push(("operation", "The lifecycle the stage runs for."));
-                d.arguments = arguments(&stage);
+                d.arguments = arguments(&stage_args(REQUEST, STAGE));
             }
         }
     }

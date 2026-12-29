@@ -20,7 +20,7 @@ pub mod reason {
             /// A bare `localhost:<port>` pin targets an older machine resource Generation.
             SW_INGRESS_PIN_STALE: permanent => "The pinned machine was recreated with a new Generation; run ingress.pin.v1 again to bind bare localhost to the new machine.",
             /// Bare `localhost:<port>` capture is unsupported for host-loopback or observed endpoints.
-            SW_INGRESS_PIN_UNSUPPORTED: permanent => "Host-loopback and observed listeners already hold their host port; open them via the mux URL (http://<service>--<machine>.sw.localhost:<mux_port>/) instead of pinning bare localhost.",
+            SW_INGRESS_PIN_UNSUPPORTED: permanent => "Host-loopback and observed listeners already hold their host port; read the endpoints View and open the mux URL (http://<service>--<machine>.sw.localhost:<mux_port>/) instead of pinning bare localhost.",
             /// Sharing an observed external listener is not supported.
             SW_INGRESS_SHARE_UNSUPPORTED: permanent => "Observed external listeners cannot be shared directly; enrol the directory with machine.enroll.v1 or declare the route inside a managed machine.",
             /// Issuing a scoped grant for an observed external listener is not supported.
@@ -42,7 +42,7 @@ pub mod reason {
             /// A pinned binding observed a different target service incarnation.
             SW_BINDING_INCARNATION_MISMATCH: permanent => "The target service restarted with a different incarnation; run ingress.bind.v1 <machine> <service> --mode pin to re-pin, or use --mode follow.",
             /// A binding's fenced consumer machine generation no longer matches.
-            SW_BINDING_CONSUMER_MISMATCH: permanent => "The consumer machine generation changed; create a fresh binding for the new consumer generation.",
+            SW_BINDING_CONSUMER_MISMATCH: permanent => "The consumer machine generation changed; run ingress.bind.v1 to create a fresh binding for the new consumer generation.",
             /// A binding request carried invalid arguments (service label, port, TTL, or target).
             SW_BINDING_INVALID: permanent => "Check machine, service (matching [a-z][a-z0-9-]{0,30} without \"--\"), port (1024-65535), and ttl_seconds (60-86400), then retry ingress.bind.v1.",
             /// The local ingress runtime failed unexpectedly while applying or observing routes.

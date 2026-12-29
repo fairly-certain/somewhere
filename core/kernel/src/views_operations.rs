@@ -168,7 +168,7 @@ pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<View
             reason::SW_ARGUMENTS_INVALID,
             "before_seq reads back from a seq, so it needs order=newest",
         )
-        .with_hint("Pass order=newest with before_seq, or after_seq to read forwards."));
+        .with_hint("Read the operations View with order=newest and before_seq, or after_seq to read forwards."));
     }
 
     let tip_seq = core.retention.last_seq.get();

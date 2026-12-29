@@ -1216,13 +1216,18 @@ mod next_actions {
     const COMMANDS: &[&str] = &[
         "admin",
         "agent",
+        "attach",
         "aws",
         "compute",
         "config",
         "daemon",
+        "exec",
         "fleet",
+        "fs",
         "generations",
+        "ingress",
         "logs",
+        "machine",
         "mcp",
         "offload",
         "operation",
@@ -1234,9 +1239,12 @@ mod next_actions {
     ];
 
     /// Names that look like reasons and are not: the sweep's kill, which no shipped build has,
-    /// and the environment variables swd reads.
+    /// shell script constants, and the environment variables swd reads.
     const NOT_REASONS: &[&str] = &[
         "SW_KILLED",
+        "SW_CLEANUP_SCRIPT",
+        "SW_ROLLBACK_SCRIPT",
+        "SW_SWAP_SCRIPT",
         "SW_STATE_DIR",
         "SW_IROH_BIND_ADDR",
         "SW_IROH_ENABLE",

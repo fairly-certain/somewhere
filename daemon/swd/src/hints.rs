@@ -401,6 +401,38 @@ pub const HINTS: &[Hint] = &[
         "SW_TUNNEL_QUOTA_EXCEEDED",
         "The peer already holds its most concurrent sw-peers/1 tunnel streams; retry the same call with the same key once one of them ends.",
     ),
+    hint(
+        "SW_BINDING_EXPIRED",
+        "Read the bindings View and create a fresh binding with ingress.bind.v1.",
+    ),
+    hint(
+        "SW_BINDING_TARGET_STOPPED",
+        "Start the target machine with machine.start.v1 or read the bindings View, then call ingress.bind.v1.",
+    ),
+    hint(
+        "SW_CONVERGE_CANARY_SOAK_FAILED",
+        "Read sw://views/updates and sw://views/peers for the canary soak failure, quarantine with release.quarantine.v1 if needed, then retry fleet.converge.v1.",
+    ),
+    hint(
+        "SW_CONVERGE_VIEW_UNREADABLE",
+        "Read sw://views/peers and sw://views/updates to inspect daemon views, then retry fleet.converge.v1.",
+    ),
+    hint(
+        "SW_CAPABILITY_REFUSED",
+        "Read the registry View for the refused capability and check sw agent grant, then retry the same call with the same key.",
+    ),
+    hint(
+        "SW_CONTEXT_FORBIDDEN",
+        "Read the contexts View for permitted contexts and check sw agent grant before calling again.",
+    ),
+    hint(
+        "SW_POLICY_DENIED",
+        "Read the decisions View for the policy refusal and check sw agent grant before retrying.",
+    ),
+    hint(
+        "SW_VPN_TRACE_TARGET_INVALID",
+        "Enter a valid bare DNS hostname or URL for the VPN trace target and retry sw vpn verify.",
+    ),
 ];
 
 /// Every reason list the composition adds beside the kernel's and core's, which `Composer`

@@ -173,6 +173,10 @@ pub const HINTS: &[Hint] = &[
         "SW_CLIENT_DEVICE_UNSUPPORTED",
         "This daemon has no client device store attached: read the daemon View for its build, and send the call to an swd that serves the client_devices View.",
     ),
+    hint(
+        "SW_BRIDGE_OUTDATED",
+        "Read the providers View and redeploy the outdated provider bridge, then retry the same call with the same key.",
+    ),
 ];
 
 /// `refusal` with its reason's next action when the site that raised it named none, from

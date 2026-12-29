@@ -441,6 +441,7 @@ impl Verb for Witness {
             "Verify which backend incarnation and revision actually answered a request, including shared fan-in and recent redacted tap summaries.",
         )
         .example(json!({"binding_id": "bnd_1", "expected_revision": "rev-abc", "probe_path": "/healthz"}))
+        .arguments(crate::binding_types::WITNESS_ARGUMENTS)
         .cli(CliHint {
             path: Some(vec!["ingress".into(), "witness".into()]),
             positional: Vec::new(),

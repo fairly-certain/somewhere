@@ -24,8 +24,8 @@ Create a ticket machine for a branch and provision it, stage by stage.
   - `resource_profile` string
   - `resume` boolean
   - `seed` string
-  - `ttl_mode` string
-  - `ttl_seconds` integer
+  - `ttl_mode` string: Lease expiry mode when ttl_seconds is set: sliding (default) or fixed.
+  - `ttl_seconds` integer: Optional lease lifetime in seconds (60..=2592000), mutually exclusive with lease_until.
 
 ```sh
 sw mcp call machine.create.v1 '{"branch":"INT-9313","machine":"apple/int-9313"}' --key <key>
