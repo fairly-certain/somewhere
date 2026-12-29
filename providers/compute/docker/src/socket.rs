@@ -366,7 +366,7 @@ fn current_euid() -> Option<u32> {
     Some(euid::current_euid())
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", test))]
 const DEFAULT_OVERFLOW_UID: u32 = 65534;
 
 #[cfg(unix)]
@@ -382,7 +382,7 @@ fn is_trusted_system_socket_path(path: &Path) -> bool {
 /// UID 0 (for example, `bwrap` Tier-1 confinement with `1000 0 1` or `1000 1000 1`, or `unshare -r`
 /// with `0 1000 1`). In such a namespace, host root-owned files such as `/var/run/docker.sock`
 /// stat with `st_uid == overflow_uid` (`65534` by default).
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", test))]
 fn parse_unmapped_root_uid(uid_map: &str, overflow_uid: u32) -> Option<u32> {
     let mut saw_entry = false;
     let mut maps_root_to_zero = false;
