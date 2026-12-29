@@ -196,6 +196,52 @@ fn check_deps_inside_accepts_tracked_closure_and_rejects_tests_folder() {
 }
 
 #[test]
+fn check_tool_present_on_main_detects_rust_and_legacy_go_tools() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+
+    run_git(&["init", "-q", "-b", "main"]);
+    fs::create_dir_all(root.join("tools/crates/lane")).expect("lane dir");
+    fs::create_dir_all(root.join("tools/crates/register")).expect("register dir");
+    fs::create_dir_all(root.join("tools/cmd/sw-land")).expect("legacy go dir");
+    fs::write(
+        root.join("tools/crates/lane/Cargo.toml"),
+        "[package]\nname = \"sw-lane\"\n",
+    )
+    .expect("lane Cargo.toml");
+    fs::write(
+        root.join("tools/crates/register/Cargo.toml"),
+        "[package]\nname = \"sw-register\"\n",
+    )
+    .expect("register Cargo.toml");
+    fs::write(
+        root.join("tools/cmd/sw-land/main.go"),
+        "package main\nfunc main() {}\n",
+    )
+    .expect("legacy main.go");
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "chore: seed tools"]);
+
+    assert!(crate::git::check_tool_present_on_main(root, "sw-lane"));
+    assert!(crate::git::check_tool_present_on_main(root, "sw-register"));
+    assert!(crate::git::check_tool_present_on_main(root, "sw-land"));
+    assert!(!crate::git::check_tool_present_on_main(root, "sw-missing"));
+}
+
+#[test]
 fn parse_metadata_extracts_path_deps_and_dev_deps() {
     let root = PathBuf::from("/repo");
     let json = r#"{

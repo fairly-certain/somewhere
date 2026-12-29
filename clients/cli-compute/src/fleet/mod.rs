@@ -16,7 +16,8 @@ use sw_client_cli_core::table::HumanTable;
 use sw_client_core::fleet_convergence::{PEERS_VIEW, PeerRow};
 
 use self::render::{
-    local_host_name, read_unaccounted, render_fleet_table, resolve_machine_for_fleet,
+    build_fleet_contract, local_host_name, opt_str, read_unaccounted, render_fleet_table,
+    resolve_machine_for_fleet,
 };
 use crate::helpers::{
     host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value, parse_operation_body,
@@ -175,12 +176,20 @@ fn cmd_fleet_overview(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<(
         })
         .cloned()
         .collect();
+    let peer_names = read_peer_display_names(&client);
+    let local_name = local_host_name(ctx);
     if ctx.opts.format.is_structured() {
-        let payload = json!({
-            "contract_version": sw_client_cli_core::error::CONTRACT_VERSION,
-            "cursor": view.cursor,
-            "machines": rows,
-        });
+        let hosts_summaries = read_hosts_summaries(&client);
+        let sw_ver = sw_client_cli_core::version::current().version;
+        let payload = build_fleet_contract(
+            &view.rows,
+            &view.first_page,
+            &hosts_summaries,
+            &peer_names,
+            &local_name,
+            &sw_ver,
+            local_only,
+        );
         return write_structured(ctx, &payload);
     }
     if ctx.opts.format == Format::Quiet || ctx.opts.quiet {
@@ -190,9 +199,7 @@ fn cmd_fleet_overview(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<(
         return write_line(&mut *ctx.io.stdout, "no fleet machines found");
     }
     let self_daemon = client.core().probe().ok().map(|i| i.id);
-    let peer_names = read_peer_display_names(&client);
     let unaccounted = read_unaccounted(&client)?;
-    let local_name = local_host_name(ctx);
     render_fleet_table(
         ctx,
         &rows,
@@ -202,6 +209,140 @@ fn cmd_fleet_overview(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<(
         &peer_names,
         &local_name,
     )
+}
+
+fn read_hosts_summaries(client: &DaemonClient) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    let Ok(view) = read_view(client, "hosts", false, HashMap::new()) else {
+        return out;
+    };
+    for raw in &view.rows {
+        let cur = unwrap_view_row(raw);
+        let key = raw
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| cur.get("instance").and_then(Value::as_str))
+            .filter(|s| !s.is_empty());
+        if let (Some(k), Some(host)) = (key, cur.get("host")) {
+            out.insert(k.to_owned(), host.clone());
+        }
+    }
+    out
+}
+
+pub(super) fn coverage_status(
+    entry: Option<&&Value>,
+    local: bool,
+    warning: &mut String,
+) -> (&'static str, String, String, String) {
+    let Some(cov) = entry else {
+        return (
+            "empty",
+            "0001-01-01T00:00:00Z".to_owned(),
+            String::new(),
+            "This host's first read has not finished yet.".to_owned(),
+        );
+    };
+    let st = cov.get("status").and_then(Value::as_str).unwrap_or("");
+    let obs = opt_str(cov, "observed_at")
+        .unwrap_or("0001-01-01T00:00:00Z")
+        .to_owned();
+    if st == "checked" {
+        if cov.get("freshness").and_then(Value::as_str) != Some("current") && warning.is_empty() {
+            let when = if obs == "0001-01-01T00:00:00Z" {
+                "an unknown time"
+            } else {
+                &obs
+            };
+            *warning =
+                format!("The newest read of this host is late; these machines are as of {when}.");
+        }
+        return ("ok", obs, String::new(), String::new());
+    }
+    let err = opt_str(cov, "detail").map_or_else(
+        || format!("the daemon's read of this host is {st}"),
+        |d| format!("the daemon's read of this host is {st}: {d}"),
+    );
+    (
+        if local { "provider" } else { "unreachable" },
+        obs,
+        err,
+        String::new(),
+    )
+}
+
+pub(crate) fn check_local_coverage(
+    first_page: &Value,
+    no_rows: bool,
+    stderr: &mut dyn std::io::Write,
+) -> Option<CliError> {
+    let entry = first_page
+        .get("coverage")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|e| {
+                let s = e.get("source").and_then(Value::as_str).unwrap_or("");
+                !s.is_empty() && !s.contains('/') && !s.starts_with("dmn_")
+            })
+        });
+    let Some(cov) = entry else {
+        return Some(
+            CliError::new(
+                "SW_MACHINE_INVENTORY_PENDING",
+                "swd has not finished its first read of this host",
+            )
+            .with_hint("Run the command again in a few seconds."),
+        );
+    };
+    let status = cov.get("status").and_then(Value::as_str).unwrap_or("");
+    let fresh = cov.get("freshness").and_then(Value::as_str).unwrap_or("");
+    let obs = opt_str(cov, "observed_at").unwrap_or("an unknown time");
+    let detail = opt_str(cov, "detail");
+    match status {
+        "" | "never_checked" | "pending" => Some(
+            CliError::new(
+                "SW_MACHINE_INVENTORY_PENDING",
+                "swd has not finished its first read of this host",
+            )
+            .with_hint("Run the command again in a few seconds."),
+        ),
+        "checked" => {
+            if fresh != "current" {
+                let _ = writeln!(
+                    stderr,
+                    "sw: swd's newest read of this host is late; these machines are as of {obs}"
+                );
+            } else if cov.get("complete").and_then(Value::as_bool) == Some(false) {
+                let _ = writeln!(
+                    stderr,
+                    "sw: swd's read of this host is partial; these machines may be incomplete"
+                );
+            }
+            None
+        }
+        "partial" => {
+            let _ = writeln!(
+                stderr,
+                "sw: swd's read of this host is partial; these machines may be incomplete"
+            );
+            no_rows.then(|| {
+                CliError::new(
+                    "SW_MACHINE_INVENTORY_UNAVAILABLE",
+                    "swd's read of this host is partial and returned no machines",
+                )
+            })
+        }
+        _ => {
+            let suffix = detail.map_or_else(String::new, |d| format!(": {d}"));
+            Some(CliError::new(
+                "SW_MACHINE_INVENTORY_UNAVAILABLE",
+                format!(
+                    "swd's read of this host is {status}{suffix}; these are the last-known machines"
+                ),
+            ))
+        }
+    }
 }
 
 fn read_peer_display_names(client: &DaemonClient) -> HashMap<String, String> {
@@ -303,22 +444,31 @@ fn cmd_fleet_action(
         },
         |io, format, _event, data| write_jsonl_frame(io, format, data),
     )?;
+    let failed =
+        !no_wait && (op.terminal || is_terminal_state(&op.state)) && op.state != "succeeded";
     if ctx.opts.format == Format::Jsonl && !no_wait {
-        if is_terminal_state(&op.state) && op.state != "succeeded" {
+        if failed {
             return Err(operation_failure_error(&op));
         }
         return Ok(());
     }
     if ctx.opts.format.is_structured() {
-        return write_structured(ctx, &parse_operation_body(&op));
+        write_structured(ctx, &parse_operation_body(&op))?;
+        if failed {
+            return Err(operation_failure_error(&op));
+        }
+        return Ok(());
     }
     if ctx.opts.format == Format::Quiet || ctx.opts.quiet {
+        if failed {
+            return Err(operation_failure_error(&op));
+        }
         return write_line(&mut *ctx.io.stdout, &op.id);
     }
     if no_wait {
         return Ok(());
     }
-    if is_terminal_state(&op.state) && op.state != "succeeded" {
+    if failed {
         return Err(operation_failure_error(&op));
     }
     let res = operation_result_value(&op);
@@ -496,8 +646,14 @@ mod tests {
             dispatch(&mut ctx, &fleet_matches).expect("fleet list");
         }
         let fleet_val: Value = serde_json::from_slice(&fleet_out).expect("fleet json");
-        assert_eq!(fleet_val["contract_version"], "v9");
-        assert!(fleet_val.get("machines").is_some());
+        assert_eq!(fleet_val["contract_version"], 9);
+        assert!(fleet_val.get("generated_at").is_some());
+        let hosts = fleet_val["hosts"].as_array().expect("hosts array");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["local"], true);
+        assert_eq!(hosts[0]["status"], "ok");
+        assert_eq!(hosts[0]["backend"], "apple");
+        assert_eq!(hosts[0]["machines"].as_array().expect("machines").len(), 2);
 
         let mut machine_out = Vec::new();
         {
@@ -543,6 +699,132 @@ mod tests {
         assert_eq!(
             dispatch(&mut ctx, &m2).expect_err("fresh conflict").code,
             "SW_FLEET_FRESH_CONFLICT"
+        );
+    }
+
+    #[test]
+    fn check_local_coverage_handles_pending_unavailable_stale_and_partial() {
+        let mut err = Vec::new();
+        assert_eq!(
+            check_local_coverage(&json!({"coverage": []}), true, &mut err)
+                .expect("pending")
+                .code,
+            "SW_MACHINE_INVENTORY_PENDING"
+        );
+        assert_eq!(
+            check_local_coverage(
+                &json!({"coverage": [{"source": "local", "status": "never_checked"}]}),
+                true,
+                &mut err
+            )
+            .expect("never_checked")
+            .code,
+            "SW_MACHINE_INVENTORY_PENDING"
+        );
+        assert_eq!(
+            check_local_coverage(
+                &json!({"coverage": [{"source": "local", "status": "unavailable", "detail": "boom"}]}),
+                true,
+                &mut err
+            )
+            .expect("unavailable")
+            .code,
+            "SW_MACHINE_INVENTORY_UNAVAILABLE"
+        );
+        err.clear();
+        assert!(
+            check_local_coverage(
+                &json!({"coverage": [{"source": "local", "status": "checked", "freshness": "stale", "observed_at": "2026-12-01T00:00:00Z"}]}),
+                false,
+                &mut err
+            )
+            .is_none()
+        );
+        assert!(
+            String::from_utf8(err.clone())
+                .expect("utf8")
+                .contains("2026-12-01T00:00:00Z")
+        );
+        err.clear();
+        assert!(
+            check_local_coverage(
+                &json!({"coverage": [{"source": "local", "status": "partial"}]}),
+                false,
+                &mut err
+            )
+            .is_none()
+        );
+        assert!(
+            String::from_utf8(err.clone())
+                .expect("utf8")
+                .contains("partial")
+        );
+        assert_eq!(
+            check_local_coverage(
+                &json!({"coverage": [{"source": "local", "status": "partial"}]}),
+                true,
+                &mut err
+            )
+            .expect("empty partial")
+            .code,
+            "SW_MACHINE_INVENTORY_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn build_fleet_contract_emits_openapi_fleet_shape() {
+        let rows = vec![json!({
+            "source": "local",
+            "current": {
+                "machine": "firecracker/int-1",
+                "host": "gate",
+                "observed": "paused",
+                "can_wake": true,
+                "can_sleep": false,
+                "fleet": { "name": "int-1", "provider": "firecracker", "state": "paused", "sw_drift": true }
+            }
+        })];
+        let first_page = json!({
+            "coverage": [
+                { "source": "local", "status": "checked", "freshness": "stale", "observed_at": "2026-12-01T00:00:00Z" },
+                { "source": "dmn_abc/fc", "status": "unavailable", "detail": "offline" }
+            ]
+        });
+        let doc = build_fleet_contract(
+            &rows,
+            &first_page,
+            &HashMap::new(),
+            &HashMap::new(),
+            "gate",
+            "1.0.0",
+            false,
+        );
+        assert_eq!(doc["contract_version"], 9);
+        let hosts = doc["hosts"].as_array().expect("hosts");
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0]["name"], "gate");
+        assert_eq!(hosts[0]["local"], true);
+        assert_eq!(hosts[0]["status"], "ok");
+        assert_eq!(hosts[0]["backend"], "firecracker");
+        assert!(
+            hosts[0]["warning"]
+                .as_str()
+                .expect("warning")
+                .contains("late")
+        );
+        let m = &hosts[0]["machines"][0];
+        assert_eq!(m["name"], "firecracker/int-1");
+        assert_eq!(m["state"], "unknown");
+        assert_eq!(m["provider_state"], "paused");
+        assert_eq!(m["can_wake"], true);
+        assert_eq!(m["sw_drift"], true);
+        assert_eq!(hosts[1]["local"], false);
+        assert_eq!(hosts[1]["status"], "unreachable");
+        assert!(
+            hosts[1]["error"]
+                .as_str()
+                .expect("error")
+                .contains("offline")
         );
     }
 }

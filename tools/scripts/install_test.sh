@@ -66,30 +66,32 @@ cargo_target="${CARGO_TARGET_DIR:-$test_root/cargo-target}"
     cargo build --locked --target-dir "$cargo_target" -p sw-client-cli --bin somewhere >/dev/null
   cp "$cargo_target/debug/somewhere" "$test_root/build-wrong/${host_os}-${host_arch}/somewhere"
 )
-# Cross-platform companion binaries are verified by executable format and CPU architecture
-# headers (Mach-O ARM64 / ELF x86_64 / ELF aarch64), so write minimal valid headers for any
-# platform other than this host without requiring cross-compilation toolchains.
+# Cross-platform companion binaries are verified by executable format, CPU architecture
+# headers (Mach-O ARM64 / ELF x86_64 / ELF aarch64), and embedded command identity marker.
 python3 - "$test_root" "${host_os}-${host_arch}" <<'PY'
 import pathlib, struct, sys
 
 root = pathlib.Path(sys.argv[1])
 host = sys.argv[2]
 
-def elf64_le(machine: int) -> bytes:
+SOMEWHERE_MARKER = b"\x00SW_RELEASE_IDENTITY:v1:somewhere\x00"
+MACHINED_MARKER = b"\x00SW_RELEASE_IDENTITY:v1:sw-machined\x00"
+
+def elf64_le(machine: int, marker: bytes = b"") -> bytes:
     header = bytearray(64)
     header[0:4] = b"\x7fELF"
     header[4] = 2  # ELFCLASS64
     header[5] = 1  # ELFDATA2LSB
     struct.pack_into("<H", header, 18, machine)
-    return bytes(header)
+    return bytes(header) + marker
 
-def macho64_arm64() -> bytes:
-    return struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\x00" * 24
+def macho64_arm64(marker: bytes = b"") -> bytes:
+    return struct.pack("<II", 0xFEEDFACF, 0x0100000C) + b"\x00" * 24 + marker
 
 payloads = {
-    "darwin-arm64": macho64_arm64(),
-    "linux-arm64": elf64_le(183),
-    "linux-amd64": elf64_le(62),
+    "darwin-arm64": macho64_arm64(SOMEWHERE_MARKER),
+    "linux-arm64": elf64_le(183, SOMEWHERE_MARKER),
+    "linux-amd64": elf64_le(62, SOMEWHERE_MARKER),
 }
 for platform, data in payloads.items():
     if platform == host:
@@ -98,9 +100,10 @@ for platform, data in payloads.items():
     out.write_bytes(data)
     out.chmod(0o755)
 
-# Mismatched companion: ELF64 x86_64 packaged as linux-arm64 must fail verification.
+# Same-architecture wrong-command companion: ELF64 aarch64 carrying sw-machined identity
+# packaged as linux-arm64 somewhere must fail offline identity verification.
 bad = root / "build-unrelated" / "linux-arm64" / "somewhere"
-bad.write_bytes(elf64_le(62))
+bad.write_bytes(elf64_le(183, MACHINED_MARKER))
 bad.chmod(0o755)
 PY
 

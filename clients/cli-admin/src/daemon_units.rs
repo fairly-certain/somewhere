@@ -36,13 +36,33 @@ pub(crate) struct DaemonPathsLayout {
     pub is_macos: bool,
 }
 
+fn resolve_daemon_store(
+    state_dir: &Path,
+    client_store: &Path,
+    env_store: Option<&Path>,
+) -> PathBuf {
+    if let Some(explicit) = env_store.filter(|p| !p.as_os_str().is_empty()) {
+        return explicit.to_path_buf();
+    }
+    if client_store != state_dir.join("client.sqlite") {
+        return client_store.to_path_buf();
+    }
+    state_dir.join("swd.db")
+}
+
 impl DaemonPathsLayout {
     pub(crate) fn from_ctx(ctx: &CliCtx<'_>) -> CliResult<Self> {
         let home = user_home()?;
+        let env_store = std::env::var_os("SW_STORE").map(PathBuf::from);
+        let store = resolve_daemon_store(
+            &ctx.daemon.state_dir,
+            &ctx.daemon.store,
+            env_store.as_deref(),
+        );
         Ok(Self::for_home(
             home,
             ctx.daemon.state_dir.clone(),
-            ctx.daemon.store.clone(),
+            store,
             ctx.daemon.socket.clone(),
             cfg!(target_os = "macos"),
         ))
@@ -725,5 +745,79 @@ mod tests {
             err.message
         );
         assert!(!state_dir.exists(), "check-only must not create state_dir");
+    }
+
+    #[test]
+    fn resolve_daemon_store_defaults_to_swd_db_and_honors_sw_store() {
+        let state_dir = Path::new("/tmp/sw-state");
+        let client_store = state_dir.join("client.sqlite");
+        let explicit = Path::new("/tmp/custom/store.db");
+
+        assert_eq!(
+            resolve_daemon_store(state_dir, &client_store, None),
+            state_dir.join("swd.db")
+        );
+        assert_eq!(
+            resolve_daemon_store(state_dir, &client_store, Some(Path::new(""))),
+            state_dir.join("swd.db")
+        );
+        assert_eq!(
+            resolve_daemon_store(state_dir, &client_store, Some(explicit)),
+            explicit
+        );
+        assert_eq!(
+            resolve_daemon_store(state_dir, &client_store, Some(&client_store)),
+            client_store
+        );
+    }
+
+    #[test]
+    fn check_only_defaults_to_swd_db_not_client_sqlite() {
+        if std::env::var_os("SW_STORE").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = write_fake_swd(tmp.path());
+        let state_dir = tmp.path().join("state");
+        let expected_store = state_dir.join("swd.db");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(MockRunner {
+            check_store_err: None,
+            calls: Arc::clone(&calls),
+        });
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                output: "json".to_owned(),
+                format: Format::Json,
+                role: Role::Host,
+                ..GlobalOptions::default()
+            },
+            daemon: DaemonPaths {
+                state_dir: state_dir.clone(),
+                store: state_dir.join("client.sqlite"),
+                socket: state_dir.join("sw-api.sock"),
+                ..DaemonPaths::from_env()
+            },
+            runner,
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        cmd_install(&mut ctx, Some(bin.to_str().expect("bin str")), true)
+            .expect("check-only succeeds");
+        let val: Value = serde_json::from_slice(&stdout).expect("output json");
+        assert_eq!(val["store"], expected_store.display().to_string());
+        let recorded = calls.lock().expect("lock calls");
+        let store_idx = recorded[1]
+            .iter()
+            .position(|a| a == "--store")
+            .expect("--store arg present");
+        assert_eq!(
+            recorded[1][store_idx + 1],
+            expected_store.display().to_string()
+        );
     }
 }

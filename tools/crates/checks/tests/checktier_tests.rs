@@ -100,6 +100,26 @@ fn test_crates() -> Vec<Crate> {
             lib: true,
             ..Default::default()
         },
+        Crate {
+            name: "sw-tools-core".into(),
+            dir: "tools/crates/core".into(),
+            lib: true,
+            ..Default::default()
+        },
+        Crate {
+            name: "sw-scorecard".into(),
+            dir: "tools/crates/scorecard".into(),
+            lib: true,
+            deps: vec!["sw-tools-core".into()],
+            ..Default::default()
+        },
+        Crate {
+            name: "sw-eval".into(),
+            dir: "tools/crates/eval".into(),
+            lib: true,
+            deps: vec!["sw-tools-core".into()],
+            ..Default::default()
+        },
     ]
 }
 
@@ -490,7 +510,7 @@ fn dependant_without_library_and_scorecard_chain() {
         "dependants with no library, so no unit tests in smoke: sw-contract-gen",
     );
 
-    let sc = choose_for(Tier::Targeted, &["tools/internal/scorecard/record.go"]);
+    let sc = choose_for(Tier::Targeted, &["tools/crates/scorecard/src/lib.rs"]);
     let chain: Vec<String> = sc
         .steps
         .iter()
@@ -502,6 +522,28 @@ fn dependant_without_library_and_scorecard_chain() {
         vec!["-f", "eval-quick", "descriptor-counts", "scorecard-check"]
     );
     assert_has(&sc, &[SCORECARD_FILE]);
+
+    let ev = choose_for(Tier::Targeted, &["tools/crates/eval/src/lib.rs"]);
+    let ev_chain: Vec<String> = ev
+        .steps
+        .iter()
+        .filter(|s| s.chain == SCORECARD_CHAIN)
+        .map(|s| s.args[s.args.len() - 2].clone())
+        .collect();
+    assert_eq!(ev_chain, vec!["-f", "eval-quick", "scorecard-check"]);
+    assert_has(&ev, &[SCORECARD_FILE]);
+
+    let core = choose_for(Tier::Targeted, &["tools/crates/core/src/lib.rs"]);
+    let core_chain: Vec<String> = core
+        .steps
+        .iter()
+        .filter(|s| s.chain == SCORECARD_CHAIN)
+        .map(|s| s.args[s.args.len() - 2].clone())
+        .collect();
+    assert_eq!(
+        core_chain,
+        vec!["-f", "eval-quick", "descriptor-counts", "scorecard-check"]
+    );
 }
 
 #[test]

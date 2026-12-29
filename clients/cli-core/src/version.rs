@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const PRODUCT: &str = "somewhere";
 /// Canonical primary binary name.
 pub const COMMAND: &str = "somewhere";
+/// Embedded identity marker inspected offline by the updater when verifying release binaries.
+pub const RELEASE_IDENTITY_MARKER: &[u8] = b"\0SW_RELEASE_IDENTITY:v1:somewhere\0";
 
 /// Stable version payload consumed by humans, automation, `smoke_test.py`, and CI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ pub fn map_go_arch(rust_arch: &str) -> &str {
 
 /// Returns the compiled binary's [`VersionInfo`].
 pub fn current() -> VersionInfo {
+    std::hint::black_box(RELEASE_IDENTITY_MARKER.as_ptr());
     let version = option_env!("SOMEWHERE_VERSION").unwrap_or("dev").to_owned();
     let commit = option_env!("SOMEWHERE_COMMIT").unwrap_or("none").to_owned();
     let build_date = option_env!("SOMEWHERE_BUILD_DATE")

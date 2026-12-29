@@ -12,8 +12,8 @@ use sw_client_cli_core::version;
 
 use crate::manifest::{
     CHANNEL_BETA, CHANNEL_CANARY, CHANNEL_LOCAL, CHANNEL_STABLE, ClientRelease, ComponentRelease,
-    MANIFEST_SCHEMA_VERSION, PLATFORMS, PlatformRelease, PromoteOptions, ReleaseManifest,
-    WriteManifestOptions, canonicalize_manifest, channel_rank, default_protocols,
+    MANIFEST_SCHEMA_VERSION, MAX_BUNDLE_ARCHIVE_BYTES, PLATFORMS, PlatformRelease, PromoteOptions,
+    ReleaseManifest, WriteManifestOptions, canonicalize_manifest, channel_rank, default_protocols,
     encode_release_manifest, host_components, is_valid_sha256_hex, parse_release_manifest,
     plain_file_name,
 };
@@ -22,6 +22,7 @@ pub use crate::manifest_binary::{
     file_sha256_and_size, sha256_bytes_hex, verify_architecture, verify_file_digest,
     verify_release_binary, verify_release_component, verify_release_guest_agent,
 };
+use crate::manifest_bundles::{scan_dist_bundles, scan_release_assets_bundles};
 use crate::trust_roots::{VerifiedManifest, VerifyManifestOptions, verify_signed_manifest};
 
 /// Scans `opts.dir` (`dist` or `release-assets`), writes canonical `release-manifest.json`,
@@ -225,13 +226,47 @@ fn verify_promotion_assets(manifest: &ReleaseManifest, dir: &Path) -> CliResult<
         }
         for (id, bundle) in &plat.bundles {
             let want_hex = bundle.archive_sha256.strip_prefix("sha256:").unwrap_or("");
-            if !plain_file_name(&bundle.archive) || !is_valid_sha256_hex(want_hex) {
+            if !plain_file_name(&bundle.archive) {
                 return Err(CliError::new(
                     "SW_UPDATE_PROMOTE_INVALID",
-                    format!("bundle {platform}/{id} has invalid archive metadata"),
+                    format!("bundle {platform}/{id} names no valid archive to promote"),
                 ));
             }
-            let (got_hex, got_size) = file_sha256_and_size(&dir.join(&bundle.archive))?;
+            if !is_valid_sha256_hex(want_hex) {
+                return Err(CliError::new(
+                    "SW_UPDATE_MANIFEST_INVALID",
+                    format!(
+                        "bundle {platform}/{id} has invalid archive_sha256 {:?}",
+                        bundle.archive_sha256
+                    ),
+                ));
+            }
+            if bundle.size <= 0 || bundle.size > MAX_BUNDLE_ARCHIVE_BYTES as i64 {
+                return Err(CliError::new(
+                    "SW_UPDATE_MANIFEST_INVALID",
+                    format!("bundle {platform}/{id} has invalid size {}", bundle.size),
+                ));
+            }
+            let archive_path = dir.join(&bundle.archive);
+            let meta = fs::symlink_metadata(&archive_path).map_err(|e| {
+                let code = if e.kind() == io::ErrorKind::NotFound {
+                    "SW_UPDATE_ASSET_MISSING"
+                } else {
+                    "SW_UPDATE_PROMOTE_INVALID"
+                };
+                CliError::new(
+                    code,
+                    format!("bundle archive {} cannot be opened safely", bundle.archive),
+                )
+                .with_cause(e)
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CliError::new(
+                    "SW_UPDATE_PROMOTE_INVALID",
+                    format!("bundle archive for {platform}/bundle/{id} is not a regular file"),
+                ));
+            }
+            let (got_hex, got_size) = file_sha256_and_size(&archive_path)?;
             if got_size != bundle.size || got_hex != want_hex {
                 return Err(CliError::new(
                     "SW_UPDATE_CHECKSUM_MISMATCH",
@@ -283,11 +318,12 @@ pub(crate) fn scan_dist_layout(
             );
         }
         if !components.is_empty() {
+            let bundles = scan_dist_bundles(&dir.join(platform).join("bundles"))?;
             out.insert(
                 (*platform).to_owned(),
                 PlatformRelease {
                     components,
-                    bundles: BTreeMap::new(),
+                    bundles,
                 },
             );
         }
@@ -336,11 +372,12 @@ fn scan_release_assets_layout(
             );
         }
         if !components.is_empty() {
+            let bundles = scan_release_assets_bundles(dir, platform)?;
             out.insert(
                 (*platform).to_owned(),
                 PlatformRelease {
                     components,
-                    bundles: BTreeMap::new(),
+                    bundles,
                 },
             );
         }

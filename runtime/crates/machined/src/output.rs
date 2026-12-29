@@ -8,6 +8,9 @@ use serde::Serialize;
 use sw_machined_core::fs::sha256_hex;
 use sw_machined_core::protocol::Status;
 
+/// Embedded identity marker inspected offline by the updater when verifying release binaries.
+pub(crate) const RELEASE_IDENTITY_MARKER: &[u8] = b"\0SW_RELEASE_IDENTITY:v1:sw-machined\0";
+
 /// Embedded Linux host runtime installer script.
 pub(crate) const EMBEDDED_INSTALL_RUNTIME_LINUX: &[u8] =
     include_bytes!("../../../../clients/assets/host/install-runtime-linux.sh");
@@ -63,6 +66,7 @@ pub(crate) struct VersionInfo {
 impl VersionInfo {
     /// Returns this binary's compile-time build identity.
     pub(crate) fn current() -> Self {
+        std::hint::black_box(RELEASE_IDENTITY_MARKER.as_ptr());
         let os = match std::env::consts::OS {
             "macos" => "darwin",
             other => other,

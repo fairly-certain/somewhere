@@ -2,18 +2,16 @@ name: Somewhere fuzz
 
 # The seed corpora run as ordinary tests in Somewhere CI. This job explores beyond
 # them on a schedule, because parsers of guest and provider output fail on
-# inputs nobody thought to write down. The mutants job beside it is the mutants
-# report of sw-kernel (development-loop-plan.md, phase 6 item 8): the checks
-# no kernel test can fail. It has no schedule: it runs only when someone starts
-# it by hand with the mutants input.
+# inputs nobody thought to write down. The former Go fuzz targets lived in
+# clients/cli and were retired with it; rust-fuzz covers fuzz/. The mutants job
+# beside it is the mutants report of sw-kernel (development-loop-plan.md,
+# phase 6 item 8): the checks no kernel test can fail. It has no schedule: it
+# runs only when someone starts it by hand with the mutants input.
 on:
   schedule:
     - cron: "0 8 * * 1"
   workflow_dispatch:
     inputs:
-      fuzztime:
-        description: "Time per Go fuzz target (Go duration)"
-        default: "2m"
       mutants:
         description: "Run the mutants report of sw-kernel instead of the fuzz targets (hours)"
         type: boolean
@@ -26,37 +24,6 @@ env:
   GOPRIVATE: github.com/fairly-certain/*
 
 jobs:
-  go-fuzz:
-    if: github.event_name == 'schedule' || !inputs.mutants
-    runs-on: coreload-fast-2core-4thread-8gb
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: runtime/go.mod
-          # Kept disabled here: this repo is public while somewhere-net is private, and
-          # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
-          cache: false
-      - name: Download pinned private Go module
-        env:
-          SOMEWHERE_NET_READ_KEY: ${{ secrets.SOMEWHERE_NET_READ_KEY }}
-        run: bash .github/scripts/download-net.sh
-      - name: Fuzz every target
-        env:
-          FUZZTIME: ${{ inputs.fuzztime || '2m' }}
-        run: make fuzz
-      - name: Keep failing inputs as regression seeds
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: fuzz-failures
-          path: |
-            runtime/**/testdata/fuzz/**
-            tools/**/testdata/fuzz/**
-          if-no-files-found: ignore
-
   # Uses floating nightly + libFuzzer sanitizer instrumentation (cargo +nightly fuzz), so
   # mr-boxington (mbx) caching is intentionally skipped here.
   rust-fuzz:

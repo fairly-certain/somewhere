@@ -84,6 +84,11 @@ pub(crate) fn scorecard_lines(
         .collect();
     let reach = |roots: &[&str]| -> Vec<String> {
         let mut who = daemon.clone();
+        for name in changed {
+            if roots.contains(&name.as_str()) && !who.contains(name) {
+                who.push(name.clone());
+            }
+        }
         let mut graph = BTreeSet::new();
         for root in roots {
             graph.insert(*root);

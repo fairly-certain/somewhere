@@ -212,6 +212,7 @@ where
     let poll = Duration::from_millis(50);
     let mut cancel_sent = false;
     let mut cancel_sent_ms: Option<i64> = None;
+    let mut last_attempt_answered = String::new();
 
     let result = loop {
         if cancel.load(Ordering::Acquire) {
@@ -246,17 +247,26 @@ where
                     && frame.data.contains("\"wait\"")
                     && let Ok(current) = client.hydrated_operation(op_id)
                     && !current.terminal
+                    && !is_terminal_state(&current.state)
                     && let Some(prompt) = extract_interaction_prompt(&current)
-                    && (non_interactive || !io.interactive_stdin || prompt.attempt.is_empty())
+                    && (prompt.attempt.is_empty() || prompt.attempt != last_attempt_answered)
                 {
-                    break Err(interaction_error(
-                        client,
-                        op_id,
-                        &current,
-                        &prompt.attempt,
-                        &prompt.kind,
-                        &prompt.purpose,
-                    ));
+                    if non_interactive || !io.interactive_stdin || prompt.attempt.is_empty() {
+                        break Err(interaction_error(
+                            client,
+                            op_id,
+                            &current,
+                            &prompt.attempt,
+                            &prompt.kind,
+                            &prompt.purpose,
+                        ));
+                    }
+                    if let Err(err) =
+                        client.handle_terminal_prompt(op_id, &current, &prompt, non_interactive, io)
+                    {
+                        break Err(err);
+                    }
+                    last_attempt_answered = prompt.attempt;
                 }
             }
             Ok(StreamEvent::Operation(op)) => {
@@ -264,16 +274,24 @@ where
                     break client.hydrated_operation(op_id);
                 }
                 if let Some(prompt) = extract_interaction_prompt(&op)
-                    && (non_interactive || !io.interactive_stdin || prompt.attempt.is_empty())
+                    && (prompt.attempt.is_empty() || prompt.attempt != last_attempt_answered)
                 {
-                    break Err(interaction_error(
-                        client,
-                        op_id,
-                        &op,
-                        &prompt.attempt,
-                        &prompt.kind,
-                        &prompt.purpose,
-                    ));
+                    if non_interactive || !io.interactive_stdin || prompt.attempt.is_empty() {
+                        break Err(interaction_error(
+                            client,
+                            op_id,
+                            &op,
+                            &prompt.attempt,
+                            &prompt.kind,
+                            &prompt.purpose,
+                        ));
+                    }
+                    if let Err(err) =
+                        client.handle_terminal_prompt(op_id, &op, &prompt, non_interactive, io)
+                    {
+                        break Err(err);
+                    }
+                    last_attempt_answered = prompt.attempt;
                 }
             }
             Ok(StreamEvent::State(StreamState::Ended { reason })) => {
@@ -345,22 +363,47 @@ pub(crate) fn render_lifecycle_outcome(
     no_wait: bool,
     op: &OperationRecord,
 ) -> CliResult<()> {
+    let failed =
+        !no_wait && (op.terminal || is_terminal_state(&op.state)) && op.state != "succeeded";
     if ctx.opts.format == Format::Jsonl && !no_wait {
-        if is_terminal_state(&op.state) && op.state != "succeeded" {
+        if failed {
             return Err(operation_failure_error(op));
         }
         return Ok(());
     }
     if ctx.opts.format.is_structured() {
-        return crate::helpers::write_structured(ctx, &crate::helpers::parse_operation_body(op));
+        let payload = if failed || no_wait {
+            crate::helpers::parse_operation_body(op)
+        } else {
+            let res = crate::helpers::operation_result_value(op);
+            if let Some(inner) = res
+                .get("machine")
+                .and_then(|m| m.get("result"))
+                .filter(|v| !v.is_null())
+            {
+                inner.clone()
+            } else if !res.is_null() {
+                res
+            } else {
+                crate::helpers::parse_operation_body(op)
+            }
+        };
+        crate::helpers::write_structured(ctx, &payload)?;
+        if failed {
+            return Err(operation_failure_error(op));
+        }
+        return Ok(());
     }
     if ctx.opts.format == Format::Quiet || ctx.opts.quiet {
+        if failed {
+            return Err(operation_failure_error(op));
+        }
         return crate::helpers::write_line(&mut *ctx.io.stdout, &op.id);
     }
     if no_wait {
         return Ok(());
     }
-    if is_terminal_state(&op.state) && op.state != "succeeded" {
+    if failed {
         return Err(operation_failure_error(op));
     }
     let res = crate::helpers::operation_result_value(op);
@@ -486,8 +529,113 @@ fn interaction_error(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use sw_client_cli_core::context::{CliCtx, CliIo, DaemonPaths, GlobalOptions};
+    use sw_client_cli_core::output::Format;
+    use sw_client_cli_core::process::ExecRunner;
+    use sw_client_core::OperationRecord;
 
-    use super::intent_arguments_match;
+    use super::{intent_arguments_match, render_lifecycle_outcome};
+
+    fn sample_op(state: &str, terminal: bool, body: serde_json::Value) -> OperationRecord {
+        OperationRecord {
+            id: "op_test_1".to_owned(),
+            capability: Some("machine.create.v1".to_owned()),
+            state: state.to_owned(),
+            cursor: None,
+            epoch: Some(1),
+            cancel_requested: false,
+            terminal,
+            authority: None,
+            body: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn render_lifecycle_outcome_emits_inner_result_on_success_and_fails_on_error() {
+        let op_ok = sample_op(
+            "succeeded",
+            true,
+            json!({
+                "id": "op_test_1",
+                "state": "succeeded",
+                "result": {
+                    "machine": {
+                        "result": {
+                            "machine": "apple/int-1",
+                            "action": "created",
+                            "branch": "INT-1"
+                        }
+                    }
+                }
+            }),
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdin = std::io::empty();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                format: Format::Json,
+                output: "json".to_owned(),
+                ..GlobalOptions::default()
+            },
+            daemon: DaemonPaths::default(),
+            runner: Arc::new(ExecRunner),
+            io: CliIo::new(&mut stdin, &mut out, &mut err),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        render_lifecycle_outcome(&mut ctx, "machine.create.v1", "apple/int-1", false, &op_ok)
+            .expect("ok");
+        let val: serde_json::Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(val["machine"], "apple/int-1");
+        assert_eq!(val["action"], "created");
+        assert!(val.get("id").is_none());
+
+        let op_fail = sample_op(
+            "failed",
+            true,
+            json!({
+                "id": "op_test_1",
+                "state": "failed",
+                "result": { "error": { "code": "SW_BOOM", "message": "boom" } }
+            }),
+        );
+        for fmt in [Format::Json, Format::Yaml, Format::Quiet] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut stdin = std::io::empty();
+            let mut ctx = CliCtx {
+                opts: GlobalOptions {
+                    format: fmt,
+                    output: fmt.as_str().to_owned(),
+                    quiet: fmt == Format::Quiet,
+                    ..GlobalOptions::default()
+                },
+                daemon: DaemonPaths::default(),
+                runner: Arc::new(ExecRunner),
+                io: CliIo::new(&mut stdin, &mut out, &mut err),
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let res = render_lifecycle_outcome(
+                &mut ctx,
+                "machine.create.v1",
+                "apple/int-1",
+                false,
+                &op_fail,
+            );
+            assert!(res.is_err(), "expected error in {fmt:?}");
+            if matches!(fmt, Format::Json | Format::Yaml) {
+                let text = String::from_utf8(out).expect("utf8");
+                assert!(
+                    text.contains("SW_BOOM"),
+                    "missing payload in {fmt:?}: {text}"
+                );
+            } else {
+                assert!(out.is_empty(), "quiet failure should not print id");
+            }
+        }
+    }
 
     #[test]
     fn intent_arguments_match_ignores_resource_generation_when_both_present() {

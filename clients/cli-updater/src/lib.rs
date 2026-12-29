@@ -20,6 +20,7 @@ pub mod links;
 pub mod links_trust;
 pub mod manifest;
 pub mod manifest_binary;
+mod manifest_bundles;
 pub mod manifest_verify;
 pub mod release_bundle;
 mod release_bundle_hello;

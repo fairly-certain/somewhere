@@ -128,6 +128,9 @@ fn verify_refusal_cases() {
             };
             let _ = run_bin("/sw-machined", false, Some("host"), args);
             let _ = run_bin("/somewhere", false, Some("host"), args);
+            if case == "fifo" {
+                let _ = run_bin("/somewhere", false, None, args);
+            }
         }
         let after = fs::symlink_metadata(MARKER_PATH).expect("lstat after");
         assert_eq!(before.ino(), after.ino(), "{case}: refusal replaced inode");

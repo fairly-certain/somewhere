@@ -91,15 +91,73 @@ pub fn current() -> Role {
 
 /// Detects the current role and its source (`"env"`, `"marker"`, `"darwin"`, or `"default"`).
 pub fn current_with_source() -> (Role, &'static str) {
+    current_role_at(Path::new(MARKER_PATH))
+}
+
+/// Detects the current role and its source against `marker_path` without blocking on FIFOs
+/// or following symlinks on Unix.
+pub fn current_role_at(marker_path: &Path) -> (Role, &'static str) {
     let lookup = |k: &str| std::env::var(k).ok();
-    let reader = |p: &Path| std::fs::read(p);
+    let reader = read_marker_safe;
     let opts = RoleOptions {
         goos: go_os(),
         lookup_env: &lookup,
         read_file: &reader,
-        marker_path: Path::new(MARKER_PATH),
+        marker_path,
     };
     detect(&opts)
+}
+
+#[cfg(unix)]
+fn read_marker_safe(marker_path: &Path) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::io::{Error, ErrorKind, Read as _};
+
+    let file_flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let fd = {
+        let file_name = marker_path
+            .file_name()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "role marker has no file name"))?;
+        let parent = marker_path.parent().unwrap_or_else(|| Path::new("/"));
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root = if parent.is_absolute() { "/" } else { "." };
+        let mut dir_fd = openat(rustix::fs::CWD, root, dir_flags, Mode::empty())
+            .map_err(|e| Error::from_raw_os_error(e.raw_os_error()))?;
+        for component in parent.components() {
+            if let std::path::Component::Normal(name) = component {
+                dir_fd = openat(&dir_fd, name, dir_flags, Mode::empty())
+                    .map_err(|e| Error::from_raw_os_error(e.raw_os_error()))?;
+            }
+        }
+        openat(&dir_fd, file_name, file_flags, Mode::empty())
+            .map_err(|e| Error::from_raw_os_error(e.raw_os_error()))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fd = openat(rustix::fs::CWD, marker_path, file_flags, Mode::empty())
+        .map_err(|e| Error::from_raw_os_error(e.raw_os_error()))?;
+
+    let info = fstat(&fd).map_err(|e| Error::from_raw_os_error(e.raw_os_error()))?;
+    if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "role marker is not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::from(fd).take(17).read_to_end(&mut buf)?;
+    if buf.len() > 16 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "role marker exceeds 16 bytes",
+        ));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_marker_safe(marker_path: &Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(marker_path)
 }
 
 /// Inspection state of the Linux `/etc/somewhere/role` host marker.
@@ -457,5 +515,70 @@ mod tests {
             }),
             (Role::Guest, "default")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_role_at_fifo_does_not_block() {
+        use rustix::fs::{FileType, Mode, OFlags, mknodat, openat};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_fd = openat(
+            rustix::fs::CWD,
+            tmp.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open tempdir");
+        mknodat(
+            &dir_fd,
+            "role",
+            FileType::Fifo,
+            Mode::from_raw_mode(0o644),
+            0,
+        )
+        .expect("mkfifo role");
+        let fifo = tmp.path().join("role");
+
+        let err = read_marker_safe(&fifo).expect_err("FIFO must be refused without blocking");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let env_none = |_: &str| None;
+        let reader = read_marker_safe;
+        assert_eq!(
+            detect(&RoleOptions {
+                goos: "linux",
+                lookup_env: &env_none,
+                read_file: &reader,
+                marker_path: &fifo,
+            }),
+            (Role::Guest, "default")
+        );
+
+        let (role, source) = current_role_at(&fifo);
+        if std::env::var_os("SOMEWHERE_ROLE").is_none() {
+            let expected = if go_os() == "darwin" {
+                (Role::Host, "darwin")
+            } else {
+                (Role::Guest, "default")
+            };
+            assert_eq!((role, source), expected);
+        }
+
+        let target = tmp.path().join("real-role");
+        std::fs::write(&target, b"host\n").expect("write target");
+        let link = tmp.path().join("role-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink role");
+        assert!(read_marker_safe(&link).is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            let real_dir = tmp.path().join("real-dir");
+            std::fs::create_dir(&real_dir).expect("create real-dir");
+            std::fs::write(real_dir.join("role"), b"host\n").expect("write dir role");
+            let sym_dir = tmp.path().join("sym-dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).expect("symlink dir");
+            assert!(read_marker_safe(&sym_dir.join("role")).is_err());
+        }
     }
 }

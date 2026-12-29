@@ -76,7 +76,7 @@ pub fn forge_lane_check(
     )?);
     let Some(tool) = check_tool(&common, "sw-lane", out, cancel)? else {
         return Err(LandError::Message(format!(
-            "the primary checkout {} has no committed tools/cmd/sw-lane",
+            "the primary checkout {} has no committed tools/crates/lane/Cargo.toml or tools/cmd/sw-lane",
             primary.display()
         )));
     };

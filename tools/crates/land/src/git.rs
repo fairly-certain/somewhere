@@ -427,6 +427,25 @@ pub(crate) fn kill_group_pid(_pgid: u32) -> bool {
     false
 }
 
+/// Returns true when `refs/heads/main` contains the committed Rust crate or legacy Go entrypoint
+/// for check tool `tool`, matching `tools/scripts/lib/check-tool.sh`.
+pub(crate) fn check_tool_present_on_main(primary: &Path, tool: &str) -> bool {
+    let rust_crate = match tool {
+        "sw-lane" => Some("lane"),
+        "sw-land" => Some("land"),
+        "sw-register" => Some("register"),
+        _ => None,
+    };
+    if let Some(crate_dir) = rust_crate {
+        let rust_probe = format!("refs/heads/main:tools/crates/{crate_dir}/Cargo.toml");
+        if git_exact(primary, &[], &["cat-file", "-e", &rust_probe]).is_ok() {
+            return true;
+        }
+    }
+    let go_probe = format!("refs/heads/main:tools/cmd/{tool}/main.go");
+    git_exact(primary, &[], &["cat-file", "-e", &go_probe]).is_ok()
+}
+
 /// Builds a check tool from `refs/heads/main`'s committed tree using `check-tool.sh`.
 pub(crate) fn check_tool(
     common: &Path,
@@ -437,8 +456,7 @@ pub(crate) fn check_tool(
     let primary = common
         .parent()
         .ok_or_else(|| LandError::Message(format!("no parent for {}", common.display())))?;
-    let probe = format!("refs/heads/main:tools/cmd/{tool}/main.go");
-    if git_exact(primary, &[], &["cat-file", "-e", &probe]).is_err() {
+    if !check_tool_present_on_main(primary, tool) {
         return Ok(None);
     }
     let script = primary

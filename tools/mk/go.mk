@@ -126,6 +126,12 @@ build-all: build-cross
 
 build-cross:
 	mkdir -p dist/darwin-arm64 dist/linux-arm64 dist/linux-amd64
+	# sw-netd and sw-vpnd cross-build for all 3 targets via Go, while somewhere, sw, and
+	# sw-machined build natively via Cargo for HOST_PLATFORM (matching somewhere-release.yml).
+	# Remove stale non-host companions left over from older Go checkouts.
+	rm -f dist/darwin-arm64/somewhere dist/darwin-arm64/sw dist/darwin-arm64/sw-machined \
+		dist/linux-arm64/somewhere dist/linux-arm64/sw dist/linux-arm64/sw-machined \
+		dist/linux-amd64/somewhere dist/linux-amd64/sw dist/linux-amd64/sw-machined
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/darwin-arm64/sw-netd" ./cmd/sw-netd
 	@if [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw-netd dist/darwin-arm64/sw-netd && codesign --verify --strict dist/darwin-arm64/sw-netd; fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(RUNTIME_LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-netd" ./cmd/sw-netd

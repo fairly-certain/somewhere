@@ -17,6 +17,8 @@ use crate::skills_cmd::{
 };
 
 const SUPPORTED_CLIENTS: &[&str] = &["claude", "codex", "opencode", "cursor", "pi", "omp"];
+const GRANT_WAIT_TIMEOUT_MS: i64 = 60_000;
+const GRANT_POLL_INTERVAL_MS: u64 = 25;
 
 pub(crate) fn setup_command() -> Command {
     Command::new("setup")
@@ -255,47 +257,19 @@ pub(crate) fn dispatch_grant(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResul
             submission.refusal.as_ref(),
         ));
     }
-    let mut op = submission.operation.ok_or_else(|| {
+    let op = submission.operation.ok_or_else(|| {
         CliError::new("SW_DAEMON_PROTOCOL", "accepted grant carried no operation")
     })?;
     let op_id = op.id.clone();
 
-    let body: Value = loop {
-        let parsed: Value = serde_json::from_str(&op.body).map_err(|e| {
-            CliError::new("SW_DAEMON_PROTOCOL", format!("decode grant operation: {e}"))
-        })?;
-        if op.terminal {
-            if op.state == "succeeded" {
-                break parsed;
-            }
-            let err_obj = parsed.pointer("/result/error");
-            let code = err_obj
-                .and_then(|e| e.get("reason").or_else(|| e.get("code")))
-                .and_then(Value::as_str)
-                .unwrap_or("SW_GRANT_FAILED");
-            let msg = err_obj
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("delegation grant failed");
-            return Err(CliError::new(code.to_owned(), msg).with_operation(&op_id));
-        }
-        if op.state == "waiting" {
-            let waiting_on = parsed.pointer("/waiting/on").and_then(Value::as_str);
-            if waiting_on == Some("time") {
-                break parsed;
-            }
-            return Err(CliError::new(
-                "SW_APPROVAL_REQUIRED",
-                format!("grant {op_id} is waiting for approval"),
-            )
-            .with_operation(&op_id)
-            .with_hint(format!(
-                "Answer it with `sw operation answer {op_id} --once`."
-            )));
-        }
-        SystemClock.sleep_ms(25);
-        op = client.operation_raw(&op_id)?;
-    };
+    let body = poll_grant_operation(
+        op,
+        &op_id,
+        &ctx.cancel,
+        &SystemClock,
+        GRANT_WAIT_TIMEOUT_MS,
+        |id| client.operation_raw(id),
+    )?;
 
     let granted_by = body
         .get("decisions")
@@ -323,4 +297,182 @@ pub(crate) fn dispatch_grant(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResul
         "Delegated {ceiling} to {run} until {expires_ts}"
     );
     encode(ctx.io.stdout, Format::Json, &out)
+}
+
+fn poll_grant_operation(
+    mut op: sw_client_core::OperationRecord,
+    op_id: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    clock: &dyn sw_client_core::HostClock,
+    timeout_ms: i64,
+    mut fetch_op: impl FnMut(&str) -> CliResult<sw_client_core::OperationRecord>,
+) -> CliResult<Value> {
+    use std::sync::atomic::Ordering;
+    use sw_client_cli_core::error::EXIT_OPERATION_CANCELLED;
+
+    let deadline_ms = clock.now_ms().saturating_add(timeout_ms);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(
+                CliError::new("SW_OPERATION_CANCELLED", "operation cancelled")
+                    .with_operation(op_id)
+                    .with_exit_code(EXIT_OPERATION_CANCELLED),
+            );
+        }
+        let parsed: Value = serde_json::from_str(&op.body).map_err(|e| {
+            CliError::new("SW_DAEMON_PROTOCOL", format!("decode grant operation: {e}"))
+        })?;
+        if op.terminal {
+            if op.state == "succeeded" {
+                return Ok(parsed);
+            }
+            let err_obj = parsed.pointer("/result/error");
+            let code = err_obj
+                .and_then(|e| e.get("reason").or_else(|| e.get("code")))
+                .and_then(Value::as_str)
+                .unwrap_or("SW_GRANT_FAILED");
+            let msg = err_obj
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("delegation grant failed");
+            return Err(CliError::new(code.to_owned(), msg).with_operation(op_id));
+        }
+        if op.state == "waiting" {
+            let waiting_on = parsed.pointer("/waiting/on").and_then(Value::as_str);
+            if waiting_on == Some("time") {
+                return Ok(parsed);
+            }
+            return Err(CliError::new(
+                "SW_APPROVAL_REQUIRED",
+                format!("grant {op_id} is waiting for approval"),
+            )
+            .with_operation(op_id)
+            .with_hint(format!(
+                "Answer it with `sw operation answer {op_id} --once`."
+            )));
+        }
+        let remaining_ms = deadline_ms.saturating_sub(clock.now_ms());
+        if remaining_ms <= 0 {
+            return Err(CliError::new(
+                "SW_GRANT_TIMEOUT",
+                format!("timed out waiting for delegation grant {op_id} to take effect"),
+            )
+            .with_operation(op_id));
+        }
+        let sleep_ms = GRANT_POLL_INTERVAL_MS.min(u64::try_from(remaining_ms).unwrap_or(0));
+        clock.sleep_ms(sleep_ms);
+        op = fetch_op(op_id)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    use sw_client_cli_core::error::EXIT_OPERATION_CANCELLED;
+    use sw_client_core::{HostClock, OperationRecord};
+
+    use super::*;
+
+    struct ManualClock {
+        now_ms: AtomicI64,
+        sleeps: AtomicUsize,
+    }
+
+    impl ManualClock {
+        fn new(start_ms: i64) -> Self {
+            Self {
+                now_ms: AtomicI64::new(start_ms),
+                sleeps: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HostClock for ManualClock {
+        fn now_ms(&self) -> i64 {
+            self.now_ms.load(Ordering::Acquire)
+        }
+
+        fn sleep_ms(&self, ms: u64) {
+            self.sleeps.fetch_add(1, Ordering::AcqRel);
+            let delta = i64::try_from(ms).unwrap_or(i64::MAX);
+            self.now_ms.fetch_add(delta, Ordering::AcqRel);
+        }
+    }
+
+    fn running_op(id: &str) -> OperationRecord {
+        OperationRecord {
+            id: id.to_owned(),
+            state: "running".to_owned(),
+            cursor: None,
+            capability: None,
+            authority: None,
+            epoch: None,
+            cancel_requested: false,
+            terminal: false,
+            body: "{}".to_owned(),
+        }
+    }
+
+    #[test]
+    fn poll_grant_respects_cancel_flag() {
+        let cancel = AtomicBool::new(true);
+        let clock = ManualClock::new(1_000);
+        let mut fetches = 0usize;
+        let err = poll_grant_operation(
+            running_op("op-1"),
+            "op-1",
+            &cancel,
+            &clock,
+            GRANT_WAIT_TIMEOUT_MS,
+            |_| {
+                fetches += 1;
+                Ok(running_op("op-1"))
+            },
+        )
+        .expect_err("cancelled grant must fail");
+        assert_eq!(err.code, "SW_OPERATION_CANCELLED");
+        assert_eq!(err.status, EXIT_OPERATION_CANCELLED);
+        assert_eq!(err.operation.as_deref(), Some("op-1"));
+        assert_eq!(fetches, 0);
+        assert_eq!(clock.sleeps.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn poll_grant_times_out_at_deadline() {
+        let cancel = AtomicBool::new(false);
+        let clock = ManualClock::new(0);
+        let mut fetches = 0usize;
+        let err = poll_grant_operation(running_op("op-2"), "op-2", &cancel, &clock, 60, |_| {
+            fetches += 1;
+            Ok(running_op("op-2"))
+        })
+        .expect_err("grant past deadline must time out");
+        assert_eq!(err.code, "SW_GRANT_TIMEOUT");
+        assert_eq!(err.operation.as_deref(), Some("op-2"));
+        assert_eq!(clock.now_ms(), 60);
+        assert_eq!(fetches, 3);
+    }
+
+    #[test]
+    fn poll_grant_returns_on_waiting_for_time() {
+        let cancel = AtomicBool::new(false);
+        let clock = ManualClock::new(0);
+        let body = poll_grant_operation(
+            running_op("op-3"),
+            "op-3",
+            &cancel,
+            &clock,
+            GRANT_WAIT_TIMEOUT_MS,
+            |id| {
+                let mut op = running_op(id);
+                op.state = "waiting".to_owned();
+                op.body = r#"{"waiting":{"on":"time"},"decisions":["dec-1"]}"#.to_owned();
+                Ok(op)
+            },
+        )
+        .expect("waiting on time must return");
+        assert_eq!(body["decisions"][0], "dec-1");
+        assert_eq!(clock.now_ms(), 25);
+    }
 }

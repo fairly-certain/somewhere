@@ -45,10 +45,10 @@ state=/var/lib/sw-machined
 unit=/etc/systemd/system/sw-machined.service
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
-# The build reads the working tree, so the tree under runtime must be the commit
+# The build reads the working tree, so every input to sw-machined must match the commit
 # exactly: no modified, staged or untracked file.
-dirty="$(git status --porcelain --untracked-files=all -- runtime)"
-[[ -z "$dirty" ]] || { printf 'refused: files under runtime differ from the commit, so the runtime would not be the code it names:\n%s\n' "$dirty" >&2; exit 2; }
+dirty="$(git status --porcelain --untracked-files=all -- runtime clients/assets/host core guest/guest-protocol Cargo.toml Cargo.lock)"
+[[ -z "$dirty" ]] || { printf 'refused: files under sw-machined build inputs differ from the commit, so the runtime would not be the code it names:\n%s\n' "$dirty" >&2; exit 2; }
 commit="$(git rev-parse --short=8 HEAD)"
 saved="$state/sw-machined.service.before-install-$commit"
 copy="$state/runtime.db.before-install-$commit"

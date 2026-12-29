@@ -84,37 +84,30 @@ func unaccounted(t *testing.T, h *gates.Harness) []string {
 	return out
 }
 
-// fleetOnceRead waits until the daemon's first read of the host is in, verifying
-// `somewhere fleet -o json` answers cleanly alongside the machines View.
-func fleetOnceRead(t *testing.T, h *gates.Harness) []json.RawMessage {
+// fleetOnceRead is the fleet once the daemon's first read of the host is in, as somewhere fleet
+// folds it from the machines View.
+func fleetOnceRead(t *testing.T, h *gates.Harness) contract.Fleet {
 	t.Helper()
 	intents := t.TempDir()
 	var r ran
-	var machines []json.RawMessage
+	var out contract.Fleet
 	if !wait.ForEvery(10*time.Second, 20*time.Millisecond, func() bool {
 		if r = forge(h, intents, "fleet", "-o", "json"); r.err != nil {
 			return false
 		}
-		var out struct {
-			Machines []json.RawMessage `json:"machines"`
-		}
+		out = contract.Fleet{}
 		if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
 			t.Fatal(err)
 		}
-		status, data, err := h.Do(http.MethodGet, "/v1/views/machines", nil)
-		if err != nil || status != http.StatusOK {
-			return false
+		read := len(out.Hosts) > 0
+		for _, host := range out.Hosts {
+			read = read && host.Status != contract.HostStatusEmpty
 		}
-		var view contract.View
-		if err := json.Unmarshal(data, &view); err != nil {
-			return false
-		}
-		machines = out.Machines
-		return len(view.Coverage) > 0 && len(machines) > 0
+		return read
 	}) {
 		t.Fatalf("no read of the host arrived: %v\n%s\n%s", r.err, r.stdout, r.stderr)
 	}
-	return machines
+	return out
 }
 
 // byKey polls GET /v1/intents/{key} until its Operation settles.
@@ -164,8 +157,12 @@ func TestForgedServesTheMachinesAndWakesByIntent(t *testing.T) {
 	intents := t.TempDir()
 
 	listed := fleetOnceRead(t, h)
-	if len(listed) != 2 {
-		t.Fatalf("fleet listed %d machines, want 2: %s", len(listed), listed)
+	if len(listed.Hosts) != 1 {
+		t.Fatalf("fleet %+v", listed)
+	}
+	if host := listed.Hosts[0]; host.Name != "gate" || !host.Local || host.Status != contract.HostStatusOk || len(host.Machines) != 2 ||
+		host.Backend == nil || *host.Backend != "firecracker" {
+		t.Fatalf("this host %+v", host)
 	}
 	if got := unaccounted(t, h); !slices.Equal(got, []string{"firecracker/int-9299"}) {
 		t.Fatalf("the running machine this daemon never started is not the one unaccounted: %v", got)

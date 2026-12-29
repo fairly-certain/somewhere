@@ -304,6 +304,23 @@ impl DaemonClient {
         result
     }
 
+    /// Handles an interactive approval or interaction prompt on the terminal for a waiting
+    /// operation, submitting the user's answer to the daemon.
+    pub fn handle_terminal_prompt(
+        &self,
+        op_id: &str,
+        op: &OperationRecord,
+        prompt: &InteractionPrompt,
+        non_interactive: bool,
+        io: &mut CliIo<'_>,
+    ) -> CliResult<()> {
+        let opts = FollowOptions {
+            non_interactive,
+            ..FollowOptions::default()
+        };
+        self.handle_waiting(op_id, op, prompt, &opts, io)
+    }
+
     fn handle_waiting(
         &self,
         op_id: &str,

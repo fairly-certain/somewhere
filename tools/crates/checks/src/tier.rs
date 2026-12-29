@@ -342,16 +342,10 @@ pub const NAMES_CATALOGUE: &str = "clients/assets/skills-catalogue.yaml";
 
 /// Go packages that generate or hold capability-name constants.
 pub const NAMES_PACKAGES: &[&str] = &[];
-/// Go roots for scripted evaluation scorecard measures.
-pub const EVAL_ROOTS: &[&str] = &[
-    "github.com/fairly-certain/somewhere/tools/cmd/sw-eval",
-    "github.com/fairly-certain/somewhere/tools/cmd/sw-scorecard",
-];
-/// Go roots for descriptor-count scorecard measures.
-pub const DESCRIPTOR_ROOTS: &[&str] = &[
-    "github.com/fairly-certain/somewhere/tools/internal/scorecard",
-    "github.com/fairly-certain/somewhere/tools/cmd/sw-scorecard",
-];
+/// Rust crate roots for scripted evaluation scorecard measures.
+pub const EVAL_ROOTS: &[&str] = &["sw-eval", "sw-scorecard", "sw-tools-core"];
+/// Rust crate roots for descriptor-count scorecard measures.
+pub const DESCRIPTOR_ROOTS: &[&str] = &["sw-scorecard", "sw-tools-core"];
 
 /// Data files outside any Go package mapped to the Go packages whose tests read them.
 pub const DATA_READERS: &[(&str, &[&str])] = &[

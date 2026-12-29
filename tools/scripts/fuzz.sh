@@ -9,11 +9,13 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 fuzztime="${FUZZTIME:-10s}"
 pattern="${FUZZ:-^Fuzz}"
 failed=0
+found=0
 ran=0
 
 for mod in runtime tools; do
   while IFS= read -r package; do
     while IFS= read -r target; do
+      found=$((found + 1))
       [[ "$target" =~ $pattern ]] || continue
       ran=$((ran + 1))
       echo "==> ${package#github.com/fairly-certain/somewhere/} ${target} (${fuzztime})"
@@ -24,6 +26,10 @@ for mod in runtime tools; do
   done < <(cd "$repo_root/$mod" && go list ./...)
 done
 
+if [[ "$found" -eq 0 ]]; then
+  echo "fuzz: no Go fuzz targets found in runtime/ or tools/ (Rust fuzz targets run via make rust-fuzz)"
+  exit 0
+fi
 if [[ "$ran" -eq 0 ]]; then
   echo "no fuzz targets match ${pattern}" >&2
   exit 1

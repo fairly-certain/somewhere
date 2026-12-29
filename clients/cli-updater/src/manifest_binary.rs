@@ -263,9 +263,54 @@ pub fn verify_architecture(path: &Path, platform: &str) -> CliResult<()> {
     Ok(())
 }
 
-/// Verifies a release CLI binary (`somewhere`/`sw`), skipping Go buildinfo for Rust binaries.
+// Constructed at runtime so the verifier binary itself does not embed another component's
+// contiguous identity marker or legacy Go command path in `.rodata`.
+fn identity_marker(component: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(26 + component.len());
+    out.extend_from_slice(std::hint::black_box(b"\0SW_RELEASE_IDENTITY:v1:"));
+    out.extend_from_slice(std::hint::black_box(component.as_bytes()));
+    out.push(0);
+    out
+}
+
+fn legacy_go_path(suffix: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(36 + suffix.len());
+    out.extend_from_slice(std::hint::black_box(
+        b"github.com/fairly-certain/somewhere/",
+    ));
+    out.extend_from_slice(std::hint::black_box(suffix.as_bytes()));
+    out
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn verify_binary_identity(path: &Path, component: &str, markers: &[Vec<u8>]) -> CliResult<()> {
+    let bytes = read_bounded_binary(path)?;
+    if markers.iter().any(|m| contains_bytes(&bytes, m)) {
+        return Ok(());
+    }
+    Err(CliError::new(
+        "SW_UPDATE_BINARY_IDENTITY_MISMATCH",
+        format!(
+            "release binary {} does not carry the expected {component} identity marker",
+            path.display()
+        ),
+    ))
+}
+
+/// Verifies a release CLI binary (`somewhere`/`sw`) architecture and command identity offline.
 pub fn verify_release_binary(path: &Path, platform: &str) -> CliResult<()> {
-    verify_architecture(path, platform)
+    verify_architecture(path, platform)?;
+    verify_binary_identity(
+        path,
+        "somewhere",
+        &[
+            identity_marker("somewhere"),
+            legacy_go_path("clients/cli/cmd/"),
+        ],
+    )
 }
 
 const GUEST_AGENT_IDENTITY_SECTION: &str = ".sw.guestd";
@@ -558,6 +603,25 @@ pub fn verify_release_component(path: &Path, platform: &str, component: &str) ->
     match component {
         "somewhere" | "sw" => verify_release_binary(path, platform),
         "sw-guestd" => verify_release_guest_agent(path, platform),
+        "sw-machined" => {
+            verify_architecture(path, platform)?;
+            verify_binary_identity(
+                path,
+                component,
+                &[
+                    identity_marker("sw-machined"),
+                    legacy_go_path("runtime/cmd/sw-machined"),
+                ],
+            )
+        }
+        "sw-netd" => {
+            verify_architecture(path, platform)?;
+            verify_binary_identity(path, component, &[legacy_go_path("runtime/cmd/sw-netd")])
+        }
+        "sw-vpnd" => {
+            verify_architecture(path, platform)?;
+            verify_binary_identity(path, component, &[legacy_go_path("runtime/cmd/sw-vpnd")])
+        }
         _ => verify_architecture(path, platform),
     }
 }

@@ -143,6 +143,59 @@ pub(crate) fn env_command() -> Command {
         .arg(host_arg())
 }
 
+fn str_arg<'a>(sub: &'a ArgMatches, name: &str) -> &'a str {
+    sub.get_one::<String>(name)
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
+fn machine_list_record(r: &ResolvedMachine, show_all: bool) -> Value {
+    let arch = r
+        .raw
+        .get("platform")
+        .and_then(Value::as_str)
+        .and_then(|p| p.split_once('-'))
+        .map_or("", |(_, a)| a);
+    let fleet = r.raw.get("fleet");
+    let title = fleet
+        .and_then(|f| f.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let sw_version = fleet
+        .and_then(|f| f.get("sw_version"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| r.raw.get("guestd_version").and_then(Value::as_str))
+        .unwrap_or("");
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), json!(r.external_id));
+    obj.insert("name".to_owned(), json!(r.name));
+    obj.insert("provider".to_owned(), json!(r.provider));
+    obj.insert("state".to_owned(), json!(r.observed));
+    for (k, v) in [
+        ("arch", arch),
+        ("address", r.address.as_str()),
+        ("title", title),
+        ("sw_version", sw_version),
+    ] {
+        if !v.is_empty() {
+            obj.insert(k.to_owned(), json!(v));
+        }
+    }
+    if fleet
+        .and_then(|f| f.get("stuck"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        obj.insert("stuck".to_owned(), json!(true));
+    }
+    if show_all {
+        obj.insert("purpose".to_owned(), json!("development"));
+        obj.insert("host".to_owned(), json!(r.host));
+    }
+    Value::Object(obj)
+}
+
 pub(crate) fn cmd_list(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
     let show_all = sub
         .try_get_one::<bool>("all")
@@ -175,64 +228,28 @@ pub(crate) fn cmd_list(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
             }
         })
         .collect();
-    if ctx.opts.format.is_structured() {
-        let vals: Vec<Value> = rows
-            .iter()
-            .map(|r| {
-                let platform = r.raw.get("platform").and_then(Value::as_str).unwrap_or("");
-                let arch = platform.split_once('-').map_or("", |(_, a)| a);
-                let fleet = r.raw.get("fleet");
-                let title = fleet
-                    .and_then(|f| f.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let sw_version = fleet
-                    .and_then(|f| f.get("sw_version"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| r.raw.get("guestd_version").and_then(Value::as_str))
-                    .unwrap_or("");
-                let stuck = fleet
-                    .and_then(|f| f.get("stuck"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mut obj = serde_json::Map::new();
-                obj.insert("id".to_owned(), json!(r.external_id));
-                obj.insert("name".to_owned(), json!(r.name));
-                obj.insert("provider".to_owned(), json!(r.provider));
-                obj.insert("state".to_owned(), json!(r.observed));
-                if !arch.is_empty() {
-                    obj.insert("arch".to_owned(), json!(arch));
-                }
-                if !r.address.is_empty() {
-                    obj.insert("address".to_owned(), json!(r.address));
-                }
-                if !title.is_empty() {
-                    obj.insert("title".to_owned(), json!(title));
-                }
-                if !sw_version.is_empty() {
-                    obj.insert("sw_version".to_owned(), json!(sw_version));
-                }
-                if stuck {
-                    obj.insert("stuck".to_owned(), json!(true));
-                }
-                if show_all {
-                    obj.insert("purpose".to_owned(), json!("development"));
-                    obj.insert("host".to_owned(), json!(r.host));
-                }
-                Value::Object(obj)
-            })
-            .collect();
-        return write_structured(ctx, &vals);
-    }
+    let unread =
+        crate::fleet::check_local_coverage(&view.first_page, rows.is_empty(), ctx.io.stderr);
     if ctx.opts.format == Format::Quiet || ctx.opts.quiet {
+        if let Some(err) = unread {
+            return Err(err);
+        }
         for r in &rows {
             write_line(&mut *ctx.io.stdout, &r.machine)?;
         }
         return Ok(());
     }
+    if ctx.opts.format.is_structured() {
+        let vals: Vec<Value> = rows
+            .iter()
+            .map(|r| machine_list_record(r, show_all))
+            .collect();
+        write_structured(ctx, &vals)?;
+        return unread.map_or(Ok(()), Err);
+    }
     if rows.is_empty() {
-        return write_line(&mut *ctx.io.stdout, "no machines found");
+        write_line(&mut *ctx.io.stdout, "no machines found")?;
+        return unread.map_or(Ok(()), Err);
     }
     let mut table = if show_all {
         HumanTable::new(
@@ -268,7 +285,8 @@ pub(crate) fn cmd_list(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     }
     table
         .render(&mut *ctx.io.stdout)
-        .map_err(|e| CliError::new("SW_IO", e.to_string()))
+        .map_err(|e| CliError::new("SW_IO", e.to_string()))?;
+    unread.map_or(Ok(()), Err)
 }
 
 pub(crate) fn cmd_status(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
@@ -376,10 +394,7 @@ pub(crate) fn cmd_facts(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()>
 }
 
 pub(crate) fn cmd_diagnose(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let target = sub
-        .get_one::<String>("machine")
-        .map(String::as_str)
-        .unwrap_or("");
+    let target = str_arg(sub, "machine");
     let profile = sub
         .get_one::<String>("profile")
         .map(String::as_str)
@@ -426,14 +441,8 @@ pub(crate) fn cmd_workspace(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult
 }
 
 pub(crate) fn cmd_title(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let target = sub
-        .get_one::<String>("machine")
-        .map(String::as_str)
-        .unwrap_or("");
-    let title = sub
-        .get_one::<String>("title")
-        .map(String::as_str)
-        .unwrap_or("");
+    let target = str_arg(sub, "machine");
+    let title = str_arg(sub, "title");
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, None)?;
     let args = json!({

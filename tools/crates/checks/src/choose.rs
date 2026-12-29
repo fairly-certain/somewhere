@@ -16,8 +16,6 @@ use crate::tier::{
     rust_test_command, short_paths, sorted_keys,
 };
 
-const WIRING_CHECK_PATTERN: &str = "^Test(DockerSocketFallbackParity|ComputeProviderPackageScriptsAndCLIWiring|ComputeProviderAllocatableLifecycleVerbCoupling|ComputeProviderSDKAndMockPortability|ComputeProviderUpstreamContractManifests|ComputeProviderFileTransferContract|IngressAndNetworkProviderPackageScripts|TypeScriptPackagesHaveTsconfigCoverage|RecurringCapabilitiesNotSubmittedByCLI|CLITimeoutFlagsAcceptDurations|CLIOpResultReadsHydrateSpilledArtifacts|VPNGatewayPrefixAndSocketParity|SwNetdPackagingParity|BundleRoleConformanceMatrixParity)$";
-
 const BUNDLE_ROLE_PARITY_FILES: &[&str] = &[
     "daemon/extensions/src/roles/kinds.rs",
     "daemon/extensions/src/roles.rs",
@@ -436,23 +434,25 @@ fn wiring_checks(b: &mut Planner, in_data: &Inputs<'_>) {
         return;
     }
     b.say(format!(
-        "Wiring: {} changed: cross-lane Docker socket, compute provider, recurring-capability and bundle role matrix wiring checks, and the CLI's timeout-flag and Result-hydration ratchets",
+        "Wiring: {} changed: cross-lane Docker socket, compute/ingress/network provider, TypeScript tsconfig, VPN gateway, sw-netd packaging, bundle role matrix, harness-less/doctest list, and ARM64 release checks",
         listed(&matched)
     ));
     b.add(Step {
-        group: Group::Go,
-        concurrent: true,
+        group: Group::Rust,
+        concurrent: false,
         critical: false,
         chain: String::new(),
-        dir: "tools".to_owned(),
+        dir: String::new(),
         env: Vec::new(),
-        why: "cross-lane Docker socket parity, compute provider wiring, recurring-capability CLI guard, bundle role kinds vs the conformance matrix, and the CLI's timeout-flag and Result-hydration ratchets".to_owned(),
+        why: "cross-lane Docker socket parity, compute/ingress/network provider wiring, TypeScript tsconfig coverage, VPN gateway parity, sw-netd packaging parity, bundle role kinds vs the conformance matrix, harness-less/doctest script lists, and ARM64 native release build checks".to_owned(),
         args: vec![
-            "go".to_owned(),
+            "cargo".to_owned(),
             "test".to_owned(),
-            "./internal/checktier".to_owned(),
-            "-run".to_owned(),
-            WIRING_CHECK_PATTERN.to_owned(),
+            "--locked".to_owned(),
+            "-p".to_owned(),
+            "sw-checks".to_owned(),
+            "--test".to_owned(),
+            "wiring_tests".to_owned(),
         ],
     });
 }

@@ -22,7 +22,7 @@ use crate::manifest::{
 };
 use crate::manifest_verify::{
     component_archive_name, promote_release_manifest, sha256_bytes_hex, verify_release_binary,
-    verify_release_guest_agent, write_release_manifest,
+    verify_release_component, verify_release_guest_agent, write_release_manifest,
 };
 use crate::sshsig::sign_sshsig;
 use crate::suite_catalog::{
@@ -37,19 +37,37 @@ use crate::transaction_rollback::finalize_privileged;
 use crate::trust_roots::VerifyManifestOptions;
 
 fn write_tar_gz(path: &Path, entry_name: &str, bytes: &[u8]) {
+    write_tar_gz_entries(path, &[(entry_name, bytes, 0o755)]);
+}
+
+fn write_tar_gz_entries(path: &Path, entries: &[(&str, &[u8], u32)]) {
     let file = fs::File::create(path).expect("create tar.gz");
     let enc = GzEncoder::new(file, Compression::default());
     let mut tar = tar::Builder::new(enc);
-    let mut header = tar::Header::new_gnu();
-    header.set_size(bytes.len() as u64);
-    header.set_mode(0o755);
-    header.set_cksum();
-    tar.append_data(&mut header, entry_name, bytes)
-        .expect("append tar");
+    for (name, bytes, mode) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(*mode);
+        header.set_cksum();
+        tar.append_data(&mut header, name, *bytes)
+            .expect("append tar");
+    }
     tar.into_inner()
         .expect("finish tar")
         .finish()
         .expect("finish gz");
+}
+
+fn fake_elf_with_marker(machine: u16, marker: &[u8]) -> Vec<u8> {
+    let mut bytes = fake_elf(machine);
+    bytes.extend_from_slice(marker);
+    bytes
+}
+
+fn fake_macho_arm64_with_marker(marker: &[u8]) -> Vec<u8> {
+    let mut bytes = fake_macho_arm64();
+    bytes.extend_from_slice(marker);
+    bytes
 }
 
 #[test]
@@ -140,14 +158,91 @@ fn manifest_promote_and_suite_catalog_roundtrip() {
 fn verify_binary_magic_and_finalize_privileged() {
     let dir = TempDir::new().expect("dir");
     let elf64 = dir.path().join("sw-amd64");
-    fs::write(&elf64, fake_elf(62)).expect("write");
+    fs::write(
+        &elf64,
+        fake_elf_with_marker(62, b"\0SW_RELEASE_IDENTITY:v1:somewhere\0"),
+    )
+    .expect("write");
     verify_release_binary(&elf64, "linux-amd64").expect("amd64 elf ok");
     assert!(verify_release_binary(&elf64, "linux-arm64").is_err());
     assert!(verify_release_guest_agent(&elf64, "linux-amd64").is_err());
     assert!(verify_release_guest_agent(&elf64, "darwin-arm64").is_err());
 
+    let machined_elf = dir.path().join("sw-machined-amd64");
+    fs::write(
+        &machined_elf,
+        fake_elf_with_marker(62, b"\0SW_RELEASE_IDENTITY:v1:sw-machined\0"),
+    )
+    .expect("write machined");
+    let err = verify_release_binary(&machined_elf, "linux-amd64")
+        .expect_err("sw-machined must be rejected as somewhere");
+    assert_eq!(err.code, "SW_UPDATE_BINARY_IDENTITY_MISMATCH");
+    verify_release_component(&machined_elf, "linux-amd64", "sw-machined")
+        .expect("sw-machined accepted as sw-machined");
+
+    let unrelated = dir.path().join("unrelated-amd64");
+    fs::write(&unrelated, fake_elf(62)).expect("write unrelated");
+    assert_eq!(
+        verify_release_binary(&unrelated, "linux-amd64")
+            .expect_err("unrelated rejected as somewhere")
+            .code,
+        "SW_UPDATE_BINARY_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        verify_release_component(&unrelated, "linux-amd64", "sw-machined")
+            .expect_err("unrelated rejected as sw-machined")
+            .code,
+        "SW_UPDATE_BINARY_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        verify_release_component(&unrelated, "linux-amd64", "sw-netd")
+            .expect_err("unrelated rejected as sw-netd")
+            .code,
+        "SW_UPDATE_BINARY_IDENTITY_MISMATCH"
+    );
+    assert_eq!(
+        verify_release_component(&unrelated, "linux-amd64", "sw-vpnd")
+            .expect_err("unrelated rejected as sw-vpnd")
+            .code,
+        "SW_UPDATE_BINARY_IDENTITY_MISMATCH"
+    );
+
+    let legacy_somewhere = dir.path().join("legacy-somewhere");
+    fs::write(
+        &legacy_somewhere,
+        fake_elf_with_marker(62, b"github.com/fairly-certain/somewhere/clients/cli/cmd/"),
+    )
+    .expect("write legacy somewhere");
+    verify_release_binary(&legacy_somewhere, "linux-amd64").expect("legacy Go somewhere ok");
+
+    let legacy_netd = dir.path().join("legacy-sw-netd");
+    fs::write(
+        &legacy_netd,
+        fake_elf_with_marker(
+            62,
+            b"github.com/fairly-certain/somewhere/runtime/cmd/sw-netd",
+        ),
+    )
+    .expect("write legacy sw-netd");
+    verify_release_component(&legacy_netd, "linux-amd64", "sw-netd").expect("legacy sw-netd ok");
+
+    let legacy_vpnd = dir.path().join("legacy-sw-vpnd");
+    fs::write(
+        &legacy_vpnd,
+        fake_elf_with_marker(
+            62,
+            b"github.com/fairly-certain/somewhere/runtime/cmd/sw-vpnd",
+        ),
+    )
+    .expect("write legacy sw-vpnd");
+    verify_release_component(&legacy_vpnd, "linux-amd64", "sw-vpnd").expect("legacy sw-vpnd ok");
+
     let macho = dir.path().join("sw-darwin");
-    fs::write(&macho, fake_macho_arm64()).expect("write");
+    fs::write(
+        &macho,
+        fake_macho_arm64_with_marker(b"\0SW_RELEASE_IDENTITY:v1:somewhere\0"),
+    )
+    .expect("write");
     verify_release_binary(&macho, "darwin-arm64").expect("macho arm64 ok");
 
     let home = TempDir::new().expect("home");
@@ -261,7 +356,11 @@ fn clap_commands_and_runners_smoke() {
     let internal = internal_updater_commands();
     assert!(internal.len() >= 8);
     let elf = home.path().join("bin-amd64");
-    fs::write(&elf, fake_elf(62)).expect("elf");
+    fs::write(
+        &elf,
+        fake_elf_with_marker(62, b"\0SW_RELEASE_IDENTITY:v1:somewhere\0"),
+    )
+    .expect("elf");
     let cmd = internal
         .into_iter()
         .find(|c| c.get_name() == "verify-release-binary")
@@ -275,4 +374,103 @@ fn clap_commands_and_runners_smoke() {
         ])
         .expect("matches");
     assert!(run_internal_updater("verify-release-binary", &m, home.path(), &mut out).expect("ok"));
+}
+
+#[test]
+fn canary_release_manifest_discovers_all_provider_bundles() {
+    let dir = TempDir::new().expect("dir");
+    let assets = dir.path().join("release-assets");
+    fs::create_dir_all(&assets).expect("mkdir");
+    let platforms = ["darwin-arm64", "linux-amd64", "linux-arm64"];
+    let bundles = ["sw-kind-boat", "sw-kind-daytona", "sw-kind-modal"];
+    let version = "v1.0.0-canary.42.abcdef12";
+
+    for plat in platforms {
+        let host_bin = if plat == "darwin-arm64" {
+            fake_macho_arm64_with_marker(b"\0SW_RELEASE_IDENTITY:v1:somewhere\0")
+        } else if plat == "linux-amd64" {
+            fake_elf_with_marker(62, b"\0SW_RELEASE_IDENTITY:v1:somewhere\0")
+        } else {
+            fake_elf_with_marker(183, b"\0SW_RELEASE_IDENTITY:v1:somewhere\0")
+        };
+        write_tar_gz(
+            &assets.join(component_archive_name("somewhere", plat)),
+            "somewhere",
+            &host_bin,
+        );
+        for bundle in bundles {
+            let manifest_json = format!(r#"{{"bundle":"{bundle}","version":"{version}"}}"#);
+            let schemas_json = b"{}";
+            let exe = format!("exe-{bundle}-{plat}").into_bytes();
+            let archive_name = component_archive_name(bundle, plat);
+            write_tar_gz_entries(
+                &assets.join(&archive_name),
+                &[
+                    ("manifest.json", manifest_json.as_bytes(), 0o644),
+                    ("schemas.json", schemas_json, 0o644),
+                    (bundle, &exe, 0o755),
+                ],
+            );
+        }
+    }
+
+    let out_path = assets.join("release-manifest.json");
+    let (manifest, _) = write_release_manifest(&WriteManifestOptions {
+        dir: assets.display().to_string(),
+        layout: "release-assets".to_owned(),
+        version: version.to_owned(),
+        channel: CHANNEL_CANARY.to_owned(),
+        commit: "abcdef12".to_owned(),
+        dirty: false,
+        build_date: "2026-12-01T00:00:00Z".to_owned(),
+        out: out_path.display().to_string(),
+        mac_app: String::new(),
+        mac_appcast: String::new(),
+    })
+    .expect("write canary manifest");
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&out_path).expect("read manifest")).expect("parse json");
+    for plat in platforms {
+        let suffix = plat.replace('-', "_");
+        for bundle in bundles {
+            let b = &json["platforms"][plat]["bundles"][bundle];
+            assert!(!b.is_null(), "missing {plat}/bundles/{bundle}");
+            assert_eq!(b["bundle"], bundle);
+            assert_eq!(b["version"], version);
+            let want_archive = format!("{bundle}_{suffix}.tar.gz");
+            assert_eq!(b["archive"], want_archive);
+            let archive_sha = b["archive_sha256"].as_str().expect("archive_sha256");
+            assert!(archive_sha.starts_with("sha256:") && archive_sha.len() == 71);
+            let digest = b["digest"].as_str().expect("digest");
+            assert!(digest.starts_with("sha256:") && digest.len() == 71);
+            assert_eq!(b["executable_name"], bundle);
+            let exe_sha = b["executable_sha256"].as_str().expect("executable_sha256");
+            assert!(exe_sha.starts_with("sha256:") && exe_sha.len() == 71);
+            assert!(b["size"].as_i64().unwrap_or(0) > 0);
+            assert_eq!(
+                manifest.platforms[plat].bundles[bundle].archive,
+                want_archive
+            );
+        }
+    }
+
+    // Promotion must verify all bundle archives and retain their metadata.
+    let beta_out = dir.path().join("beta-manifest.json");
+    let (beta, _) = promote_release_manifest(&PromoteOptions {
+        input: out_path.display().to_string(),
+        dir: assets.display().to_string(),
+        version: "v1.0.0-beta.1".to_owned(),
+        channel: CHANNEL_BETA.to_owned(),
+        out: beta_out.display().to_string(),
+    })
+    .expect("promote with bundles");
+    for plat in platforms {
+        for bundle in bundles {
+            assert_eq!(
+                beta.platforms[plat].bundles[bundle],
+                manifest.platforms[plat].bundles[bundle]
+            );
+        }
+    }
 }

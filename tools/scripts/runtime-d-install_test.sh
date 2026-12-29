@@ -28,7 +28,7 @@ case "$*" in
   "rev-parse --show-toplevel") echo "$FAKE_DIR/checkout" ;;
   "rev-parse --short=8 HEAD") echo abcd1234 ;;
   "rev-parse HEAD") echo abcd1234abcd1234abcd1234abcd1234abcd1234 ;;
-  "status --porcelain --untracked-files=all -- runtime") printf '%s' "${FAKE_DIRTY:-}" ;;
+  "status --porcelain --untracked-files=all -- runtime clients/assets/host core guest/guest-protocol Cargo.toml Cargo.lock") printf '%s' "${FAKE_DIRTY:-}" ;;
   *) echo "fake git: $*" >&2; exit 2 ;;
 esac
 EOF
@@ -177,12 +177,18 @@ expect 0 "Review complete." "the review"
 expect 0 "== build sw-machined at commit abcd1234abcd1234abcd1234abcd1234abcd1234" "the review names the commit"
 changed_nothing "the review"
 
-# A tree with an untracked or modified file under runtime is refused: the build would not be the commit.
+# A tree with an untracked or modified file under sw-machined inputs is refused: the build would not be the commit.
 setup 72
 export FAKE_DIRTY="?? runtime/internal/new.go"
 run --apply
-expect 2 "refused: files under runtime differ from the commit" "an untracked file"
+expect 2 "refused: files under sw-machined build inputs differ from the commit" "an untracked file"
 changed_nothing "an untracked file"
+
+setup 72
+export FAKE_DIRTY=" M clients/assets/host/install-runtime-linux.sh"
+run --apply
+expect 2 "refused: files under sw-machined build inputs differ from the commit" "a modified embedded host asset"
+changed_nothing "a modified embedded host asset"
 
 # A new build at another schema is refused in both modes, before sudo is asked.
 for mode in "" --apply; do
