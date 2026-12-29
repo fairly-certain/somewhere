@@ -520,25 +520,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn current_role_at_fifo_does_not_block() {
-        use rustix::fs::{FileType, Mode, OFlags, mknodat, openat};
-
         let tmp = tempfile::tempdir().expect("tempdir");
-        let dir_fd = openat(
-            rustix::fs::CWD,
-            tmp.path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .expect("open tempdir");
-        mknodat(
-            &dir_fd,
-            "role",
-            FileType::Fifo,
-            Mode::from_raw_mode(0o644),
-            0,
-        )
-        .expect("mkfifo role");
         let fifo = tmp.path().join("role");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
 
         let err = read_marker_safe(&fifo).expect_err("FIFO must be refused without blocking");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);

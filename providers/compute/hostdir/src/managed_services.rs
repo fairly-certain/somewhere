@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -358,6 +359,7 @@ fn stop_setsid_handle(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn signal_owned(pid: u32, pgid: u32, kill_group: bool, signal: rustix::process::Signal) {
     if kill_group
         && let Some(raw) = i32::try_from(pgid)
@@ -381,6 +383,7 @@ fn read_boot_id() -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+#[cfg(target_os = "linux")]
 fn is_owned_alive(pid: u32, expected_start_time: &str) -> bool {
     let Some(raw) = i32::try_from(pid)
         .ok()
@@ -402,6 +405,7 @@ fn is_owned_alive(pid: u32, expected_start_time: &str) -> bool {
 
 /// Reads `(state, start_time)` from `/proc/<pid>/stat` safely even if `comm` contains spaces or `)`.
 /// Field 22 overall is index 19 (0-based) after the final `) `.
+#[cfg(target_os = "linux")]
 fn read_proc_stat_state_and_start(pid: u32) -> Option<(String, String)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, rest) = stat.rsplit_once(") ")?;
