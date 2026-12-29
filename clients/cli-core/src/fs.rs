@@ -65,6 +65,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8], file_mode: u32, dir_mode: u32) ->
     Ok(())
 }
 
+/// Atomically renames `from` to `to` (directory, file, or symlink) using `renameat` on Unix
+/// and fsyncs the destination parent directory.
+#[cfg(unix)]
+pub fn rename_atomic(from: &Path, to: &Path) -> CliResult<()> {
+    rustix::fs::renameat(rustix::fs::CWD, from, rustix::fs::CWD, to).map_err(|e| {
+        CliError::new(
+            "SW_FS_IO",
+            format!(
+                "rename {} -> {}: {}",
+                from.display(),
+                to.display(),
+                std::io::Error::from_raw_os_error(e.raw_os_error())
+            ),
+        )
+    })?;
+    if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// Opens (creating if missing, never replacing an existing inode) a lock file at `path`.
 #[cfg(unix)]
 pub fn open_lock_file(path: &Path, file_mode: u32, dir_mode: u32) -> CliResult<File> {

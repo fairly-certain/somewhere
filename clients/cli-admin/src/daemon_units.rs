@@ -347,19 +347,12 @@ fn install_versioned_copy(layout: &DaemonPathsLayout, src: &Path, ver: &str) -> 
         }
     }
     let staged_keep = stage.keep();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): atomic directory rename of verified staged swd build dir"
-    )]
-    if let Err(e) = std::fs::rename(&staged_keep, &target_dir) {
+    if let Err(e) = sw_client_cli_core::fs::rename_atomic(&staged_keep, &target_dir) {
         let _ = std::fs::remove_dir_all(&staged_keep);
         return Err(CliError::new(
             "SW_DAEMON_INSTALL_FAILED",
-            format!("rename {}: {e}", target_dir.display()),
+            format!("rename {}: {}", target_dir.display(), e.message),
         ));
-    }
-    if let Ok(dir) = std::fs::File::open(&layout.builds) {
-        let _ = dir.sync_all();
     }
     Ok(target_bin)
 }
@@ -386,19 +379,12 @@ fn atomic_repoint_symlink(target: &Path, link: &Path) -> CliResult<()> {
     ));
     std::os::unix::fs::symlink(target, &tmp)
         .map_err(|e| CliError::new("SW_DAEMON_INSTALL_FAILED", format!("symlink: {e}")))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): atomic symlink replacement for ~/.local/bin/swd"
-    )]
-    if let Err(e) = std::fs::rename(&tmp, link) {
+    if let Err(e) = sw_client_cli_core::fs::rename_atomic(&tmp, link) {
         let _ = std::fs::remove_file(&tmp);
         return Err(CliError::new(
             "SW_DAEMON_INSTALL_FAILED",
-            format!("rename symlink: {e}"),
+            format!("rename symlink: {}", e.message),
         ));
-    }
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
     }
     Ok(())
 }
