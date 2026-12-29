@@ -180,7 +180,7 @@ pub(super) fn check_active_hold_at(
         if !target_matches {
             continue;
         }
-        if expires_ms <= now_ms {
+        if expires_ms > 0 && expires_ms <= now_ms {
             continue;
         }
         if pid > 0 && !is_pid_alive(pid) {
@@ -343,7 +343,8 @@ fn opt_u32(
 
 /// Checks whether `pid` is alive without unsafe code.
 /// On Linux, inspects `/proc/{pid}/stat` and treats missing entries as dead and zombie (`Z`) /
-/// dead (`X`) states as dead (matching `guest/sw-emu-bridge/src/fence.rs`).
+/// dead (`X`) states as dead (matching `guest/sw-emu-bridge/src/fence.rs`), falling back to
+/// `rustix::process::test_kill_process` on unreadable `/proc` entries.
 #[cfg(target_os = "linux")]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == std::process::id() {
@@ -353,15 +354,35 @@ fn is_pid_alive(pid: u32) -> bool {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Ok(stat) => {
             let Some((_, rest)) = stat.rsplit_once(')') else {
-                return true;
+                return pid_alive_via_signal(pid);
             };
             !matches!(rest.split_whitespace().next(), Some("Z" | "X"))
         }
+        Err(_) => pid_alive_via_signal(pid),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> bool {
+    pid_alive_via_signal(pid)
+}
+
+#[cfg(unix)]
+fn pid_alive_via_signal(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(p) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(p) {
+        Ok(()) | Err(rustix::io::Errno::PERM) => true,
+        Err(rustix::io::Errno::SRCH) => false,
         Err(_) => true,
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn is_pid_alive(_pid: u32) -> bool {
     true
 }

@@ -14,7 +14,10 @@ use sw_compute::RunOutput;
 use sw_kernel_types::EffectFuture;
 
 use super::holds_fence::check_active_hold_at;
-use super::hydraulics_bridge::HydraulicsRunner;
+use super::hydraulics_bridge::{
+    HydraulicsRunner, call_timeout, plan_act, plan_batch, plan_ui_tree, plan_wait,
+    session_display_owner, ui_matches_expect,
+};
 use super::local_backend::{LocalAdbBackend, LocalAdbRunner};
 use super::policy::{authorize_tool_call, is_mutating_tool_call, session_info_reply_with_v5};
 use super::tests::{MockGuestRunner, base_clock, base_grant, send_json, temp_sock_dir};
@@ -238,7 +241,39 @@ fn holds_fence_handles_absent_match_expiry_pid_detached_and_corrupt() {
             .is_none()
     );
 
-    // Expired hold (expires_ms <= now_ms) -> Ok(None).
+    // Non-expiring hold: explicit expires_ms == 0 -> active.
+    write_holds(
+        &path,
+        &hold_json("local:emulator-5554", "emulator-5554", 0, 0, "gui"),
+    );
+    assert!(
+        check_active_hold_at(&path, "local:emulator-5554", "emulator-5554", NOW_MS)
+            .unwrap()
+            .is_some()
+    );
+
+    // Non-expiring hold: omitted expires_ms (defaults to 0) -> active.
+    write_holds(
+        &path,
+        &json!({
+            "version": 1,
+            "holds": [{
+                "target_id": "local:emulator-5554",
+                "serial": "emulator-5554",
+                "owner": "gui",
+                "pid": 0,
+                "reason": "indefinite hold"
+            }]
+        })
+        .to_string(),
+    );
+    assert!(
+        check_active_hold_at(&path, "local:emulator-5554", "emulator-5554", NOW_MS)
+            .unwrap()
+            .is_some()
+    );
+
+    // Expired hold (expires_ms > 0 && expires_ms <= now_ms) -> Ok(None).
     write_holds(
         &path,
         &hold_json("local:emulator-5554", "emulator-5554", 0, NOW_MS, "gui"),
@@ -533,7 +568,12 @@ async fn local_backend_v5_tools_owner_stamping_revoke_and_fallback() {
     hyd.push_json(0, json!({ "ok": true, "matched": true }));
     hyd.push_json(
         0,
-        json!({ "ok": true, "tag": VALID_TAG_2, "snapshot_id": "s2", "nodes": [] }),
+        json!({
+            "ok": true,
+            "tag": VALID_TAG_2,
+            "snapshot_id": "s2",
+            "elements": [{ "text": "Saved", "resource_id": "com.example:id/status", "content_desc": "" }]
+        }),
     );
     let aao = send_json(
         h.socket_path(),
@@ -547,11 +587,74 @@ async fn local_backend_v5_tools_owner_stamping_revoke_and_fallback() {
     .await;
     assert_eq!(aao["ok"], true);
     assert_eq!(aao["dispatched"], true);
-    assert_eq!(aao["expect_matched"], true);
+    assert_eq!(aao["matched"], true);
     assert_eq!(aao["tag"], VALID_TAG_2);
     let last_three: Vec<Vec<String>> = hyd.recorded().into_iter().rev().take(3).collect();
     assert!(last_three[1].iter().any(|a| a == "--gone"));
     assert!(last_three[2].iter().any(|a| a == "tap"));
+
+    // act_and_observe unmet expect (wait timeout) returns ok=true, matched=false, dispatched=true.
+    hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
+    hyd.push_json(
+        1,
+        json!({ "ok": false, "code": "timeout", "dispatched": true, "error": "timed out waiting" }),
+    );
+    hyd.push_json(
+        0,
+        json!({ "ok": true, "tag": VALID_TAG, "elements": [{ "text": "Saving..." }] }),
+    );
+    let unmet = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "act_and_observe",
+            "emulator-5554",
+            1,
+            json!({ "action": "tap", "text": "Save", "expect": { "text": "Saved" }, "timeout_ms": 1000 }),
+        ),
+    )
+    .await;
+    assert_eq!(unmet["ok"], true);
+    assert_eq!(unmet["dispatched"], true);
+    assert_eq!(unmet["matched"], false);
+    assert_eq!(unmet["ui"]["tag"], VALID_TAG);
+
+    // act_and_observe observation RPC failure returns ObservationFailed with dispatched=true.
+    hyd.push_json(0, json!({ "ok": true, "action": "tap" }));
+    hyd.push_json(
+        1,
+        json!({ "ok": false, "code": "daemon_unavailable", "dispatched": false, "error": "mux died" }),
+    );
+    let obs_err = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "act_and_observe",
+            "emulator-5554",
+            1,
+            json!({ "action": "tap", "text": "Save" }),
+        ),
+    )
+    .await;
+    assert_eq!(obs_err["ok"], false);
+    assert_eq!(obs_err["error_kind"], "ObservationFailed");
+    assert_eq!(obs_err["dispatched"], true);
+
+    // Arbitrary Hydraulics error code preserves dispatched=false on pre-dispatch rejection.
+    hyd.push_json(
+        1,
+        json!({ "ok": false, "code": "stale_ref", "dispatched": false, "error": "ref expired" }),
+    );
+    let stale_ref = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "act",
+            "emulator-5554",
+            1,
+            json!({ "action": "tap", "ref": "@e9" }),
+        ),
+    )
+    .await;
+    assert_eq!(stale_ref["error_kind"], "stale_ref");
+    assert_eq!(stale_ref["dispatched"], false);
 
     // wait_for, device_control, run_batch.
     hyd.push_json(0, json!({ "ok": true }));
@@ -685,6 +788,20 @@ async fn local_backend_v5_tools_owner_stamping_revoke_and_fallback() {
     .await;
     assert_eq!(held_info["controller"], "human");
 
+    // Read-only run_batch succeeds even while human hold is active.
+    hyd.push_json(0, json!({ "ok": true, "steps": 1 }));
+    let ro_batch = send_json(
+        h.socket_path(),
+        &tool_call_msg(
+            "run_batch",
+            "emulator-5554",
+            1,
+            json!({ "steps_json": r#"[{"op":"wait","ms":100},{"op":"ui"}]"# }),
+        ),
+    )
+    .await;
+    assert_eq!(ro_batch["ok"], true);
+
     let hyd_before = hyd.recorded().len();
     let adb_before = adb.recorded().len();
     for (tool, req) in [
@@ -773,23 +890,304 @@ async fn local_backend_v5_tools_owner_stamping_revoke_and_fallback() {
             .any(|a| a.iter().any(|s| s == "monkey"))
     );
 
-    // on_revoke destroys all tracked virtual display leases using the stamped session owner.
+    // on_revoke reconciles display list (discovering surviving owned lease) and destroys both.
+    hyd.push_json(
+        0,
+        json!({
+            "ok": true,
+            "displays": [
+                { "lease_id": "lease-abc", "owner": stamped_owner },
+                { "lease_id": "lease-orphan", "owner": stamped_owner },
+                { "lease_id": "lease-other", "owner": "someone-else" }
+            ]
+        }),
+    );
+    hyd.push_json(0, json!({ "ok": true, "destroyed": true }));
     hyd.push_json(0, json!({ "ok": true, "destroyed": true }));
     h.shutdown().await.unwrap();
-    let destroy_argv = hyd.recorded().pop().unwrap();
+    let tail: Vec<Vec<String>> = hyd.recorded().into_iter().rev().take(3).collect();
+    assert!(tail[2].starts_with(&["display".into(), "list".into()]));
+    let destroyed_ids: Vec<&str> = tail[..2]
+        .iter()
+        .filter_map(|argv| {
+            let idx = argv.iter().position(|a| a == "--lease-id")?;
+            argv.get(idx + 1).map(String::as_str)
+        })
+        .collect();
+    assert!(destroyed_ids.contains(&"lease-abc"));
+    assert!(destroyed_ids.contains(&"lease-orphan"));
+    assert!(!destroyed_ids.contains(&"lease-other"));
+}
+
+#[test]
+fn v5_validation_owner_propagation_timeout_budget_and_expect_matching() {
+    let g = local_grant("emulator-5554");
+    let owner_a = session_display_owner(&g, "123-1");
+    let owner_b = session_display_owner(&g, "123-2");
+    assert_ne!(
+        owner_a, owner_b,
+        "sequential sessions must get distinct owners"
+    );
+
+    // --owner propagated on ui and act when display_id > 0, never on wait.
+    let ui_args = plan_ui_tree("emulator-5554", &json!({ "display_id": 5 }), &owner_a).unwrap();
+    assert!(
+        ui_args
+            .windows(2)
+            .any(|w| w == ["--owner", owner_a.as_str()])
+    );
+    let act_args = plan_act(
+        "emulator-5554",
+        &json!({ "action": "tap", "text": "OK", "display_id": 5 }),
+        &owner_a,
+    )
+    .unwrap();
+    assert!(
+        act_args
+            .windows(2)
+            .any(|w| w == ["--owner", owner_a.as_str()])
+    );
+    let wait_args = plan_wait(
+        "emulator-5554",
+        "wait_for",
+        &json!({ "text": "OK", "display_id": 5 }),
+    )
+    .unwrap();
+    assert!(!wait_args.iter().any(|a| a == "--owner"));
+
+    // run_batch rejects display_id > 0 at top level or inside any step.
     assert_eq!(
-        destroy_argv,
-        vec![
-            "display",
-            "destroy",
-            "--serial",
+        plan_batch(
             "emulator-5554",
-            "--lease-id",
-            "lease-abc",
-            "--owner",
-            &stamped_owner,
-            "--json"
+            &json!({ "display_id": 5, "steps_json": r#"[{"op":"tap","x":1,"y":2}]"# }),
+        )
+        .unwrap_err()
+        .error_kind(),
+        "ToolUnsupported"
+    );
+    assert_eq!(
+        plan_batch(
+            "emulator-5554",
+            &json!({ "steps_json": r#"[{"op":"tap","x":1,"y":2,"display_id":3}]"# }),
+        )
+        .unwrap_err()
+        .error_kind(),
+        "ToolUnsupported"
+    );
+
+    // long-press duration_ms <= 5000, wait timeout_ms <= 30000, snapshot_id requires ref.
+    assert!(
+        plan_act(
+            "emulator-5554",
+            &json!({ "action": "long_press", "text": "Hold", "duration_ms": 5001 }),
+            &owner_a,
+        )
+        .is_err()
+    );
+    assert!(
+        plan_act(
+            "emulator-5554",
+            &json!({ "action": "tap", "text": "OK", "snapshot_id": "s1" }),
+            &owner_a,
+        )
+        .is_err()
+    );
+    assert!(
+        plan_wait(
+            "emulator-5554",
+            "wait_for",
+            &json!({ "text": "OK", "snapshot_id": "s1" }),
+        )
+        .is_err()
+    );
+    assert!(
+        plan_wait(
+            "emulator-5554",
+            "wait_for",
+            &json!({ "text": "OK", "timeout_ms": 30_001 }),
+        )
+        .is_err()
+    );
+
+    // Subprocess timeout includes 5s overhead above requested timeout_ms.
+    assert_eq!(
+        call_timeout(&json!({ "timeout_ms": 2_000 })),
+        Duration::from_secs(7)
+    );
+
+    // ui_matches_expect requires combined positive predicates on one element plus absent_text.
+    let ui = json!({
+        "activity": "com.example.MainActivity",
+        "elements": [
+            { "text": "Save", "resource_id": "com.example:id/other", "content_desc": "" },
+            { "text": "Cancel", "resource_id": "com.example:id/save_btn", "content_desc": "Cancel button" }
         ]
+    });
+    assert!(
+        !ui_matches_expect(&ui, &json!({ "text": "Save", "id": "save_btn" })),
+        "split predicates across two elements must not match"
+    );
+    assert!(ui_matches_expect(
+        &ui,
+        &json!({ "text": "Cancel", "id": "save_btn", "desc": "Cancel button", "activity": "MainActivity", "absent_text": "Loading" })
+    ));
+    assert!(!ui_matches_expect(&ui, &json!({ "absent_text": "Save" })));
+}
+
+#[tokio::test]
+async fn revoke_retains_failed_display_lease_and_retries_cleanly() {
+    let adb = Arc::new(StubAdbRunner::new("boot-v5-1"));
+    let hyd = Arc::new(MockHydraulicsRunner::new(true));
+    let backend = LocalAdbBackend::with_runner(adb)
+        .with_hydraulics(hyd.clone())
+        .with_holds_path(None);
+    let grant = local_grant("emulator-5554");
+
+    // Create a lease.
+    hyd.push_json(
+        0,
+        json!({ "ok": true, "lease_id": "lease-sticky", "display_id": 9 }),
+    );
+    backend
+        .execute(
+            &grant,
+            "virtual_display",
+            &json!({ "action": "create" }),
+            Arc::new(DispatchTracker::new()),
+        )
+        .await
+        .unwrap();
+
+    // First revoke: list ok, destroy fails -> lease retained and Err returned.
+    hyd.push_json(0, json!({ "ok": true, "displays": [] }));
+    hyd.push_json(
+        1,
+        json!({ "ok": false, "code": "rpc_failed", "dispatched": true, "error": "busy" }),
+    );
+    assert!(backend.on_revoke(&grant, "first").await.is_err());
+
+    // Subsequent create while revoking must fail closed without invoking hydraulics.
+    let before = hyd.recorded().len();
+    let err = backend
+        .execute(
+            &grant,
+            "virtual_display",
+            &json!({ "action": "create" }),
+            Arc::new(DispatchTracker::new()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.error_kind(), "SessionRevoked");
+    assert_eq!(hyd.recorded().len(), before);
+
+    // Retry revoke: destroys retained lease-sticky cleanly.
+    hyd.push_json(0, json!({ "ok": true, "displays": [] }));
+    hyd.push_json(0, json!({ "ok": true, "destroyed": true }));
+    backend.on_revoke(&grant, "retry").await.unwrap();
+    let last_destroy = hyd.recorded().pop().unwrap();
+    assert!(
+        last_destroy
+            .windows(2)
+            .any(|w| w == ["--lease-id", "lease-sticky"])
+    );
+}
+
+#[tokio::test]
+async fn concurrent_display_create_during_revoke_destroys_late_lease() {
+    use tokio::sync::Notify;
+
+    struct GatedCreateHydraulics {
+        started: Notify,
+        release: Notify,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl HydraulicsRunner for GatedCreateHydraulics {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn run_hydraulics<'a>(
+            &'a self,
+            args: &'a [String],
+            _timeout: Duration,
+        ) -> EffectFuture<'a, Result<RunOutput, String>> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let action = args.get(1).map(String::as_str).unwrap_or("");
+            let is_create = action == "create";
+            let is_list = action == "list";
+            Box::pin(async move {
+                if is_create {
+                    self.started.notify_waiters();
+                    self.release.notified().await;
+                    return Ok(RunOutput {
+                        status: 0,
+                        stdout: json!({ "ok": true, "lease_id": "lease-late", "display_id": 11 })
+                            .to_string()
+                            .into_bytes(),
+                        stderr: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                let body = if is_list {
+                    json!({ "ok": true, "displays": [] })
+                } else {
+                    json!({ "ok": true, "destroyed": true })
+                };
+                Ok(RunOutput {
+                    status: 0,
+                    stdout: body.to_string().into_bytes(),
+                    stderr: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    let adb = Arc::new(StubAdbRunner::new("boot-v5-1"));
+    let hyd = Arc::new(GatedCreateHydraulics {
+        started: Notify::new(),
+        release: Notify::new(),
+        calls: Mutex::new(Vec::new()),
+    });
+    let backend = Arc::new(
+        LocalAdbBackend::with_runner(adb)
+            .with_hydraulics(hyd.clone())
+            .with_holds_path(None),
+    );
+    let grant = local_grant("emulator-5554");
+
+    let b1 = Arc::clone(&backend);
+    let g1 = grant.clone();
+    let create_task = tokio::spawn(async move {
+        b1.execute(
+            &g1,
+            "virtual_display",
+            &json!({ "action": "create" }),
+            Arc::new(DispatchTracker::new()),
+        )
+        .await
+    });
+
+    // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): wait for gated display create
+    tokio::time::timeout(Duration::from_secs(2), hyd.started.notified())
+        .await
+        .unwrap();
+
+    // Revoke while create is in flight, then release create.
+    backend.on_revoke(&grant, "concurrent").await.unwrap();
+    hyd.release.notify_waiters();
+
+    let res = create_task.await.unwrap();
+    assert_eq!(res.unwrap_err().error_kind(), "SessionRevoked");
+    let calls = hyd.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|c| {
+            c.first().map(String::as_str) == Some("display")
+                && c.get(1).map(String::as_str) == Some("destroy")
+                && c.windows(2).any(|w| w == ["--lease-id", "lease-late"])
+        }),
+        "late-created lease must be destroyed immediately when revoking"
     );
 }
 

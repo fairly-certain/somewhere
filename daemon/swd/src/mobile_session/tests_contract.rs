@@ -104,12 +104,16 @@ fn tool_call_request_and_error_reply_wire_envelopes() {
 
     // Verify all 5 canonical error_kind wire strings.
     let ambiguous = error_reply("AmbiguousDispatch", "unknown", Some(true));
+    let e_blocked = ToolBackendError::PolicyBlocked("blocked".into());
+    let e_revoked = ToolBackendError::SessionRevoked("revoked".into());
+    let e_unsup = ToolBackendError::ToolUnsupported("nope".into());
+    let e_failed = ToolBackendError::ExecutionFailed("boom".into());
     let kinds = [
-        ToolBackendError::PolicyBlocked("blocked".into()).error_kind(),
-        ToolBackendError::SessionRevoked("revoked".into()).error_kind(),
+        e_blocked.error_kind(),
+        e_revoked.error_kind(),
         ambiguous["error_kind"].as_str().unwrap(),
-        ToolBackendError::ToolUnsupported("nope".into()).error_kind(),
-        ToolBackendError::ExecutionFailed("boom".into()).error_kind(),
+        e_unsup.error_kind(),
+        e_failed.error_kind(),
     ];
     assert_eq!(
         kinds,

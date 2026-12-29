@@ -78,21 +78,21 @@ pub enum ToolBackendError {
     ToolUnsupported(String),
     ExecutionFailed(String),
     Structured {
-        kind: &'static str,
+        kind: String,
         message: String,
         dispatched: Option<bool>,
     },
 }
 
 impl ToolBackendError {
-    pub fn error_kind(&self) -> &'static str {
+    pub fn error_kind(&self) -> &str {
         match self {
             Self::SessionRevoked(_) => "SessionRevoked",
             Self::HumanHoldActive(_) => "HumanHoldActive",
             Self::PolicyBlocked(_) => "PolicyBlocked",
             Self::ToolUnsupported(_) => "ToolUnsupported",
             Self::ExecutionFailed(_) => "ToolFailed",
-            Self::Structured { kind, .. } => kind,
+            Self::Structured { kind, .. } => kind.as_str(),
         }
     }
 

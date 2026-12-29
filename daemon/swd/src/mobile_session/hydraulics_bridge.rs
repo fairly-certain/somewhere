@@ -23,8 +23,14 @@ use super::policy_steps::parse_strict_json;
 
 const MAX_HYDRAULICS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const MIN_TIMEOUT_MS: u64 = 500;
-const MAX_TIMEOUT_MS: u64 = 60_000;
+const SUBPROCESS_TIMEOUT_OVERHEAD: Duration = Duration::from_secs(5);
+const MIN_WAIT_TIMEOUT_MS: u64 = 1;
+const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
+const MIN_BATCH_TIMEOUT_MS: u64 = 1;
+const MAX_BATCH_TIMEOUT_MS: u64 = 60_000;
+const MIN_LONG_PRESS_MS: u64 = 100;
+const MAX_LONG_PRESS_MS: u64 = 5_000;
+const MAX_ERROR_KIND_LEN: usize = 64;
 const MAX_CLIPBOARD_BYTES: usize = 16_384;
 const MAX_VDISPLAY_OWNER_LEN: usize = 64;
 const MIN_VDISPLAY_DIM: u64 = 320;
@@ -32,6 +38,8 @@ const MAX_VDISPLAY_DIM: u64 = 2_560;
 const MIN_VDISPLAY_DPI: u64 = 120;
 const MAX_VDISPLAY_DPI: u64 = 640;
 const MAX_VDISPLAY_TTL_MS: u64 = 3_600_000;
+pub(super) const REVOKE_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const REVOKE_DESTROY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Managed v5 tools advertised when `hydraulics` is available on the host.
 pub(super) const V5_TOOL_NAMES: &[&str] = &[
@@ -167,10 +175,11 @@ impl HydraulicsRunner for ProcessHydraulicsRunner {
     }
 }
 
-/// Computes a deterministic, Hydraulics-valid (`[A-Za-z0-9._-]{1,64}`) owner string
-/// for a managed session's virtual display leases, ignoring any untrusted caller `owner`.
-pub(super) fn session_display_owner(grant: &MobileSessionGrant) -> String {
-    let raw = format!("swd:{}:{}", grant.device_id, grant.boot_id);
+/// Computes a unique, Hydraulics-valid (`[A-Za-z0-9._-]{1,64}`) owner string scoped to both
+/// the session grant and the backend instance's `owner_nonce`, ignoring any untrusted caller
+/// `owner`. Sequential sessions on the same `boot_id` never share the same display owner.
+pub(super) fn session_display_owner(grant: &MobileSessionGrant, owner_nonce: &str) -> String {
+    let raw = format!("swd:{}:{}:{}", grant.device_id, grant.boot_id, owner_nonce);
     let mut sanitized = String::with_capacity(raw.len());
     let mut replaced = false;
     for ch in raw.chars() {
@@ -247,6 +256,19 @@ pub(super) async fn run_hydraulics_json(
     )))
 }
 
+fn sanitize_error_kind(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.len() <= MAX_ERROR_KIND_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        raw.to_owned()
+    } else {
+        "ToolFailed".into()
+    }
+}
+
 fn map_hydraulics_error_object(
     action: &str,
     obj: &serde_json::Map<String, Value>,
@@ -255,7 +277,7 @@ fn map_hydraulics_error_object(
         .get("code")
         .or_else(|| obj.get("error_kind"))
         .and_then(Value::as_str)
-        .unwrap_or("rpc_failed");
+        .unwrap_or("ToolFailed");
     let message = obj
         .get("error")
         .or_else(|| obj.get("message"))
@@ -264,51 +286,72 @@ fn map_hydraulics_error_object(
         .unwrap_or_else(|| format!("hydraulics {action} failed ({code})"));
     let dispatched = obj.get("dispatched").and_then(Value::as_bool);
     match code {
-        "SnapshotChanged" => ToolBackendError::Structured {
-            kind: "SnapshotChanged",
+        "HumanHoldActive" => {
+            if dispatched == Some(false) {
+                ToolBackendError::Structured {
+                    kind: "HumanHoldActive".into(),
+                    message,
+                    dispatched,
+                }
+            } else {
+                ToolBackendError::HumanHoldActive(message)
+            }
+        }
+        "Unsupported" | "unsupported" => ToolBackendError::Structured {
+            kind: "ToolUnsupported".into(),
             message,
             dispatched,
         },
-        "IncompleteSnapshot" => ToolBackendError::Structured {
-            kind: "IncompleteSnapshot",
+        "invalid_config" | "invalid_request" => ToolBackendError::Structured {
+            kind: "PolicyBlocked".into(),
             message,
             dispatched,
         },
-        "DisplayOwnerMismatch" => ToolBackendError::Structured {
-            kind: "DisplayOwnerMismatch",
+        other => ToolBackendError::Structured {
+            kind: sanitize_error_kind(other),
             message,
             dispatched,
         },
-        "BusyOwner" => ToolBackendError::Structured {
-            kind: "BusyOwner",
-            message,
-            dispatched,
-        },
-        "HumanHoldActive" => ToolBackendError::HumanHoldActive(message),
-        "Unsupported" | "unsupported" => ToolBackendError::ToolUnsupported(message),
-        "invalid_config" | "invalid_request" => ToolBackendError::PolicyBlocked(message),
-        _ => ToolBackendError::ExecutionFailed(format!("{code}: {message}")),
     }
 }
 
 pub(super) fn call_timeout(request: &Value) -> Duration {
     match request.get("timeout_ms").and_then(Value::as_u64) {
-        Some(ms) => Duration::from_millis(ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)),
-        None => DEFAULT_CALL_TIMEOUT,
+        Some(ms) => Duration::from_millis(ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_BATCH_TIMEOUT_MS))
+            .saturating_add(SUBPROCESS_TIMEOUT_OVERHEAD),
+        None => DEFAULT_CALL_TIMEOUT.saturating_add(SUBPROCESS_TIMEOUT_OVERHEAD),
     }
 }
 
-fn push_display_id(args: &mut Vec<String>, request: &Value) -> Result<(), ToolBackendError> {
-    if let Some(val) = request.get("display_id").filter(|v| !v.is_null()) {
-        let id = val.as_u64().ok_or_else(|| {
+fn extract_display_id(request: &Value) -> Result<u64, ToolBackendError> {
+    match request.get("display_id").filter(|v| !v.is_null()) {
+        None => Ok(0),
+        Some(val) => val.as_u64().ok_or_else(|| {
             ToolBackendError::PolicyBlocked("'display_id' must be a non-negative integer".into())
-        })?;
-        if id > 0 {
-            args.push("--display-id".into());
-            args.push(id.to_string());
-        }
+        }),
     }
-    Ok(())
+}
+
+fn push_display_id(args: &mut Vec<String>, request: &Value) -> Result<u64, ToolBackendError> {
+    let id = extract_display_id(request)?;
+    if id > 0 {
+        args.push("--display-id".into());
+        args.push(id.to_string());
+    }
+    Ok(id)
+}
+
+fn push_display_id_and_owner(
+    args: &mut Vec<String>,
+    request: &Value,
+    owner: &str,
+) -> Result<u64, ToolBackendError> {
+    let id = push_display_id(args, request)?;
+    if id > 0 {
+        args.push("--owner".into());
+        args.push(owner.to_owned());
+    }
+    Ok(id)
 }
 
 fn push_selector_args(args: &mut Vec<String>, request: &Value) -> Result<bool, ToolBackendError> {
@@ -449,7 +492,11 @@ fn push_if_tag(args: &mut Vec<String>, request: &Value) -> Result<(), ToolBacken
     Ok(())
 }
 
-pub(super) fn plan_ui_tree(serial: &str, request: &Value) -> Result<Vec<String>, ToolBackendError> {
+pub(super) fn plan_ui_tree(
+    serial: &str,
+    request: &Value,
+    owner: &str,
+) -> Result<Vec<String>, ToolBackendError> {
     let mut args = vec!["ui".into(), "--serial".into(), serial.to_owned()];
     if request.get("compact").and_then(Value::as_bool) == Some(true) {
         args.push("--compact".into());
@@ -463,12 +510,27 @@ pub(super) fn plan_ui_tree(serial: &str, request: &Value) -> Result<Vec<String>,
         args.push("--previous-tag".into());
         args.push(prev_tag);
     }
-    push_display_id(&mut args, request)?;
+    push_display_id_and_owner(&mut args, request, owner)?;
     args.push("--json".into());
     Ok(args)
 }
 
-pub(super) fn plan_act(serial: &str, request: &Value) -> Result<Vec<String>, ToolBackendError> {
+fn validate_snapshot_id_requires_ref(args: &[String]) -> Result<(), ToolBackendError> {
+    let has_snapshot = args.iter().any(|a| a == "--snapshot-id");
+    let has_ref = args.iter().any(|a| a == "--ref");
+    if has_snapshot && !has_ref {
+        return Err(ToolBackendError::PolicyBlocked(
+            "--snapshot-id requires --ref".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn plan_act(
+    serial: &str,
+    request: &Value,
+    owner: &str,
+) -> Result<Vec<String>, ToolBackendError> {
     let raw_action = opt_str(request, "action")?.unwrap_or_else(|| "tap".into());
     let action = match raw_action.as_str() {
         "tap" => "tap",
@@ -493,6 +555,7 @@ pub(super) fn plan_act(serial: &str, request: &Value) -> Result<Vec<String>, Too
             "act requires at least one selector predicate (ref, text, text_contains, id, desc, class, clickable, or enabled)".into(),
         ));
     }
+    validate_snapshot_id_requires_ref(&args)?;
     if action == "fill" {
         let value = request
             .get("value")
@@ -525,15 +588,43 @@ pub(super) fn plan_act(serial: &str, request: &Value) -> Result<Vec<String>, Too
         }
     }
     if action == "long-press"
-        && let Some(dur) = request.get("duration_ms").and_then(Value::as_u64)
+        && let Some(dur_val) = request.get("duration_ms").filter(|v| !v.is_null())
     {
+        let dur = dur_val
+            .as_u64()
+            .filter(|&d| (MIN_LONG_PRESS_MS..=MAX_LONG_PRESS_MS).contains(&d))
+            .ok_or_else(|| {
+                ToolBackendError::PolicyBlocked(format!(
+                    "long-press 'duration_ms' must be in {MIN_LONG_PRESS_MS}..={MAX_LONG_PRESS_MS}"
+                ))
+            })?;
         args.push("--duration-ms".into());
-        args.push(dur.clamp(100, 10_000).to_string());
+        args.push(dur.to_string());
     }
-    push_display_id(&mut args, request)?;
+    push_display_id_and_owner(&mut args, request, owner)?;
     push_if_tag(&mut args, request)?;
     args.push("--json".into());
     Ok(args)
+}
+
+fn req_timeout_ms_range(
+    request: &Value,
+    lo: u64,
+    hi: u64,
+    label: &str,
+) -> Result<Option<u64>, ToolBackendError> {
+    match request.get("timeout_ms").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|&ms| (lo..=hi).contains(&ms))
+            .map(Some)
+            .ok_or_else(|| {
+                ToolBackendError::PolicyBlocked(format!(
+                    "{label} 'timeout_ms' must be in {lo}..={hi}"
+                ))
+            }),
+    }
 }
 
 pub(super) fn plan_wait(
@@ -559,6 +650,7 @@ pub(super) fn plan_wait(
     ];
     if mode == "for" {
         let has_sel = push_selector_args(&mut args, request)?;
+        validate_snapshot_id_requires_ref(&args)?;
         let activity = opt_str(request, "activity")?;
         if let Some(ref act) = activity {
             if has_ascii_ctl_byte(act) {
@@ -589,14 +681,16 @@ pub(super) fn plan_wait(
             args.push(flag.into());
         }
     }
-    if let Some(ms) = request.get("timeout_ms").and_then(Value::as_u64) {
+    if let Some(ms) = req_timeout_ms_range(request, MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, tool)?
+    {
         args.push("--timeout-ms".into());
-        args.push(ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS).to_string());
+        args.push(ms.to_string());
     }
     if let Some(ms) = request.get("quiet_ms").and_then(Value::as_u64) {
         args.push("--quiet-ms".into());
         args.push(ms.clamp(50, 10_000).to_string());
     }
+    // `hydraulics wait` does not accept `--owner`; only forward `--display-id`.
     push_display_id(&mut args, request)?;
     args.push("--json".into());
     Ok(args)
@@ -623,7 +717,19 @@ fn plan_expect_wait(
     ];
     let mut has_pred = false;
     let mut gone = false;
-    if let Some(absent) = opt_str(expect, "absent_text")? {
+    let has_pos = [
+        "text",
+        "text_contains",
+        "id",
+        "resource_id",
+        "desc",
+        "activity",
+    ]
+    .iter()
+    .any(|k| opt_str(expect, k).ok().flatten().is_some());
+    // When positive predicates exist, wait for them via `wait for` and verify `absent_text`
+    // (plus every positive predicate together) against the final UI tree.
+    if !has_pos && let Some(absent) = opt_str(expect, "absent_text")? {
         if has_ascii_ctl_byte(&absent) {
             return Err(ToolBackendError::PolicyBlocked(
                 "expect 'absent_text' must not contain control bytes".into(),
@@ -663,9 +769,11 @@ fn plan_expect_wait(
     } else {
         args.push("--present".into());
     }
-    if let Some(ms) = request.get("timeout_ms").and_then(Value::as_u64) {
+    if let Some(ms) =
+        req_timeout_ms_range(request, MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, "expect")?
+    {
         args.push("--timeout-ms".into());
-        args.push(ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS).to_string());
+        args.push(ms.to_string());
     }
     push_display_id(&mut args, request)?;
     args.push("--json".into());
@@ -932,23 +1040,13 @@ fn is_valid_bcp47_tag(tag: &str) -> bool {
 pub(super) fn plan_virtual_display(
     grant: &MobileSessionGrant,
     request: &Value,
+    owner: &str,
 ) -> Result<(Vec<String>, String, Option<String>), ToolBackendError> {
     let action = opt_str(request, "action")?.ok_or_else(|| {
         ToolBackendError::PolicyBlocked("virtual_display missing string 'action'".into())
     })?;
-    let owner = session_display_owner(grant);
     match action.as_str() {
-        "list" => Ok((
-            vec![
-                "display".into(),
-                "list".into(),
-                "--serial".into(),
-                grant.serial.clone(),
-                "--json".into(),
-            ],
-            action,
-            None,
-        )),
+        "list" => Ok((plan_display_list(&grant.serial), action, None)),
         "create" => {
             let mut args = vec![
                 "display".into(),
@@ -956,7 +1054,7 @@ pub(super) fn plan_virtual_display(
                 "--serial".into(),
                 grant.serial.clone(),
                 "--owner".into(),
-                owner,
+                owner.to_owned(),
             ];
             for (flag, key, lo, hi) in [
                 ("--width", "width", MIN_VDISPLAY_DIM, MAX_VDISPLAY_DIM),
@@ -1001,23 +1099,41 @@ pub(super) fn plan_virtual_display(
                         "virtual_display destroy requires valid 'lease_id'".into(),
                     )
                 })?;
-            let args = vec![
-                "display".into(),
-                "destroy".into(),
-                "--serial".into(),
-                grant.serial.clone(),
-                "--lease-id".into(),
-                lease_id.clone(),
-                "--owner".into(),
-                owner,
-                "--json".into(),
-            ];
+            let args = plan_display_destroy(&grant.serial, &lease_id, owner);
             Ok((args, action, Some(lease_id)))
         }
         other => Err(ToolBackendError::PolicyBlocked(format!(
             "unsupported virtual_display action '{other}'"
         ))),
     }
+}
+
+pub(super) fn plan_display_list(serial: &str) -> Vec<String> {
+    vec![
+        "display".into(),
+        "list".into(),
+        "--serial".into(),
+        serial.to_owned(),
+        "--json".into(),
+    ]
+}
+
+pub(super) fn extract_owned_lease_ids(list_reply: &Value, owner: &str) -> Vec<String> {
+    let Some(displays) = list_reply.get("displays").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in displays {
+        if entry.get("owner").and_then(Value::as_str) == Some(owner)
+            && let Some(id) = entry
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 pub(super) fn plan_display_destroy(serial: &str, lease_id: &str, owner: &str) -> Vec<String> {
@@ -1043,9 +1159,17 @@ pub(super) fn plan_batch(serial: &str, request: &Value) -> Result<Vec<String>, T
         })?;
     let parsed = parse_strict_json(steps_json)
         .map_err(|e| ToolBackendError::PolicyBlocked(format!("invalid 'steps_json': {e}")))?;
-    if !parsed.is_array() {
-        return Err(ToolBackendError::PolicyBlocked(
-            "run_batch 'steps_json' must be a JSON array".into(),
+    let steps = parsed.as_array().ok_or_else(|| {
+        ToolBackendError::PolicyBlocked("run_batch 'steps_json' must be a JSON array".into())
+    })?;
+    let top_display = extract_display_id(request)?;
+    let step_display = steps
+        .iter()
+        .filter_map(Value::as_object)
+        .any(|s| s.get("display_id").and_then(Value::as_u64).unwrap_or(0) > 0);
+    if top_display > 0 || step_display {
+        return Err(ToolBackendError::ToolUnsupported(
+            "virtual display batches are not supported via hydraulics batch CLI".into(),
         ));
     }
     let mut args = vec![
@@ -1058,11 +1182,15 @@ pub(super) fn plan_batch(serial: &str, request: &Value) -> Result<Vec<String>, T
     if request.get("capture_on_error").and_then(Value::as_bool) == Some(true) {
         args.push("--capture-on-error".into());
     }
-    if let Some(ms) = request.get("timeout_ms").and_then(Value::as_u64) {
+    if let Some(ms) = req_timeout_ms_range(
+        request,
+        MIN_BATCH_TIMEOUT_MS,
+        MAX_BATCH_TIMEOUT_MS,
+        "run_batch",
+    )? {
         args.push("--timeout-ms".into());
-        args.push(ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS).to_string());
+        args.push(ms.to_string());
     }
-    push_display_id(&mut args, request)?;
     push_if_tag(&mut args, request)?;
     args.push("--json".into());
     Ok(args)
@@ -1087,23 +1215,132 @@ fn dry_run_reply(grant: &MobileSessionGrant, tool: &str, planned: Vec<Vec<String
     })
 }
 
+fn is_wait_timeout_error(err: &ToolBackendError) -> bool {
+    let kind = err.error_kind();
+    let msg = err.message().to_ascii_lowercase();
+    matches!(kind, "timeout" | "wait_timeout" | "Timeout")
+        || msg.contains("timed out")
+        || msg.contains("timeout")
+}
+
+fn extract_ui_elements<'a>(ui: &'a Value, out: &mut Vec<&'a serde_json::Map<String, Value>>) {
+    if let Some(elems) = ui.get("elements").and_then(Value::as_array) {
+        for el in elems {
+            if let Some(obj) = el.as_object() {
+                out.push(obj);
+            }
+        }
+        return;
+    }
+    if let Some(roots) = ui.get("roots").and_then(Value::as_array) {
+        fn visit<'a>(node: &'a Value, out: &mut Vec<&'a serde_json::Map<String, Value>>) {
+            let Some(obj) = node.as_object() else {
+                return;
+            };
+            out.push(obj);
+            if let Some(children) = obj.get("children").and_then(Value::as_array) {
+                for ch in children {
+                    visit(ch, out);
+                }
+            }
+        }
+        for root in roots {
+            visit(root, out);
+        }
+    }
+}
+
+fn matches_resource_id(actual: &str, want: &str) -> bool {
+    actual == want || (!want.contains(':') && actual.ends_with(&format!(":id/{want}")))
+}
+
+/// Evaluates `expect` against a parsed UI tree JSON payload matching
+/// `cradle/pkg/core/guard_hash.blood` (`ui_matches_expect`):
+/// - All positive element predicates (`text`, `text_contains`, `id`/`resource_id`, `desc`) must
+///   match the SAME single element.
+/// - `absent_text` requires that no element has exact `text` or `content_desc` equal to it.
+/// - `activity` checks substring match on `activity` or `foreground_activity`.
+pub(super) fn ui_matches_expect(ui: &Value, expect: &Value) -> bool {
+    let Some(obj) = expect.as_object() else {
+        return false;
+    };
+    if obj.is_empty() {
+        return true;
+    }
+    let get_s = |keys: &[&str]| -> Option<&str> {
+        keys.iter().find_map(|k| {
+            obj.get(*k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    };
+    let text = get_s(&["text"]);
+    let text_contains = get_s(&["text_contains"]);
+    let resource_id = get_s(&["resource_id", "id"]);
+    let desc = get_s(&["desc", "content_desc"]);
+    let absent_text = get_s(&["absent_text"]);
+    let activity = get_s(&["activity"]);
+
+    let has_pos =
+        text.is_some() || text_contains.is_some() || resource_id.is_some() || desc.is_some();
+    let mut elements = Vec::new();
+    extract_ui_elements(ui, &mut elements);
+
+    let mut pos_matched = !has_pos;
+    for el in elements {
+        let el_text = el.get("text").and_then(Value::as_str).unwrap_or("");
+        let el_desc = el.get("content_desc").and_then(Value::as_str).unwrap_or("");
+        let el_id = el.get("resource_id").and_then(Value::as_str).unwrap_or("");
+        if let Some(absent) = absent_text
+            && (el_text == absent || el_desc == absent)
+        {
+            return false;
+        }
+        if !pos_matched {
+            let ok_text = text.is_none_or(|t| el_text == t);
+            let ok_contains = text_contains.is_none_or(|tc| el_text.contains(tc));
+            let ok_id = resource_id.is_none_or(|rid| matches_resource_id(el_id, rid));
+            let ok_desc = desc.is_none_or(|d| el_desc == d);
+            if ok_text && ok_contains && ok_id && ok_desc {
+                pos_matched = true;
+            }
+        }
+    }
+    if !pos_matched {
+        return false;
+    }
+    if let Some(want_act) = activity {
+        let actual_act = ui
+            .get("activity")
+            .or_else(|| ui.get("foreground_activity"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if actual_act.is_empty() || !actual_act.contains(want_act) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Dispatches an `act` or `act_and_observe` call, optionally running `expect` wait and `ui_tree`.
 pub(super) async fn execute_act(
     runner: &dyn HydraulicsRunner,
     grant: &MobileSessionGrant,
+    owner: &str,
     tool: &str,
     request: &Value,
     tracker: &DispatchTracker,
     observe_default: bool,
 ) -> Result<Value, ToolBackendError> {
-    let act_args = plan_act(&grant.serial, request)?;
+    let act_args = plan_act(&grant.serial, request, owner)?;
     let want_observe =
         observe_default || request.get("observe").and_then(Value::as_bool) == Some(true);
     let mut ui_req = json!({ "compact": true });
     if let Some(disp) = request.get("display_id").filter(|v| !v.is_null()) {
         ui_req["display_id"] = disp.clone();
     }
-    let expect_wait = match request.get("expect").filter(|v| !v.is_null()) {
+    let expect_val = request.get("expect").filter(|v| !v.is_null());
+    let expect_wait = match expect_val {
         Some(exp) => plan_expect_wait(&grant.serial, exp, request)?,
         None => None,
     };
@@ -1113,7 +1350,7 @@ pub(super) async fn execute_act(
             planned.push(wait_args);
         }
         if want_observe {
-            planned.push(plan_ui_tree(&grant.serial, &ui_req)?);
+            planned.push(plan_ui_tree(&grant.serial, &ui_req, owner)?);
         }
         return Ok(dry_run_reply(grant, tool, planned));
     }
@@ -1123,46 +1360,44 @@ pub(super) async fn execute_act(
         .map_err(ToolBackendError::SessionRevoked)?;
     tracker.mark_dispatched();
     let action_res = run_hydraulics_json(runner, tool, &act_args, timeout).await?;
-    if !want_observe && expect_wait.is_none() {
+    if !want_observe && expect_val.is_none() {
         return Ok(action_res);
     }
-    let mut expect_matched = true;
-    let mut observation_error: Option<String> = None;
     if let Some(wait_args) = expect_wait
         && let Err(err) = run_hydraulics_json(runner, "wait_for", &wait_args, timeout).await
+        && !is_wait_timeout_error(&err)
     {
-        expect_matched = false;
-        observation_error = Some(err.message());
+        return Err(ToolBackendError::Structured {
+            kind: "ObservationFailed".into(),
+            message: format!("post-action expect wait failed: {}", err.message()),
+            dispatched: Some(true),
+        });
     }
-    let ui_args = plan_ui_tree(&grant.serial, &ui_req)?;
-    let ui_val = match run_hydraulics_json(runner, "ui_tree", &ui_args, timeout).await {
-        Ok(val) => Some(val),
-        Err(err) => {
-            if observation_error.is_none() {
-                observation_error = Some(err.message());
-            }
-            None
-        }
+    let ui_args = plan_ui_tree(&grant.serial, &ui_req, owner)?;
+    let ui_val = run_hydraulics_json(runner, "ui_tree", &ui_args, timeout)
+        .await
+        .map_err(|err| ToolBackendError::Structured {
+            kind: "ObservationFailed".into(),
+            message: format!("post-action ui_tree failed: {}", err.message()),
+            dispatched: Some(true),
+        })?;
+    let matched = match expect_val {
+        Some(exp) => ui_matches_expect(&ui_val, exp),
+        None => true,
     };
-    let ok = expect_matched && observation_error.is_none();
     let mut reply = json!({
-        "ok": ok,
+        "ok": true,
         "dispatched": true,
+        "matched": matched,
         "action": action_res,
-        "expect_matched": expect_matched,
     });
-    if let Some(ui) = ui_val {
-        if let Some(tag) = ui.get("tag").cloned() {
-            reply["tag"] = tag;
-        }
-        if let Some(sid) = ui.get("snapshot_id").cloned() {
-            reply["snapshot_id"] = sid;
-        }
-        reply["ui"] = ui;
+    if let Some(tag) = ui_val.get("tag").cloned() {
+        reply["tag"] = tag;
     }
-    if let Some(err) = observation_error {
-        reply["observation_error"] = Value::String(err);
+    if let Some(sid) = ui_val.get("snapshot_id").cloned() {
+        reply["snapshot_id"] = sid;
     }
+    reply["ui"] = ui_val;
     Ok(reply)
 }
 
@@ -1187,21 +1422,24 @@ pub(super) async fn execute_device_control(
     run_hydraulics_json(runner, "device_control", args, call_timeout(request)).await
 }
 
-/// Dispatches a `run_batch` call with `dry_run` support.
+/// Dispatches a `run_batch` call, checking liveness and marking dispatched only when mutating.
 pub(super) async fn execute_batch(
     runner: &dyn HydraulicsRunner,
     grant: &MobileSessionGrant,
     request: &Value,
     args: &[String],
+    is_mutation: bool,
     tracker: &DispatchTracker,
 ) -> Result<Value, ToolBackendError> {
     if is_dry_run(request) {
         return Ok(dry_run_reply(grant, "run_batch", vec![args.to_vec()]));
     }
-    tracker
-        .check_live()
-        .map_err(ToolBackendError::SessionRevoked)?;
-    tracker.mark_dispatched();
+    if is_mutation {
+        tracker
+            .check_live()
+            .map_err(ToolBackendError::SessionRevoked)?;
+        tracker.mark_dispatched();
+    }
     run_hydraulics_json(runner, "run_batch", args, call_timeout(request)).await
 }
 
