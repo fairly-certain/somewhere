@@ -483,7 +483,13 @@ pub(crate) fn clippy_args(goos: &str, crates: &[String]) -> Vec<String> {
 }
 
 /// Returns the Go module root directory containing `file`, or `None`.
+///
+/// Rust workspace crates housed under `runtime/crates/` or `tools/crates/` belong to the
+/// Rust workspace rather than any Go module, so editing them never requires `go list`.
 pub(crate) fn go_module_dir(file: &str) -> Option<&'static str> {
+    if file.starts_with("runtime/crates/") || file.starts_with("tools/crates/") {
+        return None;
+    }
     GO_MODULES
         .iter()
         .find(|m| file.starts_with(m.dir) && file.as_bytes().get(m.dir.len()) == Some(&b'/'))

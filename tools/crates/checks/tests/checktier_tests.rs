@@ -994,3 +994,18 @@ fn narrowings_tests_only_and_lock_diff() {
     let (_, mems) = parse_resolve(meta_json).expect("resolve");
     assert_eq!(mems["foo"], lock_key("foo", "0.1.0", ""));
 }
+
+#[test]
+fn rust_crates_under_go_module_dirs_do_not_trigger_go_list() {
+    let rust_only = vec![
+        "runtime/crates/server/src/state.rs".to_owned(),
+        "tools/crates/checks/src/collect.rs".to_owned(),
+    ];
+    assert!(!sw_checks::needs_packages(&rust_only));
+    assert!(sw_checks::affected_go_modules(&rust_only).is_empty());
+    assert!(sw_checks::direct_go_modules(&rust_only).is_empty());
+
+    let go_change = vec!["runtime/cmd/sw-netd/main.go".to_owned()];
+    assert!(sw_checks::needs_packages(&go_change));
+    assert_eq!(sw_checks::affected_go_modules(&go_change).len(), 1);
+}

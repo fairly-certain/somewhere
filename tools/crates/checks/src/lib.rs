@@ -21,6 +21,7 @@ pub mod exec;
 pub mod gotimes;
 pub mod linker;
 pub mod metadata;
+pub mod metadata_cache;
 pub mod narrow;
 mod rules;
 pub mod suites;

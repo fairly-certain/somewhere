@@ -10,11 +10,12 @@ use sw_tools_core::time::monotonic_elapsed;
 use walkdir::WalkDir;
 
 use crate::ChecksError;
-use crate::metadata::parse_metadata_with_target;
+use crate::metadata_cache::{NO_METADATA_CACHE_ENV, load_crates_with_target_cached};
 use crate::narrow::{DepInfo, LockChange, diff_lock, parse_resolve, tests_changed};
 use crate::tier::{
     Crate, GoModule, Package, Tier, Tools, affected_go_modules, direct_go_modules, needs_crates,
 };
+use crate::toolcache::tool_cache_dir;
 use crate::trace::Tracer;
 
 /// Empty Git tree SHA used for initial pushes.
@@ -251,13 +252,25 @@ fn crates_with_target(
     root: &Path,
     tracer: &Tracer<'_>,
 ) -> Result<(Vec<Crate>, String), ChecksError> {
-    let text = output(
+    let disabled = std::env::var(NO_METADATA_CACHE_ENV).as_deref() == Ok("1");
+    let cache_dir = tool_cache_dir();
+    let env_get = |key: &str| std::env::var_os(key);
+    let run_live = || {
+        output(
+            root,
+            "cargo",
+            &["metadata", "--format-version", "1", "--no-deps", "--locked"],
+            tracer,
+        )
+    };
+    load_crates_with_target_cached(
         root,
-        "cargo",
-        &["metadata", "--format-version", "1", "--no-deps", "--locked"],
         tracer,
-    )?;
-    parse_metadata_with_target(root, text.as_bytes())
+        cache_dir.as_deref(),
+        disabled,
+        &env_get,
+        &run_live,
+    )
 }
 
 #[derive(Debug, Deserialize)]
