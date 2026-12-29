@@ -32,9 +32,29 @@ fi
 repo_root="$(cd "$cli_dir/.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 eval_bin="${SOMEWHERE_EVAL_BIN:-$target_dir/debug/sw-eval}"
+cli_bin="${SOMEWHERE_EVAL_CLI_BIN:-$target_dir/debug/somewhere}"
+build_pkgs=()
 if [ -z "${SOMEWHERE_EVAL_BIN:-}" ]; then
-  (cd "$repo_root" && cargo build --locked --quiet -p sw-eval --bin sw-eval)
+  build_pkgs+=(-p sw-eval --bin sw-eval)
 fi
+if [ -z "${SOMEWHERE_EVAL_CLI_BIN:-}" ]; then
+  build_pkgs+=(-p sw-client-cli --bin somewhere)
+fi
+if [ "${#build_pkgs[@]}" -gt 0 ]; then
+  (cd "$repo_root" && cargo build --locked --quiet "${build_pkgs[@]}")
+fi
+
+cli_shim_dir="$(mktemp -d)"
+tmp_out=
+cleanup() {
+  rm -rf "$cli_shim_dir"
+  if [ -n "$tmp_out" ]; then
+    rm -f "$tmp_out"
+  fi
+}
+trap cleanup EXIT
+ln -s "$cli_bin" "$cli_shim_dir/sw"
+export PATH="$cli_shim_dir:$PATH"
 
 if [ -n "$SOMEWHERE_EVAL_HOOK" ]; then
   dir="$(
@@ -48,14 +68,16 @@ if [ -n "$SOMEWHERE_EVAL_HOOK" ]; then
 fi
 
 key_inputs() {
-  printf 'v1 %s %s %s\n' "$(uname -s)" "$(uname -m)" "$(hostname)"
-  sha256 "$eval_bin" "$SOMEWHERE_SWD_HARNESS" | awk '{print $1}'
-  if [ -d "$cli_dir/internal/eval/tasks" ]; then
-    find "$cli_dir/internal/eval/tasks" -type f | LC_ALL=C sort | while IFS= read -r f; do
-      printf '%s ' "${f#"$cli_dir"/}"
-      sha256 "$f" | awk '{print $1}'
-    done
-  fi
+  printf 'v2 %s %s %s\n' "$(uname -s)" "$(uname -m)" "$(hostname)"
+  sha256 "$eval_bin" "$cli_bin" "$SOMEWHERE_SWD_HARNESS" | awk '{print $1}'
+  for dir_path in "$repo_root/tools/crates/eval/tasks" "$repo_root/clients/assets/skills"; do
+    if [ -d "$dir_path" ]; then
+      find "$dir_path" -type f | LC_ALL=C sort | while IFS= read -r f; do
+        printf '%s ' "${f#"$repo_root"/}"
+        sha256 "$f" | awk '{print $1}'
+      done
+    fi
+  done
 }
 
 cache_key="$(key_inputs | sha256 | awk '{print $1}')"
@@ -86,7 +108,6 @@ dir="$(
 [ -n "$dir" ]
 
 tmp_out="$(mktemp)"
-trap 'rm -f "$tmp_out"' EXIT
 SOMEWHERE_SCORECARD_COMMIT="$SCORECARD_COMMIT" "$eval_bin" scorecard --out "$tmp_out" "$dir"
 cat "$tmp_out" >>"$SCORECARD"
 

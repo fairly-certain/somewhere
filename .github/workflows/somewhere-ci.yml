@@ -147,7 +147,7 @@ jobs:
       matrix:
         # The Mac leg runs unless the change is documents or Rust crates with no code for macOS.
         os: ${{ fromJSON(needs.changes.outputs.mac == 'true' && '["linux","macos"]' || '["linux"]') }}
-    runs-on: ${{ matrix.os == 'macos' && 'avrea-macos-26-8-vcpu' || 'coreload-fast-4core-4thread-16gb' }}
+    runs-on: ${{ matrix.os == 'macos' && 'avrea-macos-26-8-vcpu' || 'avrea-ubuntu-24.04-8-vcpu' }}
     steps:
       - name: Install Linux build tools
         if: runner.os == 'Linux'
