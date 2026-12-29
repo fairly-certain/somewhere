@@ -544,6 +544,10 @@ fn dependant_without_library_and_scorecard_chain() {
         core_chain,
         vec!["-f", "eval-quick", "descriptor-counts", "scorecard-check"]
     );
+
+    let thresholds = choose_for(Tier::Smoke, &["tools/testdata/scorecard/thresholds.json"]);
+    assert_has(&thresholds, &["-p sw-dev-loop -p sw-scorecard"]);
+    assert_has_not(&thresholds, &["./internal/scorecard", "./cmd/sw-scorecard"]);
 }
 
 #[test]

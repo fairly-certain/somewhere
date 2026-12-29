@@ -352,19 +352,11 @@ pub const EVAL_ROOTS: &[&str] = &["sw-eval", "sw-scorecard", "sw-tools-core"];
 pub const DESCRIPTOR_ROOTS: &[&str] = &["sw-scorecard", "sw-tools-core"];
 
 /// Data files outside any Go package mapped to the Go packages whose tests read them.
-pub const DATA_READERS: &[(&str, &[&str])] = &[
-    (
-        SCORECARD_FILES,
-        &[
-            "github.com/fairly-certain/somewhere/tools/internal/scorecard",
-            "github.com/fairly-certain/somewhere/tools/cmd/sw-scorecard",
-            "github.com/fairly-certain/somewhere/tools/cmd/sw-dev-loop",
-        ],
-    ),
-    (
-        FINDINGS_FILES,
-        &["github.com/fairly-certain/somewhere/tools/internal/scorecard"],
-    ),
+pub const DATA_READERS: &[(&str, &[&str])] = &[];
+/// Data files outside any Rust crate mapped to the Rust crates whose tests read them.
+pub const RUST_DATA_READERS: &[(&str, &[&str])] = &[
+    (SCORECARD_FILES, &["sw-scorecard", "sw-dev-loop"]),
+    (FINDINGS_FILES, &["sw-scorecard"]),
 ];
 
 /// Make targets that never invoke Cargo or rustc.

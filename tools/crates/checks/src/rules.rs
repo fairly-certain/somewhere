@@ -39,7 +39,7 @@ fn match_gates(p: &str) -> bool {
     p.starts_with("tools/internal/gates/")
 }
 fn match_eval_harness(p: &str) -> bool {
-    p.starts_with("tools/cmd/sw-eval/") || p.starts_with("tools/internal/eval/")
+    p.starts_with("tools/crates/eval/")
 }
 fn match_boundary_policy(p: &str) -> bool {
     p == "boundary.toml"

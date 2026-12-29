@@ -179,7 +179,7 @@ pub(crate) fn add_go_checks(
     let unread: Vec<String> = c
         .go_all
         .iter()
-        .filter(|f| !c.read.contains(*f))
+        .filter(|f| !c.read.contains(*f) && !c.rust_read.contains(*f))
         .cloned()
         .collect();
     if !unread.is_empty() && !go_module {

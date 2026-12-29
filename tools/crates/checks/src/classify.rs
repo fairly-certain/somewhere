@@ -7,7 +7,8 @@ use crate::gotimes::{GoTime, IMPORTER_BUDGET_SECONDS};
 use crate::targets::{FIXTURES, MODELS_RULE, rule_for};
 use crate::tier::{
     Crate, DATA_READERS, GO_MODULES, GoModule, Group, Inputs, PHASES, Package, Plan,
-    WORKSPACE_FILES, filter_go_modules, go_module_dependants, go_module_dir, short_path,
+    RUST_DATA_READERS, WORKSPACE_FILES, filter_go_modules, go_module_dependants, go_module_dir,
+    short_path,
 };
 
 pub(crate) const AST_GREP_TEST: &str = "tools/scripts/ast-grep_test.sh";
@@ -27,21 +28,35 @@ pub(crate) struct Change {
     pub(crate) unplaced: Vec<String>,
     pub(crate) read: Vec<String>,
     pub(crate) readers: BTreeSet<String>,
+    pub(crate) rust_read: Vec<String>,
+    pub(crate) rust_readers: BTreeSet<String>,
 }
 
 impl Change {
     fn readers_of(&mut self, file: &str) {
-        let mut matched = false;
+        let mut matched_go = false;
         for (prefix, pkgs) in DATA_READERS {
             if file.starts_with(prefix) {
                 for pkg in *pkgs {
                     self.readers.insert((*pkg).to_owned());
                 }
-                matched = true;
+                matched_go = true;
             }
         }
-        if matched {
+        if matched_go {
             self.read.push(file.to_owned());
+        }
+        let mut matched_rust = false;
+        for (prefix, crates) in RUST_DATA_READERS {
+            if file.starts_with(prefix) {
+                for cr in *crates {
+                    self.rust_readers.insert((*cr).to_owned());
+                }
+                matched_rust = true;
+            }
+        }
+        if matched_rust {
+            self.rust_read.push(file.to_owned());
         }
     }
 }
@@ -158,6 +173,7 @@ pub(crate) fn has_any_rule(c: &Change, names: &[&str]) -> bool {
 
 pub(crate) fn rust_check_needed(c: &Change) -> bool {
     !c.crates.is_empty()
+        || !c.rust_read.is_empty()
         || !c.workspace.is_empty()
         || !c.scenarios.is_empty()
         || !c.unplaced.is_empty()

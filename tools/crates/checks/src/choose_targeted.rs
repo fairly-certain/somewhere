@@ -204,7 +204,7 @@ pub(crate) fn choose_targeted(
         acc.kill_all = true;
         acc.why.push("the unplaced files".to_owned());
         b.say(format!(
-            "Unplaced: the map in tools/internal/checktier/targets.go does not place {}: the whole sweep and the whole kill gate",
+            "Unplaced: the map in tools/crates/checks/src/rules.rs does not place {}: the whole sweep and the whole kill gate",
             listed(&c.unplaced)
         ));
     }

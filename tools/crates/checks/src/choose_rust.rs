@@ -286,5 +286,31 @@ pub(crate) fn add_rust_checks(
             listed(&without_lib)
         ));
     }
+    if !c.rust_read.is_empty() {
+        let readers: Vec<String> = c
+            .rust_readers
+            .iter()
+            .filter(|name| !changed.contains(*name))
+            .cloned()
+            .collect();
+        if !readers.is_empty() {
+            let refs: Vec<&str> = readers.iter().map(String::as_str).collect();
+            b.say(format!(
+                "Rust: data files whose readers' tests run ({}): {}",
+                listed(&c.rust_read),
+                listed(&readers)
+            ));
+            b.add(Step {
+                group: Group::Rust,
+                concurrent: false,
+                critical: false,
+                chain: String::new(),
+                dir: String::new(),
+                env: Vec::new(),
+                why: "the Rust crate tests that read the changed data files".to_owned(),
+                args: rust_test_command(&refs, &[], &[]),
+            });
+        }
+    }
     format_step
 }
