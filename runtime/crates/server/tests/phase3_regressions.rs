@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -141,7 +141,10 @@ async fn create_stopped_vm(h: &TestHarness, name: &str) -> Result<String> {
 
 #[tokio::test]
 async fn failed_prepare_start_stop_and_reconcile() -> Result<()> {
-    let tmp = TempDir::new()?;
+    let tmp = tempfile::Builder::new()
+        .prefix("swr-")
+        .tempdir_in("/tmp")
+        .or_else(|_| TempDir::new())?;
     let state_dir = tmp.path().join("state");
     std::fs::create_dir(&state_dir)?;
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
@@ -155,7 +158,7 @@ async fn failed_prepare_start_stop_and_reconcile() -> Result<()> {
     let mut drivers = HostDrivers::fake();
     drivers.launcher = Arc::clone(&flaky) as Arc<dyn LaunchDriver>;
     let drivers = Arc::new(drivers);
-    let gid = rustix::process::getegid().as_raw();
+    let gid = std::fs::metadata(&sock_dir)?.gid();
     let server = RuntimeServer::start(Arc::clone(&store), Arc::clone(&drivers), sock.clone(), gid)?;
 
     let img_sha = sha256_hex(b"img");

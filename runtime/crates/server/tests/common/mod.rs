@@ -3,7 +3,7 @@
 #![allow(dead_code, unreachable_pub)]
 
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,7 +44,11 @@ pub struct TestHarness {
 
 impl TestHarness {
     pub fn start() -> Result<Self> {
-        let tmp = TempDir::new().context("create temp dir")?;
+        let tmp = tempfile::Builder::new()
+            .prefix("sws-")
+            .tempdir_in("/tmp")
+            .or_else(|_| TempDir::new())
+            .context("create temp dir")?;
         let state_dir = tmp.path().join("state");
         std::fs::create_dir(&state_dir)?;
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
@@ -53,7 +57,7 @@ impl TestHarness {
         std::fs::create_dir(&socket_dir)?;
         std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o750))?;
         let socket = socket_dir.join("api.sock");
-        let gid = rustix::process::getegid().as_raw();
+        let gid = std::fs::metadata(&socket_dir)?.gid();
 
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let store = Arc::new(RegistryStore::open(&state_dir, Arc::clone(&clock))?);
