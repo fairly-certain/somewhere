@@ -101,16 +101,21 @@ pub fn command() -> Command {
 }
 
 /// Joins a scoped worker handle, converting a thread panic into a structured `SW_INTERNAL` error.
-fn join_scoped<T>(
-    handle: std::thread::ScopedJoinHandle<'_, CliResult<T>>,
-    label: &str,
-) -> CliResult<T> {
-    handle.join().unwrap_or_else(|_| {
-        Err(CliError::new(
-            "SW_INTERNAL",
-            format!("status {label} thread panicked"),
-        ))
-    })
+enum ScopedTask<'scope, T> {
+    Spawned(std::thread::ScopedJoinHandle<'scope, CliResult<T>>),
+    Inline(CliResult<T>),
+}
+
+fn finish_scoped<T>(task: ScopedTask<'_, T>, label: &str) -> CliResult<T> {
+    match task {
+        ScopedTask::Spawned(handle) => handle.join().unwrap_or_else(|_| {
+            Err(CliError::new(
+                "SW_INTERNAL",
+                format!("status {label} thread panicked"),
+            ))
+        }),
+        ScopedTask::Inline(res) => res,
+    }
 }
 
 /// Executes `sw status`.
@@ -140,21 +145,31 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let empty_args = HashMap::new();
+    macro_rules! spawn_or_inline {
+        ($scope:expr, $expr:expr) => {
+            match std::thread::Builder::new().spawn_scoped($scope, || $expr) {
+                Ok(handle) => ScopedTask::Spawned(handle),
+                Err(_) => ScopedTask::Inline($expr),
+            }
+        };
+    }
     let (probe_res, machines_res, providers_res, peers_res, endpoints_res, vpn_res) =
         std::thread::scope(|s| {
-            let probe_h = s.spawn(|| client.probe());
-            let machines_h = s.spawn(|| read_view_unwrapped(&client, "machines", &machine_args));
-            let providers_h = s.spawn(|| read_provider_rows(&client));
-            let peers_h = s.spawn(|| read_view_unwrapped(&client, "peers", &empty_args));
-            let endpoints_h = s.spawn(|| read_view_unwrapped(&client, "endpoints", &empty_args));
-            let vpn_h = s.spawn(|| read_view_unwrapped(&client, "vpn", &empty_args));
+            let probe_h = spawn_or_inline!(s, client.probe());
+            let machines_h =
+                spawn_or_inline!(s, read_view_unwrapped(&client, "machines", &machine_args));
+            let providers_h = spawn_or_inline!(s, read_provider_rows(&client));
+            let peers_h = spawn_or_inline!(s, read_view_unwrapped(&client, "peers", &empty_args));
+            let endpoints_h =
+                spawn_or_inline!(s, read_view_unwrapped(&client, "endpoints", &empty_args));
+            let vpn_h = spawn_or_inline!(s, read_view_unwrapped(&client, "vpn", &empty_args));
             (
-                join_scoped(probe_h, "probe"),
-                join_scoped(machines_h, "machines"),
-                join_scoped(providers_h, "providers"),
-                join_scoped(peers_h, "peers"),
-                join_scoped(endpoints_h, "endpoints"),
-                join_scoped(vpn_h, "vpn"),
+                finish_scoped(probe_h, "probe"),
+                finish_scoped(machines_h, "machines"),
+                finish_scoped(providers_h, "providers"),
+                finish_scoped(peers_h, "peers"),
+                finish_scoped(endpoints_h, "endpoints"),
+                finish_scoped(vpn_h, "vpn"),
             )
         });
 

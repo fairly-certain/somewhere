@@ -461,7 +461,7 @@ fn open_probe_and_view_all_pages_do_not_create_sqlite_store() {
 }
 
 #[test]
-fn view_falls_back_to_existing_offline_sqlite_cache_when_daemon_unreachable() {
+fn view_returns_unavailable_without_serving_stale_sqlite_cache() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = test_paths(dir.path(), "sw.sock");
     let clock: Arc<dyn HostClock> = Arc::new(SystemClock);
@@ -473,7 +473,7 @@ fn view_falls_back_to_existing_offline_sqlite_cache_when_daemon_unreachable() {
     )
     .expect("start fake");
 
-    // Populate the offline cache via Core directly.
+    // Seed an existing client.sqlite cache row, then stop the daemon.
     let seed_client = DaemonClient::open(&paths).expect("open seed");
     let live = seed_client
         .core()
@@ -485,11 +485,19 @@ fn view_falls_back_to_existing_offline_sqlite_cache_when_daemon_unreachable() {
     drop(seed_client);
     fake.stop();
 
-    // A fresh DaemonClient falls back to the existing SQLite cache when swd is unreachable.
-    let offline_client = DaemonClient::open(&paths).expect("open offline");
-    let cached = offline_client
+    // CLI view reads fail fast as unreachable rather than serving unrefreshed offline cache data
+    // or issuing a second live dial with a longer timeout.
+    let offline_client = DaemonClient::open(&paths)
+        .expect("open offline")
+        .with_timeout(Duration::from_millis(200));
+    let err = offline_client
         .view("machines", None, None, None)
-        .expect("cached view");
-    assert!(cached.cached);
-    assert_eq!(cached.name, "machines");
+        .expect_err("unreachable daemon must fail");
+    assert!(
+        matches!(
+            err.code.as_ref(),
+            "SW_DAEMON_UNAVAILABLE" | "SW_DAEMON_NOT_INSTALLED"
+        ),
+        "unexpected error: {err:?}"
+    );
 }

@@ -188,7 +188,7 @@ pub(crate) fn build_root_command_for(binary_name: &str, target: &str) -> Option<
 }
 
 /// Extracts the first positional subcommand token before `--`, returning `None` if a root
-/// help/version flag appears first.
+/// help/version flag, clustered short flag, or ambiguous value flag appears first.
 pub(crate) fn extract_first_subcommand_token(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
@@ -203,8 +203,15 @@ pub(crate) fn extract_first_subcommand_token(args: &[String]) -> Option<&str> {
             s,
             "--config" | "--context" | "--backend" | "--output" | "-o"
         ) {
+            if args.get(i + 1).is_none_or(|v| v.starts_with('-')) {
+                return None;
+            }
             i += 2;
             continue;
+        }
+        if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 && !s.starts_with("-o") {
+            // Clustered short flags (such as `-qh` or `-vh`) may trigger root help/version.
+            return None;
         }
         if s.starts_with('-') {
             i += 1;
@@ -218,15 +225,19 @@ pub(crate) fn extract_first_subcommand_token(args: &[String]) -> Option<&str> {
     None
 }
 
-/// Returns `Some((output_raw, quiet))` when `args` invokes `version` with only known global
-/// flags, no `-h`/`--help`/`-V`/`--version`, no duplicate value flags, and no extra args.
+/// Returns `Some((output_raw, quiet))` when `args` invokes `version` with only unambiguous
+/// non-duplicate global flags, non-flag values, and no extra args; ambiguous forms fall
+/// through to clap so errors and exit codes stay identical.
 pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
     let mut saw_version = false;
     let mut output: Option<String> = None;
     let mut saw_config = false;
     let mut saw_context = false;
     let mut saw_backend = false;
-    let mut quiet = false;
+    let mut saw_quiet = false;
+    let mut saw_verbose = false;
+    let mut saw_no_color = false;
+    let mut saw_non_interactive = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -244,7 +255,8 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
                 return None;
             }
         } else if s == "--output" || s == "-o" {
-            if i + 1 >= args.len() || output.replace(args[i + 1].clone()).is_some() {
+            let next = args.get(i + 1)?;
+            if next.starts_with('-') || output.replace(next.clone()).is_some() {
                 return None;
             }
             i += 2;
@@ -255,7 +267,8 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
             }
             saw_config = true;
         } else if s == "--config" {
-            if saw_config || i + 1 >= args.len() {
+            let next = args.get(i + 1)?;
+            if saw_config || next.starts_with('-') {
                 return None;
             }
             saw_config = true;
@@ -267,7 +280,8 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
             }
             saw_context = true;
         } else if s == "--context" {
-            if saw_context || i + 1 >= args.len() {
+            let next = args.get(i + 1)?;
+            if saw_context || next.starts_with('-') {
                 return None;
             }
             saw_context = true;
@@ -279,16 +293,33 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
             }
             saw_backend = true;
         } else if s == "--backend" {
-            if saw_backend || i + 1 >= args.len() {
+            let next = args.get(i + 1)?;
+            if saw_backend || next.starts_with('-') {
                 return None;
             }
             saw_backend = true;
             i += 2;
             continue;
         } else if s == "-q" || s == "--quiet" {
-            quiet = true;
-        } else if matches!(s, "-v" | "--verbose" | "--no-color" | "--non-interactive") {
-            // Known global boolean flag; does not affect version output.
+            if saw_quiet {
+                return None;
+            }
+            saw_quiet = true;
+        } else if s == "-v" || s == "--verbose" {
+            if saw_verbose {
+                return None;
+            }
+            saw_verbose = true;
+        } else if s == "--no-color" {
+            if saw_no_color {
+                return None;
+            }
+            saw_no_color = true;
+        } else if s == "--non-interactive" {
+            if saw_non_interactive {
+                return None;
+            }
+            saw_non_interactive = true;
         } else if s == "version" && !saw_version {
             saw_version = true;
         } else {
@@ -297,5 +328,5 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
         i += 1;
     }
 
-    saw_version.then_some((output.unwrap_or_default(), quiet))
+    saw_version.then_some((output.unwrap_or_default(), saw_quiet))
 }

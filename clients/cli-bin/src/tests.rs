@@ -357,4 +357,34 @@ fn version_fast_paths_and_lazy_single_command_help_match_contract() {
     assert_eq!(code, 1);
     assert!(err.contains("SW_UNKNOWN_COMMAND"));
     assert!(err.contains("sw status"));
+
+    // Malformed version arguments delegate to clap and preserve SW_USAGE exit codes.
+    for bad in [
+        &["version", "-q", "-q"][..],
+        &["version", "--context", "--help"][..],
+        &["version", "--config", "--bogus"][..],
+        &["version", "-o", "json", "-v", "-v"][..],
+        &["version", "-o", "--help"][..],
+    ] {
+        let (code, _out, err) = invoke(make_deps("sw", dir.path(), false), bad);
+        assert_eq!(code, 1, "expected exit 1 for {bad:?}, stderr: {err}");
+        assert!(
+            err.contains("SW_USAGE"),
+            "expected SW_USAGE for {bad:?}, got: {err}"
+        );
+    }
+
+    // Clustered short root help flags fall back to full root help (including visible commands).
+    for args in [
+        &["-qh", "status"][..],
+        &["-vh", "status"][..],
+        &["-qh", "machine"][..],
+    ] {
+        let (code, out, err) = invoke(make_deps("sw", dir.path(), false), args);
+        assert_eq!(code, 0, "args {args:?} stderr: {err}");
+        assert!(
+            out.contains("provider") && out.contains("doctor"),
+            "expected full root help for {args:?}, got:\n{out}"
+        );
+    }
 }

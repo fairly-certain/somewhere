@@ -111,7 +111,9 @@ pub fn load_crates_with_target_cached(
     let text = run_live()?;
     let parsed = parse_metadata_with_target(root, text.as_bytes())?;
 
-    if let Some((ref path, ref fp)) = cache_target {
+    if let Some((ref path, ref fp)) = cache_target
+        && compute_fingerprint(root, env_get).is_some_and(|(_, after_fp)| after_fp == *fp)
+    {
         let mut buf = Vec::with_capacity(fp.len() + 1 + text.len());
         buf.extend_from_slice(fp.as_bytes());
         buf.push(b'\n');
@@ -152,17 +154,24 @@ pub fn compute_fingerprint(
     feed_bytes(&mut buf, "root-manifest", &root_manifest_bytes);
     feed_meta(&mut buf, "cargo-lock", &canonical_root.join("Cargo.lock"))?;
 
-    // Cargo config files can override build.target-dir and other metadata-affecting settings.
-    feed_meta_and_bytes(
-        &mut buf,
-        "repo-cargo-config-toml",
-        &canonical_root.join(".cargo").join("config.toml"),
-    )?;
-    feed_meta_and_bytes(
-        &mut buf,
-        "repo-cargo-config",
-        &canonical_root.join(".cargo").join("config"),
-    )?;
+    // Cargo reads `.cargo/config.toml` and `.cargo/config` in the repo and every ancestor dir.
+    for ancestor in canonical_root.ancestors() {
+        feed_bytes(
+            &mut buf,
+            "ancestor-dir",
+            ancestor.as_os_str().as_encoded_bytes(),
+        );
+        feed_meta_and_bytes(
+            &mut buf,
+            "cargo-config-toml",
+            &ancestor.join(".cargo").join("config.toml"),
+        )?;
+        feed_meta_and_bytes(
+            &mut buf,
+            "cargo-config",
+            &ancestor.join(".cargo").join("config"),
+        )?;
+    }
     if let Some(cargo_home) = resolve_cargo_home(env_get) {
         feed_meta(
             &mut buf,
@@ -977,5 +986,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn ancestor_cargo_config_invalidates_cache() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("nested/repo");
+        let cache = tempfile::tempdir().unwrap();
+        write_fixture_workspace(&repo);
+
+        let json = fixture_metadata_json(&repo, "/tmp/target-a");
+        let calls = AtomicUsize::new(0);
+        let env = make_env(&[]);
+        let tracer = Tracer::disabled();
+        let loader = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json.clone())
+        };
+
+        load_crates_with_target_cached(&repo, &tracer, Some(cache.path()), false, &env, &loader)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        fs::create_dir_all(parent.path().join(".cargo")).unwrap();
+        fs::write(
+            parent.path().join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"from-parent\"\n",
+        )
+        .unwrap();
+        load_crates_with_target_cached(&repo, &tracer, Some(cache.path()), false, &env, &loader)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_manifest_change_during_live_load_skips_stale_publish() {
+        let repo = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        write_fixture_workspace(repo.path());
+
+        let member_toml = repo.path().join("crates/alpha/Cargo.toml");
+        let orig_manifest = fs::read_to_string(&member_toml).unwrap();
+        let json_b = fixture_metadata_json(repo.path(), "/tmp/target-b");
+        let json_a = fixture_metadata_json(repo.path(), "/tmp/target-a");
+        let env = make_env(&[]);
+        let tracer = Tracer::disabled();
+
+        // Mutate the member manifest while `run_live` is executing (A -> B): cache write must skip.
+        let (_, target) = load_crates_with_target_cached(
+            repo.path(),
+            &tracer,
+            Some(cache.path()),
+            false,
+            &env,
+            &|| {
+                fs::write(&member_toml, orig_manifest.replace("0.1.0", "0.2.0")).unwrap();
+                Ok(json_b.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(target, "/tmp/target-b");
+
+        // Restore manifest A: must NOT serve B from cache under A's fingerprint.
+        fs::write(&member_toml, &orig_manifest).unwrap();
+        let calls = AtomicUsize::new(0);
+        let (_, target_after) = load_crates_with_target_cached(
+            repo.path(),
+            &tracer,
+            Some(cache.path()),
+            false,
+            &env,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json_a.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(target_after, "/tmp/target-a");
     }
 }

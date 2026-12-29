@@ -11,8 +11,8 @@ use sw_client_core::http::{self, CONTEXT_HEADER, HttpError, Response, escape};
 use sw_client_core::session::Session;
 use sw_client_core::transport::{StreamConnector, UnixStreamConnector};
 use sw_client_core::{
-    Core, CoreError, DaemonInfo, HostClock as _, OutputEnd, OutputListener, OutputQuery,
-    SkewDirection, Submission, SystemClock, ViewPage, assess_version_skew, default_config,
+    Core, DaemonInfo, HostClock as _, OutputEnd, OutputListener, OutputQuery, SkewDirection,
+    Submission, SystemClock, ViewPage, assess_version_skew, default_config,
 };
 
 use super::{DaemonClient, core_err_to_cli};
@@ -109,8 +109,7 @@ impl DaemonClient {
             self.paths.store.to_string_lossy().into_owned(),
             "sw-cli".to_owned(),
         );
-        cfg.request_timeout_ms =
-            u64::try_from(DEFAULT_REQUEST_TIMEOUT.as_millis()).unwrap_or(15_000);
+        cfg.request_timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(15_000);
         let core = Core::new(cfg).map_err(core_err_to_cli)?;
         let ctx = self.paths.effective_context();
         core.set_context((ctx != "default").then(|| ctx.to_owned()))
@@ -187,8 +186,7 @@ impl DaemonClient {
     }
 
     /// Fetches one page of a View with arbitrary query arguments over the keep-alive session,
-    /// falling back to the offline SQLite View cache only when `swd` is unreachable and a store
-    /// already exists on disk.
+    /// without opening or writing `client.sqlite` on live CLI reads.
     pub fn view_with(
         &self,
         name: &str,
@@ -268,22 +266,6 @@ impl DaemonClient {
                     age_ms: 0,
                     body,
                 })
-            }
-            Err(e @ CoreError::Unreachable { .. }) => {
-                if self.paths.store.exists()
-                    && let Ok(core) = self.core()
-                {
-                    return core
-                        .view_with(
-                            name.to_owned(),
-                            args,
-                            cursor.map(str::to_owned),
-                            rows,
-                            bytes,
-                        )
-                        .map_err(core_err_to_cli);
-                }
-                Err(core_err_to_cli(e))
             }
             Err(e) => Err(core_err_to_cli(e)),
         }
