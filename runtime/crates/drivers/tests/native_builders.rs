@@ -396,9 +396,37 @@ fn snapshot_api_request_roundtrip_over_unix_socket() {
     let res = std::thread::scope(|scope| {
         let server = scope.spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
             assert!(req.starts_with("PATCH /vm HTTP/1.1\r\n"));
             assert!(req.contains("\"Paused\""));
             stream

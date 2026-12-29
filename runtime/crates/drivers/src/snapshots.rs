@@ -79,9 +79,10 @@ impl FirecrackerSnapshotDriver {
             ));
         }
         req.push_str("\r\n");
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(&body);
         stream
-            .write_all(req.as_bytes())
-            .and_then(|()| stream.write_all(&body))
+            .write_all(&wire)
             .and_then(|()| stream.flush())
             .map_err(|err| CoreError::io("write Firecracker API request", err))?;
 
