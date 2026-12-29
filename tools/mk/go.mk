@@ -95,10 +95,15 @@ vulncheck:
 		$(GO) -C "$$mod" run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./... || exit 1; \
 	done
 
+CLI_PROFILE ?= gates
+CLI_TARGET_DIR = $(if $(filter dev,$(CLI_PROFILE)),debug,$(CLI_PROFILE))
+
 build:
 	mkdir -p "$(dir $(BINARY))" "$(dir $(SHIM_BINARY))"
-	$(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(BINARY))" ./cmd/somewhere
-	$(GO) -C clients/cli build -trimpath -ldflags '$(LDFLAGS)' -o "$(abspath $(SHIM_BINARY))" ./cmd/sw
+	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
+		cargo build --locked --profile $(CLI_PROFILE) -p sw-client-cli --bin somewhere
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/somewhere" "$(abspath $(BINARY))"
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/somewhere" "$(abspath $(SHIM_BINARY))"
 
 build-machined:
 	mkdir -p "$(dir $(MACHINED_BINARY))"
@@ -139,6 +144,15 @@ build-cross:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-vpnd" ./cmd/sw-vpnd
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-arm64/sw-machined" ./cmd/sw-machined
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) -C runtime build -trimpath -ldflags '$(LDFLAGS)' -o "$(CURDIR)/dist/linux-amd64/sw-machined" ./cmd/sw-machined
+	SOMEWHERE_VERSION="$(VERSION)" SOMEWHERE_COMMIT="$(COMMIT)" SOMEWHERE_BUILD_DATE="$(BUILD_DATE)" \
+		cargo build --locked --profile $(CLI_PROFILE) -p sw-client-cli --bin somewhere
+	mkdir -p dist/$(HOST_PLATFORM)
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/somewhere" "dist/$(HOST_PLATFORM)/somewhere"
+	install -m 0755 "$(TOOLS_CARGO_TARGET_DIR)/$(CLI_TARGET_DIR)/somewhere" "dist/$(HOST_PLATFORM)/sw"
+	@if [ "$$($(GO) env GOOS)" = darwin ] && [ -n "$(SOMEWHERE_CODESIGN_IDENTITY)" ]; then \
+		codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.somewhere dist/darwin-arm64/somewhere && codesign --verify --strict dist/darwin-arm64/somewhere && \
+		codesign --force --sign "$(SOMEWHERE_CODESIGN_IDENTITY)" --identifier dev.fairlycertain.somewhere.sw dist/darwin-arm64/sw && codesign --verify --strict dist/darwin-arm64/sw; \
+	fi
 
 HOST_PLATFORM = $$($(GO) env GOOS)-$$($(GO) env GOARCH)
 swd-dist:

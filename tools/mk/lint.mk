@@ -11,7 +11,7 @@ go-boundary:
 
 # config-reference: docs/cli/config.md's table matches the configuration's field metadata.
 config-reference:
-	$(GO) -C clients/cli test -count=1 -run '^TestReferenceDocumentMatchesTheFieldTable$$' ./pkg/config/
+	cargo test --locked -p sw-client-cli-core reference_markdown_matches_docs_cli_config_byte_for_byte
 
 # drift-static: the provisioning and documentation drift audit as CI's lint job runs it, with
 # the Go checks left to the test targets.

@@ -30,35 +30,39 @@ compat-check:
 swd-debug:
 	cargo build -p swd --locked --bin swd
 
-skills: swd-debug
+CLI_DEBUG := $(TOOLS_CARGO_TARGET_DIR)/debug/somewhere
+cli-debug:
+	cargo build -p sw-client-cli --locked --bin somewhere
+
+skills: swd-debug cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	$(GO) -C clients/cli run ./cmd/somewhere skills generate --registry "$$tmp/registry.json" --dir "$(CURDIR)/clients/cli/pkg/assets/skills"
+	"$(CLI_DEBUG)" skills generate --registry "$$tmp/registry.json" --dir "$(CURDIR)/clients/cli/pkg/assets/skills"
 
 skills-registry: swd-debug
 	@test -n "$(OUT)" || { echo "usage: make skills-registry OUT=<path>" >&2; exit 2; }
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	$(PRINT_REGISTRY) >"$(OUT)"
 
-skills-check: $(if $(SKILLS_REGISTRY),,swd-debug)
+skills-check: $(if $(SKILLS_REGISTRY),,swd-debug) cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	reg="$(SKILLS_REGISTRY)"; \
 	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
-	$(GO) -C clients/cli run ./cmd/somewhere skills generate --registry "$$reg" --dir "$$tmp/skills" >/dev/null || exit 1; \
+	"$(CLI_DEBUG)" skills generate --registry "$$reg" --dir "$$tmp/skills" >/dev/null || exit 1; \
 	diff -ru "$$tmp/skills" clients/cli/pkg/assets/skills || { echo "clients/cli/pkg/assets/skills differs from swd's registry: run make skills, review and commit it" >&2; exit 1; }
 
 NAMES_FILES := core/names/src/generated.rs clients/cli/pkg/capability/names.gen.go
 
-names: swd-debug
+names: swd-debug cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	$(GO) -C clients/cli run ./pkg/skills/names --registry "$$tmp/registry.json" --root "$(CURDIR)"
+	"$(CLI_DEBUG)" internal names-generate --registry "$$tmp/registry.json" --root "$(CURDIR)"
 
-names-check: $(if $(SKILLS_REGISTRY),,swd-debug)
+names-check: $(if $(SKILLS_REGISTRY),,swd-debug) cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
 	reg="$(SKILLS_REGISTRY)"; \
 	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
-	$(GO) -C clients/cli run ./pkg/skills/names --registry "$$reg" --root "$$tmp/root" >/dev/null || exit 1; \
+	"$(CLI_DEBUG)" internal names-generate --registry "$$reg" --root "$$tmp/root" >/dev/null || exit 1; \
 	status=0; for f in $(NAMES_FILES); do \
 		diff -u "$$tmp/root/$$f" "$$f" || { echo "$$f differs from swd's registry: run make names, review and commit it" >&2; status=1; }; \
 	done; exit $$status
