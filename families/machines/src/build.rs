@@ -189,7 +189,7 @@ fn component(text: &str) -> Result<String, EffectError> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadArguments {
-    machine: String,
+    machine: crate::row::MachineRef,
     #[serde(default)]
     component: Option<String>,
     #[serde(default)]
@@ -197,7 +197,7 @@ pub(crate) struct ReadArguments {
     #[serde(default)]
     only: bool,
     #[serde(default)]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
 }
 
 /// `build.plan.v1`'s input: the reads' arguments, with the members its schema names.
@@ -218,7 +218,8 @@ pub(crate) struct RecordsArguments(#[schemars(with = "RecordsShape")] ReadArgume
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlanShape {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: crate::row::MachineRef,
     pub(crate) component: String,
     #[serde(default)]
     pub(crate) offline: bool,
@@ -226,7 +227,7 @@ pub(crate) struct PlanShape {
     pub(crate) only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
 }
 
 /// The members `build.records.observe.v1`'s schema names.
@@ -234,10 +235,11 @@ pub(crate) struct PlanShape {
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordsShape {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
 }
 
 /// Which read a handler answers.
@@ -538,19 +540,19 @@ mod tests {
     #[test]
     fn each_reads_shape_decodes_through_its_wrapper() {
         let plan = PlanShape {
-            machine: "fc/int-1".into(),
+            machine: "fc/int-1".parse().expect("ref"),
             component: "api".into(),
             offline: true,
             only: true,
-            instance: Some("fc".into()),
+            instance: Some("fc".parse().expect("id")),
         };
         let value = serde_json::to_value(&plan).expect("a value");
         let read: PlanArguments = serde_json::from_value(value).expect("decodes");
         assert_eq!(read.0.component.as_deref(), Some("api"));
         assert!(read.0.offline && read.0.only);
         let records = RecordsShape {
-            machine: "fc/int-1".into(),
-            instance: Some("fc".into()),
+            machine: "fc/int-1".parse().expect("ref"),
+            instance: Some("fc".parse().expect("id")),
         };
         let value = serde_json::to_value(&records).expect("a value");
         let read: RecordsArguments = serde_json::from_value(value).expect("decodes");

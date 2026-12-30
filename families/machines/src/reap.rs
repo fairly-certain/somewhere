@@ -16,21 +16,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{
-    InstanceId, Inventory, InventoryQuery, LifecycleAction, MachineState, OperationContext,
-    ReapAction, Resource, ResourceGeneration, TransitionRequest, reason as prov,
+    InstanceId, Inventory, InventoryQuery, LifecycleAction, OperationContext, ReapAction, Resource,
+    ResourceGeneration, TransitionRequest, reason as prov,
 };
 use sw_kernel_types::{EffectCall, EffectError, RecordedClockGap};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
 use crate::RegisterError;
-use crate::handlers::{Instances, Served, refused};
+use crate::handlers::{Instances, PostDelete, Served, refused};
 use crate::idle::ActivitySource;
 use crate::reason;
-use crate::row::MachineRow;
+use crate::row::{MachineRef, MachineRow, WireInstanceId};
 use crate::verb::{Failure, ran};
 
 mod local;
+pub(crate) use local::ReapWitness;
 
 /// Durable audit capability name for cross-daemon expired-lease reaping.
 pub const REAP: &str = sw_names::MACHINE_REAP_V1;
@@ -239,10 +240,11 @@ pub fn evaluate_reap_candidate(candidate: &ReapCandidate, ctx: &ReapPolicyContex
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub struct ReapArguments {
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<WireInstanceId>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner_daemon: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -496,21 +498,23 @@ impl Verb for Reap {
                 (false, true, Vec::new(), None, None)
             }
             Some(resource) => {
-                if input.local_ttl {
-                    let v = local::verify_local_ttl_guards(local::LocalTtlCheck {
-                        resource: &resource,
-                        instance: id.as_str(),
+                let witness: ReapWitness = if input.local_ttl {
+                    let w = local::certify_local_ttl(local::LocalTtlWitnessInput {
+                        instance: id.clone(),
+                        machine: &name.name,
                         qualified: &qualified,
                         reaped_by: &reaped_by,
                         requested_action,
                         expected_generation: input.resource_generation,
                         now,
                         activity: self.activity.as_ref(),
+                        resource,
+                        reverified_after_clock_gap,
                     })?;
-                    effective_lease = v.effective_expiry;
-                    action = v.action;
-                    owner_daemon = v.owner_daemon;
-                    account_scope = v.account_scope;
+                    effective_lease = w.effective_expiry();
+                    action = w.action();
+                    owner_daemon = w.owner_daemon().to_owned();
+                    account_scope = w.account_scope().to_owned();
                     if action == ReapAction::Stop && served.lifecycle.is_none() {
                         return Err(
                             unknown(format!("the {id} instance transitions no machines")).into(),
@@ -521,68 +525,62 @@ impl Verb for Reap {
                             unknown(format!("the {id} instance deletes no machines")).into()
                         );
                     }
+                    w
                 } else {
-                    effective_lease = local::verify_cross_daemon_live_guards(
-                        self.instances.daemon.get().is_some(),
-                        &resource,
-                        &qualified,
-                        &owner_daemon,
-                        &account_scope,
+                    let w = local::certify_cross_daemon(local::CrossDaemonWitnessInput {
+                        has_daemon: self.instances.daemon.get().is_some(),
+                        instance: id.clone(),
+                        machine: &name.name,
+                        qualified: &qualified,
+                        action,
+                        owner_daemon: &owner_daemon,
+                        account_scope: &account_scope,
                         now,
-                    )?;
-                }
-                let mut aliases = vec![resource.id.0.clone()];
-                if let Some(ext) = &resource.external_id {
-                    aliases.push(ext.clone());
-                }
-                match action {
-                    ReapAction::Stop if resource.state == MachineState::Stopped => {
-                        (false, false, aliases, None, None)
-                    }
-                    ReapAction::Stop => {
-                        let lc = served.lifecycle.as_ref().ok_or_else(|| {
-                            unknown(format!("the {id} instance transitions no machines"))
-                        })?;
-                        let done = lc
-                            .transition(&op, stop_req(&name.name, Some(resource.generation)))
-                            .await?;
-                        (done.changed, false, aliases, None, None)
-                    }
-                    ReapAction::Delete => {
-                        self.instances
-                            .stage_pending_context_aliases(&id, &qualified, &aliases)?;
-                        let post_stop = input.local_ttl.then_some(local::PostStopTtlGuard {
-                            instance: id.as_str(),
-                            qualified: &qualified,
-                            reaped_by: &reaped_by,
-                            now,
-                            activity: self.activity.as_ref(),
-                        });
-                        let (c, a, ext, g) = local::delete_resource(
-                            &op, &id, served, &name.name, resource, post_stop,
+                        resource,
+                        reverified_after_clock_gap,
+                    })?;
+                    effective_lease = w.effective_expiry();
+                    w
+                };
+                let aliases = witness.aliases();
+                let exec = local::execute_reap_with_witness(
+                    &op,
+                    served,
+                    witness,
+                    self.activity.as_ref(),
+                    now,
+                    |w| {
+                        self.instances.stage_pending_context_aliases(
+                            w.instance(),
+                            w.qualified(),
+                            &aliases,
                         )
-                        .await?;
-                        (c, a, aliases, ext, g)
-                    }
-                }
+                    },
+                )
+                .await?;
+                (
+                    exec.changed,
+                    exec.already_absent,
+                    aliases,
+                    exec.external_id,
+                    exec.generation,
+                )
             }
         };
 
         if action == ReapAction::Delete {
             self.instances
-                .purge_machine_contexts(&id, &name.name, &qualified, &aliases)
+                .post_delete(PostDelete {
+                    instance: &id,
+                    machine: &name.name,
+                    qualified: &qualified,
+                    aliases: &aliases,
+                    external_id: del_ext.as_deref(),
+                    generation: del_gen,
+                    now,
+                    record_tombstone: true,
+                })
                 .await?;
-            let mut refs: Vec<&str> = vec![qualified.as_str()];
-            refs.extend(aliases.iter().map(String::as_str));
-            let ts = &self.instances.freshness.tombstones;
-            ts.record_deleted_incarnation(
-                id.as_str(),
-                &name.name,
-                &refs,
-                del_ext.as_deref(),
-                del_gen,
-                now,
-            );
         }
 
         let result = ReapResult {

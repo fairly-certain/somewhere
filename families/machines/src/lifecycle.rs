@@ -781,8 +781,8 @@ mod tests {
     #[test]
     fn the_parent_shape_decodes_through_its_wrapper() {
         let shape = ParentShape {
-            machine: "fc/int-1".into(),
-            instance: Some("fc".into()),
+            machine: "fc/int-1".parse().expect("ref"),
+            instance: Some("fc".parse().expect("id")),
             branch: Some("INT-1".into()),
             from: Some("capture-1".into()),
             seed: Some("base".into()),

@@ -11,8 +11,8 @@ use sw_kernel_types::{
 use super::{LifecycleDurability, Resolved};
 use crate::handlers::{Instances, refused};
 use crate::intent::{
-    ATTEMPT_METADATA_KEY, AllocationIntent, MANAGED_METADATA_KEY, MANAGED_METADATA_VALUE,
-    PersistedIntentRequest, find_by_attempt_metadata, is_refused, stamp_create_request,
+    ATTEMPT_METADATA_KEY, AllocationIntent, PersistedIntentRequest, find_by_attempt_metadata,
+    is_refused, stamp_create_request,
 };
 use crate::provisioning::{Making, Verbs, resource_made};
 use crate::stages::{LifecycleKind, LifecycleRequest, Stage};
@@ -159,24 +159,6 @@ pub(super) async fn resolve_from_checkpoint(
     Ok(())
 }
 
-/// Whether `making` records a pre-flight [`AllocationIntent`] (`Allocate::Create` or
-/// `RestoreInto::New`).
-fn has_preflight_intent(making: &Making) -> bool {
-    matches!(
-        making,
-        Making::Allocate {
-            request: sw_compute::AllocationRequest::Create { .. },
-            ..
-        } | Making::Restore {
-            request: sw_compute::CaptureRequest::Restore {
-                into: sw_compute::RestoreInto::New { .. },
-                ..
-            },
-            ..
-        }
-    )
-}
-
 /// Reconciles `Stage::Machine` on `Provisioning::Verbs`, anchoring default leases on the original
 /// recorded intent (or `accepted`) and restoring recorded effective metadata/lease fields.
 pub(super) async fn reconcile_machine_stage_verbs(
@@ -265,40 +247,16 @@ pub(super) fn prepare_making(
             stamp_create_request(request, attempt_key, idle_action, None, default_lease);
             true
         }
-        Making::Restore {
-            request:
-                sw_compute::CaptureRequest::Restore {
-                    into:
-                        sw_compute::RestoreInto::New {
-                            metadata,
-                            reap_action,
-                            lease_until,
-                            ..
-                        },
-                    ..
-                },
-            ..
-        } => {
-            metadata.insert(ATTEMPT_METADATA_KEY.to_owned(), attempt_key.to_owned());
-            metadata.insert(
-                MANAGED_METADATA_KEY.to_owned(),
-                MANAGED_METADATA_VALUE.to_owned(),
-            );
-            if reap_action.is_none() {
-                *reap_action = Some(crate::intent::reap_action_for(idle_action));
-            }
-            if lease_until.is_none()
-                && !has_ttl
-                && let Some(until) = default_lease
-            {
-                *lease_until = Some(until);
-                metadata
-                    .entry(crate::reap::META_LEASE_UNTIL.to_owned())
-                    .or_insert_with(|| until.to_string());
+        Making::Restore { .. } => {
+            if let Some(mut target) = making.metadata_target_mut() {
+                target.stamp_attempt_and_managed(attempt_key);
+                target.stamp_default_reap_action(idle_action, false);
+                if !has_ttl {
+                    target.stamp_default_lease(default_lease, false);
+                }
             }
             false
         }
-        Making::Restore { .. } => false,
     };
     if has_ttl {
         super::ttl::apply_canonical_ttl(making, &resolved.request, anchor_now);
@@ -317,58 +275,8 @@ pub(super) fn restore_intent_effective_fields(
     let Some(intent) = intent else {
         return;
     };
-    match making {
-        Making::Allocate {
-            request:
-                sw_compute::AllocationRequest::Create {
-                    metadata,
-                    reap_action,
-                    lease_until,
-                    ..
-                },
-            ..
-        }
-        | Making::Restore {
-            request:
-                sw_compute::CaptureRequest::Restore {
-                    into:
-                        sw_compute::RestoreInto::New {
-                            metadata,
-                            reap_action,
-                            lease_until,
-                            ..
-                        },
-                    ..
-                },
-            ..
-        } => {
-            if intent.snapshot_recorded {
-                *metadata = intent.effective_metadata.clone();
-                *lease_until = intent.effective_lease_until;
-                match intent.effective_lease_until {
-                    Some(until) => {
-                        metadata
-                            .insert(crate::reap::META_LEASE_UNTIL.to_owned(), until.to_string());
-                    }
-                    None => {
-                        metadata.remove(crate::reap::META_LEASE_UNTIL);
-                    }
-                }
-                *reap_action = intent.effective_reap_action;
-            } else {
-                if !intent.effective_metadata.is_empty() {
-                    *metadata = intent.effective_metadata.clone();
-                }
-                if let Some(until) = intent.effective_lease_until {
-                    *lease_until = Some(until);
-                    metadata.insert(crate::reap::META_LEASE_UNTIL.to_owned(), until.to_string());
-                }
-                if let Some(ra) = intent.effective_reap_action {
-                    *reap_action = Some(ra);
-                }
-            }
-        }
-        Making::Allocate { .. } | Making::Restore { .. } => {}
+    if let Some(mut target) = making.metadata_target_mut() {
+        target.apply_intent_snapshot(intent, true);
     }
 }
 
@@ -382,7 +290,7 @@ pub(super) async fn apply_with_intent(
     durability: &LifecycleDurability,
     _is_allocate: bool,
 ) -> Result<Resource, EffectError> {
-    let track_intent = has_preflight_intent(making);
+    let track_intent = making.has_preflight_intent();
     if track_intent && let Some(store) = &durability.intents {
         let created_at = durability
             .now
@@ -475,7 +383,7 @@ pub(super) async fn adopt_if_own(
     op: &OperationContext,
     durability: &LifecycleDurability,
 ) -> Result<Option<Resource>, EffectError> {
-    let track_intent = has_preflight_intent(making);
+    let track_intent = making.has_preflight_intent();
     if let Some(own) = resource_made(&making.reconcile(&op.lookup()).await?) {
         if track_intent && let Some(store) = &durability.intents {
             let _ = store.mark_settled(op.key.as_str());
@@ -507,24 +415,6 @@ pub(super) async fn adopt_if_own(
     Ok(None)
 }
 
-fn making_target_name(making: &Making) -> Option<&str> {
-    match making {
-        Making::Allocate {
-            request: sw_compute::AllocationRequest::Create { name, .. },
-            ..
-        } => name.as_deref(),
-        Making::Restore {
-            request:
-                sw_compute::CaptureRequest::Restore {
-                    into: sw_compute::RestoreInto::New { name, .. },
-                    ..
-                },
-            ..
-        } => Some(name.as_str()),
-        _ => None,
-    }
-}
-
 /// Reconciles an interrupted machine-stage allocation, falling back to `inventory.observe`
 /// matching `metadata["sw.attempt"] == at.key` when the provider has no `/operations` ledger.
 pub(super) async fn reconcile_with_metadata_fallback(
@@ -534,7 +424,7 @@ pub(super) async fn reconcile_with_metadata_fallback(
     provider: &str,
     durability: &LifecycleDurability,
 ) -> Result<Result<(Resource, Observation), Disposition>, EffectError> {
-    let track_intent = has_preflight_intent(making);
+    let track_intent = making.has_preflight_intent();
     match making.reconcile(at).await? {
         Disposition::Completed {
             outcome,
@@ -573,7 +463,7 @@ pub(super) async fn reconcile_with_metadata_fallback(
                     };
                     return Ok(Ok((resource, observation)));
                 }
-                let untagged_same_name_exists = making_target_name(making).is_some_and(|target| {
+                let untagged_same_name_exists = making.target_name().is_some_and(|target| {
                     page.resources
                         .iter()
                         .any(|r| r.name == target && !r.metadata.contains_key(ATTEMPT_METADATA_KEY))
@@ -585,7 +475,7 @@ pub(super) async fn reconcile_with_metadata_fallback(
                             native: json!({
                                 "stage": Stage::Machine,
                                 "found": true,
-                                "untagged_target": making_target_name(making),
+                                "untagged_target": making.target_name(),
                             }),
                         };
                         return Ok(Err(Disposition::Unknown { observation }));

@@ -4,11 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use jiff::Timestamp;
 use serde_json::Value;
 use sw_compute::{
     AllocationRequest, AttemptKey, CaptureRequest, IdleAction, InstanceId, InventoryQuery,
-    LookupContext, OperationContext, ReapAction, Resource, RestoreInto, Spec, resource_of,
+    LookupContext, OperationContext, Resource, RestoreInto, Spec, resource_of,
 };
 use sw_kernel_types::{
     Attempt, CapabilityName, DaemonIdentity, Disposition, OperationId, RestartCount,
@@ -208,23 +207,9 @@ async fn adopt_found(
 
 fn apply_recorded_snapshot(
     intent: &AllocationIntent,
-    metadata: &mut BTreeMap<String, String>,
-    lease_until: &mut Option<Timestamp>,
-    reap_action: &mut Option<ReapAction>,
+    target: &mut crate::provisioning::MetadataTarget<'_>,
 ) {
-    if intent.snapshot_recorded {
-        *metadata = intent.effective_metadata.clone();
-        *lease_until = intent.effective_lease_until;
-        match intent.effective_lease_until {
-            Some(until) => {
-                metadata.insert(crate::reap::META_LEASE_UNTIL.to_owned(), until.to_string());
-            }
-            None => {
-                metadata.remove(crate::reap::META_LEASE_UNTIL);
-            }
-        }
-        *reap_action = intent.effective_reap_action;
-    }
+    target.apply_intent_snapshot(intent, false);
 }
 
 async fn reconcile_create_native(
@@ -247,14 +232,8 @@ async fn reconcile_create_native(
         ttl_seconds,
         None,
     );
-    if let AllocationRequest::Create {
-        metadata,
-        reap_action,
-        lease_until,
-        ..
-    } = &mut req
-    {
-        apply_recorded_snapshot(intent, metadata, lease_until, reap_action);
+    if let Some(mut target) = crate::provisioning::MetadataTarget::from_allocation_mut(&mut req) {
+        apply_recorded_snapshot(intent, &mut target);
     }
     match allocator.reconcile(lookup, &req).await {
         Ok(Disposition::Completed { outcome, .. }) => {
@@ -301,7 +280,15 @@ async fn reconcile_one(
             let mut metadata = BTreeMap::new();
             let mut lease_until = None;
             let mut reap_action = None;
-            apply_recorded_snapshot(&intent, &mut metadata, &mut lease_until, &mut reap_action);
+            apply_recorded_snapshot(
+                &intent,
+                &mut crate::provisioning::MetadataTarget {
+                    metadata: &mut metadata,
+                    reap_action: &mut reap_action,
+                    lease_until: &mut lease_until,
+                    ttl_seconds: None,
+                },
+            );
             let restore_req = CaptureRequest::Restore {
                 capture: capture.clone(),
                 into: RestoreInto::New {

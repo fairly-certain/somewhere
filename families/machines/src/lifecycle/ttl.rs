@@ -92,60 +92,8 @@ pub(super) fn apply_canonical_ttl(
         let s = i64::try_from(ttl_secs).ok()?;
         a.checked_add(SignedDuration::from_secs(s)).ok()
     });
-    match making {
-        Making::Allocate {
-            request:
-                sw_compute::AllocationRequest::Create {
-                    metadata,
-                    ttl_seconds,
-                    reap_action,
-                    lease_until,
-                    ..
-                },
-            ..
-        } => {
-            *ttl_seconds = Some(ttl_secs);
-            *reap_action = Some(canonical_action);
-            metadata.insert(META_MANAGED.to_owned(), "true".to_owned());
-            metadata.insert(
-                META_REAP_ACTION.to_owned(),
-                canonical_action.as_str().to_owned(),
-            );
-            metadata.insert(META_TTL_SECONDS.to_owned(), ttl_secs.to_string());
-            metadata.insert(META_TTL_MODE.to_owned(), mode.to_owned());
-            if let Some(until) = canonical_lease {
-                *lease_until = Some(until);
-                metadata.insert(META_LEASE_UNTIL.to_owned(), until.to_string());
-            }
-        }
-        Making::Restore {
-            request:
-                sw_compute::CaptureRequest::Restore {
-                    into:
-                        sw_compute::RestoreInto::New {
-                            metadata,
-                            reap_action,
-                            lease_until,
-                            ..
-                        },
-                    ..
-                },
-            ..
-        } => {
-            *reap_action = Some(canonical_action);
-            metadata.insert(META_MANAGED.to_owned(), "true".to_owned());
-            metadata.insert(
-                META_REAP_ACTION.to_owned(),
-                canonical_action.as_str().to_owned(),
-            );
-            metadata.insert(META_TTL_SECONDS.to_owned(), ttl_secs.to_string());
-            metadata.insert(META_TTL_MODE.to_owned(), mode.to_owned());
-            if let Some(until) = canonical_lease {
-                *lease_until = Some(until);
-                metadata.insert(META_LEASE_UNTIL.to_owned(), until.to_string());
-            }
-        }
-        Making::Allocate { .. } | Making::Restore { .. } => {}
+    if let Some(mut target) = making.metadata_target_mut() {
+        target.stamp_canonical_ttl(ttl_secs, mode, canonical_action, canonical_lease);
     }
 }
 

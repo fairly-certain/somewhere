@@ -227,7 +227,51 @@ pub(crate) fn with_capture(
     receipt
 }
 
+/// Inputs to [`Instances::post_delete`], unifying post-deletion cleanup between
+/// `machine.delete.v1` and `machine.reap.v1`.
+pub(crate) struct PostDelete<'a> {
+    pub(crate) instance: &'a InstanceId,
+    pub(crate) machine: &'a str,
+    pub(crate) qualified: &'a str,
+    pub(crate) aliases: &'a [String],
+    pub(crate) external_id: Option<&'a str>,
+    pub(crate) generation: Option<u64>,
+    pub(crate) now: Timestamp,
+    pub(crate) record_tombstone: bool,
+}
+
+/// Collects context/tombstone alias strings (`resource.id` plus optional `external_id`).
+pub(crate) fn resource_aliases(resource: &sw_compute::Resource) -> Vec<String> {
+    let mut aliases = vec![resource.id.0.clone()];
+    if let Some(ext) = &resource.external_id {
+        aliases.push(ext.clone());
+    }
+    aliases
+}
+
 impl Instances {
+    /// Runs the unified post-deletion cleanup pipeline (context purge, guest-version removal,
+    /// and optional deletion tombstone recording) shared by `machine.delete.v1` and
+    /// `machine.reap.v1`.
+    pub(crate) async fn post_delete(&self, done: PostDelete<'_>) -> Result<(), EffectError> {
+        self.purge_machine_contexts(done.instance, done.machine, done.qualified, done.aliases)
+            .await?;
+        self.remove_guest_version(done.instance, done.qualified);
+        if done.record_tombstone {
+            let mut refs: Vec<&str> = vec![done.qualified];
+            refs.extend(done.aliases.iter().map(String::as_str));
+            self.freshness.tombstones.record_deleted_incarnation(
+                done.instance.as_str(),
+                done.machine,
+                &refs,
+                done.external_id,
+                done.generation,
+                done.now,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         host: InstanceId,
         host_name: String,

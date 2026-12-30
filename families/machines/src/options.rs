@@ -178,3 +178,25 @@ pub trait Channels: Send + Sync + std::fmt::Debug {
         operation: sw_kernel_types::OperationId,
     ) -> Result<String, String>;
 }
+
+/// Why the family could not register.
+#[derive(Debug, thiserror::Error)]
+pub enum RegisterError {
+    #[error(transparent)]
+    Capability(#[from] sw_kernel_types::InvalidCapability),
+    #[error(transparent)]
+    Schema(#[from] sw_kernel_types::RegistryError),
+    #[error("a packet's fold Generation: {0}")]
+    Packet(String),
+}
+
+/// A verb's declaration that is not one: its name or a schema its types derive, as the
+/// registry would refuse them.
+impl From<sw_verb::Invalid> for RegisterError {
+    fn from(invalid: sw_verb::Invalid) -> Self {
+        match invalid {
+            sw_verb::Invalid::Name(e) => RegisterError::Capability(e),
+            sw_verb::Invalid::Registry(e) => RegisterError::Schema(e),
+        }
+    }
+}

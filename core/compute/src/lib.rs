@@ -35,6 +35,7 @@
     )
 )]
 
+pub mod allowance;
 mod ansi;
 pub mod cas_sync;
 mod cas_sync_fallback;
@@ -68,6 +69,13 @@ pub mod transfer;
 pub mod workspace_fs;
 mod workspace_fs_fallback;
 
+pub use allowance::{
+    AT_REST_STATES, AllowanceError, DEFAULT_LEASE_MINUTES, EffectiveAllowance,
+    PersonAllowancePolicy, count_active_sandbox_rows, daily_spend_from_placements_rows,
+    effective_allowance, estimated_payg_run_usd_checked, intersect_policies, is_active_sandbox_row,
+    sum_daily_spend_micro_usd, usd_to_micro_usd_cap_checked, usd_to_micro_usd_ceil_checked,
+    utc_date_string,
+};
 pub use ansi::strip_ansi;
 pub use cas_sync::{
     CasSyncReport, LocalTreeSource, stat_files_bounded, sync_tree_negotiated,

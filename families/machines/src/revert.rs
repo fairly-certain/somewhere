@@ -120,10 +120,11 @@ impl CheckpointRead {
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
 struct StageArguments {
-    machine: String,
+    #[schemars(with = "String")]
+    machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     checkpoint: String,
     capture: String,
 }
@@ -307,10 +308,11 @@ impl Reconcile for Stage {
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 struct RevertArguments {
-    machine: String,
+    #[schemars(with = "String")]
+    machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     checkpoint: Option<String>,

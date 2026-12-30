@@ -427,11 +427,13 @@ async fn forward_uses_raw_loopback_and_never_falls_back_to_inventory() {
     }
     remote["owner"] = json!("  peer  ");
     remote["instance"] = json!("mac-only");
-    for (field, bad) in [
-        ("machine", json!("apple/bad/name")),
-        ("listen_host", json!("0.0.0.0")),
-        ("guest_port", json!(0)),
-    ] {
+    let mut bad_machine = remote.clone();
+    bad_machine["machine"] = json!("apple/bad/name");
+    assert!(
+        serde_json::from_value::<crate::forward::ForwardArguments>(bad_machine).is_err(),
+        "MachineRef must reject invalid machine name at wire deserialization"
+    );
+    for (field, bad) in [("listen_host", json!("0.0.0.0")), ("guest_port", json!(0))] {
         let mut invalid = remote.clone();
         invalid[field] = bad;
         assert!(run(invalid).await.is_err());

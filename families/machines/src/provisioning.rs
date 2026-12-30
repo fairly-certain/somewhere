@@ -178,7 +178,224 @@ pub(crate) enum Making {
     },
 }
 
+/// Mutable view over the common ownership and lifecycle metadata fields of a create or
+/// restore-into-new request (`AllocationRequest::Create` or `RestoreInto::New`).
+pub(crate) struct MetadataTarget<'a> {
+    pub(crate) metadata: &'a mut std::collections::BTreeMap<String, String>,
+    pub(crate) reap_action: &'a mut Option<sw_compute::ReapAction>,
+    pub(crate) lease_until: &'a mut Option<jiff::Timestamp>,
+    pub(crate) ttl_seconds: Option<&'a mut Option<u64>>,
+}
+
+impl<'a> MetadataTarget<'a> {
+    /// Extracts the mutable metadata target from an [`AllocationRequest::Create`].
+    pub(crate) fn from_allocation_mut(request: &'a mut AllocationRequest) -> Option<Self> {
+        match request {
+            AllocationRequest::Create {
+                metadata,
+                ttl_seconds,
+                reap_action,
+                lease_until,
+                ..
+            } => Some(Self {
+                metadata,
+                reap_action,
+                lease_until,
+                ttl_seconds: Some(ttl_seconds),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Extracts the mutable metadata target from a [`CaptureRequest::Restore`] into a new machine.
+    pub(crate) fn from_restore_mut(request: &'a mut CaptureRequest) -> Option<Self> {
+        match request {
+            CaptureRequest::Restore {
+                into:
+                    RestoreInto::New {
+                        metadata,
+                        reap_action,
+                        lease_until,
+                        ..
+                    },
+                ..
+            } => Some(Self {
+                metadata,
+                reap_action,
+                lease_until,
+                ttl_seconds: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Stamps `sw.attempt` and `sw.managed = "true"` onto the target metadata.
+    pub(crate) fn stamp_attempt_and_managed(&mut self, attempt_key: &str) {
+        self.metadata.insert(
+            crate::intent::ATTEMPT_METADATA_KEY.to_owned(),
+            attempt_key.to_owned(),
+        );
+        self.metadata.insert(
+            crate::intent::MANAGED_METADATA_KEY.to_owned(),
+            crate::intent::MANAGED_METADATA_VALUE.to_owned(),
+        );
+    }
+
+    /// Stamps `reap_action` when absent (and mirrors it into metadata when `mirror_meta` is true).
+    pub(crate) fn stamp_default_reap_action(
+        &mut self,
+        idle_action: sw_compute::IdleAction,
+        mirror_meta: bool,
+    ) {
+        if self.reap_action.is_none() {
+            *self.reap_action = Some(crate::intent::reap_action_for(idle_action));
+        }
+        if mirror_meta && let Some(action) = *self.reap_action {
+            self.metadata
+                .entry(crate::reap::META_REAP_ACTION.to_owned())
+                .or_insert_with(|| action.as_str().to_owned());
+        }
+    }
+
+    /// Sets `lease_until` when absent and inserts `sw.lease_until` if missing.
+    pub(crate) fn stamp_default_lease(
+        &mut self,
+        lease_until: Option<jiff::Timestamp>,
+        mirror_existing: bool,
+    ) {
+        if self.lease_until.is_none()
+            && let Some(until) = lease_until
+        {
+            *self.lease_until = Some(until);
+            if !mirror_existing {
+                self.metadata
+                    .entry(crate::reap::META_LEASE_UNTIL.to_owned())
+                    .or_insert_with(|| until.to_string());
+            }
+        }
+        if mirror_existing && let Some(until) = *self.lease_until {
+            self.metadata
+                .entry(crate::reap::META_LEASE_UNTIL.to_owned())
+                .or_insert_with(|| until.to_string());
+        }
+    }
+
+    /// Applies a pre-flight [`AllocationIntent`](crate::intent::AllocationIntent) snapshot
+    /// onto the target fields. When `fallback_when_unrecorded` is true and
+    /// `intent.snapshot_recorded` is false, non-empty/present legacy fields are applied instead.
+    pub(crate) fn apply_intent_snapshot(
+        &mut self,
+        intent: &crate::intent::AllocationIntent,
+        fallback_when_unrecorded: bool,
+    ) {
+        if intent.snapshot_recorded {
+            *self.metadata = intent.effective_metadata.clone();
+            *self.lease_until = intent.effective_lease_until;
+            match intent.effective_lease_until {
+                Some(until) => {
+                    self.metadata
+                        .insert(crate::reap::META_LEASE_UNTIL.to_owned(), until.to_string());
+                }
+                None => {
+                    self.metadata.remove(crate::reap::META_LEASE_UNTIL);
+                }
+            }
+            *self.reap_action = intent.effective_reap_action;
+        } else if fallback_when_unrecorded {
+            if !intent.effective_metadata.is_empty() {
+                *self.metadata = intent.effective_metadata.clone();
+            }
+            if let Some(until) = intent.effective_lease_until {
+                *self.lease_until = Some(until);
+                self.metadata
+                    .insert(crate::reap::META_LEASE_UNTIL.to_owned(), until.to_string());
+            }
+            if let Some(ra) = intent.effective_reap_action {
+                *self.reap_action = Some(ra);
+            }
+        }
+    }
+
+    /// Materialises canonical TTL metadata, `ttl_seconds`, `reap_action`, and `lease_until`.
+    pub(crate) fn stamp_canonical_ttl(
+        &mut self,
+        ttl_secs: u64,
+        mode: &str,
+        canonical_action: sw_compute::ReapAction,
+        canonical_lease: Option<jiff::Timestamp>,
+    ) {
+        if let Some(ttl_seconds) = self.ttl_seconds.as_deref_mut() {
+            *ttl_seconds = Some(ttl_secs);
+        }
+        *self.reap_action = Some(canonical_action);
+        self.metadata
+            .insert(crate::reap::META_MANAGED.to_owned(), "true".to_owned());
+        self.metadata.insert(
+            crate::reap::META_REAP_ACTION.to_owned(),
+            canonical_action.as_str().to_owned(),
+        );
+        self.metadata.insert(
+            crate::idle::lease::META_TTL_SECONDS.to_owned(),
+            ttl_secs.to_string(),
+        );
+        self.metadata.insert(
+            crate::idle::lease::META_TTL_MODE.to_owned(),
+            mode.to_owned(),
+        );
+        if let Some(until) = canonical_lease {
+            *self.lease_until = Some(until);
+            self.metadata
+                .insert(crate::reap::META_LEASE_UNTIL.to_owned(), until.to_string());
+        }
+    }
+}
+
 impl Making {
+    /// Returns a mutable view over the common ownership/lifecycle metadata fields of `self`.
+    pub(crate) fn metadata_target_mut(&mut self) -> Option<MetadataTarget<'_>> {
+        match self {
+            Making::Allocate { request, .. } => MetadataTarget::from_allocation_mut(request),
+            Making::Restore { request, .. } => MetadataTarget::from_restore_mut(request),
+        }
+    }
+
+    /// Whether `self` records a pre-flight `AllocationIntent` (`Allocate::Create` or
+    /// `RestoreInto::New`).
+    pub(crate) fn has_preflight_intent(&self) -> bool {
+        matches!(
+            self,
+            Making::Allocate {
+                request: AllocationRequest::Create { .. },
+                ..
+            } | Making::Restore {
+                request: CaptureRequest::Restore {
+                    into: RestoreInto::New { .. },
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    /// The bare target machine name for a create or restore-into-new request, if present.
+    pub(crate) fn target_name(&self) -> Option<&str> {
+        match self {
+            Making::Allocate {
+                request: AllocationRequest::Create { name, .. },
+                ..
+            } => name.as_deref(),
+            Making::Restore {
+                request:
+                    CaptureRequest::Restore {
+                        into: RestoreInto::New { name, .. },
+                        ..
+                    },
+                ..
+            } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     /// Makes the machine under `op`'s attempt, or answers what the attempt made already.
     pub(crate) async fn apply(
         &self,

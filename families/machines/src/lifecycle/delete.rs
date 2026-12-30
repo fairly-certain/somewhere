@@ -12,7 +12,7 @@ use sw_verb::{Described, Plain, Ran, ReconcilableWrite, Reconcile, Reconciled, V
 use super::delete_stop::{StopBeforeDelete, stop_before_delete};
 use super::no_lifecycle;
 use crate::alerts::AlertSink;
-use crate::handlers::{Instances, Written, refused};
+use crate::handlers::{Instances, PostDelete, Written, refused, resource_aliases};
 use crate::idle::Now;
 use crate::provisioning::{Provisioning, Removal, Verbs};
 use crate::reason;
@@ -255,13 +255,11 @@ impl DeleteTarget {
         )
         .map_err(ProviderError::from)?;
         let (initial_aliases, initial_ext, initial_gen) = match &removal {
-            Removal::Delete(r) | Removal::StopFirst(r) | Removal::ForceStopFirst(r) => {
-                let mut a = vec![r.id.0.clone()];
-                if let Some(ext) = &r.external_id {
-                    a.push(ext.clone());
-                }
-                (a, r.external_id.clone(), Some(r.generation.0))
-            }
+            Removal::Delete(r) | Removal::StopFirst(r) | Removal::ForceStopFirst(r) => (
+                resource_aliases(r),
+                r.external_id.clone(),
+                Some(r.generation.0),
+            ),
         };
         instances.stage_pending_context_aliases(
             &self.instance,
@@ -461,31 +459,20 @@ impl Delete {
             }
             Provisioning::None => return Err(no_lifecycle(&target.instance)),
         };
-        self.instances
-            .purge_machine_contexts(
-                &target.instance,
-                &target.machine,
-                &target.qualified,
-                &aliases,
-            )
-            .await?;
-        self.instances
-            .remove_guest_version(&target.instance, &target.qualified);
-        let listed = self.listed(&op, &target).await;
         let now = self.now.as_ref().and_then(|f| f()).unwrap_or(call.accepted);
-        let mut refs: Vec<&str> = vec![target.qualified.as_str()];
-        refs.extend(aliases.iter().map(String::as_str));
         self.instances
-            .freshness
-            .tombstones
-            .record_deleted_incarnation(
-                target.instance.as_str(),
-                &target.machine,
-                &refs,
-                deleted_ext.as_deref(),
-                deleted_gen,
+            .post_delete(PostDelete {
+                instance: &target.instance,
+                machine: &target.machine,
+                qualified: &target.qualified,
+                aliases: &aliases,
+                external_id: deleted_ext.as_deref(),
+                generation: deleted_gen,
                 now,
-            );
+                record_tombstone: true,
+            })
+            .await?;
+        let listed = self.listed(&op, &target).await;
         Ok(target.receipt(&deleted, listed))
     }
 }
@@ -535,10 +522,17 @@ impl Reconcile for Delete {
         };
         if target.absent().await? {
             self.instances
-                .purge_machine_contexts(&target.instance, &target.machine, &target.qualified, &[])
+                .post_delete(PostDelete {
+                    instance: &target.instance,
+                    machine: &target.machine,
+                    qualified: &target.qualified,
+                    aliases: &[],
+                    external_id: None,
+                    generation: None,
+                    now: call.accepted,
+                    record_tombstone: false,
+                })
                 .await?;
-            self.instances
-                .remove_guest_version(&target.instance, &target.qualified);
             let deleted = target.gone();
             let outcome = target.receipt(&deleted, self.listed(&op, &target).await);
             Ok(Reconciled::Completed {

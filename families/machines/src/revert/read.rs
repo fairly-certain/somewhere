@@ -24,10 +24,10 @@ use crate::verb::{Failure, Out, described, of_receipt};
 pub(super) struct ReadArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    machine: Option<String>,
+    machine: Option<crate::row::MachineRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     checkpoint: Option<String>,
@@ -58,7 +58,10 @@ impl Read {
             (Some(checkpoint), named) => {
                 let read = crate::export::sealed(daemon, checkpoint).await?;
                 let (machine, instance) = match named {
-                    Some(m) => (m.clone(), args.instance.clone()),
+                    Some(m) => (
+                        m.as_str().to_owned(),
+                        args.instance.as_deref().map(str::to_owned),
+                    ),
                     None => (read.machine.clone(), read.instance.clone()),
                 };
                 (checkpoint.clone(), read.seal, machine, instance)
@@ -101,8 +104,8 @@ impl Read {
                 (
                     last.checkpoint.to_string(),
                     seal,
-                    machine.clone(),
-                    args.instance.clone(),
+                    machine.as_str().to_owned(),
+                    args.instance.as_deref().map(str::to_owned),
                 )
             }
             (None, None) => {
@@ -140,7 +143,7 @@ impl Read {
         };
         let read = CheckpointRead {
             operation: operation.clone(),
-            machine,
+            machine: machine.to_string(),
             instance: id.to_string(),
             resource: seal.resource,
             capture: capture.0,

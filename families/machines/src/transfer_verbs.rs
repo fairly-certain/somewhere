@@ -146,10 +146,11 @@ pub(crate) fn validate_local_file_path(raw: &str) -> Result<&Path, Failure> {
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub struct TransferPlanArguments {
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
     pub direction: String,
     pub remote_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,10 +193,11 @@ pub use sw_intent_types::machines::MachineTransfer as TransferArguments;
 #[serde(deny_unknown_fields)]
 pub struct TransferResumeArguments {
     pub transfer_id: String,
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
     pub expected_generation: u64,
     pub remote_path: String,
     pub expected_size_bytes: u64,

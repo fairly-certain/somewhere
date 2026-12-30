@@ -132,6 +132,7 @@ pub use lifecycle::PersonAllowancePolicy;
 pub use offered::{offered, offered_with_context, offered_with_guest_upgrade};
 pub use options::{
     Channels, ContextOptions, DurabilityOptions, InventoryFreshnessSlot, ProviderAccessPolicy,
+    RegisterError,
 };
 pub use packet::SW_MACHINE_SUBJECT;
 pub use program::Program;
@@ -143,6 +144,7 @@ pub use reap::{
 };
 pub use reason::{CLASSES, HINTS};
 pub use resize::MemoryResizer;
+pub use row::{MachineRef, WireInstanceId};
 pub use stages::{GuestProfile, ProvisionFlow};
 pub use target::{SW_MACHINE_GUEST_UNREACHABLE, SW_MACHINE_NOT_FOUND};
 pub use tombstone::{
@@ -152,19 +154,18 @@ pub use tombstone::{
 };
 pub use url::{PreviewUrlSlot, ResolvedPreviewUrl, UrlArguments, UrlResult};
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-
+use crate::handlers::{Adopt, Checkpoint, Idleness, Instances, Observe, Served};
 use jiff::SignedDuration;
 use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use sw_compose::{FamilyRegistrar as Composer, StartRead};
 use sw_compute::{Instance, InstanceId, LifecycleAction};
 use sw_kernel_types::{
-    CapabilityName, FoldSpec, InvalidCapability, QualifiedBulkhead, RegistryError, ResourceRows,
-    ViewDecl, ViewUpdate,
+    CapabilityName, FoldSpec, QualifiedBulkhead, ResourceRows, ViewDecl, ViewUpdate,
 };
-
-use crate::handlers::{Adopt, Checkpoint, Idleness, Instances, Observe, Served};
 
 /// The family's reasons, each with its class and the next action it names when the site that
 /// raised it named none: one table, in place of the constants, `CLASSES` and `HINTS` kept by
@@ -370,28 +371,6 @@ impl Settings {
         self.channels
             .clone()
             .filter(|_| instance.constraints.channel)
-    }
-}
-
-/// Why the family could not register.
-#[derive(Debug, thiserror::Error)]
-pub enum RegisterError {
-    #[error(transparent)]
-    Capability(#[from] InvalidCapability),
-    #[error(transparent)]
-    Schema(#[from] RegistryError),
-    #[error("a packet's fold Generation: {0}")]
-    Packet(String),
-}
-
-/// A verb's declaration that is not one: its name or a schema its types derive, as the
-/// registry would refuse them.
-impl From<sw_verb::Invalid> for RegisterError {
-    fn from(invalid: sw_verb::Invalid) -> Self {
-        match invalid {
-            sw_verb::Invalid::Name(e) => RegisterError::Capability(e),
-            sw_verb::Invalid::Registry(e) => RegisterError::Schema(e),
-        }
     }
 }
 
@@ -682,15 +661,14 @@ fn register_all(
     }
     if writes {
         let host = instances.host.as_str();
-        let start: handlers::Transition<handlers::Start> =
-            handlers::Transition::new(&instances, LifecycleAction::Start);
+        let start =
+            handlers::Transition::<handlers::Start>::new(&instances, LifecycleAction::Start);
+        let stop = handlers::Transition::<handlers::Stop>::new(&instances, LifecycleAction::Stop);
         composer.capability(sw_verb::complete(
             sw_verb::declare(start, host)
                 .options(|o| write_options(o, &instances, false))
                 .recovery(verb::interrupted(0, json!({}))),
         )?);
-        let stop: handlers::Transition<handlers::Stop> =
-            handlers::Transition::new(&instances, LifecycleAction::Stop);
         composer.capability(sw_verb::complete(
             sw_verb::declare(stop, host)
                 .options(|o| write_options(o, &instances, false))
@@ -713,8 +691,6 @@ fn register_all(
                 .recovery(verb::interrupted(0, json!({}))),
         )?);
         export::register(composer, &instances)?;
-        // A revert, a retire and a fork run through the capture verbs, and an instance that
-        // serves none refuses each before any effect, as it refuses a checkpoint.
         revert::register(composer, &instances)?;
         retire::register(composer, &instances)?;
         if creates {

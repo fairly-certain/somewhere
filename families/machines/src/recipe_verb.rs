@@ -35,11 +35,12 @@ const RUN_TIMEOUT: SignedDuration = SignedDuration::from_mins(60);
 #[serde(deny_unknown_fields)]
 pub struct RecipeRunArguments {
     /// Machine name (`provider/name` or bare name on the host's instance).
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     /// Optional explicit provider instance ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
     /// Declarative recipe document validated against `sw_conditions::Recipe`.
     #[schemars(schema_with = "sw_verb::schema::object")]
     pub recipe: Recipe,
@@ -104,7 +105,7 @@ impl Verb for RecipeRun {
     fn describe() -> Described {
         Described::new(
             "Execute a declarative recipe inside a running machine over its executor.",
-            "Never directly: invoked by sw env or context orchestration when recipe_runner is enabled.",
+            "Never directly: invoked by context orchestration when recipe_runner is enabled.",
         )
         .avoid_when("The machine is stopped; machine.recipe.run.v1 never starts a stopped machine.")
         .prerequisite(

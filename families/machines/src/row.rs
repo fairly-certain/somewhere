@@ -51,6 +51,161 @@ impl fmt::Display for MachineName {
     }
 }
 
+/// Validated wire machine reference (`<name>` or `<provider>/<name>`), preserving the exact
+/// `{"type": "string"}` JSON schema representation via `#[schemars(with = "String")]`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Deserialize, Serialize, sw_verb::schemars::JsonSchema,
+)]
+#[schemars(crate = "sw_verb::schemars", with = "String")]
+#[serde(try_from = "String", into = "String")]
+pub struct MachineRef(String);
+
+impl MachineRef {
+    /// Parses and validates a machine reference string.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidMachine> {
+        let raw = value.into();
+        let _ = MachineName::parse(&raw)?;
+        Ok(Self(raw))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Parses the validated reference into its structured [`MachineName`].
+    pub fn parsed(&self) -> MachineName {
+        MachineName::parse(&self.0).expect("MachineRef is validated at construction")
+    }
+}
+
+impl std::ops::Deref for MachineRef {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for MachineRef {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for MachineRef {
+    type Error = InvalidMachine;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<MachineRef> for String {
+    fn from(value: MachineRef) -> Self {
+        value.0
+    }
+}
+
+impl std::str::FromStr for MachineRef {
+    type Err = InvalidMachine;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl fmt::Display for MachineRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated wire wrapper for [`sw_compute::InstanceId`], preserving the exact
+/// `{"type": "string"}` JSON schema representation via `#[schemars(with = "String")]`.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Deserialize,
+    Serialize,
+    sw_verb::schemars::JsonSchema,
+)]
+#[schemars(crate = "sw_verb::schemars", with = "String")]
+#[serde(try_from = "String", into = "String")]
+pub struct WireInstanceId(InstanceId);
+
+impl WireInstanceId {
+    pub fn new(value: impl Into<String>) -> Result<Self, sw_compute::InvalidIdentity> {
+        InstanceId::new(value).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn inner(&self) -> &InstanceId {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for WireInstanceId {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for WireInstanceId {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl TryFrom<String> for WireInstanceId {
+    type Error = sw_compute::InvalidIdentity;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<WireInstanceId> for String {
+    fn from(value: WireInstanceId) -> Self {
+        value.0.into()
+    }
+}
+
+impl From<InstanceId> for WireInstanceId {
+    fn from(value: InstanceId) -> Self {
+        Self(value)
+    }
+}
+
+impl From<WireInstanceId> for InstanceId {
+    fn from(value: WireInstanceId) -> Self {
+        value.0
+    }
+}
+
+impl std::str::FromStr for WireInstanceId {
+    type Err = sw_compute::InvalidIdentity;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl fmt::Display for WireInstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// The ticket a machine name refers to: `int-9313` is `INT-9313`.
 pub fn ticket(name: &str) -> Option<String> {
     let (project, number) = name.split_once('-')?;
@@ -635,5 +790,63 @@ mod tests {
         assert_eq!(row.endpoints[0].access, "resolve");
         let serialized = serde_json::to_string(&row.endpoints).unwrap();
         assert!(!serialized.contains("secret123"));
+    }
+
+    #[test]
+    fn machine_ref_and_wire_instance_id_validate_and_emit_string_schema() {
+        let valid_ref: MachineRef = serde_json::from_str("\"firecracker/dev-1\"").unwrap();
+        assert_eq!(valid_ref.as_str(), "firecracker/dev-1");
+        assert_eq!(valid_ref.parsed().kind.as_deref(), Some("firecracker"));
+        assert_eq!(valid_ref.parsed().name, "dev-1");
+        assert_eq!(
+            serde_json::to_string(&valid_ref).unwrap(),
+            "\"firecracker/dev-1\""
+        );
+        for bad in ["\"\"", "\"a/b/c\"", "\"has space\""] {
+            assert!(
+                serde_json::from_str::<MachineRef>(bad).is_err(),
+                "expected MachineRef to reject {bad}"
+            );
+        }
+
+        let valid_inst: WireInstanceId = serde_json::from_str("\"boat-dev_1.a\"").unwrap();
+        assert_eq!(valid_inst.as_str(), "boat-dev_1.a");
+        assert_eq!(
+            serde_json::to_string(&valid_inst).unwrap(),
+            "\"boat-dev_1.a\""
+        );
+        for bad in ["\"\"", "\"Bad ID\"", "\"with/slash\""] {
+            assert!(
+                serde_json::from_str::<WireInstanceId>(bad).is_err(),
+                "expected WireInstanceId to reject {bad}"
+            );
+        }
+
+        use sw_verb::schemars::JsonSchema as _;
+        #[derive(sw_verb::schemars::JsonSchema)]
+        #[schemars(crate = "sw_verb::schemars")]
+        struct Wrapper {
+            #[schemars(with = "String")]
+            #[expect(dead_code, reason = "schema-only test wrapper")]
+            machine: MachineRef,
+            #[schemars(with = "String")]
+            #[expect(dead_code, reason = "schema-only test wrapper")]
+            instance: Option<WireInstanceId>,
+        }
+        let mut generator = sw_verb::schemars::SchemaGenerator::default();
+        let ref_schema = serde_json::to_value(MachineRef::json_schema(&mut generator)).unwrap();
+        let inst_schema =
+            serde_json::to_value(WireInstanceId::json_schema(&mut generator)).unwrap();
+        assert_eq!(ref_schema["type"], "string");
+        assert_eq!(inst_schema["type"], "string");
+        let wrapper = serde_json::to_value(Wrapper::json_schema(&mut generator)).unwrap();
+        assert_eq!(
+            wrapper["properties"]["machine"],
+            serde_json::json!({"type": "string"})
+        );
+        assert_eq!(
+            wrapper["properties"]["instance"],
+            serde_json::json!({"type": "string"})
+        );
     }
 }

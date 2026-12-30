@@ -57,10 +57,11 @@ const IDENTITY_TIMEOUT: SignedDuration = SignedDuration::from_mins(5);
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 struct ForkArguments {
-    machine: String,
+    #[schemars(with = "String")]
+    machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     #[schemars(length(min = 1, max = 16))]
     copies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,7 +87,7 @@ impl ForkArguments {
         self.copies
             .iter()
             .map(String::as_str)
-            .filter(|c| *c != self.machine && seen.insert(*c))
+            .filter(|c| *c != self.machine.as_str() && seen.insert(*c))
             .collect()
     }
 }
@@ -118,10 +119,11 @@ struct Identity {
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
 struct IdentityArguments {
-    machine: String,
+    #[schemars(with = "String")]
+    machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
 }
 
 /// The identity stage's output: the copy's new identity.
@@ -460,7 +462,7 @@ fn reverse_fork(undone: &Undone<'_>) -> Result<Reverse, String> {
         .find(|c| c.key.as_str() == "seal")
         .and_then(|c| CheckpointRead::of(&c.output))
         .map(|r| r.instance)
-        .or_else(|| args.instance.clone());
+        .or_else(|| args.instance.as_deref().map(str::to_owned));
     let mut arguments = Map::new();
     arguments.insert("copies".into(), json!(made));
     if let Some(instance) = instance {
@@ -477,7 +479,7 @@ struct UndoArguments {
     copies: Vec<String>,
     #[serde(default)]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     #[serde(default)]
     #[schemars(with = "String")]
     compensates: Option<String>,
@@ -550,7 +552,7 @@ impl Verb for UndoCompose {
                 args.copies.join(", ")
             ),
         )
-        .provider_as_written(args.instance.unwrap_or_default()))
+        .provider_as_written(args.instance.as_deref().unwrap_or_default()))
     }
 }
 

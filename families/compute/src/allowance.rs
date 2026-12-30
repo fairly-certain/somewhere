@@ -1,57 +1,22 @@
 //! Person-level and delegation `ComputeAllowance` enforcement and active billing-alert collection.
+#![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde_json::Value;
 use sw_compose::FamilyDaemon as Daemon;
+pub use sw_compute::allowance::{
+    DEFAULT_LEASE_MINUTES, EffectiveAllowance, PersonAllowancePolicy, utc_date_string,
+};
 use sw_compute::{BillingModel, Cost, DataResidency, Instance};
+use sw_kernel_types::Delegation;
 use sw_kernel_types::reason::SW_BILLING_UNMANAGEABLE;
-use sw_kernel_types::{ComputeAllowance, Delegation};
 
 use crate::Family;
 use crate::failure::ComputeFailure;
 use crate::placement::Ledger;
 use crate::providers::{ProviderRow, view};
-
-const AT_REST_STATES: &[&str] = &["stopped", "suspended", "defined", "snapshot", "destroyed"];
-
-/// Default lease duration in minutes when neither the request nor `compute_allowance` specifies
-/// one (`15` minutes = `0.25` hours).
-pub(crate) const DEFAULT_LEASE_MINUTES: u32 = 15;
-
-/// Person-level default compute allowance policy wired from `placement.allowance` in `forge.yaml`.
-///
-/// Tracks `max_usd_per_run`, `max_usd_per_day`, and hard `max_lease_seconds` separately and
-/// intersects with any delegation [`ComputeAllowance`] so neither a delegation nor caller-supplied
-/// fields can exceed the person's configured bounds.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PersonAllowancePolicy {
-    pub allow_billing_models: Vec<String>,
-    pub max_usd_per_run: Option<f64>,
-    pub max_usd_per_day: Option<f64>,
-    pub max_concurrent_sandboxes: Option<u32>,
-    pub max_lease_seconds: Option<u64>,
-}
-
-impl From<ComputeAllowance> for PersonAllowancePolicy {
-    fn from(a: ComputeAllowance) -> Self {
-        Self {
-            allow_billing_models: a.allow_billing_models,
-            max_usd_per_run: a.payg_max_usd_per_run,
-            max_usd_per_day: None,
-            max_concurrent_sandboxes: a.max_concurrent_sandboxes,
-            max_lease_seconds: a
-                .default_lease_minutes
-                .map(|m| u64::from(m).saturating_mul(60)),
-        }
-    }
-}
-
-/// Formats `ts` as a UTC `YYYY-MM-DD` date string for durable daily spend bucketing.
-pub(crate) fn utc_date_string(ts: Timestamp) -> String {
-    ts.to_zoned(jiff::tz::TimeZone::UTC).date().to_string()
-}
 
 /// Collects instance IDs and `account_scope`s with an active `SW_BILLING_UNMANAGEABLE` alert
 /// from both the live tracker and the kernel `notifications` View.
@@ -108,21 +73,7 @@ pub(crate) async fn active_sandbox_count(daemon: &Daemon) -> usize {
     let Ok(page) = daemon.view(view(crate::MACHINES_VIEW)).await else {
         return 0;
     };
-    page.rows
-        .iter()
-        .filter(|row| {
-            let current = row.get("current").unwrap_or(row);
-            if current.is_null() {
-                return false;
-            }
-            let state = current
-                .get("observed")
-                .and_then(Value::as_str)
-                .or_else(|| current.pointer("/fleet/state").and_then(Value::as_str))
-                .or_else(|| current.get("state").and_then(Value::as_str));
-            !matches!(state, Some(s) if AT_REST_STATES.contains(&s))
-        })
-        .count()
+    sw_compute::allowance::count_active_sandbox_rows(&page.rows)
 }
 
 /// Parameters for one `ComputeAllowance` admission check.
@@ -150,38 +101,16 @@ pub(crate) struct AllowanceEstimate {
 
 /// Converts a finite non-negative USD amount into integer micro-USD rounded up so reservations
 /// never under-count fractional cents. Fails closed on non-finite or negative amounts.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn usd_to_micro_usd_ceil_checked(usd: f64, label: &str) -> Result<u64, ComputeFailure> {
-    if !usd.is_finite() || usd < 0.0 {
-        return Err(ComputeFailure::Allowance(format!(
-            "invalid non-finite or negative {label} ({usd:?}); failing closed"
-        )));
-    }
-    let scaled = (usd * 1_000_000.0).ceil();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > (u64::MAX as f64) {
-        return Err(ComputeFailure::Allowance(format!(
-            "overflow computing micro-USD for {label} ({usd:?}); failing closed"
-        )));
-    }
-    Ok(scaled as u64)
+    sw_compute::allowance::usd_to_micro_usd_ceil_checked(usd, label)
+        .map_err(|e| ComputeFailure::Allowance(e.message))
 }
 
 /// Converts a finite non-negative USD cap into integer micro-USD rounded to the nearest micro-USD.
 /// Fails closed on non-finite or negative caps.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn usd_to_micro_usd_cap_checked(usd: f64, label: &str) -> Result<u64, ComputeFailure> {
-    if !usd.is_finite() || usd < 0.0 {
-        return Err(ComputeFailure::Allowance(format!(
-            "invalid non-finite or negative {label} ({usd:?}); failing closed"
-        )));
-    }
-    let scaled = (usd * 1_000_000.0).round();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > (u64::MAX as f64) {
-        return Err(ComputeFailure::Allowance(format!(
-            "overflow computing micro-USD cap for {label} ({usd:?}); failing closed"
-        )));
-    }
-    Ok(scaled as u64)
+    sw_compute::allowance::usd_to_micro_usd_cap_checked(usd, label)
+        .map_err(|e| ComputeFailure::Allowance(e.message))
 }
 
 /// Sums currently active (unexpired) `reserved_micro_usd` and `shards` held under `spend_scope`
@@ -214,10 +143,11 @@ pub(crate) fn active_daily_spend(
     ledgers: &BTreeMap<String, Ledger>,
     daily_bucket_key: &str,
 ) -> u64 {
-    ledgers
-        .values()
-        .filter_map(|l| l.daily_spend_micro_usd.get(daily_bucket_key).copied())
-        .fold(0u64, u64::saturating_add)
+    sw_compute::allowance::sum_daily_spend_micro_usd(
+        ledgers
+            .values()
+            .filter_map(|l| l.daily_spend_micro_usd.get(daily_bucket_key).copied()),
+    )
 }
 
 fn effective_hourly_cost(
@@ -234,17 +164,6 @@ fn effective_hourly_cost(
     .or_else(|| instance.and_then(|i| i.placement.cost.clone()))
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct EffectiveAllowance {
-    pub(crate) allow_billing_models: Vec<String>,
-    pub(crate) max_usd_per_run: Option<f64>,
-    pub(crate) max_usd_per_day: Option<f64>,
-    pub(crate) max_concurrent_sandboxes: Option<u32>,
-    pub(crate) default_lease_seconds: Option<u64>,
-    pub(crate) max_lease_seconds: Option<u64>,
-    pub(crate) require_residency: Option<String>,
-}
-
 /// Computes the effective allowance from an optional delegation allowance and an optional
 /// person-level policy. When both are present, their intersection is returned so a delegation
 /// can never exceed the person's configured cap.
@@ -252,86 +171,8 @@ pub(crate) fn effective_allowance(
     delegation: Option<&Delegation>,
     person_policy: Option<&PersonAllowancePolicy>,
 ) -> Result<Option<EffectiveAllowance>, ComputeFailure> {
-    let del = delegation.and_then(|d| d.compute_allowance.as_ref());
-    if person_policy.is_none() && del.is_none() {
-        return Ok(None);
-    }
-    let allow_billing_models = match (
-        person_policy.map(|p| p.allow_billing_models.as_slice()),
-        del.map(|d| d.allow_billing_models.as_slice()),
-    ) {
-        (Some(p), Some(d)) if !p.is_empty() && !d.is_empty() => {
-            let intersected: Vec<String> = d
-                .iter()
-                .filter(|m| p.iter().any(|pm| pm == *m))
-                .cloned()
-                .collect();
-            if intersected.is_empty() {
-                return Err(ComputeFailure::Allowance(format!(
-                    "delegation allow_billing_models {d:?} has no overlap with person default {p:?}"
-                )));
-            }
-            intersected
-        }
-        (Some(p), _) if !p.is_empty() => p.to_vec(),
-        (_, Some(d)) if !d.is_empty() => d.to_vec(),
-        _ => Vec::new(),
-    };
-    let max_usd_per_run = match (
-        person_policy.and_then(|p| p.max_usd_per_run),
-        del.and_then(|d| d.payg_max_usd_per_run),
-    ) {
-        (Some(a), Some(b)) => {
-            if !a.is_finite() || a < 0.0 || !b.is_finite() || b < 0.0 {
-                return Err(ComputeFailure::Allowance(
-                    "invalid non-finite or negative max_usd_per_run; failing closed".into(),
-                ));
-            }
-            Some(a.min(b))
-        }
-        (Some(v), None) | (None, Some(v)) => {
-            if !v.is_finite() || v < 0.0 {
-                return Err(ComputeFailure::Allowance(
-                    "invalid non-finite or negative max_usd_per_run; failing closed".into(),
-                ));
-            }
-            Some(v)
-        }
-        (None, None) => None,
-    };
-    let max_usd_per_day = match person_policy.and_then(|p| p.max_usd_per_day) {
-        Some(v) if !v.is_finite() || v < 0.0 => {
-            return Err(ComputeFailure::Allowance(
-                "invalid non-finite or negative max_usd_per_day; failing closed".into(),
-            ));
-        }
-        other => other,
-    };
-    let max_concurrent_sandboxes = match (
-        person_policy.and_then(|p| p.max_concurrent_sandboxes),
-        del.and_then(|d| d.max_concurrent_sandboxes),
-    ) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    let max_lease_seconds = person_policy.and_then(|p| p.max_lease_seconds);
-    let del_lease_seconds = del
-        .and_then(|d| d.default_lease_minutes)
-        .map(|m| u64::from(m).saturating_mul(60));
-    let default_lease_seconds = match (max_lease_seconds, del_lease_seconds) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    let require_residency = del.and_then(|d| d.require_residency.clone());
-    Ok(Some(EffectiveAllowance {
-        allow_billing_models,
-        max_usd_per_run,
-        max_usd_per_day,
-        max_concurrent_sandboxes,
-        default_lease_seconds,
-        max_lease_seconds,
-        require_residency,
-    }))
+    sw_compute::allowance::effective_allowance(delegation, person_policy)
+        .map_err(|e| ComputeFailure::Allowance(e.message))
 }
 
 /// Computes worst-case run spend (`per_hour * max_lease_hours * shards`) and enforces the
@@ -364,7 +205,7 @@ pub(crate) fn enforce_compute_allowance_request(
         None => allowance
             .as_ref()
             .and_then(|a| a.default_lease_seconds)
-            .unwrap_or_else(|| u64::from(DEFAULT_LEASE_MINUTES) * 60)
+            .unwrap_or_else(|| u64::from(DEFAULT_LEASE_MINUTES).saturating_mul(60))
             .max(1),
     };
     let lease_minutes = u32::try_from(lease_seconds.div_ceil(60))
@@ -389,18 +230,12 @@ pub(crate) fn enforce_compute_allowance_request(
 
     let (estimated_run_usd, reserved_micro_usd) = match &effective_cost {
         Some(cost) => {
-            if !cost.per_hour.is_finite() || cost.per_hour < 0.0 {
-                return Err(ComputeFailure::Allowance(format!(
-                    "invalid provider hourly rate per_hour={:?}; failing closed",
-                    cost.per_hour
-                )));
-            }
-            let est = cost.per_hour * max_lease_hours * f64::from(shards);
-            if !est.is_finite() || est < 0.0 {
-                return Err(ComputeFailure::Allowance(format!(
-                    "non-finite or negative estimated PAYG spend ({est:?}); failing closed"
-                )));
-            }
+            let (est, _) = sw_compute::allowance::estimated_payg_run_usd_checked(
+                cost.per_hour,
+                lease_seconds,
+                shards,
+            )
+            .map_err(|e| ComputeFailure::Allowance(e.message))?;
             let micro = usd_to_micro_usd_ceil_checked(est, "estimated_run_usd")?;
             (Some(est), Some(micro))
         }
@@ -437,19 +272,21 @@ pub(crate) fn enforce_compute_allowance_request(
     if billing_model == Some(BillingModel::Payg)
         && (allowance.max_usd_per_run.is_some() || allowance.max_usd_per_day.is_some())
     {
-        if let Some(max_usd) = allowance.max_usd_per_run
-            && max_usd <= 0.0
-        {
-            return Err(ComputeFailure::Allowance(
-                "compute allowance sets payg_max_usd_per_run=0.0, refusing PAYG spend".into(),
-            ));
+        if let Some(max_usd) = allowance.max_usd_per_run {
+            let _ = usd_to_micro_usd_cap_checked(max_usd, "max_usd_per_run")?;
+            if max_usd <= 0.0 {
+                return Err(ComputeFailure::Allowance(
+                    "compute allowance sets payg_max_usd_per_run=0.0, refusing PAYG spend".into(),
+                ));
+            }
         }
-        if let Some(max_day) = allowance.max_usd_per_day
-            && max_day <= 0.0
-        {
-            return Err(ComputeFailure::Allowance(
-                "compute allowance sets max_usd_per_day=0.0, refusing PAYG spend".into(),
-            ));
+        if let Some(max_day) = allowance.max_usd_per_day {
+            let _ = usd_to_micro_usd_cap_checked(max_day, "max_usd_per_day")?;
+            if max_day <= 0.0 {
+                return Err(ComputeFailure::Allowance(
+                    "compute allowance sets max_usd_per_day=0.0, refusing PAYG spend".into(),
+                ));
+            }
         }
         match (&effective_cost, estimated_run_usd, reserved_micro_usd) {
             (Some(cost), Some(run_usd), Some(this_micro)) => {
@@ -563,7 +400,7 @@ pub(crate) fn enforce_compute_allowance(
 mod tests {
     use super::*;
     use crate::providers::{Health, ProviderCapacity};
-    use sw_kernel_types::DecisionId;
+    use sw_kernel_types::{ComputeAllowance, DecisionId};
 
     fn delegation_with(allowance: ComputeAllowance) -> Delegation {
         Delegation {
@@ -684,6 +521,39 @@ mod tests {
         .expect_err("lease exceeding max_lease_seconds must be refused");
         assert!(matches!(err, ComputeFailure::Allowance(_)), "{err:?}");
     }
+
+    #[test]
+    fn shared_payg_boundary_vectors_match_expected_decisions() {
+        for v in sw_compute::allowance::PAYG_BOUNDARY_VECTORS {
+            let policy = PersonAllowancePolicy {
+                allow_billing_models: vec!["payg".into()],
+                max_usd_per_run: v.max_usd_per_run,
+                max_usd_per_day: v.max_usd_per_day,
+                max_concurrent_sandboxes: None,
+                max_lease_seconds: Some(v.lease_seconds.max(60)),
+            };
+            let row = payg_row(v.per_hour);
+            let lease_minutes = u32::try_from(v.lease_seconds.div_ceil(60)).expect("mins");
+            let res = enforce_compute_allowance_request(
+                None,
+                Some(&policy),
+                Some(&row),
+                None,
+                &AllowanceRequest {
+                    lease_minutes: Some(lease_minutes),
+                    shards: Some(v.shards),
+                    daily_spend_micro_usd: v.prior_daily_micro_usd,
+                    ..AllowanceRequest::default()
+                },
+            );
+            assert_eq!(
+                res.is_ok(),
+                v.expect_allow,
+                "boundary vector {:?} diverged: got {res:?}",
+                v.label
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -763,7 +633,7 @@ mod proptests {
 
             let over_run = active_reserved_micro.saturating_add(this_micro) > run_cap_micro;
             let over_day = daily_spent_micro.saturating_add(this_micro) > day_cap_micro;
-            let over_sandboxes = active_sandboxes + (shards as usize) > (max_sandboxes as usize);
+            let over_sandboxes = active_sandboxes.saturating_add(shards as usize) > (max_sandboxes as usize);
 
             let res = enforce_compute_allowance_request(None, Some(&policy), Some(&row), None, &req);
             if over_run || over_day || over_sandboxes {

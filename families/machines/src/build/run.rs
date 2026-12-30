@@ -380,9 +380,9 @@ fn default_true() -> bool {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunArguments {
-    machine: String,
+    machine: crate::row::MachineRef,
     #[serde(default)]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     #[serde(default)]
     repository: Option<GuestPath>,
     #[serde(default)]
@@ -418,10 +418,11 @@ pub(crate) struct TestArguments(#[schemars(with = "TestShape")] RunArguments);
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BuildShape {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub(crate) repository: Option<String>,
@@ -441,10 +442,11 @@ pub(crate) struct BuildShape {
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TestShape {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
     pub(crate) repository: String,
     pub(crate) script: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -595,8 +597,8 @@ mod tests {
     #[test]
     fn each_runs_shape_decodes_through_its_wrapper() {
         let build = BuildShape {
-            machine: "fc/int-1".into(),
-            instance: Some("fc".into()),
+            machine: "fc/int-1".parse().expect("ref"),
+            instance: Some("fc".parse().expect("id")),
             repository: Some("frontend".into()),
             component: "web".into(),
             offline: true,
@@ -609,8 +611,8 @@ mod tests {
         assert_eq!(run.0.component.as_deref(), Some("web"));
         assert!(!run.0.strip_ansi && run.0.omit_stderr_on_success);
         let test = TestShape {
-            machine: "fc/int-1".into(),
-            instance: Some("fc".into()),
+            machine: "fc/int-1".parse().expect("ref"),
+            instance: Some("fc".parse().expect("id")),
             repository: "frontend".into(),
             script: "test".into(),
             args: vec!["--run".into()],

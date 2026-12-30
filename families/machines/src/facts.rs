@@ -87,7 +87,8 @@ impl FactGroup {
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FactsArguments {
-    machine: String,
+    #[schemars(with = "String")]
+    machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     repo: Option<GuestPath>,
@@ -96,7 +97,7 @@ pub(crate) struct FactsArguments {
     fields: Vec<FactGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
 }
 
 /// How one group of one read came out.

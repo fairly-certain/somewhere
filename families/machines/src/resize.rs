@@ -47,13 +47,14 @@ pub trait MemoryResizer: Send + Sync + std::fmt::Debug {
 #[serde(deny_unknown_fields)]
 pub struct ResizeArguments {
     /// Machine name (`provider/name` or bare name on the host's instance).
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     /// New memory cap in MiB (512 to 1048576).
     pub memory_mib: u32,
     /// Optional explicit provider instance ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
 }
 
 /// Settled output of `machine.resize.v1`, matching Go's `machine.ResizeResult`.

@@ -285,10 +285,10 @@ fn view(name: &str) -> ViewRequest {
 pub(crate) struct DiagnosisArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    machine: Option<String>,
+    machine: Option<crate::row::MachineRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
 }
 
 /// A diagnosis's output: its subject, profile, verdict, how many findings and its rows.
@@ -398,7 +398,7 @@ impl Network {
         }
         let _ = asked.instance;
         let diagnosis = network(&inputs);
-        let machine = asked.machine.unwrap_or_default();
+        let machine = asked.machine.as_deref().unwrap_or("");
         let subject = if machine.is_empty() {
             "network".to_owned()
         } else {
@@ -407,7 +407,7 @@ impl Network {
         let target = if machine.is_empty() {
             "the host"
         } else {
-            machine.as_str()
+            machine
         };
         let frame = Frame {
             subject: &subject,

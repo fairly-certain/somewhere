@@ -15,9 +15,9 @@ use crate::stages::{LifecycleKind, LifecycleRequest, Stage, StageReport};
 /// A stage's arguments: its parent's, with the operation it runs.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct StageArguments {
-    pub(super) machine: String,
+    pub(super) machine: crate::row::MachineRef,
     #[serde(default)]
-    pub(super) instance: Option<String>,
+    pub(super) instance: Option<crate::row::WireInstanceId>,
     pub(super) operation: LifecycleKind,
     #[serde(flatten)]
     pub(super) options: Map<String, Value>,
@@ -34,10 +34,11 @@ pub(crate) struct StageInput(#[schemars(with = "StageShape")] pub(super) StageAr
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StageShape {
-    pub(super) machine: String,
+    #[schemars(with = "String")]
+    pub(super) machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(super) instance: Option<String>,
+    pub(super) instance: Option<crate::row::WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub(super) branch: Option<String>,

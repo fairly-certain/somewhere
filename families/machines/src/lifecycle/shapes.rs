@@ -14,9 +14,9 @@ use super::staging;
 /// member, and the request the provisioner reads refuses any other.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParentArguments {
-    pub(crate) machine: String,
+    pub(crate) machine: crate::row::MachineRef,
     #[serde(default)]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
     #[serde(default)]
     pub(crate) dry_run: bool,
     #[serde(flatten)]
@@ -54,10 +54,11 @@ impl From<CreateParentInput> for ParentArguments {
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ParentShape {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub(crate) branch: Option<String>,
@@ -102,10 +103,11 @@ pub(crate) struct ParentShape {
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateParentShape {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<crate::row::WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub(crate) branch: Option<String>,

@@ -136,14 +136,14 @@ pub(super) fn spawn_memory_monitor(
     });
 }
 
-/// Converts optional `placement.allowance` configuration into a compute-family
-/// [`sw_family_compute::PersonAllowancePolicy`] preserving separate per-run, UTC-day,
+/// Converts optional `placement.allowance` configuration into the shared
+/// [`sw_compute::allowance::PersonAllowancePolicy`] preserving separate per-run, UTC-day,
 /// and hard `max_lease_seconds` ceilings.
-pub(super) fn compute_allowance_policy(
+fn person_allowance_policy(
     cfg: Option<&crate::config::ComputeAllowanceConfig>,
-) -> Option<sw_family_compute::PersonAllowancePolicy> {
+) -> Option<sw_compute::allowance::PersonAllowancePolicy> {
     let cfg = cfg?;
-    Some(sw_family_compute::PersonAllowancePolicy {
+    Some(sw_compute::allowance::PersonAllowancePolicy {
         allow_billing_models: cfg.allowed_cost_classes.clone(),
         max_usd_per_run: cfg.max_usd_per_run,
         max_usd_per_day: cfg.max_usd_per_day,
@@ -152,19 +152,21 @@ pub(super) fn compute_allowance_policy(
     })
 }
 
+/// Converts optional `placement.allowance` configuration into a compute-family
+/// [`sw_compute::allowance::PersonAllowancePolicy`] preserving separate per-run, UTC-day,
+/// and hard `max_lease_seconds` ceilings.
+pub(super) fn compute_allowance_policy(
+    cfg: Option<&crate::config::ComputeAllowanceConfig>,
+) -> Option<sw_compute::allowance::PersonAllowancePolicy> {
+    person_allowance_policy(cfg)
+}
+
 /// Converts optional `placement.allowance` configuration into a machines-family
-/// [`sw_family_machines::PersonAllowancePolicy`] enforced on direct `machine.create.v1`.
+/// [`sw_compute::allowance::PersonAllowancePolicy`] enforced on direct `machine.create.v1`.
 pub(super) fn machine_allowance_policy(
     cfg: Option<&crate::config::ComputeAllowanceConfig>,
-) -> Option<sw_family_machines::PersonAllowancePolicy> {
-    let cfg = cfg?;
-    Some(sw_family_machines::PersonAllowancePolicy {
-        allow_billing_models: cfg.allowed_cost_classes.clone(),
-        max_usd_per_run: cfg.max_usd_per_run,
-        max_usd_per_day: cfg.max_usd_per_day,
-        max_concurrent_sandboxes: cfg.max_concurrent_sandboxes,
-        max_lease_seconds: cfg.max_lease_seconds,
-    })
+) -> Option<sw_compute::allowance::PersonAllowancePolicy> {
+    person_allowance_policy(cfg)
 }
 
 /// Formats the `--check-store` inspection output for `store`.

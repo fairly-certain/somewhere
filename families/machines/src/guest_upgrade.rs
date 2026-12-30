@@ -49,11 +49,12 @@ fn trust_roots_schema(_: &mut SchemaGenerator) -> Schema {
 #[serde(deny_unknown_fields)]
 pub struct GuestUpgradeArguments {
     /// Machine name (`provider/name` or bare name on the host's instance).
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     /// Optional explicit provider instance ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
     /// Raw JSON text of `release-manifest.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]

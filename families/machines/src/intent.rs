@@ -278,38 +278,15 @@ pub fn stamp_create_request(
     ttl_seconds: Option<u64>,
     lease_until: Option<Timestamp>,
 ) {
-    if let AllocationRequest::Create {
-        metadata,
-        ttl_seconds: req_ttl,
-        reap_action,
-        lease_until: req_lease,
-        ..
-    } = request
-    {
-        metadata.insert(ATTEMPT_METADATA_KEY.to_owned(), attempt_key.to_owned());
-        metadata.insert(
-            MANAGED_METADATA_KEY.to_owned(),
-            MANAGED_METADATA_VALUE.to_owned(),
-        );
-        if reap_action.is_none() {
-            *reap_action = Some(reap_action_for(idle_action));
-        }
-        if let Some(action) = *reap_action {
-            metadata
-                .entry(crate::reap::META_REAP_ACTION.to_owned())
-                .or_insert_with(|| action.as_str().to_owned());
-        }
-        if req_ttl.is_none() {
+    if let Some(mut target) = crate::provisioning::MetadataTarget::from_allocation_mut(request) {
+        target.stamp_attempt_and_managed(attempt_key);
+        target.stamp_default_reap_action(idle_action, true);
+        if let Some(req_ttl) = target.ttl_seconds.as_deref_mut()
+            && req_ttl.is_none()
+        {
             *req_ttl = ttl_seconds;
         }
-        if req_lease.is_none() {
-            *req_lease = lease_until;
-        }
-        if let Some(lease) = *req_lease {
-            metadata
-                .entry(crate::reap::META_LEASE_UNTIL.to_owned())
-                .or_insert_with(|| lease.to_string());
-        }
+        target.stamp_default_lease(lease_until, true);
     }
 }
 

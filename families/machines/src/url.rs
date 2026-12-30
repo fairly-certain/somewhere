@@ -37,13 +37,14 @@ pub const URL: &str = <Url as sw_verb::Verb>::NAME;
 #[serde(deny_unknown_fields)]
 pub struct UrlArguments {
     /// Machine name (`provider/name` or bare name on the host's instance).
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     /// Guest TCP port to resolve (1..=65535).
     pub port: u16,
     /// Optional explicit provider instance ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
 }
 
 /// `machine.url.v1`'s journal-safe output (never carries secret query tokens or auth headers).

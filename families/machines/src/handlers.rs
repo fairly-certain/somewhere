@@ -23,7 +23,7 @@ use sw_verb::{
 };
 
 use crate::reason;
-use crate::row::MachineRow;
+use crate::row::{MachineRef, MachineRow, WireInstanceId};
 use crate::verb::{Failure, Out, described, of_receipt, passed, ran};
 
 mod adopt;
@@ -34,7 +34,8 @@ mod instances_observe;
 
 pub(crate) use adopt::Adopt;
 pub(crate) use instances::{
-    Idleness, Instances, Served, machine_lease, machine_lease_on, machine_resource, refused,
+    Idleness, Instances, PostDelete, Served, machine_lease, machine_lease_on, machine_resource,
+    refused, resource_aliases,
 };
 
 /// A write's arguments.
@@ -42,10 +43,11 @@ pub(crate) use instances::{
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteArguments {
-    pub(crate) machine: String,
+    #[schemars(with = "String")]
+    pub(crate) machine: MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub(crate) instance: Option<String>,
+    pub(crate) instance: Option<WireInstanceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "sw_verb::schema::integer")]
     pub(crate) resource_generation: Option<u64>,
@@ -250,23 +252,39 @@ pub(crate) struct Transition<S> {
     pub(crate) variant: PhantomData<fn() -> S>,
 }
 
-impl From<sw_intent_types::machines::MachineStart> for WriteArguments {
-    fn from(value: sw_intent_types::machines::MachineStart) -> Self {
-        Self {
-            machine: value.machine,
-            instance: value.instance,
-            resource_generation: value.resource_generation,
-        }
+fn parse_write_arguments(
+    machine: String,
+    instance: Option<String>,
+    resource_generation: Option<u64>,
+) -> Result<WriteArguments, EffectError> {
+    let machine = MachineRef::new(machine)
+        .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))?;
+    let instance = instance
+        .map(|s| {
+            WireInstanceId::new(s)
+                .map_err(|e| refused(reason::SW_MACHINE_INSTANCE_UNKNOWN, e.to_string()))
+        })
+        .transpose()?;
+    Ok(WriteArguments {
+        machine,
+        instance,
+        resource_generation,
+    })
+}
+
+impl TryFrom<sw_intent_types::machines::MachineStart> for WriteArguments {
+    type Error = EffectError;
+
+    fn try_from(value: sw_intent_types::machines::MachineStart) -> Result<Self, Self::Error> {
+        parse_write_arguments(value.machine, value.instance, value.resource_generation)
     }
 }
 
-impl From<sw_intent_types::machines::MachineStop> for WriteArguments {
-    fn from(value: sw_intent_types::machines::MachineStop) -> Self {
-        Self {
-            machine: value.machine,
-            instance: value.instance,
-            resource_generation: value.resource_generation,
-        }
+impl TryFrom<sw_intent_types::machines::MachineStop> for WriteArguments {
+    type Error = EffectError;
+
+    fn try_from(value: sw_intent_types::machines::MachineStop) -> Result<Self, Self::Error> {
+        parse_write_arguments(value.machine, value.instance, value.resource_generation)
     }
 }
 
@@ -521,7 +539,7 @@ impl Verb for Transition<Start> {
         write: sw_intent_types::machines::MachineStart,
         call: EffectCall<'_>,
     ) -> Result<Ran<Out<Written>>, Failure> {
-        self.run_inner(write.into(), call).await
+        self.run_inner(write.try_into()?, call).await
     }
 }
 
@@ -542,7 +560,7 @@ impl Verb for Transition<Stop> {
         write: sw_intent_types::machines::MachineStop,
         call: EffectCall<'_>,
     ) -> Result<Ran<Out<Written>>, Failure> {
-        self.run_inner(write.into(), call).await
+        self.run_inner(write.try_into()?, call).await
     }
 }
 
@@ -580,7 +598,7 @@ impl Reconcile for Transition<Start> {
         write: sw_intent_types::machines::MachineStart,
         call: EffectCall<'_>,
     ) -> Result<Reconciled<Out<Written>>, Failure> {
-        self.reconcile_inner(write.into(), call).await
+        self.reconcile_inner(write.try_into()?, call).await
     }
 
     fn provider_class(&self, arguments: &Value) -> ProviderClass {
@@ -594,7 +612,7 @@ impl Reconcile for Transition<Stop> {
         write: sw_intent_types::machines::MachineStop,
         call: EffectCall<'_>,
     ) -> Result<Reconciled<Out<Written>>, Failure> {
-        self.reconcile_inner(write.into(), call).await
+        self.reconcile_inner(write.try_into()?, call).await
     }
 
     fn provider_class(&self, arguments: &Value) -> ProviderClass {

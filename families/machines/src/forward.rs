@@ -93,7 +93,8 @@ pub trait PortForwarder: Send + Sync + std::fmt::Debug {
 #[serde(deny_unknown_fields)]
 pub struct ForwardArguments {
     /// Machine name (`provider/name` or bare name on the host's instance).
-    pub machine: String,
+    #[schemars(with = "String")]
+    pub machine: crate::row::MachineRef,
     /// Owning daemon ID from the machines View for a federated machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -115,7 +116,7 @@ pub struct ForwardArguments {
     /// Optional explicit provider instance ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    pub instance: Option<String>,
+    pub instance: Option<crate::row::WireInstanceId>,
 }
 
 /// `machine.forward.v1`'s settled output.
@@ -323,13 +324,13 @@ impl Verb for Forward {
                 simulator: None,
                 peer: Some(PeerForwardTarget {
                     owner: owner.to_owned(),
-                    machine: input.machine.clone(),
-                    instance: input.instance,
+                    machine: input.machine.to_string(),
+                    instance: input.instance.map(Into::into),
                     port: input.guest_port,
                 }),
             };
             let report = forwarder.forward(call.attempt.operation, spec).await?;
-            return settled(input.machine, owner, report);
+            return settled(input.machine.to_string(), owner, report);
         }
         let (id, served, name) = self
             .instances

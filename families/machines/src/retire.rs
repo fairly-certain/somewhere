@@ -59,10 +59,11 @@ struct Retired {
 #[serde(deny_unknown_fields)]
 struct StageArguments {
     checkpoint: String,
-    machine: String,
+    #[schemars(with = "String")]
+    machine: crate::row::MachineRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    instance: Option<crate::row::WireInstanceId>,
     capture: String,
 }
 

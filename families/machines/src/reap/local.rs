@@ -15,11 +15,130 @@ use super::{
     DEFAULT_LEASE_EXPIRY_GRACE, META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED,
     META_OWNER_DAEMON, meta_non_empty, parse_lease_until, parse_reap_action, stop_req,
 };
-use crate::handlers::{Served, refused};
+use crate::handlers::{Served, refused, resource_aliases};
 use crate::idle::ActivitySource;
 use crate::idle::lease::resolve_lease_expiry;
 use crate::provisioning::Provisioning;
 use crate::reason;
+
+/// Sealed proof that a live machine passed fresh inventory verification (no unhandled clock
+/// gap) and every local-TTL or cross-daemon expiry/ownership guard.
+///
+/// All fields are private to `reap::local`, so no caller outside the certification helpers can
+/// forge a [`ReapWitness`] or invoke reap deletion without live verification.
+#[derive(Debug)]
+pub(crate) struct ReapWitness {
+    instance: InstanceId,
+    machine: String,
+    qualified: String,
+    action: ReapAction,
+    effective_expiry: Timestamp,
+    owner_daemon: String,
+    reaped_by: String,
+    account_scope: String,
+    certified_at: Timestamp,
+    resource: Resource,
+    reverified_after_clock_gap: bool,
+    local_ttl: bool,
+}
+
+impl ReapWitness {
+    pub(crate) fn instance(&self) -> &InstanceId {
+        &self.instance
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor on sealed ReapWitness")
+    )]
+    pub(crate) fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    pub(crate) fn qualified(&self) -> &str {
+        &self.qualified
+    }
+
+    pub(crate) fn action(&self) -> ReapAction {
+        self.action
+    }
+
+    pub(crate) fn effective_expiry(&self) -> Timestamp {
+        self.effective_expiry
+    }
+
+    pub(crate) fn owner_daemon(&self) -> &str {
+        &self.owner_daemon
+    }
+
+    pub(crate) fn account_scope(&self) -> &str {
+        &self.account_scope
+    }
+
+    pub(crate) fn aliases(&self) -> Vec<String> {
+        resource_aliases(&self.resource)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor on sealed ReapWitness")
+    )]
+    pub(crate) fn reaped_by(&self) -> &str {
+        &self.reaped_by
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor on sealed ReapWitness")
+    )]
+    pub(crate) fn certified_at(&self) -> Timestamp {
+        self.certified_at
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor on sealed ReapWitness")
+    )]
+    pub(crate) fn reverified_after_clock_gap(&self) -> bool {
+        self.reverified_after_clock_gap
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor on sealed ReapWitness")
+    )]
+    pub(crate) fn is_local_ttl(&self) -> bool {
+        self.local_ttl
+    }
+}
+
+/// Inputs for [`certify_local_ttl`].
+pub(super) struct LocalTtlWitnessInput<'a> {
+    pub(super) instance: InstanceId,
+    pub(super) machine: &'a str,
+    pub(super) qualified: &'a str,
+    pub(super) reaped_by: &'a str,
+    pub(super) requested_action: Option<ReapAction>,
+    pub(super) expected_generation: Option<u64>,
+    pub(super) now: Timestamp,
+    pub(super) activity: &'a dyn ActivitySource,
+    pub(super) resource: Resource,
+    pub(super) reverified_after_clock_gap: bool,
+}
+
+/// Inputs for [`certify_cross_daemon`].
+pub(super) struct CrossDaemonWitnessInput<'a> {
+    pub(super) has_daemon: bool,
+    pub(super) instance: InstanceId,
+    pub(super) machine: &'a str,
+    pub(super) qualified: &'a str,
+    pub(super) action: ReapAction,
+    pub(super) owner_daemon: &'a str,
+    pub(super) account_scope: &'a str,
+    pub(super) now: Timestamp,
+    pub(super) resource: Resource,
+    pub(super) reverified_after_clock_gap: bool,
+}
 
 /// Live-verified parameters resolved for a local-owner TTL reap.
 pub(super) struct LocalTtlVerified {
@@ -169,13 +288,91 @@ pub(super) fn verify_cross_daemon_live_guards(
     Ok(live_lease)
 }
 
-/// Re-check context run after stopping a running machine on a `local_ttl` delete.
-pub(super) struct PostStopTtlGuard<'a> {
-    pub(super) instance: &'a str,
-    pub(super) qualified: &'a str,
-    pub(super) reaped_by: &'a str,
-    pub(super) now: Timestamp,
-    pub(super) activity: &'a dyn ActivitySource,
+fn verify_target_matches(
+    machine: &str,
+    qualified: &str,
+    resource: &Resource,
+) -> Result<(), EffectError> {
+    if resource.name != machine {
+        return Err(refused(
+            prov::SW_PROVIDER_TARGET_CHANGED,
+            format!(
+                "refusing reap of {qualified}: live resource name {:?} does not match requested machine {machine:?}",
+                resource.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates every local-owner TTL guard against live `input.resource` and mints a sealed
+/// [`ReapWitness`] only if every check passes.
+pub(super) fn certify_local_ttl(
+    input: LocalTtlWitnessInput<'_>,
+) -> Result<ReapWitness, EffectError> {
+    verify_target_matches(input.machine, input.qualified, &input.resource)?;
+    let verified = verify_local_ttl_guards(LocalTtlCheck {
+        resource: &input.resource,
+        instance: input.instance.as_str(),
+        qualified: input.qualified,
+        reaped_by: input.reaped_by,
+        requested_action: input.requested_action,
+        expected_generation: input.expected_generation,
+        now: input.now,
+        activity: input.activity,
+    })?;
+    Ok(ReapWitness {
+        instance: input.instance,
+        machine: input.machine.to_owned(),
+        qualified: input.qualified.to_owned(),
+        action: verified.action,
+        effective_expiry: verified.effective_expiry,
+        owner_daemon: verified.owner_daemon,
+        reaped_by: input.reaped_by.to_owned(),
+        account_scope: verified.account_scope,
+        certified_at: input.now,
+        resource: input.resource,
+        reverified_after_clock_gap: input.reverified_after_clock_gap,
+        local_ttl: true,
+    })
+}
+
+/// Validates every cross-daemon orphan guard against live `input.resource` and mints a sealed
+/// [`ReapWitness`] only if every check passes.
+pub(super) fn certify_cross_daemon(
+    input: CrossDaemonWitnessInput<'_>,
+) -> Result<ReapWitness, EffectError> {
+    verify_target_matches(input.machine, input.qualified, &input.resource)?;
+    let effective_expiry = verify_cross_daemon_live_guards(
+        input.has_daemon,
+        &input.resource,
+        input.qualified,
+        input.owner_daemon,
+        input.account_scope,
+        input.now,
+    )?;
+    Ok(ReapWitness {
+        instance: input.instance,
+        machine: input.machine.to_owned(),
+        qualified: input.qualified.to_owned(),
+        action: input.action,
+        effective_expiry,
+        owner_daemon: input.owner_daemon.to_owned(),
+        reaped_by: input.owner_daemon.to_owned(),
+        account_scope: input.account_scope.to_owned(),
+        certified_at: input.now,
+        resource: input.resource,
+        reverified_after_clock_gap: input.reverified_after_clock_gap,
+        local_ttl: false,
+    })
+}
+
+/// Result returned by [`execute_reap_with_witness`].
+pub(super) struct ReapExecution {
+    pub(super) changed: bool,
+    pub(super) already_absent: bool,
+    pub(super) external_id: Option<String>,
+    pub(super) generation: Option<u64>,
 }
 
 fn same_resource_identity(expected: &Resource, actual: &Resource) -> bool {
@@ -186,108 +383,664 @@ fn same_resource_identity(expected: &Resource, actual: &Resource) -> bool {
             .is_none_or(|e| actual.external_id.as_deref() == Some(e))
 }
 
-/// Stops (if running) and deletes `resource` via the instance's allocator or lifecycle program.
-pub(super) async fn delete_resource(
+/// Executes the exact certified action (`Stop` or `Delete`) against the exact certified target
+/// bound inside `witness`. No caller can supply a competing instance, machine, or action, nor
+/// omit the mandatory post-stop TTL re-check for `local_ttl` deletes.
+pub(super) async fn execute_reap_with_witness<F>(
     op: &OperationContext,
-    id: &InstanceId,
     served: &Served,
-    machine: &str,
-    resource: Resource,
-    post_stop_ttl: Option<PostStopTtlGuard<'_>>,
-) -> Result<(bool, bool, Option<String>, Option<u64>), EffectError> {
-    let no_del = || {
-        refused(
-            reason::SW_MACHINE_INSTANCE_UNKNOWN,
-            format!("the {id} instance deletes no machines"),
-        )
-    };
-    let (ext0, gen0) = (resource.external_id.clone(), Some(resource.generation.0));
-    match &served.provisioning {
-        Provisioning::Verbs(verbs) => {
-            let was_running = resource.state == MachineState::Running;
-            let target = if was_running {
-                let stopped = verbs
-                    .lifecycle
-                    .transition(op, stop_req(machine, Some(resource.generation)))
-                    .await?;
-                if !same_resource_identity(&resource, &stopped.resource) {
-                    return Err(refused(
-                        prov::SW_PROVIDER_TARGET_CHANGED,
-                        format!(
-                            "refusing delete of {machine}: stop returned different resource identity ({}, {:?}) than observed ({}, {:?})",
-                            stopped.resource.id.0,
-                            stopped.resource.external_id,
-                            resource.id.0,
-                            resource.external_id
-                        ),
-                    ));
-                }
-                let run_guard = |res: &Resource, guard: &PostStopTtlGuard<'_>| {
-                    verify_local_ttl_guards(LocalTtlCheck {
-                        resource: res,
-                        instance: guard.instance,
-                        qualified: guard.qualified,
-                        reaped_by: guard.reaped_by,
-                        requested_action: Some(ReapAction::Delete),
-                        expected_generation: None,
-                        now: guard.now,
-                        activity: guard.activity,
-                    })
-                };
-                match verbs.listed(machine).await? {
-                    None => return Ok((true, false, ext0, gen0)),
-                    Some(l) if !same_resource_identity(&resource, &l) => {
-                        return Err(refused(
-                            prov::SW_PROVIDER_TARGET_CHANGED,
-                            format!(
-                                "refusing delete of {machine}: listed resource identity ({}, {:?}) changed after stop from ({}, {:?})",
-                                l.id.0, l.external_id, resource.id.0, resource.external_id
-                            ),
-                        ));
-                    }
-                    Some(l) if l.generation.0 > stopped.resource.generation.0 => {
-                        return Err(refused(
-                            prov::SW_PROVIDER_TARGET_CHANGED,
-                            format!(
-                                "refusing delete of {machine}: listed generation {} advanced past post-stop generation {}",
-                                l.generation.0, stopped.resource.generation.0
-                            ),
-                        ));
-                    }
-                    Some(l) => {
-                        if let Some(guard) = post_stop_ttl.as_ref() {
-                            run_guard(&l, guard)?;
-                        }
-                        let fell_back = l.state != MachineState::Stopped
-                            && stopped.resource.state == MachineState::Stopped;
-                        let target = if fell_back { stopped.resource } else { l };
-                        if fell_back && let Some(guard) = post_stop_ttl.as_ref() {
-                            run_guard(&target, guard)?;
-                        }
-                        target
-                    }
-                }
-            } else {
-                resource
-            };
-            let (ext, g) = (target.external_id.or(ext0), Some(target.generation.0));
-            let allocator = verbs.allocator.as_ref().ok_or_else(no_del)?;
-            let plan = allocator.plan(AllocationRequest::Delete {
-                id: target.id,
-                generation: target.generation,
+    witness: ReapWitness,
+    activity: &dyn ActivitySource,
+    now: Timestamp,
+    before_delete: F,
+) -> Result<ReapExecution, EffectError>
+where
+    F: FnOnce(&ReapWitness) -> Result<(), EffectError>,
+{
+    let id = witness.instance.clone();
+    let machine = witness.machine.clone();
+    let qualified = witness.qualified.clone();
+    let action = witness.action;
+    let reaped_by = witness.reaped_by.clone();
+    let local_ttl = witness.local_ttl;
+    let guard_now = now.max(witness.certified_at);
+
+    match action {
+        ReapAction::Stop if witness.resource.state == MachineState::Stopped => Ok(ReapExecution {
+            changed: false,
+            already_absent: false,
+            external_id: None,
+            generation: None,
+        }),
+        ReapAction::Stop => {
+            let lc = served.lifecycle.as_ref().ok_or_else(|| {
+                refused(
+                    reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                    format!("the {id} instance transitions no machines"),
+                )
             })?;
-            match allocator.apply(op, plan).await {
-                Ok(_) => Ok((true, false, ext, g)),
-                Err(ProviderError::Refused(r)) if r.reason == prov::SW_PROVIDER_TARGET_ABSENT => {
-                    Ok((false, true, ext, g))
+            let done = lc
+                .transition(op, stop_req(&machine, Some(witness.resource.generation)))
+                .await?;
+            if !same_resource_identity(&witness.resource, &done.resource) {
+                return Err(refused(
+                    prov::SW_PROVIDER_TARGET_CHANGED,
+                    format!(
+                        "refusing stop of {machine}: stop returned different resource identity ({}, {:?}) than observed ({}, {:?})",
+                        done.resource.id.0,
+                        done.resource.external_id,
+                        witness.resource.id.0,
+                        witness.resource.external_id
+                    ),
+                ));
+            }
+            Ok(ReapExecution {
+                changed: done.changed,
+                already_absent: false,
+                external_id: None,
+                generation: None,
+            })
+        }
+        ReapAction::Delete => {
+            before_delete(&witness)?;
+            let resource = witness.resource;
+            let no_del = || {
+                refused(
+                    reason::SW_MACHINE_INSTANCE_UNKNOWN,
+                    format!("the {id} instance deletes no machines"),
+                )
+            };
+            let (ext0, gen0) = (resource.external_id.clone(), Some(resource.generation.0));
+            match &served.provisioning {
+                Provisioning::Verbs(verbs) => {
+                    let was_running = resource.state == MachineState::Running;
+                    let target = if was_running {
+                        let stopped = verbs
+                            .lifecycle
+                            .transition(op, stop_req(&machine, Some(resource.generation)))
+                            .await?;
+                        if !same_resource_identity(&resource, &stopped.resource) {
+                            return Err(refused(
+                                prov::SW_PROVIDER_TARGET_CHANGED,
+                                format!(
+                                    "refusing delete of {machine}: stop returned different resource identity ({}, {:?}) than observed ({}, {:?})",
+                                    stopped.resource.id.0,
+                                    stopped.resource.external_id,
+                                    resource.id.0,
+                                    resource.external_id
+                                ),
+                            ));
+                        }
+                        let run_guard = |res: &Resource| {
+                            verify_local_ttl_guards(LocalTtlCheck {
+                                resource: res,
+                                instance: id.as_str(),
+                                qualified: &qualified,
+                                reaped_by: &reaped_by,
+                                requested_action: Some(ReapAction::Delete),
+                                expected_generation: None,
+                                now: guard_now,
+                                activity,
+                            })
+                        };
+                        match verbs.listed(&machine).await? {
+                            None => {
+                                return Ok(ReapExecution {
+                                    changed: true,
+                                    already_absent: false,
+                                    external_id: ext0,
+                                    generation: gen0,
+                                });
+                            }
+                            Some(l) if !same_resource_identity(&resource, &l) => {
+                                return Err(refused(
+                                    prov::SW_PROVIDER_TARGET_CHANGED,
+                                    format!(
+                                        "refusing delete of {machine}: listed resource identity ({}, {:?}) changed after stop from ({}, {:?})",
+                                        l.id.0, l.external_id, resource.id.0, resource.external_id
+                                    ),
+                                ));
+                            }
+                            Some(l) if l.generation.0 > stopped.resource.generation.0 => {
+                                return Err(refused(
+                                    prov::SW_PROVIDER_TARGET_CHANGED,
+                                    format!(
+                                        "refusing delete of {machine}: listed generation {} advanced past post-stop generation {}",
+                                        l.generation.0, stopped.resource.generation.0
+                                    ),
+                                ));
+                            }
+                            Some(l) => {
+                                if local_ttl {
+                                    run_guard(&l)?;
+                                }
+                                let fell_back = l.state != MachineState::Stopped
+                                    && stopped.resource.state == MachineState::Stopped;
+                                let target = if fell_back { stopped.resource } else { l };
+                                if fell_back && local_ttl {
+                                    run_guard(&target)?;
+                                }
+                                target
+                            }
+                        }
+                    } else {
+                        resource
+                    };
+                    let (ext, g) = (target.external_id.or(ext0), Some(target.generation.0));
+                    let allocator = verbs.allocator.as_ref().ok_or_else(no_del)?;
+                    let plan = allocator.plan(AllocationRequest::Delete {
+                        id: target.id,
+                        generation: target.generation,
+                    })?;
+                    match allocator.apply(op, plan).await {
+                        Ok(_) => Ok(ReapExecution {
+                            changed: true,
+                            already_absent: false,
+                            external_id: ext,
+                            generation: g,
+                        }),
+                        Err(ProviderError::Refused(r))
+                            if r.reason == prov::SW_PROVIDER_TARGET_ABSENT =>
+                        {
+                            Ok(ReapExecution {
+                                changed: false,
+                                already_absent: true,
+                                external_id: ext,
+                                generation: g,
+                            })
+                        }
+                        Err(err) => Err(err.into()),
+                    }
                 }
-                Err(err) => Err(err.into()),
+                Provisioning::Program(program) => {
+                    let d = program.delete(op, &machine, true).await?;
+                    Ok(ReapExecution {
+                        changed: d.deleted,
+                        already_absent: !d.deleted,
+                        external_id: ext0,
+                        generation: gen0,
+                    })
+                }
+                Provisioning::None => Err(no_del()),
             }
         }
-        Provisioning::Program(program) => {
-            let d = program.delete(op, machine, true).await?;
-            Ok((d.deleted, !d.deleted, ext0, gen0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use jiff::SignedDuration;
+    use sw_compute::{LifecycleAction, Platform, ResourceGeneration, ResourceId};
+
+    use super::*;
+    #[derive(Debug)]
+    struct EmptyActivity;
+
+    impl ActivitySource for EmptyActivity {
+        fn last_activity_at(&self, _: &str, _: &str) -> Option<Timestamp> {
+            None
         }
-        Provisioning::None => Err(no_del()),
+    }
+
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_794_000_000 + secs).expect("valid ts")
+    }
+
+    fn test_resource(state: MachineState, metadata: BTreeMap<String, String>) -> Resource {
+        Resource {
+            id: ResourceId("res_1".into()),
+            name: "sbx-1".into(),
+            external_id: Some("ext-1".into()),
+            generation: ResourceGeneration(3),
+            state,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "amd64".into(),
+            },
+            memory_mib: Some(2048),
+            actions: LifecycleAction::both(),
+            idle_since: None,
+            provenance: None,
+            channel: None,
+            address: None,
+            metadata,
+        }
+    }
+
+    #[test]
+    fn certify_local_ttl_mints_witness_only_when_all_guards_pass() {
+        let activity = EmptyActivity;
+        let id = InstanceId::new("cloud").expect("id");
+        let meta = BTreeMap::from([
+            (META_MANAGED.into(), "true".into()),
+            (META_OWNER_DAEMON.into(), "dmn_local".into()),
+            (META_LEASE_UNTIL.into(), ts(100).to_string()),
+            ("sw.reap_action".into(), "delete".into()),
+        ]);
+
+        // Unexpired lease is rejected.
+        let err = certify_local_ttl(LocalTtlWitnessInput {
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            reaped_by: "dmn_local",
+            requested_action: Some(ReapAction::Delete),
+            expected_generation: Some(3),
+            now: ts(99),
+            activity: &activity,
+            resource: test_resource(MachineState::Running, meta.clone()),
+            reverified_after_clock_gap: false,
+        })
+        .expect_err("active lease must not mint witness");
+        assert_eq!(
+            err.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+
+        // Mismatched machine name is rejected.
+        let err = certify_local_ttl(LocalTtlWitnessInput {
+            instance: id.clone(),
+            machine: "sbx-other",
+            qualified: "cloud/sbx-other",
+            reaped_by: "dmn_local",
+            requested_action: Some(ReapAction::Delete),
+            expected_generation: Some(3),
+            now: ts(200),
+            activity: &activity,
+            resource: test_resource(MachineState::Running, meta.clone()),
+            reverified_after_clock_gap: false,
+        })
+        .expect_err("mismatched machine name must not mint witness");
+        assert_eq!(
+            err.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+
+        // Wrong owner is rejected.
+        let err = certify_local_ttl(LocalTtlWitnessInput {
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            reaped_by: "dmn_other",
+            requested_action: None,
+            expected_generation: None,
+            now: ts(200),
+            activity: &activity,
+            resource: test_resource(MachineState::Running, meta.clone()),
+            reverified_after_clock_gap: false,
+        })
+        .expect_err("mismatched owner must not mint witness");
+        assert_eq!(
+            err.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+
+        // Expired managed resource owned by this daemon mints a valid witness.
+        let w = certify_local_ttl(LocalTtlWitnessInput {
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            reaped_by: "dmn_local",
+            requested_action: Some(ReapAction::Delete),
+            expected_generation: Some(3),
+            now: ts(200),
+            activity: &activity,
+            resource: test_resource(MachineState::Running, meta),
+            reverified_after_clock_gap: true,
+        })
+        .expect("expired managed local TTL resource should mint witness");
+        assert_eq!(w.instance(), &id);
+        assert_eq!(w.machine(), "sbx-1");
+        assert_eq!(w.qualified(), "cloud/sbx-1");
+        assert_eq!(w.action(), ReapAction::Delete);
+        assert_eq!(w.effective_expiry(), ts(100));
+        assert_eq!(w.owner_daemon(), "dmn_local");
+        assert_eq!(w.reaped_by(), "dmn_local");
+        assert_eq!(w.account_scope(), "local");
+        assert_eq!(w.certified_at(), ts(200));
+        assert_eq!(w.aliases(), vec!["res_1", "ext-1"]);
+        assert!(w.is_local_ttl());
+        assert!(w.reverified_after_clock_gap());
+    }
+
+    #[test]
+    fn certify_cross_daemon_mints_witness_only_past_coyote_grace() {
+        let id = InstanceId::new("cloud").expect("id");
+        let lease = ts(100);
+        let meta = BTreeMap::from([
+            (META_MANAGED.into(), "true".into()),
+            (META_OWNER_DAEMON.into(), "dmn_laptop".into()),
+            (META_ACCOUNT_SCOPE.into(), "sha256:scope-a".into()),
+            (META_LEASE_UNTIL.into(), lease.to_string()),
+        ]);
+
+        // Inside 60s coyote grace is rejected.
+        let inside = lease
+            .checked_add(SignedDuration::from_secs(30))
+            .expect("ts");
+        assert!(
+            certify_cross_daemon(CrossDaemonWitnessInput {
+                has_daemon: true,
+                instance: id.clone(),
+                machine: "sbx-1",
+                qualified: "cloud/sbx-1",
+                action: ReapAction::Stop,
+                owner_daemon: "dmn_laptop",
+                account_scope: "sha256:scope-a",
+                now: inside,
+                resource: test_resource(MachineState::Running, meta.clone()),
+                reverified_after_clock_gap: false,
+            })
+            .is_err()
+        );
+
+        // Past grace mints a valid cross-daemon witness.
+        let past = lease
+            .checked_add(SignedDuration::from_secs(61))
+            .expect("ts");
+        let w = certify_cross_daemon(CrossDaemonWitnessInput {
+            has_daemon: true,
+            instance: id,
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            action: ReapAction::Stop,
+            owner_daemon: "dmn_laptop",
+            account_scope: "sha256:scope-a",
+            now: past,
+            resource: test_resource(MachineState::Running, meta),
+            reverified_after_clock_gap: false,
+        })
+        .expect("past grace should mint witness");
+        assert_eq!(w.machine(), "sbx-1");
+        assert_eq!(w.action(), ReapAction::Stop);
+        assert_eq!(w.effective_expiry(), lease);
+        assert_eq!(w.owner_daemon(), "dmn_laptop");
+        assert_eq!(w.account_scope(), "sha256:scope-a");
+        assert!(!w.is_local_ttl());
+        assert!(!w.reverified_after_clock_gap());
+    }
+
+    #[derive(Default)]
+    struct StubEvents {
+        stopped: std::sync::Mutex<Vec<String>>,
+        deleted: std::sync::Mutex<Vec<ResourceId>>,
+    }
+
+    struct StubProvider {
+        events: std::sync::Arc<StubEvents>,
+        post_stop_resource: std::sync::Mutex<Option<Resource>>,
+    }
+
+    impl sw_compute::Inventory for StubProvider {
+        fn observe(
+            &self,
+            _query: sw_compute::InventoryQuery,
+        ) -> sw_kernel_types::EffectFuture<'_, Result<sw_compute::InventoryPage, ProviderError>>
+        {
+            let res = self.post_stop_resource.lock().expect("lock").clone();
+            Box::pin(async move {
+                Ok(sw_compute::InventoryPage {
+                    resources: res.into_iter().collect(),
+                    coverage: vec![sw_compute::PageCoverage {
+                        scope: sw_compute::CoverageScope::Inventory,
+                        status: sw_kernel_types::CoverageStatus::Checked,
+                        complete: true,
+                        detail: None,
+                    }],
+                    etag: None,
+                    not_modified: false,
+                })
+            })
+        }
+    }
+
+    impl sw_compute::Lifecycle for StubProvider {
+        fn transition<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            request: sw_compute::TransitionRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<sw_compute::TransitionReceipt, ProviderError>>
+        {
+            self.events
+                .stopped
+                .lock()
+                .expect("lock")
+                .push(request.resource);
+            let res = self
+                .post_stop_resource
+                .lock()
+                .expect("lock")
+                .clone()
+                .unwrap_or_else(|| test_resource(MachineState::Stopped, BTreeMap::new()));
+            Box::pin(async move {
+                Ok(sw_compute::TransitionReceipt {
+                    action: request.action,
+                    resource: res,
+                    changed: true,
+                    repeated: false,
+                    native: serde_json::json!({}),
+                })
+            })
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _at: &'a sw_compute::LookupContext,
+            _request: &'a sw_compute::TransitionRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<sw_kernel_types::Disposition, ProviderError>>
+        {
+            Box::pin(async {
+                Ok(sw_kernel_types::Disposition::Unknown {
+                    observation: sw_kernel_types::Observation {
+                        provider: "cloud".into(),
+                        native: serde_json::json!({"stub": true}),
+                    },
+                })
+            })
+        }
+    }
+
+    impl sw_compute::Allocator for StubProvider {
+        fn plan(
+            &self,
+            request: AllocationRequest,
+        ) -> Result<sw_compute::AllocationPlan, ProviderError> {
+            Ok(sw_compute::AllocationPlan {
+                request,
+                detail: serde_json::json!({"stub": true}),
+            })
+        }
+
+        fn apply<'a>(
+            &'a self,
+            _op: &'a OperationContext,
+            plan: sw_compute::AllocationPlan,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<sw_compute::AllocationReceipt, ProviderError>>
+        {
+            if let AllocationRequest::Delete { id, .. } = &plan.request {
+                self.events.deleted.lock().expect("lock").push(id.clone());
+            }
+            let res = self
+                .post_stop_resource
+                .lock()
+                .expect("lock")
+                .clone()
+                .unwrap_or_else(|| test_resource(MachineState::Stopped, BTreeMap::new()));
+            Box::pin(async move {
+                Ok(sw_compute::AllocationReceipt {
+                    action: sw_compute::Action::DELETE,
+                    resource: res,
+                    repeated: false,
+                    native: serde_json::json!({}),
+                })
+            })
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _at: &'a sw_compute::LookupContext,
+            _request: &'a AllocationRequest,
+        ) -> sw_kernel_types::EffectFuture<'a, Result<sw_kernel_types::Disposition, ProviderError>>
+        {
+            Box::pin(async {
+                Ok(sw_kernel_types::Disposition::Unknown {
+                    observation: sw_kernel_types::Observation {
+                        provider: "cloud".into(),
+                        native: serde_json::json!({"stub": true}),
+                    },
+                })
+            })
+        }
+    }
+
+    fn test_op() -> OperationContext {
+        OperationContext::unleased(
+            sw_kernel_types::OperationId::from_parts(Timestamp::UNIX_EPOCH, 1),
+            sw_kernel_types::DaemonIdentity::alone(sw_kernel_types::DaemonId::from_parts(
+                Timestamp::UNIX_EPOCH,
+                1,
+            )),
+            sw_kernel_types::CapabilityName::new("machine.reap.v1").expect("cap"),
+            None,
+        )
+    }
+
+    fn stub_served(provider: std::sync::Arc<StubProvider>) -> Served {
+        Served {
+            kind: sw_compute::ProviderKind::new("cloud").expect("kind"),
+            emulator_path: None,
+            class: sw_kernel_types::ProviderClass::EvidenceOnly,
+            isolation: sw_compute::Isolation::Container,
+            inventory: Some(provider.clone()),
+            lifecycle: Some(provider.clone()),
+            provisioning: Provisioning::Verbs(crate::provisioning::Verbs {
+                inventory: provider.clone(),
+                allocator: Some(provider.clone()),
+                lifecycle: provider,
+                captures: None,
+                channels: None,
+                executor: None,
+                profile: None,
+            }),
+            ready: None,
+            guest: None,
+            idleness: crate::handlers::Idleness::Reported,
+            captures: None,
+            executor: None,
+            file_transfer: None,
+            preview: None,
+            channel: false,
+            restores: None,
+            data_locality: None,
+            cost: None,
+            economics: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_reap_with_witness_binds_action_target_and_mandatory_post_stop_ttl_guard() {
+        let activity = EmptyActivity;
+        let id = InstanceId::new("cloud").expect("id");
+        let op = test_op();
+
+        // 1. A Stop witness calls lifecycle.stop for the witness's exact machine and NEVER deletes.
+        let stop_meta = BTreeMap::from([
+            (META_MANAGED.into(), "true".into()),
+            (META_OWNER_DAEMON.into(), "dmn_local".into()),
+            (META_LEASE_UNTIL.into(), ts(100).to_string()),
+            ("sw.reap_action".into(), "stop".into()),
+        ]);
+        let stop_events = std::sync::Arc::new(StubEvents::default());
+        let stop_provider = std::sync::Arc::new(StubProvider {
+            events: stop_events.clone(),
+            post_stop_resource: std::sync::Mutex::new(Some(test_resource(
+                MachineState::Stopped,
+                stop_meta.clone(),
+            ))),
+        });
+        let stop_witness = certify_local_ttl(LocalTtlWitnessInput {
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            reaped_by: "dmn_local",
+            requested_action: Some(ReapAction::Stop),
+            expected_generation: Some(3),
+            now: ts(200),
+            activity: &activity,
+            resource: test_resource(MachineState::Running, stop_meta),
+            reverified_after_clock_gap: false,
+        })
+        .expect("stop witness");
+        let mut before_delete_called = false;
+        let exec = execute_reap_with_witness(
+            &op,
+            &stub_served(stop_provider),
+            stop_witness,
+            &activity,
+            ts(200),
+            |_| {
+                before_delete_called = true;
+                Ok(())
+            },
+        )
+        .await
+        .expect("stop executes cleanly");
+        assert!(exec.changed);
+        assert!(!before_delete_called);
+        assert_eq!(*stop_events.stopped.lock().expect("lock"), vec!["sbx-1"]);
+        assert!(stop_events.deleted.lock().expect("lock").is_empty());
+
+        // 2. A local_ttl Delete witness on a running machine unconditionally re-checks TTL after
+        // stop and refuses deletion if the lease was extended — even if caller back-dates `now`.
+        let del_meta = BTreeMap::from([
+            (META_MANAGED.into(), "true".into()),
+            (META_OWNER_DAEMON.into(), "dmn_local".into()),
+            (META_LEASE_UNTIL.into(), ts(100).to_string()),
+            ("sw.reap_action".into(), "delete".into()),
+        ]);
+        let mut extended_meta = del_meta.clone();
+        extended_meta.insert(META_LEASE_UNTIL.into(), ts(500).to_string());
+        let del_events = std::sync::Arc::new(StubEvents::default());
+        let del_provider = std::sync::Arc::new(StubProvider {
+            events: del_events.clone(),
+            post_stop_resource: std::sync::Mutex::new(Some(test_resource(
+                MachineState::Stopped,
+                extended_meta,
+            ))),
+        });
+        let del_witness = certify_local_ttl(LocalTtlWitnessInput {
+            instance: id,
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            reaped_by: "dmn_local",
+            requested_action: Some(ReapAction::Delete),
+            expected_generation: Some(3),
+            now: ts(200),
+            activity: &activity,
+            resource: test_resource(MachineState::Running, del_meta),
+            reverified_after_clock_gap: false,
+        })
+        .expect("delete witness");
+        let err = match execute_reap_with_witness(
+            &op,
+            &stub_served(del_provider),
+            del_witness,
+            &activity,
+            Timestamp::UNIX_EPOCH,
+            |_| Ok(()),
+        )
+        .await
+        {
+            Ok(_) => panic!("post-stop extended lease must block deletion"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+        assert_eq!(*del_events.stopped.lock().expect("lock"), vec!["sbx-1"]);
+        assert!(del_events.deleted.lock().expect("lock").is_empty());
     }
 }
