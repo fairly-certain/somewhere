@@ -151,6 +151,7 @@ pub(crate) fn service_command() -> Command {
                 .value_parser(clap::value_parser!(usize))
                 .default_value("80"),
         )
+        .arg(Arg::new("command").last(true).num_args(0..))
 }
 
 pub(crate) fn component_command() -> Command {
@@ -159,6 +160,7 @@ pub(crate) fn component_command() -> Command {
         .arg(Arg::new("machine").required(true))
         .arg(Arg::new("action").required(true))
         .arg(Arg::new("component").required(true))
+        .arg(Arg::new("command").last(true).num_args(0..))
 }
 
 pub(crate) fn cmd_ssh(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
@@ -307,6 +309,12 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
             "both local and remote paths must not be empty",
         ));
     }
+    if sub.get_flag("resume") {
+        return Err(CliError::new(
+            "SW_CP_RESUME_UNSUPPORTED",
+            "--resume is not supported by `sw machine cp` without a transfer ID; use `machine.transfer.resume.v1` with transfer_id, expected_generation, expected_size_bytes, and expected_sha256",
+        ));
+    }
     let timeout = parse_optional_duration(sub, "timeout")?;
     let m = {
         let client = open_daemon(ctx)?;
@@ -398,8 +406,23 @@ pub(crate) fn cmd_wait(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
         .map(String::as_str)
         .unwrap_or("");
     let port = sub.get_one::<u16>("port").copied().unwrap_or(30000);
+    let paths: Vec<String> = sub
+        .get_many::<String>("path")
+        .map(|vals| vals.cloned().collect())
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["/".to_owned()]);
+    for p in &paths {
+        if !p.starts_with('/') {
+            return Err(CliError::new(
+                "SW_WAIT_PATH_INVALID",
+                format!("--path {p:?} must start with '/'"),
+            ));
+        }
+    }
     let timeout = parse_optional_duration(sub, "timeout")?;
-    let _interval = parse_optional_duration(sub, "interval")?;
+    let interval = parse_optional_duration(sub, "interval")?;
+    let interval_secs = interval.map(|d| d.as_secs().max(1)).unwrap_or(2);
+    let timeout_secs = timeout.map(|d| d.as_secs().clamp(1, 86_400)).unwrap_or(120);
     let m = {
         let client = open_daemon(ctx)?;
         resolve_machine(
@@ -408,15 +431,60 @@ pub(crate) fn cmd_wait(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
             sub.get_one::<String>("host").map(String::as_str),
         )?
     };
-    let args = json!({ "machine": m.machine, "port": port });
-    let op = submit_intent_cmd(
-        ctx,
-        sw_names::MACHINE_SERVICE_READY_V1,
-        &args,
-        None,
-        false,
-        timeout,
-    )?;
+    let script = r#"port="$1"; timeout_s="$2"; interval_s="$3"; shift 3
+deadline=$(( $(date +%s) + timeout_s ))
+probe() {
+  url="http://127.0.0.1:${port}$1"
+  if command -v curl >/dev/null 2>&1; then
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$url" 2>/dev/null || echo 000)
+    [ "$code" -ge 200 ] && [ "$code" -lt 400 ]
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 5 -O /dev/null "$url" 2>/dev/null
+  else
+    echo "neither curl nor wget is installed in guest" >&2
+    exit 127
+  fi
+}
+while :; do
+  all_ok=1
+  for p in "$@"; do
+    if ! probe "$p"; then all_ok=0; break; fi
+  done
+  [ "$all_ok" = 1 ] && exit 0
+  [ "$(date +%s)" -ge "$deadline" ] && exit 1
+  sleep "$interval_s"
+done
+"#;
+    let mut argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+        "sw-wait".to_owned(),
+        port.to_string(),
+        timeout_secs.to_string(),
+        interval_secs.to_string(),
+    ];
+    argv.extend(paths);
+    let args = json!({
+        "machine": m.machine,
+        "argv": argv,
+        "timeout_seconds": timeout_secs,
+    });
+    let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, timeout)?;
+    let res = operation_result_value(&op);
+    let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+    if status != 0 {
+        let stderr = res.get("stderr").and_then(Value::as_str).unwrap_or("");
+        let msg = if stderr.trim().is_empty() {
+            format!(
+                "timed out waiting for HTTP 2xx/3xx on {}:{}",
+                m.machine, port
+            )
+        } else {
+            stderr.trim().to_owned()
+        };
+        return Err(CliError::new("SW_WAIT_TIMEOUT", msg).with_exit_code(status as i32));
+    }
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,
@@ -491,47 +559,9 @@ pub(crate) fn cmd_kill(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     })
 }
 
-pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let target = sub
-        .get_one::<String>("machine")
-        .map(String::as_str)
-        .unwrap_or("");
-    let action = sub
-        .get_one::<String>("action")
-        .map(String::as_str)
-        .unwrap_or("status");
-    let component = sub
-        .get_one::<String>("component")
-        .map(String::as_str)
-        .unwrap_or("all");
-    let m = {
-        let client = open_daemon(ctx)?;
-        resolve_machine(&client, target, None)?
-    };
-    let cap = match action {
-        "stop" => sw_names::MACHINE_SERVICE_STOP_V1,
-        "start" | "restart" => sw_names::MACHINE_SERVICE_ENSURE_V1,
-        _ => sw_names::MACHINE_SERVICE_INSPECT_V1,
-    };
-    let op = submit_intent_cmd(
-        ctx,
-        cap,
-        &json!({ "machine": m.machine, "component": component, "action": action }),
-        None,
-        false,
-        None,
-    )?;
-    render_operation_outcome(ctx, &op, |ctx, op| {
-        write_line(
-            &mut *ctx.io.stdout,
-            format!("service {action} {component} on {} ({})", m.machine, op.id),
-        )
-    })
-}
-
-pub(crate) fn cmd_component(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    cmd_service(ctx, sub)
-}
+#[path = "ops_service.rs"]
+mod ops_service;
+pub(crate) use ops_service::{cmd_component, cmd_service};
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]

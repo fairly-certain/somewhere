@@ -214,6 +214,21 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
 
 use crate::fs_sync::{is_sensitive_mode, is_workspace_scoped, stream_verified_write};
 
+const INLINE_WRITE_MAX_BYTES: usize = 8 * 1024;
+
+fn should_stream_write(
+    explicit_stream: bool,
+    mode: Option<&str>,
+    byte_len: usize,
+    path: &str,
+) -> bool {
+    explicit_stream
+        || mode.is_some_and(is_sensitive_mode)
+        || mode.is_some()
+        || byte_len > INLINE_WRITE_MAX_BYTES
+        || !is_workspace_scoped(path)
+}
+
 fn run_read(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let (repo, root) = validate_scope(matches)?;
     let machine = matches
@@ -298,11 +313,7 @@ fn run_write(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         }
     };
     let mkdir = matches.get_flag("mkdir");
-    let force_stream = matches.get_flag("stream")
-        || mode.is_some_and(is_sensitive_mode)
-        || mode.is_some()
-        || bytes.len() > 64 * 1024
-        || !is_workspace_scoped(path);
+    let force_stream = should_stream_write(matches.get_flag("stream"), mode, bytes.len(), path);
     let client = open_daemon(ctx)?;
     if force_stream {
         let dir = repo
@@ -521,4 +532,62 @@ fn run_ls(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             .render(ctx.io.stdout)
             .map_err(|e| CliError::new("SW_IO", e.to_string()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sw_client_cli_core::output::Format;
+    use sw_client_cli_core::process::CommandRunner;
+    use sw_client_core::PersistedArguments;
+
+    use super::*;
+    use crate::tests_dev::{FakeGitRunner, MockDaemon, run_with_runner};
+
+    #[test]
+    fn write_over_8kib_streams_instead_of_inlining_patch() {
+        assert!(!should_stream_write(false, None, 8 * 1024, "src/lib.rs"));
+        assert!(should_stream_write(false, None, 8 * 1024 + 1, "src/lib.rs"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = MockDaemon::start(
+            dir.path(),
+            "fs-write-stream.sock",
+            vec![json!({
+                "machine": "docker/m1",
+                "provider_instance": "docker",
+                "fleet": { "name": "m1", "provider": "docker" },
+                "observed": "running"
+            })],
+        );
+        let runner: Arc<dyn CommandRunner> = Arc::new(FakeGitRunner {
+            repo_root: dir.path().to_path_buf(),
+            git_dir: dir.path().join(".git"),
+            head_sha: "abc".to_owned(),
+            worktrees: Vec::new(),
+        });
+        let payload = vec![b'a'; 20 * 1024];
+        let (res, _, _) = run_with_runner(
+            crate::core_commands(),
+            &["sw", "fs", "write", "docker/m1", "big.txt"],
+            srv.paths.clone(),
+            Format::Json,
+            runner,
+            &payload,
+            false,
+        );
+        assert!(res.is_ok(), "20 KiB write failed: {res:?}");
+        let intents = srv.captured_intents();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].0, sw_names::MACHINE_EXEC_V1);
+        assert_eq!(intents[0].1["stream"], true);
+        let encoded = serde_json::to_vec(&intents[0].1).expect("encode exec args");
+        assert!(
+            encoded.len() <= PersistedArguments::MAX,
+            "streamed write intent exceeded PersistedArguments::MAX ({} > {})",
+            encoded.len(),
+            PersistedArguments::MAX
+        );
+    }
 }

@@ -16,7 +16,7 @@ use walkdir::WalkDir;
 
 use crate::helpers::{
     emit_structured_or, extract_op_result, is_safe_rel_path, open_daemon, opt_str,
-    parse_timeout_arg, submit_and_follow_json, writeln_out,
+    parse_timeout_arg, submit_and_follow_json, submit_and_follow_json_timeout, writeln_out,
 };
 
 /// Default raw byte cap for in-memory tar/gzip workspace sync (256 MiB).
@@ -113,6 +113,28 @@ pub fn run_sync(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
     let guest_dir = &all_paths[all_paths.len() - 1];
     let local_paths = &all_paths[..all_paths.len() - 1];
+    if local_paths.len() > 1 {
+        return Err(CliError::new(
+            "SW_FS_SYNC_UNSUPPORTED",
+            "workspace.sync.v1 accepts a single local directory; pass one local path and one guest directory",
+        ));
+    }
+    if matches.get_many::<String>("exclude").is_some() {
+        return Err(CliError::new(
+            "SW_FS_SYNC_UNSUPPORTED",
+            "--exclude is not supported by workspace.sync.v1",
+        ));
+    }
+    if matches.get_flag("incremental") {
+        return Err(CliError::new(
+            "SW_FS_SYNC_UNSUPPORTED",
+            "--incremental is not supported by workspace.sync.v1",
+        ));
+    }
+    let timeout = match opt_str(matches, "timeout") {
+        Some(raw_t) => Some(parse_timeout_arg(raw_t)?),
+        None => None,
+    };
     let plan_only = matches.get_flag("plan") || matches.get_flag("dry-run");
     let raw_local = &local_paths[0];
     let local_root = sw_client_cli_core::context::canonical_dir(Path::new(raw_local));
@@ -157,7 +179,7 @@ pub fn run_sync(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         sw_names::WORKSPACE_SYNC_V1
     };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json(ctx, &client, cap, &args, None, false)?;
+    let (op, _) = submit_and_follow_json_timeout(ctx, &client, cap, &args, None, false, timeout)?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
         let verb = if plan_only { "Planned sync" } else { "Synced" };
@@ -168,38 +190,90 @@ pub fn run_sync(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     })
 }
 
+fn resolve_local_transfer_path(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(CliError::new(
+            "SW_FS_TRANSFER_INVALID",
+            "local path must not be empty or contain NUL bytes",
+        ));
+    }
+    let path = Path::new(trimmed);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| CliError::new("SW_IO", format!("read current directory: {e}")))?
+            .join(path)
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if !normalized.is_absolute() {
+        normalized = std::path::PathBuf::from("/").join(normalized);
+    }
+    if normalized
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CliError::new(
+            "SW_FS_TRANSFER_INVALID",
+            format!("local path {raw:?} could not be normalized cleanly"),
+        ));
+    }
+    Ok(normalized.to_string_lossy().into_owned())
+}
+
+fn build_transfer_payload(
+    machine: &str,
+    direction: &str,
+    local_path: &str,
+    remote_path: &str,
+) -> serde_json::Value {
+    json!({
+        "machine": machine,
+        "direction": direction,
+        "local_path": local_path,
+        "remote_path": remote_path,
+    })
+}
+
 /// Executes `sw fs push`.
 pub fn run_push(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let machine = matches
         .get_one::<String>("machine")
         .map(String::as_str)
         .unwrap_or("");
-    let local = matches
+    let local_raw = matches
         .get_one::<String>("local")
         .map(String::as_str)
         .unwrap_or("");
+    let local = resolve_local_transfer_path(local_raw)?;
     let remote = matches
         .get_one::<String>("remote")
         .map(String::as_str)
         .unwrap_or("");
-    let mut args = json!({
-        "machine": machine,
-        "direction": "upload",
-        "local_path": local,
-        "remote_path": remote,
-    });
-    if let Some(raw_t) = opt_str(matches, "timeout") {
-        let dur = parse_timeout_arg(raw_t)?;
-        args["timeout_secs"] = json!(dur.as_secs().max(1));
-    }
+    let args = build_transfer_payload(machine, "upload", &local, remote);
+    let timeout = match opt_str(matches, "timeout") {
+        Some(raw_t) => Some(parse_timeout_arg(raw_t)?),
+        None => None,
+    };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json(
+    let (op, _) = submit_and_follow_json_timeout(
         ctx,
         &client,
         sw_names::MACHINE_TRANSFER_V1,
         &args,
         None,
         false,
+        timeout,
     )?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
@@ -220,28 +294,25 @@ pub fn run_pull(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         .get_one::<String>("remote")
         .map(String::as_str)
         .unwrap_or("");
-    let local = matches
+    let local_raw = matches
         .get_one::<String>("local")
         .map(String::as_str)
         .unwrap_or("");
-    let mut args = json!({
-        "machine": machine,
-        "direction": "download",
-        "remote_path": remote,
-        "local_path": local,
-    });
-    if let Some(raw_t) = opt_str(matches, "timeout") {
-        let dur = parse_timeout_arg(raw_t)?;
-        args["timeout_secs"] = json!(dur.as_secs().max(1));
-    }
+    let local = resolve_local_transfer_path(local_raw)?;
+    let args = build_transfer_payload(machine, "download", &local, remote);
+    let timeout = match opt_str(matches, "timeout") {
+        Some(raw_t) => Some(parse_timeout_arg(raw_t)?),
+        None => None,
+    };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json(
+    let (op, _) = submit_and_follow_json_timeout(
         ctx,
         &client,
         sw_names::MACHINE_TRANSFER_V1,
         &args,
         None,
         false,
+        timeout,
     )?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
@@ -491,4 +562,193 @@ pub(crate) fn format_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use serde_json::Value;
+    use sw_client_cli_core::output::Format;
+    use sw_client_cli_core::process::CommandRunner;
+
+    use super::*;
+    use crate::tests_dev::{FakeGitRunner, MockDaemon, run_with_runner};
+
+    fn transfer_allowed_keys() -> BTreeSet<String> {
+        let schema_doc: Value = serde_json::from_str(include_str!(
+            "../../../families/machines/tests/schemas.json"
+        ))
+        .expect("parse schemas.json");
+        let entry = schema_doc
+            .as_array()
+            .expect("schemas array")
+            .iter()
+            .find(|e| e["name"] == sw_names::MACHINE_TRANSFER_V1)
+            .expect("machine.transfer.v1 schema");
+        let input: Value =
+            serde_json::from_str(entry["input"].as_str().expect("input string")).expect("input");
+        assert_eq!(input["additionalProperties"], false);
+        input["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn push_and_pull_emit_only_schema_valid_transfer_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = MockDaemon::start(
+            dir.path(),
+            "fs-transfer.sock",
+            vec![json!({
+                "machine": "docker/m1",
+                "provider_instance": "docker",
+                "fleet": { "name": "m1", "provider": "docker" },
+                "observed": "running"
+            })],
+        );
+        let runner: Arc<dyn CommandRunner> = Arc::new(FakeGitRunner {
+            repo_root: dir.path().to_path_buf(),
+            git_dir: dir.path().join(".git"),
+            head_sha: "abc".to_owned(),
+            worktrees: Vec::new(),
+        });
+
+        let (res, _, _) = run_with_runner(
+            crate::core_commands(),
+            &[
+                "sw",
+                "fs",
+                "push",
+                "docker/m1",
+                "./local.txt",
+                "/tmp/remote.txt",
+                "--timeout",
+                "30s",
+            ],
+            srv.paths.clone(),
+            Format::Json,
+            Arc::clone(&runner),
+            &[],
+            false,
+        );
+        assert!(res.is_ok(), "push failed: {res:?}");
+
+        let (res, _, _) = run_with_runner(
+            crate::core_commands(),
+            &[
+                "sw",
+                "fs",
+                "pull",
+                "docker/m1",
+                "/tmp/remote.txt",
+                "./local.txt",
+                "--timeout",
+                "30s",
+            ],
+            srv.paths.clone(),
+            Format::Json,
+            Arc::clone(&runner),
+            &[],
+            false,
+        );
+        assert!(res.is_ok(), "pull failed: {res:?}");
+
+        let allowed = transfer_allowed_keys();
+        let intents = srv.captured_intents();
+        assert_eq!(intents.len(), 2);
+        for (cap, args) in &intents {
+            assert_eq!(cap, sw_names::MACHINE_TRANSFER_V1);
+            let obj = args.as_object().expect("object");
+            assert!(!obj.contains_key("timeout_secs"));
+            for key in obj.keys() {
+                assert!(
+                    allowed.contains(key),
+                    "transfer payload emitted forbidden key {key:?}; allowed={allowed:?}"
+                );
+            }
+            let local_path = obj["local_path"].as_str().expect("local_path");
+            let local_p = Path::new(local_path);
+            assert!(
+                local_p.is_absolute(),
+                "local_path must be absolute: {local_path}"
+            );
+            assert!(
+                !local_p
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "local_path must not contain '..': {local_path}"
+            );
+        }
+        assert_eq!(intents[0].1["direction"], "upload");
+        assert_eq!(intents[1].1["direction"], "download");
+    }
+
+    #[test]
+    fn resolve_local_transfer_path_normalizes_relative_and_parent_segments() {
+        let got = resolve_local_transfer_path("/tmp/a/./b/../c.txt").expect("abs normalize");
+        assert_eq!(got, "/tmp/a/c.txt");
+        let rel = resolve_local_transfer_path("./sub/../nonexistent.txt").expect("rel normalize");
+        let rel_p = Path::new(&rel);
+        assert!(rel_p.is_absolute());
+        assert!(
+            !rel_p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        );
+        assert!(rel.ends_with("/nonexistent.txt"));
+        assert!(resolve_local_transfer_path("   ").is_err());
+        assert!(resolve_local_transfer_path("a\0b").is_err());
+    }
+
+    #[test]
+    fn sync_fails_closed_on_unsupported_flags_and_multiple_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = MockDaemon::start(dir.path(), "fs-sync-flags.sock", vec![]);
+        let runner: Arc<dyn CommandRunner> = Arc::new(FakeGitRunner {
+            repo_root: dir.path().to_path_buf(),
+            git_dir: dir.path().join(".git"),
+            head_sha: "abc".to_owned(),
+            worktrees: Vec::new(),
+        });
+
+        for argv in [
+            vec!["sw", "fs", "sync", "docker/m1", "./a", "./b", "/tmp/dest"],
+            vec![
+                "sw",
+                "fs",
+                "sync",
+                "docker/m1",
+                "./a",
+                "/tmp/dest",
+                "--exclude",
+                "*.log",
+            ],
+            vec![
+                "sw",
+                "fs",
+                "sync",
+                "docker/m1",
+                "./a",
+                "/tmp/dest",
+                "--incremental",
+            ],
+        ] {
+            let (res, _, _) = run_with_runner(
+                crate::core_commands(),
+                &argv,
+                srv.paths.clone(),
+                Format::Json,
+                Arc::clone(&runner),
+                &[],
+                false,
+            );
+            let err = res.expect_err("unsupported sync option must fail closed");
+            assert_eq!(err.code, "SW_FS_SYNC_UNSUPPORTED", "argv={argv:?}");
+        }
+    }
 }

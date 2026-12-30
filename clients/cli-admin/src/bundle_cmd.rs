@@ -119,7 +119,7 @@ fn signers_path_for(ctx: &CliCtx<'_>) -> CliResult<PathBuf> {
 pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     match matches.subcommand() {
         Some(("list", _)) => {
-            let doc = observe_view(ctx, "bundles", false, &[])?;
+            let doc = observe_view(ctx, "modules", false, &[])?;
             emit_view(
                 ctx,
                 &doc,
@@ -132,13 +132,8 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         }
         Some(("install", sub)) => {
             let src = opt_str(sub, "source").unwrap_or_default();
-            submit_and_emit(
-                ctx,
-                sw_names::BUNDLE_SYNC_V1,
-                &json!({ "source": src }),
-                None,
-                false,
-            )?;
+            let payload = build_bundle_sync_payload(src)?;
+            submit_and_emit(ctx, sw_names::BUNDLE_SYNC_V1, &payload, None, false)?;
             Ok(())
         }
         Some(("remove", sub)) => {
@@ -170,17 +165,37 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         ),
         Some(("inspect", sub)) => cmd_inspect(ctx, opt_str(sub, "target").unwrap_or_default()),
         Some(("update", sub)) => {
-            let payload = match opt_str(sub, "bundle") {
-                Some(b) => json!({ "bundle": b }),
-                None => json!({}),
+            let bundles = match opt_str(sub, "bundle") {
+                Some(b) => {
+                    if b.trim().is_empty() {
+                        return Err(CliError::new(
+                            "SW_BUNDLE_INVALID",
+                            "bundle name must not be empty",
+                        ));
+                    }
+                    vec![b.trim().to_owned()]
+                }
+                None => {
+                    let doc = observe_view(ctx, "modules", false, &[])?;
+                    let names = extract_bundle_names(&doc.rows);
+                    if names.is_empty() {
+                        return Err(CliError::new(
+                            "SW_BUNDLE_NOT_FOUND",
+                            "no installed bundles found; specify a bundle name to update",
+                        ));
+                    }
+                    names
+                }
             };
-            submit_and_emit(
-                ctx,
-                sw_names::KERNEL_MODULE_UPGRADE_V1,
-                &payload,
-                None,
-                false,
-            )?;
+            for bundle in bundles {
+                submit_and_emit(
+                    ctx,
+                    sw_names::KERNEL_MODULE_UPGRADE_V1,
+                    &json!({ "bundle": bundle }),
+                    None,
+                    false,
+                )?;
+            }
             Ok(())
         }
         Some(("registries", _)) => {
@@ -367,10 +382,134 @@ fn cmd_inspect(ctx: &mut CliCtx<'_>, target: &str) -> CliResult<()> {
     emit_json_default(ctx, &val)
 }
 
+fn build_bundle_sync_payload(source: &str) -> CliResult<Value> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new(
+            "SW_BUNDLE_INVALID",
+            "bundle source must not be empty",
+        ));
+    }
+    if trimmed.contains("://")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(CliError::new(
+            "SW_BUNDLE_SOURCE_UNSUPPORTED",
+            format!(
+                "bundle.sync.v1 takes a configured bundle ID, not a path or URI ({trimmed:?}); configure the bundle in config.toml and run `sw bundle install <bundle>`"
+            ),
+        ));
+    }
+    if let Some((bundle, version)) = trimmed.split_once('@') {
+        if bundle.is_empty() || version.is_empty() {
+            return Err(CliError::new(
+                "SW_BUNDLE_INVALID",
+                format!(
+                    "invalid bundle specifier {trimmed:?}; expected <bundle> or <bundle>@<version>"
+                ),
+            ));
+        }
+        return Ok(json!({ "bundle": bundle, "version": version }));
+    }
+    Ok(json!({ "bundle": trimmed }))
+}
+
+fn extract_bundle_names(rows: &[Value]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for row in rows {
+        let candidate = row
+            .get("bundle")
+            .or_else(|| row.get("name"))
+            .or_else(|| {
+                row.get("current")
+                    .and_then(|c| c.get("bundle").or_else(|| c.get("name")))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = candidate {
+            names.insert(name.to_owned());
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn lower_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_bundle_sync_payload_emits_bundle_not_source() {
+        let plain = build_bundle_sync_payload("sw-doctor").expect("plain bundle");
+        assert_eq!(plain, json!({ "bundle": "sw-doctor" }));
+        assert!(plain.get("source").is_none());
+
+        let pinned = build_bundle_sync_payload("sw-doctor@1.2.3").expect("pinned bundle");
+        assert_eq!(pinned, json!({ "bundle": "sw-doctor", "version": "1.2.3" }));
+        assert!(pinned.get("source").is_none());
+
+        assert_eq!(
+            build_bundle_sync_payload("").expect_err("empty").code,
+            "SW_BUNDLE_INVALID"
+        );
+        assert_eq!(
+            build_bundle_sync_payload("sw-doctor@")
+                .expect_err("bad ver")
+                .code,
+            "SW_BUNDLE_INVALID"
+        );
+        for raw in ["./my-bundle", "/tmp/bundle.tar", "oci://ghcr.io/org/b:1"] {
+            assert_eq!(
+                build_bundle_sync_payload(raw)
+                    .expect_err("path/uri rejected")
+                    .code,
+                "SW_BUNDLE_SOURCE_UNSUPPORTED",
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_bundle_names_reads_flat_and_wrapped_rows() {
+        let rows = vec![
+            json!({
+                "bundle": "sw-doctor",
+                "version": "1.2.3",
+                "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "state": "ready",
+                "generation": 1,
+                "registry": 1,
+                "host": "subprocess",
+                "capabilities": ["doctor.check.v1"],
+                "requires": [],
+                "operation": "op_01TEST",
+                "changed_at": "2026-01-01T00:00:00Z"
+            }),
+            json!({
+                "current": {
+                    "bundle": "sw-alpha",
+                    "version": "0.1.0",
+                    "state": "ready"
+                }
+            }),
+            json!({ "name": "sw-doctor" }),
+            json!({ "current": { "name": "  " } }),
+            json!({ "other": "ignored" }),
+        ];
+        assert_eq!(
+            extract_bundle_names(&rows),
+            vec!["sw-alpha".to_owned(), "sw-doctor".to_owned()]
+        );
+    }
 }

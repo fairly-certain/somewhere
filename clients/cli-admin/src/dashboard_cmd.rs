@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::response::Html;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
@@ -18,25 +17,18 @@ use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::{Format, encode};
 use sw_client_core::{HostClock as _, SystemClock};
 
+#[path = "dashboard_ui.rs"]
+mod dashboard_ui;
+use dashboard_ui::{
+    ui_converge_handler, ui_decision_answer_handler, ui_events_handler, ui_quarantine_handler,
+    ui_snapshot_handler,
+};
+
 use crate::helpers::{flag_bool, opt_str, parse_duration_str, write_line};
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7070";
 
-const FLEET_HTML: &[u8] =
-    include_bytes!("../../assets/dashboard/features/fleet/assets/templates/fleet.html");
-const LAYOUT_HTML: &[u8] =
-    include_bytes!("../../assets/dashboard/features/fleet/assets/templates/layout.html");
-const FLEET_JS: &[u8] =
-    include_bytes!("../../assets/dashboard/features/fleet/assets/static/app.js");
-const APP_CSS: &[u8] = include_bytes!("../../assets/dashboard/httpui/assets/app.css");
-const MACHINES_HTML: &[u8] =
-    include_bytes!("../../assets/dashboard/features/machines/assets/page.html");
-const WORKBENCH_CSS: &[u8] =
-    include_bytes!("../../assets/dashboard/features/machines/assets/workbench.css");
-const MACHINES_JS: &[u8] =
-    include_bytes!("../../assets/dashboard/features/machines/assets/main.js");
-const LOGS_JS: &[u8] = include_bytes!("../../assets/dashboard/features/logs/assets/client.js");
-const SETUP_HTML: &[u8] = include_bytes!("../../assets/dashboard/features/setup/page.html");
+const PAGE_HTML: &[u8] = include_bytes!("../../web/page.html");
 
 #[derive(Clone)]
 struct DashboardState {
@@ -89,14 +81,18 @@ pub(crate) fn build_router(
     });
     Router::new()
         .route("/", get(index_handler))
-        .route("/machines", get(machines_handler))
-        .route("/setup", get(setup_handler))
-        .route("/static/app.css", get(app_css_handler))
-        .route("/static/app.js", get(fleet_js_handler))
-        .route("/static/workbench.css", get(workbench_css_handler))
-        .route("/static/machines.js", get(machines_js_handler))
-        .route("/static/logs.js", get(logs_js_handler))
+        .route("/ui", get(index_handler))
+        .route("/ui/snapshot", get(ui_snapshot_handler))
+        .route("/ui/api/snapshot", get(ui_snapshot_handler))
+        .route("/ui/api/events", get(ui_events_handler))
+        .route(
+            "/ui/api/decisions/{id}/answer",
+            post(ui_decision_answer_handler),
+        )
+        .route("/ui/api/converge", post(ui_converge_handler))
+        .route("/ui/api/quarantine", post(ui_quarantine_handler))
         .route("/healthz", get(health_handler))
+        .route("/api/health", get(health_handler))
         .route("/api/fleet", get(api_fleet_handler))
         .with_state(state)
 }
@@ -248,45 +244,8 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
     })
 }
 
-async fn index_handler() -> Html<String> {
-    let layout = String::from_utf8_lossy(LAYOUT_HTML);
-    let body = String::from_utf8_lossy(FLEET_HTML);
-    Html(format!("{layout}\n{body}"))
-}
-
-async fn machines_handler() -> Html<&'static str> {
-    Html(std::str::from_utf8(MACHINES_HTML).unwrap_or(""))
-}
-
-async fn setup_handler() -> Html<&'static str> {
-    Html(std::str::from_utf8(SETUP_HTML).unwrap_or(""))
-}
-
-fn static_resp(content_type: &'static str, body: &'static [u8]) -> Response {
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp
-}
-
-async fn app_css_handler() -> Response {
-    static_resp("text/css; charset=utf-8", APP_CSS)
-}
-
-async fn fleet_js_handler() -> Response {
-    static_resp("application/javascript; charset=utf-8", FLEET_JS)
-}
-
-async fn workbench_css_handler() -> Response {
-    static_resp("text/css; charset=utf-8", WORKBENCH_CSS)
-}
-
-async fn machines_js_handler() -> Response {
-    static_resp("application/javascript; charset=utf-8", MACHINES_JS)
-}
-
-async fn logs_js_handler() -> Response {
-    static_resp("application/javascript; charset=utf-8", LOGS_JS)
+async fn index_handler() -> Html<&'static str> {
+    Html(std::str::from_utf8(PAGE_HTML).unwrap_or(""))
 }
 
 async fn health_handler(State(state): State<Arc<DashboardState>>) -> Json<Value> {
@@ -387,5 +346,113 @@ mod tests {
             });
             done.store(true, Ordering::Release);
         });
+    }
+
+    async fn send_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let method = method.to_owned();
+        let path = path.to_owned();
+        let payload = body.unwrap_or("").to_owned();
+        let has_body = body.is_some();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn_blocking(move || {
+            use std::io::{Read as _, Write as _};
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            let req = if has_body {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+            };
+            stream.write_all(req.as_bytes()).expect("write req");
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).expect("read resp");
+            let (head, resp_body) = raw.split_once("\r\n\r\n").expect("http split");
+            let status = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("status code");
+            (status, head.to_ascii_lowercase(), resp_body.to_owned())
+        });
+        tasks.join_next().await.expect("task").expect("http task")
+    }
+
+    #[tokio::test]
+    async fn dashboard_serves_ui_api_snapshot_events_and_guards_mutations() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = build_router(
+            true,
+            "0.2.0-test".to_owned(),
+            sw_client_cli_core::context::DaemonPaths::from_env(),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (st, _, html) = send_http(addr, "GET", "/ui", None).await;
+        assert_eq!(st, 200);
+        assert!(html.contains("/ui/api/snapshot"));
+
+        for path in ["/ui/api/snapshot", "/ui/snapshot"] {
+            let (st, head, body) = send_http(addr, "GET", path, None).await;
+            assert_eq!(st, 200, "path={path}");
+            assert!(head.contains("application/json"), "path={path} head={head}");
+            let snap: Value = serde_json::from_str(&body).expect("snapshot json");
+            for key in [
+                "daemon",
+                "peers",
+                "updates",
+                "decisions",
+                "notifications",
+                "issues",
+            ] {
+                assert!(snap.get(key).is_some(), "missing {key} in {snap}");
+            }
+            assert_eq!(snap["daemon"]["id"], "demo");
+            assert_eq!(snap["daemon"]["build"], "0.2.0-test");
+            assert_eq!(
+                snap["daemon"]["contract_version"],
+                sw_contract::CONTRACT_VERSION
+            );
+        }
+
+        let (st, head, body) = send_http(addr, "GET", "/ui/api/events", None).await;
+        assert_eq!(st, 200);
+        assert!(head.contains("text/event-stream"), "head={head}");
+        assert!(body.contains("data:"), "body={body}");
+
+        for path in ["/healthz", "/api/health", "/api/fleet"] {
+            let (st, _, body) = send_http(addr, "GET", path, None).await;
+            assert_eq!(st, 200, "path={path}");
+            let doc: Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(doc["status"], "ok", "path={path}");
+        }
+
+        for (path, payload) in [
+            ("/ui/api/converge", r#"{"target_version":"1.2.3"}"#),
+            (
+                "/ui/api/quarantine",
+                r#"{"version":"1.2.3","reason":"test"}"#,
+            ),
+            ("/ui/api/decisions/op_123/answer", r#"{"reply":"once"}"#),
+        ] {
+            let (st, _, body) = send_http(addr, "POST", path, Some(payload)).await;
+            assert_eq!(st, 403, "demo mutation {path} must return 403");
+            let doc: Value = serde_json::from_str(&body).expect("err json");
+            assert_eq!(doc["error"]["code"], "SW_DASHBOARD_DEMO_READONLY");
+        }
+
+        task.abort();
     }
 }

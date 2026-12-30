@@ -8,9 +8,103 @@
 use std::path::Path;
 
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use sw_store::{Catalogue, Opening, Reader, RecordType};
 
 use crate::error::{CoreError, Result};
+
+/// Returned when an Intent's JSON arguments exceed [`PersistedArguments::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "persisted intent arguments are {bytes} bytes, exceeding the {max}-byte limit; transfer large payloads through machine.transfer.v1"
+)]
+pub struct OversizeArguments {
+    pub bytes: usize,
+    pub max: usize,
+}
+
+impl From<OversizeArguments> for CoreError {
+    fn from(e: OversizeArguments) -> Self {
+        CoreError::Invalid {
+            detail: e.to_string(),
+        }
+    }
+}
+
+/// Bounded JSON arguments permitted in the client's `synchronous=FULL` SQLite Intent log.
+///
+/// A `sw` verb's arguments fit comfortably within [`Self::MAX`]; file archives belong on
+/// `machine.transfer.v1`, never inside SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PersistedArguments(String);
+
+impl PersistedArguments {
+    /// Maximum encoded byte length the client store will persist (16 KiB).
+    pub const MAX: usize = 16 * 1024;
+
+    /// Validates that `text` fits within [`Self::MAX`] bytes.
+    pub fn check(text: &str) -> std::result::Result<(), OversizeArguments> {
+        let bytes = text.len();
+        if bytes > Self::MAX {
+            return Err(OversizeArguments {
+                bytes,
+                max: Self::MAX,
+            });
+        }
+        Ok(())
+    }
+
+    /// Wraps `text` if it fits within [`Self::MAX`] bytes.
+    pub fn new(text: String) -> std::result::Result<Self, OversizeArguments> {
+        Self::check(&text)?;
+        Ok(Self(text))
+    }
+
+    /// Returns the underlying JSON argument text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Unwraps the underlying JSON argument text.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for PersistedArguments {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for PersistedArguments {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PersistedArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<PersistedArguments> for String {
+    fn from(value: PersistedArguments) -> Self {
+        value.0
+    }
+}
+
+impl TryFrom<String> for PersistedArguments {
+    type Error = OversizeArguments;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
 
 /// Where one persisted Intent stands, as the UI distinguishes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -226,8 +320,10 @@ impl Store {
     }
 
     /// Writes a new Intent row, or replaces a draft under the same key. It is the persist
-    /// before a send, so it commits at `synchronous=FULL`.
+    /// before a send, so it commits at `synchronous=FULL`. Rejects arguments exceeding
+    /// [`PersistedArguments::MAX`] before opening a write transaction.
     pub fn put(&mut self, r: &IntentRecord) -> Result<()> {
+        PersistedArguments::check(&r.arguments)?;
         self.store.full(|tx| {
             tx.execute(
                 &format!("INSERT OR REPLACE INTO intents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
@@ -624,5 +720,45 @@ mod tests {
             !wal.exists(),
             "closing the client store must checkpoint and remove the WAL file"
         );
+    }
+
+    #[test]
+    fn persisted_arguments_rejects_oversize_and_roundtrips_within_limit() {
+        let exact = "a".repeat(PersistedArguments::MAX);
+        let ok = PersistedArguments::new(exact.clone()).expect("exact limit allowed");
+        assert_eq!(ok.as_str(), exact);
+        assert_eq!(ok.as_ref(), exact.as_str());
+        assert_eq!(&*ok, exact.as_str());
+        assert_eq!(ok.to_string(), exact);
+
+        let over = "a".repeat(PersistedArguments::MAX + 1);
+        let err = PersistedArguments::new(over.clone()).expect_err("oversize rejected");
+        assert_eq!(
+            err,
+            OversizeArguments {
+                bytes: PersistedArguments::MAX + 1,
+                max: PersistedArguments::MAX,
+            }
+        );
+
+        let json = serde_json::to_string(&ok).expect("serialize");
+        let back: PersistedArguments = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, ok);
+
+        let over_json = serde_json::to_string(&over).expect("serialize over");
+        assert!(serde_json::from_str::<PersistedArguments>(&over_json).is_err());
+    }
+
+    #[test]
+    fn store_put_rejects_oversize_arguments() {
+        let (_dir, mut store) = temp();
+        let mut r = record("big", IntentState::Sent);
+        r.arguments = format!("{{\"b\":\"{}\"}}", "x".repeat(PersistedArguments::MAX));
+        let err = store.put(&r).expect_err("oversize must fail before write");
+        assert!(
+            matches!(&err, CoreError::Invalid { detail } if detail.contains("exceeding")),
+            "unexpected error: {err:?}"
+        );
+        assert!(store.get(None, "big").unwrap().is_none());
     }
 }

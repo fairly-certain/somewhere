@@ -38,6 +38,19 @@ pub(crate) fn submit_and_follow_json(
     key: Option<&str>,
     no_wait: bool,
 ) -> CliResult<(OperationRecord, Value)> {
+    submit_and_follow_json_timeout(ctx, client, capability, args, key, no_wait, None)
+}
+
+/// As [`submit_and_follow_json`], applying an optional follow timeout on the client side.
+pub(crate) fn submit_and_follow_json_timeout(
+    ctx: &mut CliCtx<'_>,
+    client: &DaemonClient,
+    capability: &str,
+    args: &Value,
+    key: Option<&str>,
+    no_wait: bool,
+    timeout: Option<Duration>,
+) -> CliResult<(OperationRecord, Value)> {
     let args_json = serde_json::to_string(args)
         .map_err(|e| CliError::new("SW_ARGUMENTS_INVALID", format!("encode arguments: {e}")))?;
     let context_opt = {
@@ -64,7 +77,8 @@ pub(crate) fn submit_and_follow_json(
         let doc = serde_json::from_str::<Value>(&op.body).unwrap_or(Value::Null);
         return Ok((op, doc));
     }
-    let opts = follow_opts(ctx);
+    let mut opts = follow_opts(ctx);
+    opts.timeout = timeout;
     let op = client.submit_and_follow(
         capability,
         &args_json,

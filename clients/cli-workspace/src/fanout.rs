@@ -1,17 +1,15 @@
-//! `sw fanout` command: parallel remote job fanout using `FANOUT_GUEST_SH` and tar/gzip transfer.
+//! `sw fanout` command: parallel remote job fanout over schema-valid machine ops.
 
-use std::path::Path;
+use std::time::Duration;
 
-use base64::Engine as _;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
-use sw_client_cli_core::assets::FANOUT_GUEST_SH;
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
     emit_structured_or, extract_op_result, open_daemon, opt_str, parse_timeout_arg,
-    submit_and_follow_json, writeln_out,
+    submit_and_follow_json, submit_and_follow_json_timeout, writeln_err, writeln_out,
 };
 
 const DEFAULT_FANOUT_MACHINES: usize = 4;
@@ -133,6 +131,33 @@ pub fn parse_jobs(spec: &str) -> CliResult<Vec<String>> {
     Ok(out)
 }
 
+/// Builds a schema-valid `machine.exec.v1` payload for one fanout job.
+///
+/// Passes `SW_JOB` through `env` inside `argv` because `machine.exec.v1` enforces
+/// `additionalProperties: false` and has no top-level `env` or `timeout_secs` fields.
+fn build_exec_payload(target: &str, command: &[String], job: &str, timeout: Duration) -> Value {
+    let mut argv = Vec::with_capacity(command.len() + 2);
+    argv.push("env".to_owned());
+    argv.push(format!("SW_JOB={job}"));
+    for arg in command {
+        argv.push(arg.replace("{n}", job));
+    }
+    json!({
+        "machine": target,
+        "argv": argv,
+        "timeout_seconds": timeout.as_secs().max(1),
+    })
+}
+
+/// Builds a schema-valid `machine.exec.v1` payload for a fanout `--setup` command.
+fn build_setup_payload(target: &str, setup_cmd: &str, setup_timeout: Duration) -> Value {
+    json!({
+        "machine": target,
+        "argv": ["sh", "-c", setup_cmd],
+        "timeout_seconds": setup_timeout.as_secs().max(1),
+    })
+}
+
 /// Executes `sw fanout`.
 pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let jobs_raw = matches
@@ -167,9 +192,19 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         .map(|v| v.cloned().collect())
         .unwrap_or_default();
     let out_dir = opt_str(matches, "out");
-    if !collect.is_empty() != out_dir.is_some() {
-        return Err(CliError::new("SW_USAGE", "--collect and --out go together"));
+    if !collect.is_empty() || out_dir.is_some() {
+        return Err(CliError::new(
+            "SW_FANOUT_UNSUPPORTED",
+            "--collect and --out are not supported by `sw fanout` over machine.exec.v1; pull files separately with `sw fs pull` or `sw machine cp`",
+        ));
     }
+    if opt_str(matches, "sync").is_some() {
+        return Err(CliError::new(
+            "SW_FANOUT_UNSUPPORTED",
+            "--sync is not supported by `sw fanout` over machine.exec.v1; upload files separately with `sw fs push` or `sw dev sync`",
+        ));
+    }
+    let setup_cmd = opt_str(matches, "setup").map(str::to_owned);
     let command: Vec<String> = matches
         .get_many::<String>("command")
         .map(|v| v.cloned().collect())
@@ -189,104 +224,135 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         .unwrap_or("fan")
         .to_owned();
     let provider = opt_str(matches, "provider").map(str::to_owned);
-    let sync_dir = opt_str(matches, "sync");
     let keep = matches.get_flag("keep");
     let no_wait = matches.get_flag("no-wait");
     let machine_count = requested_machines.min(jobs.len());
 
-    let archive_meta = match sync_dir {
-        Some(dir) => {
-            let p = Path::new(dir);
-            if !p.is_dir() {
-                return Err(CliError::new(
-                    "SW_USAGE",
-                    format!("--sync {dir} is not a folder"),
-                ));
-            }
-            let (gz, files, sha) =
-                crate::fs_sync::build_tar_gz(p, &[], crate::fs_sync::MAX_SYNC_RAW_BYTES)?;
-            Some((gz, files.len(), sha))
-        }
-        None => None,
-    };
-
     let client = open_daemon(ctx)?;
     let mut machines = Vec::with_capacity(machine_count);
-    for idx in 0..machine_count {
-        let name = format!("{prefix}-{idx}");
-        let m_ref = match provider.as_deref() {
-            Some(p) if !p.is_empty() => format!("{p}/{name}"),
-            _ => name,
-        };
-        let mut create_args = json!({ "machine": m_ref, "no_credentials": true });
-        if let Some(p) = &provider {
-            create_args["instance"] = json!(p);
+    let run_result: CliResult<Vec<Value>> = (|| {
+        for idx in 0..machine_count {
+            let name = format!("{prefix}-{idx}");
+            let m_ref = match provider.as_deref() {
+                Some(p) if !p.is_empty() => format!("{p}/{name}"),
+                _ => name,
+            };
+            let mut create_args = json!({ "machine": m_ref, "no_credentials": true });
+            if let Some(p) = &provider {
+                create_args["instance"] = json!(p);
+            }
+            if let Some(mem) = matches.get_one::<u32>("memory-mib") {
+                create_args["memory_mib"] = json!(mem);
+            }
+            let _ = submit_and_follow_json(
+                ctx,
+                &client,
+                sw_names::MACHINE_CREATE_V1,
+                &create_args,
+                None,
+                false,
+            )?;
+            machines.push(m_ref.clone());
+            if let Some(ref cmd) = setup_cmd {
+                let setup_args = build_setup_payload(&m_ref, cmd, setup_timeout);
+                let (setup_op, _) = submit_and_follow_json_timeout(
+                    ctx,
+                    &client,
+                    sw_names::MACHINE_EXEC_V1,
+                    &setup_args,
+                    None,
+                    false,
+                    Some(setup_timeout),
+                )?;
+                let setup_res = extract_op_result(&setup_op);
+                let setup_status = setup_res.get("status").and_then(Value::as_i64).unwrap_or(0);
+                if setup_status != 0 {
+                    let stderr = setup_res
+                        .get("stderr")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let msg = if stderr.trim().is_empty() {
+                        format!("fanout setup on {m_ref} exited with status {setup_status}")
+                    } else {
+                        format!("fanout setup on {m_ref} failed: {}", stderr.trim())
+                    };
+                    return Err(CliError::new("SW_FANOUT_SETUP_FAILED", msg)
+                        .with_exit_code(setup_status as i32));
+                }
+            }
         }
-        if let Some(mem) = matches.get_one::<u32>("memory-mib") {
-            create_args["memory_mib"] = json!(mem);
-        }
-        let _ = submit_and_follow_json(
-            ctx,
-            &client,
-            sw_names::MACHINE_CREATE_V1,
-            &create_args,
-            None,
-            false,
-        )?;
-        machines.push(m_ref);
-    }
 
-    let guest_script_b64 =
-        base64::engine::general_purpose::STANDARD.encode(FANOUT_GUEST_SH.as_bytes());
-    let mut results = Vec::new();
-    for (idx, job) in jobs.iter().enumerate() {
-        let target = &machines[idx % machines.len()];
-        let expanded: Vec<String> = command.iter().map(|c| c.replace("{n}", job)).collect();
-        let mut exec_args = json!({
-            "machine": target,
-            "argv": expanded,
-            "timeout_secs": timeout.as_secs().max(1),
-            "env": { "SW_JOB": job },
-            "guest_helper_b64": guest_script_b64,
-            "setup_timeout_secs": setup_timeout.as_secs().max(1),
-        });
-        if let Some(setup_cmd) = opt_str(matches, "setup") {
-            exec_args["setup"] = json!(setup_cmd);
+        let mut results = Vec::new();
+        for (idx, job) in jobs.iter().enumerate() {
+            let target = &machines[idx % machines.len()];
+            let exec_args = build_exec_payload(target, &command, job, timeout);
+            let (op, _) = submit_and_follow_json_timeout(
+                ctx,
+                &client,
+                sw_names::MACHINE_EXEC_V1,
+                &exec_args,
+                None,
+                false,
+                Some(timeout),
+            )?;
+            let res = extract_op_result(&op);
+            let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+            results.push(json!({
+                "job": job,
+                "machine": target,
+                "status": status,
+                "operation": op.id,
+            }));
         }
-        if let Some((_, file_count, sha)) = &archive_meta {
-            exec_args["sync_files"] = json!(file_count);
-            exec_args["sync_sha256"] = json!(sha);
-        }
-        let (op, _) = submit_and_follow_json(
-            ctx,
-            &client,
-            sw_names::MACHINE_EXEC_V1,
-            &exec_args,
-            None,
-            false,
-        )?;
-        let res = extract_op_result(&op);
-        let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
-        results.push(json!({
-            "job": job,
-            "machine": target,
-            "status": status,
-            "operation": op.id,
-        }));
-    }
+        Ok(results)
+    })();
 
+    let mut cleanup_errors: Vec<Value> = Vec::new();
     if !keep {
         for m in &machines {
             let del_args = json!({ "machine": m, "force": true });
-            let _ = submit_and_follow_json(
+            if let Err(err) = submit_and_follow_json(
                 ctx,
                 &client,
                 sw_names::MACHINE_DELETE_V1,
                 &del_args,
                 None,
                 no_wait,
-            );
+            ) {
+                let _ = writeln_err(ctx, &format!("fanout cleanup failed for {m}: {err}"));
+                cleanup_errors.push(json!({ "machine": m, "error": err.to_string() }));
+            }
         }
+    }
+
+    let results = match run_result {
+        Ok(r) => r,
+        Err(err) => {
+            if !cleanup_errors.is_empty() {
+                return Err(err.with_details(json!({
+                    "prefix": prefix,
+                    "machines": machines,
+                    "cleanup_errors": cleanup_errors,
+                })));
+            }
+            return Err(err);
+        }
+    };
+
+    if !cleanup_errors.is_empty() {
+        return Err(CliError::new(
+            "SW_FANOUT_CLEANUP_FAILED",
+            format!(
+                "failed to delete {} fanout machine(s)",
+                cleanup_errors.len()
+            ),
+        )
+        .with_details(json!({
+            "prefix": prefix,
+            "machines": machines,
+            "jobs": results,
+            "cleanup_errors": cleanup_errors,
+        })));
     }
 
     let summary = json!({
@@ -294,7 +360,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         "machines": machines,
         "jobs": results,
         "kept": keep,
-        "guest_helper_bytes": FANOUT_GUEST_SH.len(),
+        "cleanup_errors": cleanup_errors,
     });
     emit_structured_or(ctx, &summary, |ctx| {
         writeln_out(
@@ -306,4 +372,245 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             ),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn machine_exec_allowed_keys() -> BTreeSet<String> {
+        let schema_doc: Value = serde_json::from_str(include_str!(
+            "../../../families/machines/tests/schemas.json"
+        ))
+        .expect("parse schemas.json");
+        let entry = schema_doc
+            .as_array()
+            .expect("schemas array")
+            .iter()
+            .find(|e| e["name"] == sw_names::MACHINE_EXEC_V1)
+            .expect("machine.exec.v1 schema");
+        let input: Value =
+            serde_json::from_str(entry["input"].as_str().expect("input string")).expect("input");
+        assert_eq!(input["additionalProperties"], false);
+        input["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn build_exec_and_setup_payloads_match_machine_exec_schema() {
+        let allowed = machine_exec_allowed_keys();
+        let exec = build_exec_payload(
+            "docker/fan-0",
+            &["echo".to_owned(), "{n}".to_owned()],
+            "7",
+            Duration::from_secs(42),
+        );
+        let exec_keys: BTreeSet<String> =
+            exec.as_object().expect("object").keys().cloned().collect();
+        for key in &exec_keys {
+            assert!(
+                allowed.contains(key),
+                "exec payload emitted forbidden key {key:?}; allowed={allowed:?}"
+            );
+        }
+        assert_eq!(exec["machine"], "docker/fan-0");
+        assert_eq!(exec["argv"], json!(["env", "SW_JOB=7", "echo", "7"]));
+        assert_eq!(exec["timeout_seconds"], 42);
+        for forbidden in [
+            "timeout_secs",
+            "env",
+            "guest_helper_b64",
+            "setup_timeout_secs",
+            "setup",
+            "sync_files",
+            "sync_sha256",
+        ] {
+            assert!(!exec_keys.contains(forbidden));
+        }
+
+        let setup = build_setup_payload("docker/fan-0", "apt-get update", Duration::from_secs(90));
+        let setup_keys: BTreeSet<String> =
+            setup.as_object().expect("object").keys().cloned().collect();
+        for key in &setup_keys {
+            assert!(
+                allowed.contains(key),
+                "setup payload emitted forbidden key {key:?}; allowed={allowed:?}"
+            );
+        }
+        assert_eq!(setup["argv"], json!(["sh", "-c", "apt-get update"]));
+        assert_eq!(setup["timeout_seconds"], 90);
+    }
+
+    #[test]
+    fn fanout_surfaces_cleanup_errors_and_sends_valid_exec_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = crate::tests_dev::MockDaemon::start(
+            dir.path(),
+            "fanout.sock",
+            vec![json!({
+                "machine": "docker/fan-0",
+                "provider_instance": "docker",
+                "fleet": { "name": "fan-0", "provider": "docker" },
+                "observed": "running"
+            })],
+        );
+        srv.fail_capability_after(sw_names::MACHINE_DELETE_V1, 0);
+        let runner: std::sync::Arc<dyn sw_client_cli_core::process::CommandRunner> =
+            std::sync::Arc::new(crate::tests_dev::FakeGitRunner {
+                repo_root: dir.path().to_path_buf(),
+                git_dir: dir.path().join(".git"),
+                head_sha: "abc".to_owned(),
+                worktrees: Vec::new(),
+            });
+        let (res, _, _) = crate::tests_dev::run_with_runner(
+            crate::plumbing_commands(),
+            &[
+                "sw",
+                "fanout",
+                "--machines",
+                "1",
+                "--jobs",
+                "1",
+                "--timeout",
+                "15s",
+                "--provider",
+                "docker",
+                "--",
+                "echo",
+                "{n}",
+            ],
+            srv.paths.clone(),
+            sw_client_cli_core::output::Format::Json,
+            runner,
+            &[],
+            false,
+        );
+        let err = res.expect_err("cleanup failure must return error");
+        assert_eq!(err.code, "SW_FANOUT_CLEANUP_FAILED");
+        let intents = srv.captured_intents();
+        assert_eq!(intents.len(), 3);
+        assert_eq!(intents[0].0, sw_names::MACHINE_CREATE_V1);
+        assert_eq!(intents[1].0, sw_names::MACHINE_EXEC_V1);
+        assert_eq!(intents[2].0, sw_names::MACHINE_DELETE_V1);
+
+        let allowed = machine_exec_allowed_keys();
+        for k in intents[1].1.as_object().expect("exec args").keys() {
+            assert!(allowed.contains(k), "forbidden exec key {k:?}");
+        }
+    }
+
+    #[test]
+    fn fanout_collect_and_out_fail_closed_before_allocation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = crate::tests_dev::MockDaemon::start(dir.path(), "fanout-collect.sock", vec![]);
+        let runner: std::sync::Arc<dyn sw_client_cli_core::process::CommandRunner> =
+            std::sync::Arc::new(crate::tests_dev::FakeGitRunner {
+                repo_root: dir.path().to_path_buf(),
+                git_dir: dir.path().join(".git"),
+                head_sha: "abc".to_owned(),
+                worktrees: Vec::new(),
+            });
+        for extra in [
+            vec!["--collect", "out.bin"],
+            vec!["--out", "/tmp/out"],
+            vec!["--collect", "out.bin", "--out", "/tmp/out"],
+        ] {
+            let mut argv = vec!["sw", "fanout", "--machines", "1", "--jobs", "1"];
+            argv.extend(extra);
+            argv.extend(["--", "echo", "{n}"]);
+            let (res, _, _) = crate::tests_dev::run_with_runner(
+                crate::plumbing_commands(),
+                &argv,
+                srv.paths.clone(),
+                sw_client_cli_core::output::Format::Json,
+                std::sync::Arc::clone(&runner),
+                &[],
+                false,
+            );
+            let err = res.expect_err("collect/out must fail closed");
+            assert_eq!(err.code, "SW_FANOUT_UNSUPPORTED", "argv={argv:?}");
+        }
+        assert!(srv.captured_intents().is_empty());
+    }
+
+    #[test]
+    fn fanout_setup_failure_and_partial_create_failure_always_cleanup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = crate::tests_dev::MockDaemon::start(dir.path(), "fanout-setup.sock", vec![]);
+        srv.set_exec_result(json!({ "status": 7, "stdout": "", "stderr": "setup boom\n" }));
+        let runner: std::sync::Arc<dyn sw_client_cli_core::process::CommandRunner> =
+            std::sync::Arc::new(crate::tests_dev::FakeGitRunner {
+                repo_root: dir.path().to_path_buf(),
+                git_dir: dir.path().join(".git"),
+                head_sha: "abc".to_owned(),
+                worktrees: Vec::new(),
+            });
+        let (res, _, _) = crate::tests_dev::run_with_runner(
+            crate::plumbing_commands(),
+            &[
+                "sw",
+                "fanout",
+                "--machines",
+                "1",
+                "--jobs",
+                "1",
+                "--provider",
+                "docker",
+                "--setup",
+                "exit 7",
+                "--",
+                "echo",
+                "{n}",
+            ],
+            srv.paths.clone(),
+            sw_client_cli_core::output::Format::Json,
+            std::sync::Arc::clone(&runner),
+            &[],
+            false,
+        );
+        let err = res.expect_err("setup failure must return error");
+        assert_eq!(err.code, "SW_FANOUT_SETUP_FAILED");
+        let intents = srv.captured_intents();
+        assert_eq!(intents.len(), 3);
+        assert_eq!(intents[0].0, sw_names::MACHINE_CREATE_V1);
+        assert_eq!(intents[1].0, sw_names::MACHINE_EXEC_V1);
+        assert_eq!(intents[2].0, sw_names::MACHINE_DELETE_V1);
+
+        let srv2 = crate::tests_dev::MockDaemon::start(dir.path(), "fanout-partial.sock", vec![]);
+        srv2.fail_capability_after(sw_names::MACHINE_CREATE_V1, 1);
+        let (res2, _, _) = crate::tests_dev::run_with_runner(
+            crate::plumbing_commands(),
+            &[
+                "sw",
+                "fanout",
+                "--machines",
+                "2",
+                "--jobs",
+                "1-2",
+                "--provider",
+                "docker",
+                "--",
+                "echo",
+                "{n}",
+            ],
+            srv2.paths.clone(),
+            sw_client_cli_core::output::Format::Json,
+            runner,
+            &[],
+            false,
+        );
+        assert!(res2.is_err(), "second create failure must return error");
+        let intents2 = srv2.captured_intents();
+        assert_eq!(intents2.len(), 3);
+        assert_eq!(intents2[0].0, sw_names::MACHINE_CREATE_V1);
+        assert_eq!(intents2[1].0, sw_names::MACHINE_CREATE_V1);
+        assert_eq!(intents2[2].0, sw_names::MACHINE_DELETE_V1);
+        assert_eq!(intents2[2].1["machine"], "docker/fan-0");
+    }
 }

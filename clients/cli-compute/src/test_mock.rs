@@ -22,6 +22,15 @@ pub(crate) struct SchemaMockDaemon {
 
 impl SchemaMockDaemon {
     pub(crate) fn start(dir: &Path, schemas: &[(&str, Value)], machines_rows: Value) -> Self {
+        Self::start_with_exec_result(dir, schemas, machines_rows, None)
+    }
+
+    pub(crate) fn start_with_exec_result(
+        dir: &Path,
+        schemas: &[(&str, Value)],
+        machines_rows: Value,
+        exec_result: Option<Value>,
+    ) -> Self {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut daemon_doc: Value = serde_json::from_str(
             &std::fs::read_to_string(root.join("contract/samples/kernel-view-daemon.json"))
@@ -153,7 +162,25 @@ impl SchemaMockDaemon {
                         op["arguments"] = intent["arguments"].clone();
                         op["intent"]["key"] = intent["key"].clone();
                         op["authority"] = json!({"daemon": daemon_id, "epoch": epoch});
+                        if intent["capability"] == sw_names::MACHINE_EXEC_V1
+                            && let Some(ref res_val) = exec_result
+                        {
+                            op["state"] = json!("succeeded");
+                            op["terminal"] = json!(true);
+                            op["result"] = res_val.clone();
+                        }
                         (202, vec![("Sw-Intent-Outcome", "new")], op.to_string())
+                    }
+                    ("GET", p) if p.starts_with("/v1/operations/") => {
+                        let id = p.trim_start_matches("/v1/operations/");
+                        let mut op = op_template.clone();
+                        op["id"] = json!(id);
+                        op["state"] = json!("succeeded");
+                        op["terminal"] = json!(true);
+                        if let Some(ref res_val) = exec_result {
+                            op["result"] = res_val.clone();
+                        }
+                        (200, vec![], op.to_string())
                     }
                     _ => (
                         404,

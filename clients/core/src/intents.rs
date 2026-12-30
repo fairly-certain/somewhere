@@ -41,7 +41,7 @@ use crate::http::{HttpError, Response, escape};
 use crate::intent_support::InFlightGuard;
 pub use crate::intent_support::check_schema;
 use crate::session::refusal;
-use crate::store::{DaemonInfo, IntentRecord, IntentState};
+use crate::store::{DaemonInfo, IntentRecord, IntentState, PersistedArguments};
 use sw_contract::CapabilityDescriptor;
 use sw_digest::{Payload, digest};
 
@@ -81,8 +81,9 @@ impl Inner {
         context: Option<&str>,
     ) -> Result<Submission> {
         let resolved_context = self.effective_context(context)?;
-        let parsed = parse_arguments(arguments)?;
-        let payload = digest::<Payload>(arguments)?.to_string();
+        let arguments = PersistedArguments::new(arguments.to_owned())?;
+        let parsed = parse_arguments(arguments.as_str())?;
+        let payload = digest::<Payload>(arguments.as_str())?.to_string();
         let key = key.unwrap_or_else(|| self.new_key());
         if !valid_key(&key) {
             return Err(CoreError::Invalid {
@@ -113,7 +114,7 @@ impl Inner {
             Err(e @ CoreError::Unreachable { .. }) => {
                 // Nothing was sent: what the host asked for stays a draft, not an Intent.
                 self.retry.failed();
-                let mut draft = self.save_draft(capability, arguments, Some(key))?;
+                let mut draft = self.save_draft(capability, arguments.as_str(), Some(key))?;
                 draft.created_ms = created;
                 let detail = format!("not sent: {e}");
                 return Ok(self.finish(
@@ -135,7 +136,7 @@ impl Inner {
             epoch: daemon.epoch,
             payload_digest: payload,
             schema,
-            arguments: arguments.to_string(),
+            arguments: arguments.into_inner(),
             state: IntentState::Sent,
             operation: None,
             created_ms: created,
@@ -156,7 +157,8 @@ impl Inner {
         arguments: &str,
         key: Option<String>,
     ) -> Result<IntentRecord> {
-        parse_arguments(arguments)?;
+        let arguments = PersistedArguments::new(arguments.to_owned())?;
+        parse_arguments(arguments.as_str())?;
         let key = key.unwrap_or_else(|| self.new_key());
         if !valid_key(&key) {
             return Err(CoreError::Invalid {
@@ -177,9 +179,9 @@ impl Inner {
             capability: capability.to_string(),
             authority: String::new(),
             epoch: None,
-            payload_digest: digest::<Payload>(arguments)?.to_string(),
+            payload_digest: digest::<Payload>(arguments.as_str())?.to_string(),
             schema: String::new(),
-            arguments: arguments.to_string(),
+            arguments: arguments.into_inner(),
             state: IntentState::Draft,
             operation: None,
             created_ms: self.now(),

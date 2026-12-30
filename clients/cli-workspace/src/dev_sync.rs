@@ -2,26 +2,54 @@
 
 use std::fs;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::Engine as _;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::error::{CliError, CliResult};
+use sw_client_cli_core::fs::write_atomic;
+use sw_client_core::PersistedArguments;
 
 use crate::dev_state::{
-    DEV_DELETE_BATCH_MAX_ARGS, DEV_DELETE_BATCH_MAX_BYTES, is_path_missing_err,
-    normalize_fs_sync_guest_dir,
+    DEV_DELETE_BATCH_MAX_ARGS, is_path_missing_err, normalize_fs_sync_guest_dir,
 };
-use crate::fs_sync::format_hex;
 use crate::helpers::{extract_op_result, is_safe_rel_path, submit_and_follow_json};
 
-const SINGLE_CALL_MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXEC_ARGS_JSON_BYTES: usize = PersistedArguments::MAX - 1024;
+
 const DEFAULT_SYNC_TIMEOUT_SECS: u64 = 120;
+static TEMP_ARCHIVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for a private local temp directory holding one archive pending `machine.transfer.v1`.
+struct LocalTempArchive {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl LocalTempArchive {
+    fn write(nonce: &str, bytes: &[u8]) -> CliResult<Self> {
+        let seq = TEMP_ARCHIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sw-dev-sync-{}-{seq}-{nonce}", std::process::id()));
+        let path = dir.join("archive.tar.gz");
+        write_atomic(&path, bytes, 0o600, 0o700)?;
+        Ok(Self { dir, path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LocalTempArchive {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
 
 const GUEST_TARGET_PREFIX: &str = r#"target="$1"; case "$target" in "~") target="$HOME" ;; "~/"*) target="$HOME/${target#"~/"}" ;; esac; "#;
 
@@ -107,7 +135,7 @@ pub fn pack_files_tar_gz(repo_root: &Path, files: &[String]) -> CliResult<(Vec<u
         gz.finish()
             .map_err(|e| CliError::new("SW_DEV_SYNC_FAILED", format!("finish gzip: {e}")))?;
     }
-    let sha = format_hex(&Sha256::digest(&tar_gz));
+    let sha = sw_client_core::seat_auth::sha256_hex(&tar_gz);
     Ok((tar_gz, raw_bytes, sha))
 }
 
@@ -147,6 +175,64 @@ fn run_guest_sh(
     Ok((status, stdout, stderr))
 }
 
+fn build_batched_exec_argvs(
+    target: &str,
+    guest_dir: &str,
+    cleaned: &[String],
+    script: &str,
+    arg0: &str,
+    max_json_bytes: usize,
+) -> CliResult<Vec<Vec<String>>> {
+    let base_argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+        arg0.to_owned(),
+        guest_dir.to_owned(),
+    ];
+    let base_args = json!({
+        "machine": target,
+        "argv": base_argv,
+        "timeout_seconds": DEFAULT_SYNC_TIMEOUT_SECS,
+    });
+    let base_len = serde_json::to_vec(&base_args)
+        .map_err(|e| CliError::new("SW_DEV_SYNC_FAILED", format!("encode exec args: {e}")))?
+        .len();
+
+    let mut batches = Vec::new();
+    let mut idx = 0usize;
+    while idx < cleaned.len() {
+        let mut count = 0usize;
+        let mut encoded_len = base_len;
+        while idx + count < cleaned.len() && count < DEV_DELETE_BATCH_MAX_ARGS {
+            let item = &cleaned[idx + count];
+            let item_len = serde_json::to_vec(item)
+                .map_err(|e| CliError::new("SW_DEV_SYNC_FAILED", format!("encode path: {e}")))?
+                .len()
+                + 1;
+            if encoded_len + item_len > max_json_bytes {
+                if count == 0 {
+                    return Err(CliError::new(
+                        "SW_DEV_SYNC_FAILED",
+                        format!(
+                            "guest path {item:?} exceeds maximum command argument size ({} > {max_json_bytes})",
+                            encoded_len + item_len
+                        ),
+                    ));
+                }
+                break;
+            }
+            encoded_len += item_len;
+            count += 1;
+        }
+        let mut argv = base_argv.clone();
+        argv.extend_from_slice(&cleaned[idx..idx + count]);
+        idx += count;
+        batches.push(argv);
+    }
+    Ok(batches)
+}
+
 fn run_batched_guest_path_script(
     ctx: &mut CliCtx<'_>,
     client: &DaemonClient,
@@ -172,27 +258,15 @@ fn run_batched_guest_path_script(
     }
     cleaned.sort();
     cleaned.dedup();
-    let mut idx = 0;
-    while idx < cleaned.len() {
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        while idx + count < cleaned.len() && count < DEV_DELETE_BATCH_MAX_ARGS {
-            let next = bytes + cleaned[idx + count].len() + 1;
-            if count > 0 && next > DEV_DELETE_BATCH_MAX_BYTES {
-                break;
-            }
-            bytes = next;
-            count += 1;
-        }
-        let mut argv = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            script.to_owned(),
-            arg0.to_owned(),
-            guest_dir.clone(),
-        ];
-        argv.extend_from_slice(&cleaned[idx..idx + count]);
-        idx += count;
+    let batches = build_batched_exec_argvs(
+        target,
+        &guest_dir,
+        &cleaned,
+        script,
+        arg0,
+        MAX_EXEC_ARGS_JSON_BYTES,
+    )?;
+    for argv in batches {
         let (status, _, stderr) = run_guest_sh(ctx, client, target, argv, None)?;
         if status != 0 {
             let msg = if stderr.trim().is_empty() {
@@ -304,7 +378,8 @@ done
     )
 }
 
-/// Packs `files` into `.tar.gz` and installs them into `repo_dir` on `target` via daemon exec.
+/// Packs `files` into `.tar.gz`, uploads it via `machine.transfer.v1`, and extracts it on
+/// `target` with a bounded `machine.exec.v1` script that cleans up the remote archive on exit.
 pub fn sync_files_over_daemon(
     ctx: &mut CliCtx<'_>,
     client: &DaemonClient,
@@ -319,13 +394,31 @@ pub fn sync_files_over_daemon(
     let guest_dir = normalize_fs_sync_guest_dir(repo_dir)?;
     let (archive, raw_bytes, sha256) = pack_files_tar_gz(repo_root, files)?;
     let nonce = &sha256[..16];
+    let local_archive = LocalTempArchive::write(nonce, &archive)?;
+    let seq = TEMP_ARCHIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let remote_archive = format!("/tmp/.sw-sync-{}-{seq}-{nonce}.tar.gz", std::process::id());
+    let transfer_args = json!({
+        "machine": target,
+        "direction": "upload",
+        "local_path": local_archive.path().to_string_lossy(),
+        "remote_path": remote_archive,
+        "mode": 0o600,
+    });
+    submit_and_follow_json(
+        ctx,
+        client,
+        sw_names::MACHINE_TRANSFER_V1,
+        &transfer_args,
+        None,
+        false,
+    )?;
+
     let extract_script = format!(
         "set -e\n{GUEST_TARGET_PREFIX}\nnonce=\"$2\"\ncase \"$target\" in -*) target=\"./$target\" ;; esac\n\
-if [ \"$3\" = - ]; then archive=\"${{TMPDIR:-/tmp}}/.sw-sync-$nonce.tar.gz\"; else archive=\"$3\"; fi\n\
+archive=\"$3\"\n\
 stage=\"\"\n\
 sw_cleanup() {{ rm -f \"$archive\" \"$archive.ok\" || :; [ -n \"$stage\" ] && {{ chmod -R u+w \"$stage\" 2>/dev/null || :; rm -rf \"$stage\" || :; }}; }}\n\
 trap sw_cleanup EXIT\n\
-if [ \"$3\" = - ]; then (umask 077 && base64 -d > \"$archive\"); fi\n\
 got_bytes=$(wc -c < \"$archive\" | tr -d '[:space:]')\n\
 [ \"$got_bytes\" = \"$4\" ] || {{ echo \"sw dev sync: byte mismatch got=$got_bytes want=$4\" >&2; exit 65; }}\n\
 tmp=\"$archive\"\n{GUEST_SHA256_SNIPPET}\n\
@@ -337,54 +430,7 @@ mkdir \"$stage\"\n\
 [ -f \"$archive.ok\" ] || {{ echo \"sw dev sync: gzip decompression failed\" >&2; exit 1; }}\n\
 if [ \"$merge\" = 0 ]; then mv \"$stage\" \"$target\"; stage=\"\"; else cp -RPp \"$stage\"/. \"$target\"/; fi\n"
     );
-    let b64 = base64::engine::general_purpose::STANDARD;
     let total_len = archive.len().to_string();
-    let (archive_arg, stdin) = if archive.len() <= SINGLE_CALL_MAX_BYTES {
-        ("-".to_owned(), Some(b64.encode(&archive)))
-    } else {
-        let remote_tmp = format!("/tmp/.sw-sync-{nonce}.tar.gz");
-        let (init_st, _, init_err) = run_guest_sh(
-            ctx,
-            client,
-            target,
-            vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                "umask 077 && : > \"$1\"".to_owned(),
-                "sw-dev-sync-init".to_owned(),
-                remote_tmp.clone(),
-            ],
-            None,
-        )?;
-        if init_st != 0 {
-            return Err(CliError::new(
-                "SW_DEV_SYNC_FAILED",
-                format!("init remote archive failed: {}", init_err.trim()),
-            ));
-        }
-        for chunk in archive.chunks(SINGLE_CALL_MAX_BYTES) {
-            let (st, _, err) = run_guest_sh(
-                ctx,
-                client,
-                target,
-                vec![
-                    "sh".to_owned(),
-                    "-c".to_owned(),
-                    "base64 -d >> \"$1\"".to_owned(),
-                    "sw-dev-sync-chunk".to_owned(),
-                    remote_tmp.clone(),
-                ],
-                Some(b64.encode(chunk)),
-            )?;
-            if st != 0 {
-                return Err(CliError::new(
-                    "SW_DEV_SYNC_FAILED",
-                    format!("upload archive chunk failed: {}", err.trim()),
-                ));
-            }
-        }
-        (remote_tmp, None)
-    };
     let (status, _, stderr) = run_guest_sh(
         ctx,
         client,
@@ -396,11 +442,11 @@ if [ \"$merge\" = 0 ]; then mv \"$stage\" \"$target\"; stage=\"\"; else cp -RPp 
             "sw-dev-sync".to_owned(),
             guest_dir,
             nonce.to_owned(),
-            archive_arg,
+            remote_archive,
             total_len,
             sha256.clone(),
         ],
-        stdin,
+        None,
     )?;
     if status != 0 {
         let msg = if stderr.trim().is_empty() {
@@ -415,4 +461,161 @@ if [ \"$merge\" = 0 ]; then mv \"$stage\" \"$target\"; stage=\"\"; else cp -RPp 
         bytes: raw_bytes,
         sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use sw_client_cli_core::context::{CliCtx, CliIo};
+    use sw_client_cli_core::output::Format;
+    use sw_client_cli_core::process::ExecRunner;
+    use sw_client_core::PersistedArguments;
+
+    use super::*;
+    use crate::tests_dev::MockDaemon;
+
+    #[test]
+    fn sync_files_over_daemon_uses_transfer_not_inline_base64() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        // Write > 32 KiB of varied content so an inline base64 payload would exceed PersistedArguments::MAX.
+        let mut payload = Vec::with_capacity(48 * 1024);
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..(48 * 1024) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            payload.push((state >> 24) as u8);
+        }
+        sw_client_cli_core::fs::write_atomic(&repo.join("blob.bin"), &payload, 0o644, 0o755)
+            .expect("write blob");
+
+        let srv = MockDaemon::start(
+            dir.path(),
+            "dev-sync.sock",
+            vec![json!({
+                "machine": "docker/m1",
+                "provider_instance": "docker",
+                "fleet": { "name": "m1", "provider": "docker" },
+                "observed": "running"
+            })],
+        );
+        let client = DaemonClient::open(&srv.paths).expect("client");
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: sw_client_cli_core::context::GlobalOptions {
+                format: Format::Json,
+                output: "json".to_owned(),
+                no_color: true,
+                ..sw_client_cli_core::context::GlobalOptions::default()
+            },
+            daemon: srv.paths.clone(),
+            runner: Arc::new(ExecRunner),
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let summary = sync_files_over_daemon(
+            &mut ctx,
+            &client,
+            "docker/m1",
+            "~/work",
+            &repo,
+            &["blob.bin".to_owned()],
+        )
+        .expect("sync should succeed");
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.bytes, payload.len() as u64);
+
+        let intents = srv.captured_intents();
+        assert_eq!(intents.len(), 2);
+
+        let (transfer_cap, transfer_args) = &intents[0];
+        assert_eq!(transfer_cap, sw_names::MACHINE_TRANSFER_V1);
+        assert_eq!(transfer_args["direction"], "upload");
+        assert_eq!(transfer_args["machine"], "docker/m1");
+        let local_path = transfer_args["local_path"].as_str().expect("local_path");
+        let remote_path = transfer_args["remote_path"].as_str().expect("remote_path");
+        assert!(remote_path.starts_with("/tmp/.sw-sync-"));
+        assert!(
+            !Path::new(local_path).exists(),
+            "local temp archive should be cleaned up on drop"
+        );
+
+        let (exec_cap, exec_args) = &intents[1];
+        assert_eq!(exec_cap, sw_names::MACHINE_EXEC_V1);
+        assert!(
+            exec_args.get("stdin").is_none(),
+            "must not inline base64 stdin"
+        );
+        let exec_json = serde_json::to_string(exec_args).expect("encode exec args");
+        assert!(
+            exec_json.len() <= PersistedArguments::MAX,
+            "exec args must stay bounded ({} > {})",
+            exec_json.len(),
+            PersistedArguments::MAX
+        );
+        let argv = exec_args["argv"].as_array().expect("argv");
+        assert!(argv.iter().any(|v| v.as_str() == Some(remote_path)));
+        let script = argv[2].as_str().expect("script");
+        assert!(script.contains("trap sw_cleanup EXIT"));
+    }
+
+    #[test]
+    fn delete_remote_files_batches_250_long_paths_under_persisted_arguments_max() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srv = MockDaemon::start(dir.path(), "dev-delete-batch.sock", vec![]);
+        let client = DaemonClient::open(&srv.paths).expect("client");
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: sw_client_cli_core::context::GlobalOptions {
+                format: Format::Json,
+                output: "json".to_owned(),
+                no_color: true,
+                ..sw_client_cli_core::context::GlobalOptions::default()
+            },
+            daemon: srv.paths.clone(),
+            runner: Arc::new(ExecRunner),
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let paths: Vec<String> = (0..250)
+            .map(|i| format!("dir/{:03}/{}", i, "x".repeat(72)))
+            .collect();
+        assert!(paths.iter().all(|p| p.len() == 80));
+
+        delete_remote_files(&mut ctx, &client, "docker/m1", "~/work", &paths)
+            .expect("batched delete should succeed");
+
+        let intents = srv.captured_intents();
+        assert!(intents.len() >= 2, "expected multiple batches");
+        let mut seen = std::collections::BTreeSet::new();
+        for (cap, args) in &intents {
+            assert_eq!(cap, sw_names::MACHINE_EXEC_V1);
+            let encoded = serde_json::to_vec(args).expect("encode exec args");
+            assert!(
+                encoded.len() <= PersistedArguments::MAX,
+                "batch exceeded PersistedArguments::MAX ({} > {})",
+                encoded.len(),
+                PersistedArguments::MAX
+            );
+            assert!(
+                encoded.len() <= MAX_EXEC_ARGS_JSON_BYTES,
+                "batch exceeded budget ({} > {})",
+                encoded.len(),
+                MAX_EXEC_ARGS_JSON_BYTES
+            );
+            let argv = args["argv"].as_array().expect("argv");
+            for item in &argv[5..] {
+                seen.insert(item.as_str().expect("path str").to_owned());
+            }
+        }
+        assert_eq!(seen.len(), 250);
+    }
 }

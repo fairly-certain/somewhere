@@ -375,6 +375,7 @@ pub fn hash_dev_sync_entry(repo_root: &Path, rel: &str) -> CliResult<Option<DevS
             ));
         }
     };
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     loop {

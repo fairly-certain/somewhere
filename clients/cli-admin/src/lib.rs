@@ -414,6 +414,20 @@ mod tests {
             }
         };
 
+        let (index_head, index_body) = get_body("/").await;
+        assert!(
+            index_head.contains("200 OK"),
+            "unexpected status: {index_head}"
+        );
+        assert!(
+            index_body.contains("<title>Somewhere</title>"),
+            "dashboard root must serve clients/web/page.html"
+        );
+        assert!(
+            !index_body.contains("{{.Title}}") && !index_body.contains("{{range"),
+            "dashboard root must not contain unrendered Go template markers"
+        );
+
         let (head, body) = get_body("/healthz").await;
         assert!(head.contains("200 OK"), "unexpected status: {head}");
         let val: Value = serde_json::from_str(&body).expect("json");

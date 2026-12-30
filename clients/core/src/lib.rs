@@ -76,7 +76,9 @@ pub use crate::seat_auth::{
 };
 pub use crate::session::RetryPolicy;
 pub use crate::sse::Frame;
-pub use crate::store::{DaemonInfo, IntentRecord, IntentState};
+pub use crate::store::{
+    DaemonInfo, IntentRecord, IntentState, OversizeArguments, PersistedArguments,
+};
 pub use crate::transport::{
     ClientStream, ForeignConnector, ForeignStream, ForeignStreamConnector, Interrupter,
     StreamConnector, StreamError, UnixStreamConnector,

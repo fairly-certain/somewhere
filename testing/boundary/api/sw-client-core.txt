@@ -166,6 +166,7 @@ sw_client_core::CoreConfig.socket_path: String
 sw_client_core::CoreConfig.store_path: String
 sw_client_core::CoreConfig: struct CoreConfig {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 sw_client_core::CoreError: enum CoreError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error, uniffi::Error)]
+sw_client_core::CoreError: impl From<OversizeArguments> for CoreError
 sw_client_core::CoreError: impl From<SeatAuthError> for crate::CoreError
 sw_client_core::CoreError: impl From<rusqlite::Error> for CoreError
 sw_client_core::CoreError: impl From<sw_digest::CanonicalError> for CoreError
@@ -341,6 +342,9 @@ sw_client_core::OutputQuery.filter: Option<String>
 sw_client_core::OutputQuery.follow: bool
 sw_client_core::OutputQuery.since: Option<String>
 sw_client_core::OutputQuery: struct OutputQuery {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::OversizeArguments.bytes: usize
+sw_client_core::OversizeArguments.max: usize
+sw_client_core::OversizeArguments: struct OversizeArguments {}  #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 sw_client_core::P256Signer: trait P256Signer: Send + Sync
 sw_client_core::P256Signer: trait item fn sign_prehash_or_msg(&self, message: &[u8]) -> Result<Vec<u8>, SeatAuthError>
 sw_client_core::P256Signer: trait item fn spki_der(&self) -> Result<Vec<u8>, SeatAuthError>
@@ -435,6 +439,18 @@ sw_client_core::PendingDecision.save_pattern: Option<String>
 sw_client_core::PendingDecision.summary: String
 sw_client_core::PendingDecision.tree_root: String
 sw_client_core::PendingDecision: struct PendingDecision {}  #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+sw_client_core::PersistedArguments: impl AsRef<str> for PersistedArguments
+sw_client_core::PersistedArguments: impl PersistedArguments :: const MAX: usize = 16 * 1024
+sw_client_core::PersistedArguments: impl PersistedArguments :: fn as_str(&self) -> &str
+sw_client_core::PersistedArguments: impl PersistedArguments :: fn check(text: &str) -> std::result::Result<(), OversizeArguments>
+sw_client_core::PersistedArguments: impl PersistedArguments :: fn into_inner(self) -> String
+sw_client_core::PersistedArguments: impl PersistedArguments :: fn new(text: String) -> std::result::Result<Self, OversizeArguments>
+sw_client_core::PersistedArguments: impl TryFrom<String> for PersistedArguments
+sw_client_core::PersistedArguments: impl TryFrom<String> for PersistedArguments :: type Error = OversizeArguments
+sw_client_core::PersistedArguments: impl std::fmt::Display for PersistedArguments
+sw_client_core::PersistedArguments: impl std::ops::Deref for PersistedArguments
+sw_client_core::PersistedArguments: impl std::ops::Deref for PersistedArguments :: type Target = str
+sw_client_core::PersistedArguments: struct PersistedArguments(..)  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 sw_client_core::PreviewUrl.access: String
 sw_client_core::PreviewUrl.external_id: Option<String>
 sw_client_core::PreviewUrl.launch_url: Option<String>
@@ -1215,6 +1231,8 @@ sw_client_core::store::CachedView: struct CachedView {}  #[derive(Clone, Debug)]
 sw_client_core::store::DaemonInfo: pub use sw_client_core::DaemonInfo
 sw_client_core::store::IntentRecord: pub use sw_client_core::IntentRecord
 sw_client_core::store::IntentState: pub use sw_client_core::IntentState
+sw_client_core::store::OversizeArguments: pub use sw_client_core::OversizeArguments
+sw_client_core::store::PersistedArguments: pub use sw_client_core::PersistedArguments
 sw_client_core::store::Store: impl Store :: fn all(&self) -> Result<Vec<IntentRecord>>
 sw_client_core::store::Store: impl Store :: fn cache_view(&mut self, name: &str, page: &str, cursor: Option<&str>, fold: Option<&str>, body: &str, now: i64) -> Result<()>
 sw_client_core::store::Store: impl Store :: fn cached_fold(&self, name: &str) -> Result<Option<String>>
