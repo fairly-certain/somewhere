@@ -126,10 +126,18 @@ fn line(metric: &str, value: usize, files: usize) -> String {
 #[test]
 fn power_loss_sweep_every_file_at_every_distinct_boundary() {
     let files = Scenario::files(&fixtures()).expect("the fixtures folder");
+    let reports: Vec<SweepReport> = std::thread::scope(|scope| {
+        let runs: Vec<_> = files
+            .iter()
+            .map(|file| scope.spawn(move || sweep(file, SWEPT_AGAINST, POWER_LOSS)))
+            .collect();
+        runs.into_iter()
+            .map(|run| run.join().expect("the power-loss sweep thread"))
+            .collect()
+    });
     let (mut boundaries, mut kill_points, mut failures, mut lost, mut hot) = (0, 0, 0, 0, 0);
     let mut swept = Vec::new();
-    for file in &files {
-        let report = sweep(file, SWEPT_AGAINST, POWER_LOSS);
+    for report in reports {
         assert!(!report.blocked, "{} is blocked", report.scenario);
         let name = &report.scenario;
         assert!(

@@ -70,6 +70,8 @@ RUST_WORKSPACE_EXCLUDE := $(if $(filter Darwin,$(shell uname -s)),--exclude sw-g
 RUST_NEXTEST = $(eval RUST_NEXTEST := $(shell NEXTEST_VERSION="$(NEXTEST_VERSION)" tools/scripts/nextest.sh --quiet >/dev/null 2>&1 && echo 1))$(RUST_NEXTEST)
 RUST_TEST = $(if $(RUST_NEXTEST),cargo nextest run --locked,cargo test --locked)
 RUST_TEST_NOTE = $(if $(RUST_NEXTEST),:,NEXTEST_VERSION="$(NEXTEST_VERSION)" tools/scripts/nextest.sh || echo "$@: falls back to cargo test: no timeout for each test and no flaky check")
+RUST_FAULT_PROFILE ?= fast-test
+RUST_FAULT_PROFILE_FLAG = $(if $(RUST_NEXTEST),--cargo-profile $(RUST_FAULT_PROFILE),--profile $(RUST_FAULT_PROFILE))
 
 rust-clippy:
 	cargo clippy --workspace $(RUST_WORKSPACE_EXCLUDE) --all-targets --locked -- -D warnings
@@ -97,14 +99,14 @@ rust-sweep:
 	@$(RUST_TEST_NOTE)
 	reports="$$(mktemp -d)"; trap 'rm -rf "$$reports"' EXIT; \
 	export SOMEWHERE_SWEEP_REPORTS="$$reports" SOMEWHERE_SCORECARD="$(SCORECARD)" SOMEWHERE_SCORECARD_COMMIT="$(SCORECARD_COMMIT)" && \
-	{ $(RUST_TEST) -p sw-scenario --features faults --test sweep $(if $(RUST_NEXTEST),,--) sweep; files=$$?; } && \
-	$(RUST_TEST) -p sw-scenario --features faults --test sweep \
+	{ $(RUST_TEST) $(RUST_FAULT_PROFILE_FLAG) -p sw-scenario --features faults --test sweep $(if $(RUST_NEXTEST),,--) sweep; files=$$?; } && \
+	$(RUST_TEST) $(RUST_FAULT_PROFILE_FLAG) -p sw-scenario --features faults --test sweep \
 		$(if $(RUST_NEXTEST),--run-ignored only --no-capture sweep_total,-- --ignored --exact sweep_total --nocapture) && \
 	exit $$files
 	SOMEWHERE_SCORECARD="$(SCORECARD)" SOMEWHERE_SCORECARD_COMMIT="$(SCORECARD_COMMIT)" SOMEWHERE_SCORECARD_RUN=quick \
-		cargo test -p sw-core --locked --test step -- --nocapture
+		cargo test --profile "$(RUST_FAULT_PROFILE)" -p sw-core --locked --test step -- --nocapture
 	SOMEWHERE_SCORECARD="$(SCORECARD)" SOMEWHERE_SCORECARD_COMMIT="$(SCORECARD_COMMIT)" \
-		cargo test -p sw-provider-firecracker --locked --test kind -- published_clone_the_runtime_observes
+		cargo test --profile "$(RUST_FAULT_PROFILE)" -p sw-provider-firecracker --locked --test kind -- published_clone_the_runtime_observes
 
 rust-store-fixture:
 	@test -n "$(CUT)" || { echo "CUT names the cut, such as CUT=m6"; exit 2; }
@@ -112,9 +114,10 @@ rust-store-fixture:
 
 rust-power-loss:
 	@mkdir -p "$(dir $(SCORECARD))"
-	cargo test -p sw-power-loss --locked
+	@$(RUST_TEST_NOTE)
+	$(RUST_TEST) $(RUST_FAULT_PROFILE_FLAG) -p sw-power-loss
 	SOMEWHERE_SCORECARD="$(SCORECARD)" SOMEWHERE_SCORECARD_COMMIT="$(SCORECARD_COMMIT)" \
-		cargo test -p sw-scenario --locked --features faults --test storage_loss -- --nocapture
+		$(RUST_TEST) $(RUST_FAULT_PROFILE_FLAG) -p sw-scenario --features faults --test storage_loss $(if $(RUST_NEXTEST),--success-output immediate,-- --nocapture)
 
 rust-deny:
 	@cargo deny --version 2>/dev/null | grep -qx 'cargo-deny $(CARGO_DENY_VERSION)' || \

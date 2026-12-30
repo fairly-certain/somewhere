@@ -315,19 +315,70 @@ jobs:
         with:
           bun-version: 1.4.3
           no-cache: true
-      # The prebuilt cargo-deny the Makefile pins, checked by SHA-256. Without it rust-deny
-      # builds the same version from source, about 50 s of all 16 vCPUs.
-      - name: Read the cargo-deny pin
+      # The prebuilt cargo-deny and cargo-nextest the Makefile pins, checked by SHA-256.
+      # Without cargo-deny rust-deny builds from source (~50 s); without cargo-nextest
+      # rust-test falls back to serial cargo test binaries.
+      - name: Read the pinned Rust tool versions
         id: pins
-        run: echo "cargo-deny=$(sed -n 's/^CARGO_DENY_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
+        run: |
+          echo "cargo-deny=$(sed -n 's/^CARGO_DENY_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
+          echo "cargo-nextest=$(sed -n 's/^NEXTEST_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }}
+          tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }},cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
           fallback: none
-      - name: Rust workspace gates
+      - name: Format
+        run: make rust-fmt
+      - name: Clippy
+        run: make rust-clippy
+      - name: Workspace tests
         env:
           SOMEWHERE_ALLOW_NO_SYSTEMD_SCOPE: "1"
-        run: make rust
+        run: make rust-test
+      - name: Deny, boundary and contract check
+        run: make rust-deny rust-boundary rust-contract-check
+
+  # Heavy crash-sweep and SQLite power-loss fault-injection suites run in parallel with the
+  # main Rust workspace gates under fast-test (opt-level 2 + debug assertions) and cargo-nextest.
+  rust-faults:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: coreload-lite-16vcpu-32gb
+    timeout-minutes: 30
+    steps:
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap mold
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: "2.4.0"
+          cache-generation: v1-rust-faults
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
+      - name: Enable mbx Cargo shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          mbx setup
+          shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
+          test -x "${shim_dir}/cargo"
+          echo "${shim_dir}" >> "${GITHUB_PATH}"
+      - name: Read the cargo-nextest pin
+        id: pins
+        run: echo "cargo-nextest=$(sed -n 's/^NEXTEST_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
+          fallback: none
+      - name: Crash sweep
+        run: make rust-sweep
+      - name: Power-loss sweep
+        run: make rust-power-loss
 
   # Contract drift, cross-version wire/manifest compatibility, and the cut gates against
   # the Rust swd run in parallel with the Rust workspace gates to cut CI wall time.

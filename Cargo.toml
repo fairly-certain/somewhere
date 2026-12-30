@@ -184,21 +184,24 @@ codegen-units = 1
 # perf, heaptrack and dhat runs need symbols.
 debug = "line-tables-only"
 
-# Dev and test builds keep line tables only, and none for dependencies: a panic and a
-# backtrace still name the file and line, while target/ and the link shrink
-# (development-loop-plan.md, phase 3). A debugger that needs variables and types builds with
-# --profile debugger.
+# Dev and test builds keep line tables only, and optimise external dependencies at level 2
+# without debug info: workspace crates stay unoptimised so incremental edits link quickly,
+# backtraces still name the file and line, and SQLite/serde/proptest-heavy test loops run
+# several times faster. A debugger that needs unoptimised dependencies and full variables
+# builds with --profile debugger.
 [profile.dev]
 debug = "line-tables-only"
 [profile.dev.package."*"]
+opt-level = 2
 debug = false
 
-# A dev build with full debug information for every crate, dependencies included:
+# A dev build with full debug information and unoptimised dependencies:
 # cargo build --profile debugger, into target/debugger.
 [profile.debugger]
 inherits = "dev"
 debug = true
 [profile.debugger.package."*"]
+opt-level = 0
 debug = true
 
 # SHA-256 at full speed in debug builds. forged hashes a provider bundle's executable as it
@@ -251,3 +254,14 @@ opt-level = "z"
 inherits = "dist"
 lto = false
 codegen-units = 16
+
+# Fast optimised test profile for heavy fault-injection, crash-sweep and power-loss suites:
+# keeps debug assertions and overflow checks on while optimising workspace crates without
+# LTO so multi-thousand-cut SQLite and kernel simulations finish in seconds rather than
+# minutes.
+[profile.fast-test]
+inherits = "dev"
+opt-level = 2
+codegen-units = 16
+debug-assertions = true
+overflow-checks = true
