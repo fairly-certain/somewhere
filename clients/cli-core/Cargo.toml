@@ -25,6 +25,7 @@ sw-client-core = { path = "../core" }
 sw-config = { path = "../../core/config" }
 sw-contract = { path = "../../core/contract" }
 sw-digest = { path = "../../core/digest" }
+sw-hostfile = { path = "../../core/hostfile" }
 sw-ident = { path = "../../core/ident" }
 sw-intent-types = { path = "../../core/intent-types" }
 sw-names = { path = "../../core/names" }

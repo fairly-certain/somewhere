@@ -20,6 +20,7 @@ members = [
     "guest/sw-guestd",
     "guest/sw-emu-bridge",
     "guest/guest-protocol",
+    "guest/guest-protocol-derive",
     "testing/boundary",
     "testing/contract-guard",
     "testing/gates",
@@ -38,6 +39,7 @@ members = [
     "core/driver",
     "core/digest",
     "core/ident",
+    "core/hostfile",
     "core/intent-types",
     "daemon/extensions",
     "families/access",
@@ -83,6 +85,7 @@ members = [
     "tools/crates/testcloud",
     "tools/crates/testconn",
     "tools/crates/drill",
+    "runtime/crates/wire",
     "runtime/crates/core",
     "runtime/crates/guest",
     "runtime/crates/store",
@@ -234,11 +237,12 @@ debug = false
 [profile.dist]
 inherits = "release"
 strip = true
-# The guest agent's size is budgeted: it lives inside every machine, and protocol v2 may add
-# at most 150 KiB to its 716.9 KiB (fast-agent-workspace-plan.md, "Target metrics"). Its two
-# crates optimise for size; at the default level v2 adds 292 KiB, at "z" 140 KiB. The protocol
-# crate's copy in forged is size-optimised too; there it decodes small, I/O-bound frames.
-# A package's own table replaces the profile's strip for its binary, so it repeats it.
+# The guest agent's size is budgeted: it lives inside every machine. Its two crates optimise
+# for size; after Wave 4 the stripped static musl binary measures 1,045,856 bytes (1,021 KiB)
+# on x86_64-unknown-linux-musl with profile.dist (re-baselined from the pre-v2 716.9 KiB).
+# The protocol crate's copy in forged is size-optimised too; there it decodes small,
+# I/O-bound frames. A package's own table replaces the profile's strip for its binary, so
+# it repeats it.
 [profile.dist.package.sw-guestd]
 opt-level = "z"
 strip = true

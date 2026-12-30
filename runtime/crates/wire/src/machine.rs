@@ -138,7 +138,7 @@ impl LaunchAttempt {
 /// Paged launch history response (`GET /v1/launches/page`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchPage {
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(deserialize_with = "crate::null_as_default")]
     pub attempts: Vec<LaunchAttempt>,
     pub through: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,7 +246,7 @@ pub struct Observation {
 pub struct Observations {
     pub started_at: Timestamp,
     pub completed_at: Timestamp,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(deserialize_with = "crate::null_as_default")]
     pub machines: Vec<Observation>,
 }
 
@@ -303,19 +303,19 @@ pub struct GenerationClone {
     pub candidate_id: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub source_filesystems: Vec<CleanRootRecord>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub filesystems: Vec<CleanRootRecord>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub volume_ids: Vec<String>,
@@ -327,7 +327,7 @@ pub struct GenerationClone {
     pub root: Option<RootDiskRecord>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub data: Vec<DataVolumeRecord>,
@@ -390,7 +390,7 @@ pub struct MachineCapture {
     pub generation_id: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub snapshots: Vec<VolumeCheckpoint>,
@@ -477,3 +477,43 @@ pub struct DestroyRequest {
 /// Convenience alias referencing `DiskGeneration` / `VolumeCloneOriginRecord`.
 #[allow(dead_code)]
 fn _wire_refs(_: &DiskGeneration, _: &VolumeCloneOriginRecord) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_page_requires_attempts_key_and_accepts_empty_or_null() {
+        let missing = serde_json::from_str::<LaunchPage>(r#"{"through": 42}"#);
+        assert!(
+            missing.is_err(),
+            "missing `attempts` key must fail decoding instead of defaulting to empty"
+        );
+
+        let empty: LaunchPage =
+            serde_json::from_str(r#"{"attempts": [], "through": 42}"#).expect("empty array");
+        assert!(empty.attempts.is_empty());
+
+        let null: LaunchPage =
+            serde_json::from_str(r#"{"attempts": null, "through": 42}"#).expect("explicit null");
+        assert!(null.attempts.is_empty());
+    }
+
+    #[test]
+    fn observations_requires_machines_key_and_accepts_empty_or_null() {
+        let base = r#""started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:00:01Z""#;
+        let missing = serde_json::from_str::<Observations>(&format!("{{{base}}}"));
+        assert!(
+            missing.is_err(),
+            "missing `machines` key must fail decoding instead of defaulting to empty"
+        );
+
+        let empty: Observations =
+            serde_json::from_str(&format!(r#"{{{base},"machines":[]}}"#)).expect("empty array");
+        assert!(empty.machines.is_empty());
+
+        let null: Observations =
+            serde_json::from_str(&format!(r#"{{{base},"machines":null}}"#)).expect("explicit null");
+        assert!(null.machines.is_empty());
+    }
+}

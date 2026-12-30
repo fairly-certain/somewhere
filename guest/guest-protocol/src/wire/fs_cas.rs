@@ -1,79 +1,43 @@
 //! Typed protocol v2 wire bodies for incremental content-addressed tree sync (`cas.*`).
 
-use crate::json::Value;
-use crate::jsonw::{self, DecodeError, Members, ObjectWriter};
-use crate::wire::{Method, Wire, each, u32_field};
+use sw_guest_protocol_derive::Wire;
+
+use crate::wire::Method;
 
 /// Fixed chunk size for content-addressed tree sync (256 KiB).
 pub const CAS_CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum raw chunk size accepted by `cas.put` (1 MiB).
 pub const MAX_CAS_PUT_BYTES: usize = 1 << 20;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas manifest entry")]
 pub struct CasManifestEntry {
     pub path: String,
+    #[wire(default)]
     pub size: u64,
+    #[wire(u32, default = "0o644")]
     pub mode: u32,
     pub sha256: String,
     pub chunks: Vec<String>,
 }
 
-impl CasManifestEntry {
-    fn encode_obj(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("path", &self.path)
-            .u64("size", self.size)
-            .u64("mode", u64::from(self.mode))
-            .str("sha256", &self.sha256)
-            .strs("chunks", &self.chunks)
-            .finish()
-    }
-
-    fn decode_obj(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas manifest entry")?;
-        Ok(Self {
-            path: m.string("path")?,
-            size: m.u64("size")?.unwrap_or(0),
-            mode: u32_field(&mut m, "mode")?.unwrap_or(0o644),
-            sha256: m.string("sha256")?,
-            chunks: m.strs("chunks")?.unwrap_or_default(),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.manifest", deny_unknown)]
 pub struct CasManifestReq {
     pub root: String,
+    #[wire(u32, default = "50_000")]
     pub max_entries: u32,
+    #[wire(u32, default = "CAS_CHUNK_BYTES as u32")]
     pub chunk_size: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.manifest response")]
 pub struct CasManifestResp {
     pub entries: Vec<CasManifestEntry>,
+    #[wire(default)]
     pub total_bytes: u64,
     pub truncated: bool,
-}
-
-impl Wire for CasManifestReq {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .u64("max_entries", u64::from(self.max_entries))
-            .u64("chunk_size", u64::from(self.chunk_size))
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.manifest")?;
-        let req = Self {
-            root: m.string("root")?,
-            max_entries: u32_field(&mut m, "max_entries")?.unwrap_or(50_000),
-            chunk_size: u32_field(&mut m, "chunk_size")?.unwrap_or(CAS_CHUNK_BYTES as u32),
-        };
-        m.deny_unknown()?;
-        Ok(req)
-    }
 }
 
 impl Method for CasManifestReq {
@@ -81,55 +45,17 @@ impl Method for CasManifestReq {
     type Reply = CasManifestResp;
 }
 
-impl Wire for CasManifestResp {
-    fn encode(&self) -> Vec<u8> {
-        let entries = jsonw::array(&self.entries, CasManifestEntry::encode_obj);
-        ObjectWriter::new()
-            .raw("entries", &entries)
-            .u64("total_bytes", self.total_bytes)
-            .bool("truncated", self.truncated)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.manifest response")?;
-        let entries = each(m.array("entries")?, CasManifestEntry::decode_obj)?;
-        Ok(Self {
-            entries,
-            total_bytes: m.u64("total_bytes")?.unwrap_or(0),
-            truncated: m.flag("truncated")?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.missing", deny_unknown)]
 pub struct CasMissingReq {
     pub root: String,
     pub digests: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.missing response")]
 pub struct CasMissingResp {
     pub missing: Vec<String>,
-}
-
-impl Wire for CasMissingReq {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .strs("digests", &self.digests)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.missing")?;
-        let req = Self {
-            root: m.string("root")?,
-            digests: m.strs("digests")?.unwrap_or_default(),
-        };
-        m.deny_unknown()?;
-        Ok(req)
-    }
 }
 
 impl Method for CasMissingReq {
@@ -137,233 +63,79 @@ impl Method for CasMissingReq {
     type Reply = CasMissingResp;
 }
 
-impl Wire for CasMissingResp {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new().strs("missing", &self.missing).finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.missing response")?;
-        Ok(Self {
-            missing: m.strs("missing")?.unwrap_or_default(),
-        })
-    }
-}
-
 /// Metadata header for binary `cas.put` calls (`CALL_BIN`).
 ///
 /// The raw chunk bytes follow this JSON object in the binary envelope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.put", deny_unknown)]
 pub struct CasPutBinMeta {
     pub root: String,
     pub digest: String,
 }
 
-impl Wire for CasPutBinMeta {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .str("digest", &self.digest)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.put")?;
-        let req = Self {
-            root: m.string("root")?,
-            digest: m.string("digest")?,
-        };
-        m.deny_unknown()?;
-        Ok(req)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.put response")]
 pub struct CasPutResp {
     pub stored: bool,
+    #[wire(default)]
     pub size: u64,
 }
 
-impl Wire for CasPutResp {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .bool("stored", self.stored)
-            .u64("size", self.size)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.put response")?;
-        Ok(Self {
-            stored: m.flag("stored")?,
-            size: m.u64("size")?.unwrap_or(0),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas apply file", deny_unknown)]
 pub struct CasApplyFile {
     pub path: String,
+    #[wire(default)]
     pub size: u64,
+    #[wire(u32, default = "0o644")]
     pub mode: u32,
     pub sha256: String,
     pub chunks: Vec<String>,
     pub base_sha256: Option<String>,
 }
 
-impl CasApplyFile {
-    fn encode_obj(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("path", &self.path)
-            .u64("size", self.size)
-            .u64("mode", u64::from(self.mode))
-            .str("sha256", &self.sha256)
-            .strs("chunks", &self.chunks)
-            .opt_str("base_sha256", self.base_sha256.as_deref())
-            .finish()
-    }
-
-    fn decode_obj(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas apply file")?;
-        let item = Self {
-            path: m.string("path")?,
-            size: m.u64("size")?.unwrap_or(0),
-            mode: u32_field(&mut m, "mode")?.unwrap_or(0o644),
-            sha256: m.string("sha256")?,
-            chunks: m.strs("chunks")?.unwrap_or_default(),
-            base_sha256: m.str("base_sha256")?,
-        };
-        m.deny_unknown()?;
-        Ok(item)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas delete entry", deny_unknown)]
 pub struct CasDeleteEntry {
     pub path: String,
     pub base_sha256: String,
 }
 
-impl CasDeleteEntry {
-    fn encode_obj(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("path", &self.path)
-            .str("base_sha256", &self.base_sha256)
-            .finish()
-    }
-
-    fn decode_obj(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas delete entry")?;
-        let item = Self {
-            path: m.string("path")?,
-            base_sha256: m.string("base_sha256")?,
-        };
-        m.deny_unknown()?;
-        Ok(item)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas conflict")]
 pub struct CasConflict {
     pub path: String,
     pub reason: String,
     pub target_sha256: Option<String>,
 }
 
-impl CasConflict {
-    fn encode_obj(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("path", &self.path)
-            .str("reason", &self.reason)
-            .opt_str("target_sha256", self.target_sha256.as_deref())
-            .finish()
-    }
-
-    fn decode_obj(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas conflict")?;
-        Ok(Self {
-            path: m.string("path")?,
-            reason: m.string("reason")?,
-            target_sha256: m.str("target_sha256")?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.apply", deny_unknown)]
 pub struct CasApplyReq {
     pub root: String,
     pub files: Vec<CasApplyFile>,
     pub deletes: Vec<CasDeleteEntry>,
     /// `"fail"` (default), `"overwrite"`, or `"keep_both"`.
+    #[wire(default = "\"fail\".to_owned()")]
     pub conflict_policy: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Wire)]
+#[wire(context = "cas.apply response")]
 pub struct CasApplyResp {
     pub applied: bool,
+    #[wire(u32, default)]
     pub written: u32,
+    #[wire(u32, default)]
     pub unchanged: u32,
+    #[wire(u32, default)]
     pub deleted: u32,
     pub conflicts: Vec<CasConflict>,
-}
-
-impl Wire for CasApplyReq {
-    fn encode(&self) -> Vec<u8> {
-        let files = jsonw::array(&self.files, CasApplyFile::encode_obj);
-        let deletes = jsonw::array(&self.deletes, CasDeleteEntry::encode_obj);
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .raw("files", &files)
-            .raw("deletes", &deletes)
-            .str("conflict_policy", &self.conflict_policy)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.apply")?;
-        let files = each(m.array("files")?, CasApplyFile::decode_obj)?;
-        let deletes = each(m.array("deletes")?, CasDeleteEntry::decode_obj)?;
-        let req = Self {
-            root: m.string("root")?,
-            files,
-            deletes,
-            conflict_policy: m
-                .str("conflict_policy")?
-                .unwrap_or_else(|| "fail".to_owned()),
-        };
-        m.deny_unknown()?;
-        Ok(req)
-    }
 }
 
 impl Method for CasApplyReq {
     const NAME: &'static str = "cas.apply";
     type Reply = CasApplyResp;
-}
-
-impl Wire for CasApplyResp {
-    fn encode(&self) -> Vec<u8> {
-        let conflicts = jsonw::array(&self.conflicts, CasConflict::encode_obj);
-        ObjectWriter::new()
-            .bool("applied", self.applied)
-            .u64("written", u64::from(self.written))
-            .u64("unchanged", u64::from(self.unchanged))
-            .u64("deleted", u64::from(self.deleted))
-            .raw("conflicts", &conflicts)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "cas.apply response")?;
-        let conflicts = each(m.array("conflicts")?, CasConflict::decode_obj)?;
-        Ok(Self {
-            applied: m.flag("applied")?,
-            written: u32_field(&mut m, "written")?.unwrap_or(0),
-            unchanged: u32_field(&mut m, "unchanged")?.unwrap_or(0),
-            deleted: u32_field(&mut m, "deleted")?.unwrap_or(0),
-            conflicts,
-        })
-    }
 }
 
 #[cfg(test)]

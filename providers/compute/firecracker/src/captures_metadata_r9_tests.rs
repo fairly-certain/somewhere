@@ -60,7 +60,29 @@ fn r9_legacy_unbound_sidecar_ignored_and_reconcile_create_restore_checks_machine
         "stage": "ready",
         "publication_id": "",
         "candidate_id": "",
-        "source": {"id": gen_id, "machine": {"id": src_id, "spec": {"image_sha256": ""}}},
+        "source": {
+            "id": gen_id,
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
+        },
         "machine": legacy_vm,
         "request": {"request_id": "11111111111111111111111111111111"}
     }));
@@ -115,7 +137,29 @@ fn r9_legacy_unbound_sidecar_ignored_and_reconcile_create_restore_checks_machine
         "stage": "ready",
         "publication_id": "",
         "candidate_id": "",
-        "source": {"id": gen_id, "machine": {"id": src_id, "spec": {"image_sha256": ""}}},
+        "source": {
+            "id": gen_id,
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
+        },
         "machine": old_clone_vm,
         "request": {"request_id": mismatch_req_id}
     }));
@@ -124,7 +168,29 @@ fn r9_legacy_unbound_sidecar_ignored_and_reconcile_create_restore_checks_machine
         "stage": "ready",
         "publication_id": "",
         "candidate_id": "",
-        "source": {"id": gen_id, "machine": {"id": src_id, "spec": {"image_sha256": ""}}},
+        "source": {
+            "id": gen_id,
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
+        },
         "machine": new_replacement_vm,
         "request": {"request_id": "99999999999999999999999999999999"}
     }));
@@ -190,7 +256,29 @@ fn r9_legacy_unbound_sidecar_ignored_and_reconcile_create_restore_checks_machine
         "stage": "ready",
         "publication_id": "",
         "candidate_id": "",
-        "source": {"id": gen_id, "machine": {"id": src_id, "spec": {"image_sha256": ""}}},
+        "source": {
+            "id": gen_id,
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
+        },
         "machine": alloc_vm,
         "request": {"request_id": create_req_id}
     }));
@@ -302,7 +390,29 @@ fn r10_reconcile_create_and_restore_do_not_overwrite_existing_sidecar() {
         "stage": "ready",
         "publication_id": "",
         "candidate_id": "",
-        "source": {"id": gen_id, "machine": {"id": src_id, "spec": {"image_sha256": ""}}},
+        "source": {
+            "id": gen_id,
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
+        },
         "machine": alloc_vm,
         "request": {"request_id": alloc_req_id}
     }));
@@ -337,7 +447,29 @@ fn r10_reconcile_create_and_restore_do_not_overwrite_existing_sidecar() {
         "stage": "ready",
         "publication_id": "",
         "candidate_id": "",
-        "source": {"id": gen_id, "machine": {"id": src_id, "spec": {"image_sha256": ""}}},
+        "source": {
+            "id": gen_id,
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
+        },
         "machine": restore_vm,
         "request": {"request_id": restore_req_id}
     }));

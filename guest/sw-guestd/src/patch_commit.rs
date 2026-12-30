@@ -7,11 +7,10 @@
 //! in the refusal.
 
 use crate::fs_patch::{Staged, read_entry};
-use crate::fsys::{self, Stat};
+use crate::fsys::{self, Durability, Stat};
 use crate::patch_ops::{Refused, error};
 use crate::path_guard;
 use std::fs::File;
-use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,37 +44,6 @@ fn settle(file: &File, fd: &OwnedFd, old: Option<&Stat>) -> std::io::Result<()> 
     file.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
-/// Writes `data` to a new temporary file beside `name`; returns its name and identity.
-fn write_temporary(
-    dir: &OwnedFd,
-    name: &str,
-    data: &[u8],
-    old: Option<&Stat>,
-    sync: bool,
-) -> std::io::Result<(String, (u64, u64))> {
-    let mut stem = name.to_owned();
-    while stem.len() > 200 {
-        stem.pop();
-    }
-    let serial = TEMPORARY.fetch_add(1, Ordering::Relaxed);
-    let temporary = format!(".{stem}.forge-{}-{serial}.tmp", std::process::id());
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-    let fd = fsys::openat(dir, &temporary, flags, 0o600)?;
-    let mut file = File::from(fd.try_clone()?);
-    let written = file
-        .write_all(data)
-        .and_then(|()| settle(&file, &fd, old))
-        .and_then(|()| if sync { file.sync_all() } else { Ok(()) })
-        .and_then(|()| fsys::fstat(&fd));
-    match written {
-        Ok(stat) => Ok((temporary, stat.id)),
-        Err(e) => {
-            let _ = fsys::unlinkat(dir, &temporary);
-            Err(e)
-        }
-    }
-}
-
 /// Installs `data` as `name`. With `replace` it renames over the entry; without, the rename
 /// fails with `EEXIST` if anything has appeared there. Returns the installed file's identity.
 pub(crate) fn install(
@@ -86,17 +54,26 @@ pub(crate) fn install(
     replace: bool,
     sync: bool,
 ) -> std::io::Result<(u64, u64)> {
-    let (temporary, id) = write_temporary(dir, name, data, old, sync)?;
-    let renamed = if replace {
-        fsys::renameat(dir, &temporary, name)
-    } else {
-        fsys::rename_noreplace(dir, &temporary, name)
-    };
-    if let Err(e) = renamed {
-        let _ = fsys::unlinkat(dir, &temporary);
-        return Err(e);
+    let mut stem = name.to_owned();
+    while stem.len() > 200 {
+        stem.pop();
     }
-    Ok(id)
+    let serial = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    let temporary = format!(".{stem}.forge-{}-{serial}.tmp", std::process::id());
+    let durability = if sync {
+        Durability::SyncAll
+    } else {
+        Durability::None
+    };
+    fsys::publish_atomic(
+        dir,
+        &temporary,
+        name,
+        data,
+        replace,
+        durability,
+        |file, fd| settle(file, fd, old),
+    )
 }
 
 /// What the batch did to one staged file: its index and the identity of the file it installed

@@ -16,8 +16,8 @@ use sw_machined_guest::{
 };
 use zeroize::Zeroizing;
 
+use crate::cli::required_arg;
 use crate::cli::{Ctx, socket_of};
-use crate::dispatch_runtime::required_arg;
 use crate::guest_stream::{GuestTarget, with_guest_stream};
 use crate::output::write_structured;
 

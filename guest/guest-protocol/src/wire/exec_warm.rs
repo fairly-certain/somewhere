@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use sw_guest_protocol_derive::Wire;
+
 use super::{Method, Problem, Wire, each};
 use crate::json::Value;
 use crate::jsonw::{DecodeError, Members, ObjectWriter, array};
@@ -12,10 +14,12 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 64 << 10;
 pub const MAX_OUTPUT_BYTES_CAP: u64 = 1 << 20;
 pub const MAX_STEPS: usize = 32;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "exec.warm step", deny_unknown)]
 pub struct Step {
     pub argv: Vec<String>,
     /// Added over the request's environment.
+    #[wire(skip_empty)]
     pub env: BTreeMap<String, String>,
     /// Overrides the request's per-step timeout.
     pub timeout_ms: Option<u64>,
@@ -40,11 +44,14 @@ pub struct ExecRequest {
 
 /// One step's outcome. `exit_code` is 128 plus the signal for a killed step and -1 for a step
 /// that did not start (`error` says why).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "exec.warm step result")]
 pub struct StepResult {
     pub argv: Vec<String>,
+    #[wire(default = "-1")]
     pub exit_code: i64,
     pub timed_out: bool,
+    #[wire(default)]
     pub duration_ms: u64,
     pub stdout: String,
     pub stderr: String,
@@ -53,7 +60,8 @@ pub struct StepResult {
     pub error: Option<Problem>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "exec.warm response")]
 pub struct ExecResponse {
     pub steps: Vec<StepResult>,
     /// Every step ran and exited 0.
@@ -64,31 +72,6 @@ pub struct ExecResponse {
 impl Method for ExecRequest {
     const NAME: &'static str = "exec.warm";
     type Reply = ExecResponse;
-}
-
-impl Step {
-    fn encode(&self) -> Vec<u8> {
-        let mut o = ObjectWriter::new();
-        o.strs("argv", &self.argv);
-        if !self.env.is_empty() {
-            o.map("env", &self.env);
-        }
-        o.opt_u64("timeout_ms", self.timeout_ms)
-            .opt_str("directory", self.directory.as_deref())
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "exec.warm step")?;
-        let step = Self {
-            argv: m.strs("argv")?.unwrap_or_default(),
-            env: m.map("env")?,
-            timeout_ms: m.u64("timeout_ms")?,
-            directory: m.str("directory")?,
-        };
-        m.deny_unknown()?;
-        Ok(step)
-    }
 }
 
 impl Wire for ExecRequest {
@@ -157,51 +140,7 @@ impl Wire for ExecRequest {
 impl StepResult {
     /// The step as it is encoded in a response, so a guest can budget a reply.
     pub fn encode(&self) -> Vec<u8> {
-        let mut o = ObjectWriter::new();
-        o.strs("argv", &self.argv)
-            .i64("exit_code", self.exit_code)
-            .bool("timed_out", self.timed_out)
-            .u64("duration_ms", self.duration_ms)
-            .str("stdout", &self.stdout)
-            .str("stderr", &self.stderr)
-            .bool("stdout_truncated", self.stdout_truncated)
-            .bool("stderr_truncated", self.stderr_truncated);
-        Problem::put(&mut o, "error", &self.error);
-        o.finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "exec.warm step result")?;
-        Ok(Self {
-            argv: m.strs("argv")?.unwrap_or_default(),
-            exit_code: m.i64("exit_code")?.unwrap_or(-1),
-            timed_out: m.flag("timed_out")?,
-            duration_ms: m.u64("duration_ms")?.unwrap_or(0),
-            stdout: m.string("stdout")?,
-            stderr: m.string("stderr")?,
-            stdout_truncated: m.flag("stdout_truncated")?,
-            stderr_truncated: m.flag("stderr_truncated")?,
-            error: Problem::take(&mut m, "error")?,
-        })
-    }
-}
-
-impl Wire for ExecResponse {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .raw("steps", &array(&self.steps, StepResult::encode))
-            .bool("ok", self.ok)
-            .u64("duration_ms", self.duration_ms)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "exec.warm response")?;
-        Ok(Self {
-            steps: each(m.array("steps")?, StepResult::decode)?,
-            ok: m.flag("ok")?,
-            duration_ms: m.u64("duration_ms")?.unwrap_or(0),
-        })
+        Wire::encode(self)
     }
 }
 

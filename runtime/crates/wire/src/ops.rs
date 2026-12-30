@@ -139,9 +139,9 @@ pub struct NetworkInventoryRecord {
     pub service: Option<NetworkServicesRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<NetworkTopologyRecord>,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub active_leases: Vec<NetworkLeaseRecord>,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub leases: Vec<NetworkLeaseRecord>,
 }
 
@@ -174,7 +174,7 @@ pub struct GuestInstanceBinding {
 pub struct GuestInstanceIdentity {
     pub binding: GuestInstanceBinding,
     pub guest_machine_id: String,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub public_keys: BTreeMap<String, String>,
 }
 
@@ -263,13 +263,13 @@ pub struct ResumeRecord {
 pub struct DestructionReservationRecord {
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub disk_generations: Vec<DiskGenerationRecord>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub data_volumes: Vec<DataVolumeRecord>,
@@ -283,7 +283,7 @@ pub struct DestructionReservationRecord {
     pub identity: Option<HostIdentityRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<NetworkLeaseRecord>,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub attempt_ids: Vec<String>,
     pub stage: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

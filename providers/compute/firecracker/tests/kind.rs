@@ -24,8 +24,8 @@ use sw_compute::{
 use sw_conformance::{self as conformance, Harness, Line, Outcome};
 use sw_kernel_types::{CapabilityName, Disposition, EffectFuture, OperationId, RestartCount};
 use sw_provider_firecracker::wire::{
-    ApiError, CloneStage, GenerationClone, LaunchAttempt, LaunchPage, Observations, Status,
-    StopReceipt,
+    ApiError, CloneStage, GenerationClone, GenerationCloneExt as _, LaunchAttempt, LaunchPage,
+    Observations, Status, StatusExt as _, StopReceipt,
 };
 use sw_provider_firecracker::{Runtime, RuntimeError, generation, request_id};
 
@@ -198,7 +198,7 @@ fn every_recorded_exchange_decodes_as_the_kinds_wire_types() {
         .iter()
         .find(|c| c.publication().is_some())
         .expect("the published clone");
-    assert_eq!(int_0006.stage, CloneStage::Ready);
+    assert_eq!(int_0006.clone_stage(), CloneStage::Ready);
     assert_eq!(int_0006.machine.spec.purpose, "generation-clone");
     assert_eq!(
         published
@@ -216,7 +216,7 @@ fn every_recorded_exchange_decodes_as_the_kinds_wire_types() {
         "a verification clone names its candidate and no publication"
     );
     assert!(
-        clones.iter().any(|c| c.stage != CloneStage::Ready),
+        clones.iter().any(|c| c.clone_stage() != CloneStage::Ready),
         "a clone still being made"
     );
 

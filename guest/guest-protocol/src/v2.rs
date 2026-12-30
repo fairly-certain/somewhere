@@ -757,4 +757,16 @@ mod tests {
         assert_eq!(meta, b"{}");
         assert_eq!(body.len(), exact_raw.len());
     }
+
+    #[test]
+    fn readme_documents_all_capabilities() {
+        let readme = include_str!("../../sw-guestd/README.md");
+        for cap in CAPABILITIES {
+            let token = format!("`{cap}`");
+            assert!(
+                readme.contains(&token),
+                "guest/sw-guestd/README.md is missing capability {token}"
+            );
+        }
+    }
 }

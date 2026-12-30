@@ -19,7 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use sw_compute::{CloneSource, Provenance};
 
 use crate::runtime_id;
-use crate::wire::{CloneStage, GENERATION_CLONE, GenerationClone, MachineCapture, Observation};
+use crate::wire::{
+    CloneStage, GENERATION_CLONE, GenerationClone, GenerationCloneExt as _, MachineCapture,
+    Observation,
+};
 
 /// One machine the instance manages: the runtime's observation of it, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +126,7 @@ pub(crate) fn with_copies(
         .map(|id| (id.clone(), Provenance::ConfiguredImport))
         .collect();
     for clone in clones {
-        if clone.stage == CloneStage::Ready
+        if clone.clone_stage() == CloneStage::Ready
             && let Some(publication) = clone.publication()
         {
             provenance_by_id.insert(
@@ -144,7 +147,7 @@ pub(crate) fn with_copies(
         let mut added = false;
         for clone in clones {
             if clone.publication().is_some()
-                || clone.stage != CloneStage::Ready
+                || clone.clone_stage() != CloneStage::Ready
                 || provenance_by_id.contains_key(&clone.machine.id)
             {
                 continue;
@@ -291,7 +294,7 @@ fn published_and_configured(
                         clone: clone.id.clone(),
                     });
                 }
-                if clone.stage != CloneStage::Ready {
+                if clone.clone_stage() != CloneStage::Ready {
                     continue;
                 }
                 Provenance::PublishedClone(clone_source(clone, publication))
@@ -438,7 +441,11 @@ mod tests {
     #[test]
     fn a_retired_published_clone_is_not_listed() {
         let mut observed = observed();
-        observation(&mut observed, PUBLISHED)["retirement"] = json!({"stage": "retired"});
+        let retired_machine = observation(&mut observed, PUBLISHED)["machine"].clone();
+        observation(&mut observed, PUBLISHED)["retirement"] = json!({
+            "machine": retired_machine,
+            "request_id": "face000000000000000000000000006c"
+        });
         assert_eq!(read(&[], observed, clones()), Ok(Vec::new()));
     }
 

@@ -12,7 +12,7 @@ use sw_machined_guest::{
 };
 
 use crate::cli::Ctx;
-use crate::dispatch_runtime::required_arg;
+use crate::cli::required_arg;
 use crate::output::{write_line, write_structured};
 use crate::role;
 use crate::verify_bin::{BinaryKind, verify_binary};

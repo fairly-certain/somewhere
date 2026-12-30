@@ -17,18 +17,16 @@
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sw_compute::{
-    Action, CaptureId, CaptureReceipt, CaptureRequest, Captures, ExportedCapture, ImportedCapture,
-    LookupContext, OperationContext, ProviderError, ProviderRefusal, Resource, ResourceGeneration,
-    RestoreInto, Spec, Standing, Verb, reason,
+    Action, CaptureId, CaptureReceipt, CaptureRequest, OperationContext, ProviderError,
+    ProviderRefusal, Resource, ResourceGeneration, RestoreInto, Spec, Standing, Verb, reason,
 };
-use sw_kernel_types::{Disposition, EffectFuture, Observation as KernelObservation};
 
 use crate::client::RuntimeError;
 use crate::instance::{Firecracker, generation, request_id, state};
 use crate::members::Member;
 use crate::wire::{
-    CaptureRequest as Asked, CloneRequest, CloneStage, MachineCapture, RestoreRequest,
-    RetireRequest, Status,
+    CaptureRequest as Asked, CloneRequest, CloneStage, GenerationCloneExt as _, MachineCapture,
+    RestoreRequest, RetireRequest, Status, StatusExt as _,
 };
 
 /// The constraint a runtime without captures is refused under.
@@ -37,7 +35,7 @@ const RUNTIME_CONSTRAINT: &str = "runtime: machine-captures (install the runtime
 /// The CPUs a copy is given when its source names none.
 const DEFAULT_CPUS: u32 = 2;
 
-fn unread(e: RuntimeError) -> ProviderError {
+pub(crate) fn unread(e: RuntimeError) -> ProviderError {
     ProviderError::Failed {
         reason: reason::SW_PROVIDER_READ_FAILED,
         message: e.to_string(),
@@ -69,37 +67,29 @@ impl Firecracker {
                 e.to_string(),
             )
         })?;
-        let registry = match status.captures() {
-            Ok(registry) => registry.to_owned(),
-            Err(missing) => {
-                return Err(ProviderRefusal::new(
-                    reason::SW_PROVIDER_ACTION_UNSUPPORTED,
-                    format!(
-                        "the runtime behind {} lists no {}; install the runtime that serves machine captures",
-                        self.id,
-                        missing.join(", ")
-                    ),
-                )
-                .action(action.clone())
-                .constraint(RUNTIME_CONSTRAINT)
-                .into());
-            }
-        };
+        let registry = status.captures().map(str::to_owned).map_err(|missing| {
+            let msg = format!(
+                "the runtime behind {} lists no {}; install the runtime that serves machine captures",
+                self.id,
+                missing.join(", ")
+            );
+            ProviderError::from(
+                ProviderRefusal::new(reason::SW_PROVIDER_ACTION_UNSUPPORTED, msg)
+                    .action(action.clone())
+                    .constraint(RUNTIME_CONSTRAINT),
+            )
+        })?;
         Ok((status, registry))
     }
 
     /// The instance's capture `id`, as the runtime lists it now.
-    async fn our_capture(
+    pub(crate) async fn our_capture(
         &self,
         id: &str,
         deadline: Option<Timestamp>,
     ) -> Result<Option<MachineCapture>, RuntimeError> {
-        Ok(self
-            .runtime
-            .captures(deadline)
-            .await?
-            .into_iter()
-            .find(|c| c.id == id && self.ours(c)))
+        let list = self.runtime.captures(deadline).await?;
+        Ok(list.into_iter().find(|c| c.id == id && self.ours(c)))
     }
 
     /// The managed machine with the runtime ID `machine`.
@@ -108,9 +98,8 @@ impl Firecracker {
         machine: &str,
         deadline: Option<Timestamp>,
     ) -> Result<Option<Member>, RuntimeError> {
-        Ok(self
-            .managed(deadline)
-            .await?
+        let list = self.managed(deadline).await?;
+        Ok(list
             .into_iter()
             .find(|m| m.observation.machine.id == machine))
     }
@@ -156,7 +145,7 @@ impl Firecracker {
         Self::effect(op, action, name, error)
     }
 
-    fn native(&self, capture: &MachineCapture, registry: &str) -> Value {
+    pub(crate) fn native(&self, capture: &MachineCapture, registry: &str) -> Value {
         json!({
             "capture": capture.id,
             "name": capture.name,
@@ -167,7 +156,7 @@ impl Firecracker {
     }
 
     /// The machine `name` as a resource now, or the one a receipt names once it is gone.
-    async fn resource_now(
+    pub(crate) async fn resource_now(
         &self,
         name: &str,
         deadline: Option<Timestamp>,
@@ -264,8 +253,8 @@ impl Firecracker {
                     .capture(
                         &member.observation.machine.id,
                         &Asked {
-                            request_id: &ours,
-                            name: &label,
+                            request_id: ours.clone(),
+                            name: label,
                         },
                         deadline,
                     )
@@ -338,7 +327,17 @@ impl Firecracker {
             .into_iter()
             .find(|c| c.request.as_ref().is_some_and(|r| r.request_id == ours));
         let repeated = match earlier {
-            Some(clone) if clone.stage == CloneStage::Ready => true,
+            Some(clone) if clone.clone_stage() == CloneStage::Ready => true,
+            Some(clone) if clone.clone_stage() == CloneStage::Unknown => {
+                return Err(ProviderError::OutcomeUnknown {
+                    action: action.clone(),
+                    operation: op.attempt.operation,
+                    cause: format!(
+                        "clone {} under request {ours} reports unrecognised stage {:?}",
+                        clone.id, clone.stage
+                    ),
+                });
+            }
             _ => {
                 into.admit(&standing)?;
                 let source = self
@@ -348,20 +347,21 @@ impl Firecracker {
                 let spec_of = source.as_ref().map(|m| &m.observation.machine.spec);
                 let memory_mib = spec
                     .memory_mib
-                    .or_else(|| spec_of.and_then(|s| s.memory_mib))
+                    .or_else(|| spec_of.map(|s| s.memory_mib).filter(|&m| m > 0))
                     .unwrap_or(4096);
-                let cpus = spec_of.and_then(|s| s.cpus).unwrap_or(DEFAULT_CPUS);
+                let cpus = spec_of
+                    .map(|s| s.cpus)
+                    .filter(|&c| c > 0)
+                    .unwrap_or(DEFAULT_CPUS);
+                let req = CloneRequest {
+                    request_id: ours.clone(),
+                    generation_id: generation_id.to_owned(),
+                    name: name.to_owned(),
+                    cpus,
+                    memory_mib,
+                };
                 self.runtime
-                    .clone_generation(
-                        &CloneRequest {
-                            request_id: &ours,
-                            generation_id,
-                            name,
-                            cpus,
-                            memory_mib,
-                        },
-                        deadline,
-                    )
+                    .clone_generation(&req, deadline)
                     .await
                     .map_err(|e| Self::runtime_refusal(op, action, name, e))?;
                 crate::clones_cache::invalidate(&self.cached_clones);
@@ -484,8 +484,8 @@ impl Firecracker {
                 .restore(
                     &capture.0,
                     &RestoreRequest {
-                        request_id: &ours,
-                        machine_id: &held.machine_id,
+                        request_id: ours.clone(),
+                        machine_id: held.machine_id.clone(),
                     },
                     deadline,
                 )
@@ -532,7 +532,13 @@ impl Firecracker {
             _ => {
                 let done = self
                     .runtime
-                    .retire(&capture.0, &RetireRequest { request_id: &ours }, deadline)
+                    .retire(
+                        &capture.0,
+                        &RetireRequest {
+                            request_id: ours.clone(),
+                        },
+                        deadline,
+                    )
                     .await
                     .map_err(|e| Self::runtime_refusal(op, action, name, e))?;
                 (done, false)
@@ -546,278 +552,5 @@ impl Firecracker {
             repeated,
             native: self.native(&retired, registry),
         })
-    }
-
-    pub(crate) async fn capture_reconciled(
-        &self,
-        at: &LookupContext,
-        request: &CaptureRequest,
-    ) -> Result<Disposition, ProviderError> {
-        let deadline: Option<Timestamp> = None;
-        let action = request.action();
-        let status = self.runtime.known(deadline).await.map_err(unread)?;
-        let ours = request_id(&at.attempt);
-        let observation = |native: Value| KernelObservation {
-            provider: self.id.to_string(),
-            native,
-        };
-        let Ok(registry) = status.captures() else {
-            return Ok(Disposition::Unknown {
-                observation: observation(
-                    json!({"request_id": ours, "captures": "not served by the runtime"}),
-                ),
-            });
-        };
-        let registry = registry.to_owned();
-        let never = |what: &str| {
-            Disposition::absent(
-                observation(json!({"request_id": ours, "registry": registry})),
-                format!(
-                    "runtime registry {registry} holds no {what} under request {ours}, and keeps every such record for its life"
-                ),
-            )
-        };
-        let completed = |receipt: CaptureReceipt, native: Value| Disposition::Completed {
-            outcome: receipt.receipt(&self.id),
-            observation: observation(native),
-        };
-        match request {
-            CaptureRequest::Capture { resource: name, .. } => {
-                let captures = self.runtime.captures(deadline).await.map_err(unread)?;
-                let Some(found) = captures.into_iter().find(|c| c.request_id == ours) else {
-                    return Ok(never("capture"));
-                };
-                if found.stage == "planned" {
-                    return Ok(Disposition::absent(
-                        observation(self.native(&found, &registry)),
-                        format!(
-                            "capture {} under request {ours} rests planned with no request driving it",
-                            found.id
-                        ),
-                    ));
-                }
-                let native = self.native(&found, &registry);
-                let receipt = CaptureReceipt {
-                    action,
-                    capture: CaptureId(found.id.clone()),
-                    resource: self.resource_now(name, deadline).await.map_err(unread)?,
-                    repeated: true,
-                    native: native.clone(),
-                };
-                Ok(completed(receipt, native))
-            }
-            CaptureRequest::Restore {
-                capture,
-                into: into @ RestoreInto::New { name, spec, .. },
-            } => {
-                let clones = self
-                    .runtime
-                    .generation_clones(deadline)
-                    .await
-                    .map_err(unread)?;
-                let Some(found) = clones
-                    .into_iter()
-                    .find(|c| c.request.as_ref().is_some_and(|r| r.request_id == ours))
-                else {
-                    return Ok(never("clone"));
-                };
-                let native = json!({"clone": found.id, "stage": format!("{:?}", found.stage), "machine_id": found.machine.id});
-                if found.stage != CloneStage::Ready {
-                    return Ok(Disposition::absent(
-                        observation(native),
-                        format!(
-                            "clone {} under request {ours} rests unfinished with no request driving it",
-                            found.id
-                        ),
-                    ));
-                }
-                let Some(member) = self.find(name, deadline).await.map_err(unread)? else {
-                    return Ok(Disposition::Unknown {
-                        observation: observation(native),
-                    });
-                };
-                if let Some(early) = self.check_reconciled_clone(
-                    &member,
-                    &found.id,
-                    &found.machine.id,
-                    &ours,
-                    spec,
-                    native.clone(),
-                ) {
-                    return Ok(early);
-                }
-                self.record_restore_into_if_missing(into, &found.machine.id)?;
-                let receipt = CaptureReceipt {
-                    action,
-                    capture: capture.clone(),
-                    resource: self.resource_of(&member),
-                    repeated: true,
-                    native: native.clone(),
-                };
-                Ok(completed(receipt, native))
-            }
-            CaptureRequest::Restore {
-                capture,
-                into: RestoreInto::InPlace { resource: name, .. },
-            } => {
-                let restores = self
-                    .runtime
-                    .capture_restores(deadline)
-                    .await
-                    .map_err(unread)?;
-                let Some(found) = restores.into_iter().find(|r| r.request_id == ours) else {
-                    return Ok(never("restore in place"));
-                };
-                let native =
-                    json!({"restore": found.id, "capture": found.capture_id, "stage": found.stage});
-                if found.stage != "ready" {
-                    return Ok(Disposition::absent(
-                        observation(native),
-                        format!(
-                            "restore {} under request {ours} rests {} with no request driving it",
-                            found.id, found.stage
-                        ),
-                    ));
-                }
-                let receipt = CaptureReceipt {
-                    action,
-                    capture: capture.clone(),
-                    resource: self.resource_now(name, deadline).await.map_err(unread)?,
-                    repeated: true,
-                    native: native.clone(),
-                };
-                Ok(completed(receipt, native))
-            }
-            CaptureRequest::Retire {
-                capture,
-                resource: name,
-            } => {
-                let Some(found) = self
-                    .our_capture(&capture.0, deadline)
-                    .await
-                    .map_err(unread)?
-                else {
-                    return Ok(Disposition::Unknown {
-                        observation: observation(json!({"capture": capture.0, "listed": false})),
-                    });
-                };
-                let native = self.native(&found, &registry);
-                if found.stage != "retired" {
-                    return Ok(Disposition::absent(
-                        observation(native),
-                        format!(
-                            "capture {} is {} in runtime registry {registry}",
-                            found.id, found.stage
-                        ),
-                    ));
-                }
-                let receipt = CaptureReceipt {
-                    action,
-                    capture: capture.clone(),
-                    resource: self.resource_now(name, deadline).await.map_err(unread)?,
-                    repeated: true,
-                    native: native.clone(),
-                };
-                Ok(completed(receipt, native))
-            }
-        }
-    }
-}
-
-impl Captures for Firecracker {
-    fn plan(&self, request: &CaptureRequest) -> Result<(), ProviderError> {
-        if let CaptureRequest::Restore {
-            into: RestoreInto::New { spec, name, .. },
-            ..
-        } = request
-        {
-            if let Some(arch) = &spec.arch
-                && !crate::constraints().architectures.contains(arch)
-            {
-                return Err(ProviderRefusal::new(
-                    reason::SW_PROVIDER_ACTION_UNSUPPORTED,
-                    format!("{name} cannot run {arch}"),
-                )
-                .action(Action::RESTORE)
-                .resource(name.as_str())
-                .constraint("arch: amd64 or arm64")
-                .into());
-            }
-            if spec
-                .memory_mib
-                .is_some_and(|m| !(128..=1 << 20).contains(&m))
-            {
-                return Err(ProviderRefusal::new(
-                    reason::SW_PROVIDER_ACTION_UNSUPPORTED,
-                    format!("{name} asks for memory the runtime does not give"),
-                )
-                .action(Action::RESTORE)
-                .resource(name.as_str())
-                .constraint("memory_mib: 128 to 1048576")
-                .into());
-            }
-        }
-        Ok(())
-    }
-
-    fn apply<'a>(
-        &'a self,
-        op: &'a OperationContext,
-        request: CaptureRequest,
-    ) -> EffectFuture<'a, Result<CaptureReceipt, ProviderError>> {
-        Box::pin(self.captured(op, request))
-    }
-
-    fn reconcile<'a>(
-        &'a self,
-        at: &'a LookupContext,
-        request: &'a CaptureRequest,
-    ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
-        Box::pin(self.capture_reconciled(at, request))
-    }
-
-    fn sealed(&self, capture: &Value) -> Option<CaptureId> {
-        let id = capture.get("capture")?.as_str()?;
-        let name = capture.get("name")?.as_str()?;
-        (crate::runtime_id(id) && name.starts_with(&format!("forge/{}/", self.id)))
-            .then(|| CaptureId(id.to_owned()))
-    }
-
-    fn export<'a>(
-        &'a self,
-        _op: &'a OperationContext,
-        _capture: &'a Value,
-        _into: &'a std::path::Path,
-    ) -> EffectFuture<'a, Result<ExportedCapture, ProviderError>> {
-        Box::pin(async move { Err(self.no_transfer("export")) })
-    }
-
-    fn import<'a>(
-        &'a self,
-        _op: &'a OperationContext,
-        _from: &'a std::path::Path,
-    ) -> EffectFuture<'a, Result<ImportedCapture, ProviderError>> {
-        Box::pin(async move { Err(self.no_transfer("import")) })
-    }
-
-    fn retains_capture_while_copied(&self) -> bool {
-        true
-    }
-}
-
-impl Firecracker {
-    /// A capture's bytes do not leave this kind yet: the runtime's portable generation export
-    /// copies every volume whole into its own state, which the host's disk does not hold.
-    fn no_transfer(&self, what: &str) -> ProviderError {
-        ProviderRefusal::new(
-            reason::SW_PROVIDER_ACTION_UNSUPPORTED,
-            format!(
-                "{} cannot {what} a capture's bytes; restore it into a new machine on the same host instead",
-                self.id
-            ),
-        )
-        .action(Action::named(format!("checkpoint {what}")))
-        .constraint("checkpoint export: not served by the Firecracker kind")
-        .into()
     }
 }

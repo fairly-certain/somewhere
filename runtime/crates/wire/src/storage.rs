@@ -39,7 +39,7 @@ pub struct StoragePoolRecord {
     pub guid: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub datasets: BTreeMap<String, String>,
@@ -154,7 +154,7 @@ pub struct DiskGenerationRecord {
     pub actor_uid: u32,
     pub request_id: String,
     pub stage: String,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub snapshots: Vec<VolumeCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
@@ -184,7 +184,7 @@ pub struct DiskGenerationLiveness {
     pub live: bool,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub missing: Vec<GenerationObject>,
@@ -265,21 +265,21 @@ pub struct BuilderStorageRecord {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub volume_ids: Vec<String>,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub filesystems: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<RootDiskRecord>,
     #[serde(
         default,
-        deserialize_with = "crate::wire::null_as_default",
+        deserialize_with = "crate::null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub data: Vec<DataVolumeRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<StorageLayoutRecord>,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub boots: Vec<Value>,
     #[serde(default)]
     pub recipe_sha256: String,

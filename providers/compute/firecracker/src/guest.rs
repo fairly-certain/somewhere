@@ -563,7 +563,15 @@ mod tests {
         retired_before.machine.id = "a5389996ecdcbdaf1b2735322523ff74".into();
         retired_before.state = "destroyed".into();
         retired_before.desired = "destroyed".into();
-        retired_before.retirement = Some(serde_json::json!({"stage": "complete"}));
+        retired_before.retirement = Some(crate::wire::MachineRetirement {
+            id: String::new(),
+            account_cleanup_id: String::new(),
+            reservation_id: String::new(),
+            machine: retired_before.machine.clone(),
+            actor_uid: 0,
+            request_id: "req-retired".into(),
+            retired_at: None,
+        });
 
         let mut live = observed("int-9001");
         live.machine.id = "18fb6d37f8c829b3653048bae5cfa7da".into();

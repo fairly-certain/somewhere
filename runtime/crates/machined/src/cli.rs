@@ -11,7 +11,7 @@ use sw_machined_core::protocol::MAX_MESSAGE_SIZE;
 
 use crate::cmd_tree::build_root_command;
 use crate::output::{OutputFormat, VersionInfo, write_line, write_structured};
-use crate::{dispatch_base, dispatch_internal, dispatch_runtime, dispatch_storage};
+use crate::{dispatch_internal, handlers, verbs};
 
 /// Error carrying a process exit code (`2` for usage errors, `1` for runtime errors).
 #[derive(Debug)]
@@ -105,11 +105,11 @@ fn dispatch_root(matches: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
         Some(("version", _)) => cmd_version(ctx),
         Some(("host", sub)) => match sub.subcommand() {
             Some(("runtime", rt)) => dispatch_runtime_group(rt, ctx),
-            Some(("setup", setup)) => dispatch_runtime::cmd_host_setup(setup, ctx),
+            Some(("setup", setup)) => handlers::cmd_host_setup(setup, ctx),
             _ => bail!("missing host subcommand"),
         },
         Some(("machine", sub)) => match sub.subcommand() {
-            Some(("base", base)) => dispatch_runtime::cmd_machine_base(base, ctx),
+            Some(("base", base)) => handlers::cmd_machine_base(base, ctx),
             _ => bail!("missing machine subcommand"),
         },
         Some(("internal", internal)) => dispatch_internal::dispatch(internal, ctx),
@@ -121,16 +121,7 @@ fn dispatch_runtime_group(rt: &ArgMatches, ctx: &mut Ctx<'_>) -> Result<()> {
     let Some((name, sub)) = rt.subcommand() else {
         bail!("missing host runtime subcommand");
     };
-    if dispatch_runtime::try_dispatch(name, sub, ctx)? {
-        return Ok(());
-    }
-    if dispatch_storage::try_dispatch(name, sub, ctx)? {
-        return Ok(());
-    }
-    if dispatch_base::try_dispatch(name, sub, ctx)? {
-        return Ok(());
-    }
-    bail!("unknown host runtime subcommand: {name}")
+    verbs::dispatch_runtime(name, sub, ctx)
 }
 
 fn cmd_version(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -146,6 +137,13 @@ fn cmd_version(ctx: &mut Ctx<'_>) -> Result<()> {
             ),
         ),
     }
+}
+
+/// Reads a required positional/named string argument from `m`.
+pub(crate) fn required_arg<'a>(m: &'a ArgMatches, key: &str) -> Result<&'a str> {
+    m.get_one::<String>(key)
+        .map(String::as_str)
+        .ok_or_else(|| anyhow::anyhow!("missing required argument <{key}>"))
 }
 
 /// Reads the `--socket` flag (defaulting to `DEFAULT_SOCKET`).

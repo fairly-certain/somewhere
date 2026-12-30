@@ -19,7 +19,7 @@ use crate::wire::{
     ApiError, ApplicationBaseHead, CaptureRequest, CaptureRestore, ChannelRequest, CloneRequest,
     DestroyRequest, GenerationClone, LaunchAttempt, LaunchPage, MachineCapture,
     MachineDestructionReceipt, Observations, PROTOCOL, PROTOCOL_HEADER, PublicationCloneRequest,
-    RestoreRequest, RetireRequest, StartRequest, Status, StopReceipt, StopRequest,
+    RestoreRequest, RetireRequest, StartRequest, Status, StatusExt as _, StopReceipt, StopRequest,
 };
 
 /// The most body bytes one answer may carry. A launch history page is about 4 MB.
@@ -318,7 +318,12 @@ impl Runtime {
         request_id: &str,
         deadline: Option<Timestamp>,
     ) -> Result<LaunchAttempt, RuntimeError> {
-        let body = Self::body("start", &StartRequest { request_id })?;
+        let body = Self::body(
+            "start",
+            &StartRequest {
+                request_id: request_id.to_owned(),
+            },
+        )?;
         self.exchange(
             "start",
             "POST",
@@ -367,7 +372,7 @@ impl Runtime {
     pub async fn capture(
         &self,
         machine: &str,
-        request: &CaptureRequest<'_>,
+        request: &CaptureRequest,
         deadline: Option<Timestamp>,
     ) -> Result<MachineCapture, RuntimeError> {
         let body = Self::body("capture", request)?;
@@ -386,7 +391,7 @@ impl Runtime {
     pub async fn restore(
         &self,
         capture: &str,
-        request: &RestoreRequest<'_>,
+        request: &RestoreRequest,
         deadline: Option<Timestamp>,
     ) -> Result<CaptureRestore, RuntimeError> {
         let body = Self::body("restore", request)?;
@@ -405,7 +410,7 @@ impl Runtime {
     pub async fn retire(
         &self,
         capture: &str,
-        request: &RetireRequest<'_>,
+        request: &RetireRequest,
         deadline: Option<Timestamp>,
     ) -> Result<MachineCapture, RuntimeError> {
         let body = Self::body("retire", request)?;
@@ -424,7 +429,7 @@ impl Runtime {
     /// its own identity and stopped. The runtime answers the same clone for the same request.
     pub async fn clone_generation(
         &self,
-        request: &CloneRequest<'_>,
+        request: &CloneRequest,
         deadline: Option<Timestamp>,
     ) -> Result<GenerationClone, RuntimeError> {
         let body = Self::body("clone", request)?;
@@ -447,7 +452,12 @@ impl Runtime {
         directory: &str,
         deadline: Option<Timestamp>,
     ) -> Result<serde_json::Value, RuntimeError> {
-        let body = Self::body("broker channel", &ChannelRequest { directory })?;
+        let body = Self::body(
+            "broker channel",
+            &ChannelRequest {
+                directory: directory.to_owned(),
+            },
+        )?;
         self.exchange(
             "broker channel",
             "PUT",
@@ -479,7 +489,7 @@ impl Runtime {
     /// stopped machine with its own identity.
     pub async fn clone_publication(
         &self,
-        request: &PublicationCloneRequest<'_>,
+        request: &PublicationCloneRequest,
         deadline: Option<Timestamp>,
     ) -> Result<GenerationClone, RuntimeError> {
         let body = Self::body("clone application base", request)?;
@@ -498,7 +508,7 @@ impl Runtime {
     pub async fn destroy(
         &self,
         machine: &str,
-        request: &DestroyRequest<'_>,
+        request: &DestroyRequest,
         deadline: Option<Timestamp>,
     ) -> Result<MachineDestructionReceipt, RuntimeError> {
         let body = Self::body("destroy", request)?;

@@ -79,15 +79,15 @@ impl Problem {
             message: members.string("message")?,
         })
     }
+}
 
-    pub(crate) fn take(members: &mut Members, name: &str) -> Result<Option<Self>, DecodeError> {
-        members.take(name).map(Self::decode).transpose()
+impl Wire for Problem {
+    fn encode(&self) -> Vec<u8> {
+        Self::encode(self)
     }
 
-    pub(crate) fn put(object: &mut ObjectWriter, name: &str, problem: &Option<Self>) {
-        if let Some(problem) = problem {
-            object.raw(name, &problem.encode());
-        }
+    fn decode(value: Value) -> Result<Self, DecodeError> {
+        Self::decode(value)
     }
 }
 

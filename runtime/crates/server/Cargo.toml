@@ -31,6 +31,7 @@ zeroize.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 jiff.workspace = true
+sw-machined-drivers = { path = "../drivers", features = ["fakes"] }
 sw-provider-firecracker = { path = "../../../providers/compute/firecracker" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

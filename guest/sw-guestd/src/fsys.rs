@@ -254,6 +254,101 @@ pub(crate) fn rename_noreplace(dir: &OwnedFd, from: &str, to: &str) -> io::Resul
     unlinkat(dir, from)
 }
 
+/// Explicit durability choice for atomic temporary-file publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// Do not fsync before rename (used for rollback or non-durable patch commits).
+    None,
+    /// Flush file contents and size (`sync_data`) before rename; skips directory fsync.
+    /// Appropriate for rebuildable content-addressed cache entries verified by digest.
+    SyncData,
+    /// Flush file data and metadata (`sync_all`) before rename.
+    SyncAll,
+}
+
+/// Writes `data` to a fresh temporary file `temp_name` in `dir` opened with
+/// `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0o600`, runs `prepare` (e.g.
+/// group/mode settlement), flushes per `durability`, and returns `(st_dev, st_ino)`.
+/// Unlinks `temp_name` on any error.
+pub(crate) fn stage_atomic_temp(
+    dir: &OwnedFd,
+    temp_name: &str,
+    data: &[u8],
+    durability: Durability,
+    prepare: impl FnOnce(&std::fs::File, &OwnedFd) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    use std::io::Write as _;
+
+    struct TempGuard<'a> {
+        dir: &'a OwnedFd,
+        name: &'a str,
+        armed: bool,
+    }
+    impl Drop for TempGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = unlinkat(self.dir, self.name);
+            }
+        }
+    }
+
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let fd = openat(dir, temp_name, flags, 0o600)?;
+    let mut guard = TempGuard {
+        dir,
+        name: temp_name,
+        armed: true,
+    };
+    let mut file = std::fs::File::from(fd.try_clone()?);
+    file.write_all(data)?;
+    prepare(&file, &fd)?;
+    match durability {
+        Durability::None => {}
+        Durability::SyncData => file.sync_data()?,
+        Durability::SyncAll => file.sync_all()?,
+    }
+    let stat = fstat(&fd)?;
+    drop(file);
+    guard.armed = false;
+    Ok(stat.id)
+}
+
+/// Atomically renames a staged temporary file `temp_name` to `name` in `dir`, unlinking
+/// `temp_name` if the rename fails.
+pub(crate) fn commit_atomic_temp(
+    dir: &OwnedFd,
+    temp_name: &str,
+    name: &str,
+    replace: bool,
+) -> io::Result<()> {
+    let renamed = if replace {
+        renameat(dir, temp_name, name)
+    } else {
+        rename_noreplace(dir, temp_name, name)
+    };
+    if let Err(e) = renamed {
+        let _ = unlinkat(dir, temp_name);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Writes `data` to `temp_name` and atomically publishes it as `name` in `dir` with an
+/// explicit `replace` and `durability` contract.
+pub(crate) fn publish_atomic(
+    dir: &OwnedFd,
+    temp_name: &str,
+    name: &str,
+    data: &[u8],
+    replace: bool,
+    durability: Durability,
+    prepare: impl FnOnce(&std::fs::File, &OwnedFd) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    let id = stage_atomic_temp(dir, temp_name, data, durability, prepare)?;
+    commit_atomic_temp(dir, temp_name, name, replace)?;
+    Ok(id)
+}
+
 /// Removes the empty directory `name` of `dir`.
 pub(crate) fn rmdirat(dir: &OwnedFd, name: &str) -> io::Result<()> {
     let name = component(name)?;

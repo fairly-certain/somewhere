@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::client::{Runtime, RuntimeError};
-use crate::wire::{GenerationClone, Observation};
+use crate::wire::{GenerationClone, GenerationCloneExt as _, Observation};
 
 /// Returns cached clones when fresh and complete for `machines`, otherwise fetches
 /// `/v1/generation-clones` from `runtime` and updates the cache.
@@ -173,7 +173,21 @@ mod tests {
                     "architecture": "amd64",
                     "guest_user": "dev",
                     "spec": { "name": "base" }
-                }
+                },
+                "layout": {
+                    "id": "layout-1",
+                    "machine_id": "base-1",
+                    "actor_uid": 1000,
+                    "request_id": "req-1",
+                    "storage": { "layout": 2, "machine_id": "base-1", "volumes": [] },
+                    "published_at": "2026-12-07T20:00:00Z"
+                },
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "stage": "ready",
+                "snapshots": [],
+                "created_at": "2026-12-07T20:00:00Z",
+                "updated_at": "2026-12-07T20:00:00Z"
             },
             "machine": {
                 "id": machine_id,

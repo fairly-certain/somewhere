@@ -3,10 +3,7 @@
 //! Mirrors `runtime/internal/machined/protocol.go` 1:1, including all 75
 //! capabilities in exact Go `ReleaseStatus()` order.
 
-use serde::{Deserialize, Serialize};
-
-/// Protocol version spoken on the `sw-machined` Unix socket.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub use sw_runtime_wire::{PROTOCOL_HEADER, PROTOCOL_VERSION, Status};
 
 /// Registry SQLite schema version (`registryVersion` in Go).
 pub const REGISTRY_SCHEMA: u32 = 72;
@@ -19,9 +16,6 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/sw-machined";
 
 /// Unix group permitted to connect to the `sw-machined` socket.
 pub const ADMIN_GROUP: &str = "sw-admin";
-
-/// HTTP header carrying the protocol version on every request and response.
-pub const PROTOCOL_HEADER: &str = "X-Sw-Runtime-Protocol";
 
 /// Maximum HTTP request/response JSON body size (8 MiB).
 pub const MAX_MESSAGE_SIZE: usize = 8 << 20;
@@ -181,33 +175,6 @@ pub const RELEASE_CAPABILITIES: &[&str] = &[
     CAP_CAPTURE,
     CAP_BROKER_CHANNEL,
 ];
-
-/// Response payload for `GET /v1/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Status {
-    pub protocol: u32,
-    pub registry_schema: u32,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
-    pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registry_id: Option<String>,
-}
-
-impl Status {
-    /// Returns true if `capability` is listed in `self.capabilities`.
-    pub fn has_capability(&self, capability: &str) -> bool {
-        self.capabilities.iter().any(|item| item == capability)
-    }
-
-    /// Returns any capabilities from `required` absent from `self.capabilities`.
-    pub fn missing_capabilities<'a>(&self, required: &[&'a str]) -> Vec<&'a str> {
-        required
-            .iter()
-            .copied()
-            .filter(|cap| !self.has_capability(cap))
-            .collect()
-    }
-}
 
 /// Describes this executable without opening a registry or host resources.
 pub fn release_status() -> Status {

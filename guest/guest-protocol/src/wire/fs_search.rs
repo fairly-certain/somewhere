@@ -1,9 +1,11 @@
 //! `fs.search`: code search under a root, by the guest's `rg --json` or, where `rg` is
 //! absent, a built-in literal substring search.
 
-use super::{Method, Problem, Wire, each};
+use sw_guest_protocol_derive::Wire;
+
+use super::{Method, Problem, Wire};
 use crate::json::Value;
-use crate::jsonw::{DecodeError, Members, ObjectWriter, array};
+use crate::jsonw::{DecodeError, Members, ObjectWriter};
 
 pub const DEFAULT_MAX_MATCHES: u64 = 200;
 pub const MAX_MATCHES_CAP: u64 = 5000;
@@ -29,18 +31,24 @@ pub struct SearchRequest {
     pub engine: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.search match")]
 pub struct SearchMatch {
     pub path: String,
+    #[wire(default)]
     pub line: u64,
     /// 1-based byte column of the first match on the line.
+    #[wire(default)]
     pub column: u64,
     pub text: String,
+    #[wire(skip_empty)]
     pub context_before: Vec<String>,
+    #[wire(skip_empty)]
     pub context_after: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.search response")]
 pub struct SearchResponse {
     pub matches: Vec<SearchMatch>,
     pub truncated: bool,
@@ -90,58 +98,6 @@ impl Wire for SearchRequest {
             return Err(DecodeError("fs.search.pattern is required".into()));
         }
         Ok(request)
-    }
-}
-
-impl SearchMatch {
-    fn encode(&self) -> Vec<u8> {
-        let mut o = ObjectWriter::new();
-        o.str("path", &self.path)
-            .u64("line", self.line)
-            .u64("column", self.column)
-            .str("text", &self.text);
-        if !self.context_before.is_empty() {
-            o.strs("context_before", &self.context_before);
-        }
-        if !self.context_after.is_empty() {
-            o.strs("context_after", &self.context_after);
-        }
-        o.finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.search match")?;
-        Ok(Self {
-            path: m.string("path")?,
-            line: m.u64("line")?.unwrap_or(0),
-            column: m.u64("column")?.unwrap_or(0),
-            text: m.string("text")?,
-            context_before: m.strs("context_before")?.unwrap_or_default(),
-            context_after: m.strs("context_after")?.unwrap_or_default(),
-        })
-    }
-}
-
-impl Wire for SearchResponse {
-    fn encode(&self) -> Vec<u8> {
-        let mut o = ObjectWriter::new();
-        o.raw("matches", &array(&self.matches, SearchMatch::encode))
-            .bool("truncated", self.truncated)
-            .u64("files_searched", self.files_searched)
-            .str("engine", &self.engine);
-        Problem::put(&mut o, "error", &self.error);
-        o.finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.search response")?;
-        Ok(Self {
-            matches: each(m.array("matches")?, SearchMatch::decode)?,
-            truncated: m.flag("truncated")?,
-            files_searched: m.u64("files_searched")?.unwrap_or(0),
-            engine: m.string("engine")?,
-            error: Problem::take(&mut m, "error")?,
-        })
     }
 }
 

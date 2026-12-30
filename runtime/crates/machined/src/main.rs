@@ -10,16 +10,15 @@
 
 mod cli;
 mod cmd_tree;
-mod cmd_tree_base;
-mod cmd_tree_runtime;
-mod dispatch_base;
 mod dispatch_internal;
-mod dispatch_runtime;
-mod dispatch_storage;
 mod guest_cli;
 mod guest_stream;
+mod handlers;
+mod handlers_artifacts;
 mod output;
 mod role;
+mod verbs;
+mod verbs_base;
 mod verify_bin;
 
 #[cfg(test)]

@@ -31,8 +31,12 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tracing-subscriber.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+sw-hostfile = { path = "../../../core/hostfile" }
+
 [dev-dependencies]
 sw-compute = { path = "../../../core/compute" }
+sw-machined-drivers = { path = "../drivers", features = ["fakes"] }
 sw-machined-store = { path = "../store" }
 
 [lints]

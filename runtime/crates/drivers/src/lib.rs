@@ -9,7 +9,9 @@
 )]
 
 pub mod broker_relay;
+#[cfg(feature = "fakes")]
 pub mod fake;
+#[cfg(feature = "fakes")]
 mod fake_vm;
 pub mod guest_vsock;
 pub mod identities;
@@ -33,6 +35,7 @@ use sw_machined_core::process::CommandRunner;
 pub use broker_relay::{
     BrokerRelayManager, check_channel_directory, dial_broker_channel, open_relay,
 };
+#[cfg(feature = "fakes")]
 pub use fake::{FakeIdentityDriver, FakeLaunchDriver, FakeNetworkDriver, FakeStorageDriver};
 pub use identities::NativeIdentityDriver;
 pub use launcher::{FirecrackerLaunchDriver, capture_boot_output, record_vmm_exit, run_vmm};
@@ -85,6 +88,7 @@ impl HostDrivers {
     }
 
     /// Builds deterministic in-memory fake drivers for testing on Linux and macOS.
+    #[cfg(feature = "fakes")]
     pub fn fake() -> Self {
         let vm = Arc::new(FakeLaunchDriver::default());
         Self {

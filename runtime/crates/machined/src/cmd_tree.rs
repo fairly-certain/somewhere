@@ -3,7 +3,7 @@
 use clap::{Arg, ArgAction, Command};
 use sw_machined_core::protocol::{DEFAULT_SOCKET, DEFAULT_STATE_DIR};
 
-use crate::{cmd_tree_base, cmd_tree_runtime};
+use crate::verbs;
 
 /// Shared `--socket` flag pointing at the local runtime Unix socket.
 pub(crate) fn socket_arg() -> Arg {
@@ -107,8 +107,7 @@ fn build_host_command() -> Command {
         .about("Inspect and administer the local Forge host runtime")
         .subcommand_required(true)
         .arg_required_else_help(true);
-    runtime = cmd_tree_runtime::attach_runtime_subcommands(runtime);
-    runtime = cmd_tree_base::attach_base_subcommands(runtime);
+    runtime = verbs::attach_runtime_verbs(runtime);
 
     Command::new("host")
         .about("Linux host runtime commands")

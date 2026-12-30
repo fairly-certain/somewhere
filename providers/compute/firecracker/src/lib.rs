@@ -45,6 +45,7 @@ mod allocator;
 mod captures;
 #[cfg(test)]
 mod captures_metadata_tests;
+mod captures_reconcile;
 mod client;
 mod clones_cache;
 mod file_transfer;

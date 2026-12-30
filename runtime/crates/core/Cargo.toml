@@ -19,6 +19,7 @@ serde_json.workspace = true
 sha2.workspace = true
 signal-hook.workspace = true
 sw-compute = { path = "../../../core/compute" }
+sw-runtime-wire = { path = "../wire" }
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

@@ -13,6 +13,7 @@ publish.workspace = true
 fuzz = []
 
 [dependencies]
+sw-guest-protocol-derive = { path = "../guest-protocol-derive" }
 
 [lints]
 workspace = true

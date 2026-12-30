@@ -436,8 +436,8 @@ async fn capture_superseded_and_replay_mismatch() -> Result<()> {
         .capture(
             &mid,
             &CaptureRequest {
-                request_id: &cap1_req,
-                name: "c1",
+                request_id: cap1_req.clone(),
+                name: "c1".to_owned(),
             },
         )
         .await?;
@@ -445,8 +445,8 @@ async fn capture_superseded_and_replay_mismatch() -> Result<()> {
         .capture(
             &mid,
             &CaptureRequest {
-                request_id: &random_hex_id(),
-                name: "c2",
+                request_id: random_hex_id(),
+                name: "c2".to_owned(),
             },
         )
         .await?;
@@ -476,8 +476,8 @@ async fn capture_superseded_and_replay_mismatch() -> Result<()> {
         &format!("/v1/captures/{}/restores", cap1.id),
         &[(PROTOCOL_HEADER, "1"), ("Content-Type", "application/json")],
         Some(&serde_json::to_vec(&RestoreRequest {
-            request_id: &random_hex_id(),
-            machine_id: &mid,
+            request_id: random_hex_id(),
+            machine_id: mid.clone(),
         })?),
     )
     .await?;
@@ -492,9 +492,9 @@ async fn capture_superseded_and_replay_mismatch() -> Result<()> {
     let clone_req_id = random_hex_id();
     let _ = rt
         .clone_generation(&CloneRequest {
-            request_id: &clone_req_id,
-            generation_id: &gen_id,
-            name: "clone-a",
+            request_id: clone_req_id.clone(),
+            generation_id: gen_id.clone(),
+            name: "clone-a".to_owned(),
             cpus: 2,
             memory_mib: 512,
         })

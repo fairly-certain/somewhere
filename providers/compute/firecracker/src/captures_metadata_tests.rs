@@ -39,6 +39,7 @@ impl FakeCaptureRuntime {
             "machine_id": src_machine_id,
             "generation_id": gen_id,
             "request_id": "11111111111111111111111111111111",
+            "created_at": "2026-11-28T09:05:00Z",
             "updated_at": "2026-11-28T09:05:00Z"
         });
         let mut machines = BTreeMap::new();
@@ -114,7 +115,26 @@ impl UnixHttp for FakeCaptureRuntime {
                     "candidate_id": "",
                     "source": {
                         "id": gen_id,
-                        "machine": {"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spec": {"image_sha256": ""}}
+                        "machine": {
+                            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "created_at": "2026-11-28T09:00:00Z",
+                            "architecture": "amd64",
+                            "spec": {"name": "src-box", "image_sha256": ""}
+                        },
+                        "layout": {
+                            "id": "layout-1",
+                            "machine_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "actor_uid": 1000,
+                            "request_id": req_id,
+                            "storage": {"layout": 2, "machine_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "volumes": []},
+                            "published_at": "2026-11-28T09:00:00Z"
+                        },
+                        "actor_uid": 1000,
+                        "request_id": req_id,
+                        "stage": "ready",
+                        "snapshots": [],
+                        "created_at": "2026-11-28T09:00:00Z",
+                        "updated_at": "2026-11-28T09:00:00Z"
                     },
                     "machine": machine,
                     "request": {"request_id": req_id}
@@ -312,7 +332,26 @@ fn restore_into_new_metadata_survives_provider_reopen_and_clears_on_delete() {
         "candidate_id": "",
         "source": {
             "id": gen_id,
-            "machine": {"id": src_id, "spec": {"image_sha256": ""}}
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
         },
         "machine": fresh_machine,
         "request": {"request_id": "99999999999999999999999999999999"}
@@ -449,7 +488,26 @@ fn reconcile_delete_purges_stale_sidecar_and_machine_id_blocks_name_reuse_leak()
         "candidate_id": "",
         "source": {
             "id": gen_id,
-            "machine": {"id": src_id, "spec": {"image_sha256": ""}}
+            "machine": {
+                "id": src_id,
+                "created_at": "2026-11-28T09:00:00Z",
+                "architecture": "amd64",
+                "spec": {"name": "src-box", "image_sha256": ""}
+            },
+            "layout": {
+                "id": "layout-1",
+                "machine_id": src_id,
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "storage": {"layout": 2, "machine_id": src_id, "volumes": []},
+                "published_at": "2026-11-28T09:00:00Z"
+            },
+            "actor_uid": 1000,
+            "request_id": "req-1",
+            "stage": "ready",
+            "snapshots": [],
+            "created_at": "2026-11-28T09:00:00Z",
+            "updated_at": "2026-11-28T09:00:00Z"
         },
         "machine": replacement_machine,
         "request": {"request_id": "88888888888888888888888888888888"}

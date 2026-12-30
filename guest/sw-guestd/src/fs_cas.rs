@@ -11,7 +11,7 @@ use crate::fsys;
 use crate::path_guard::{self, io_problem, problem};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -593,30 +593,26 @@ fn put_bytes_with_budget(
     }
     // Decode, SHA-256 verify, write, and sync_data outside the per-store mutex so concurrent
     // uploads run in parallel. Only publication, replacement accounting, and eviction serialise.
-    let temp = next_temp_name();
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-    let fd = fsys::openat(&shard_fd, &temp, flags, 0o600).map_err(|e| io_problem(&e, &temp))?;
-    let mut file = File::from(fd);
     // `.cache/sw-cas` is a rebuildable, content-addressed cache re-verified by SHA-256 during
-    // `cas.apply`: `sync_data()` flushes chunk bytes/size before atomic rename (avoiding
+    // `cas.apply`: `Durability::SyncData` flushes chunk bytes/size before atomic rename (avoiding
     // zero-byte corrupt entries under delayed allocation), while skipping per-chunk `sync_dir`
     // avoids an extra metadata fsync on every uploaded chunk (a lost entry simply re-uploads).
-    if let Err(e) = file.write_all(data).and_then(|()| file.sync_data()) {
-        drop(file);
-        let _ = fsys::unlinkat(&shard_fd, &temp);
-        return Err(io_problem(&e, digest));
-    }
-    drop(file);
+    let temp = next_temp_name();
+    fsys::stage_atomic_temp(
+        &shard_fd,
+        &temp,
+        data,
+        fsys::Durability::SyncData,
+        |_, _| Ok(()),
+    )
+    .map_err(|e| io_problem(&e, digest))?;
     let lock = store_lock(id);
     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let replaced_bytes = fsys::lstat_at(&shard_fd, digest)
         .ok()
         .filter(fsys::Stat::is_file)
         .map_or(0, |st| st.size);
-    if let Err(e) = fsys::renameat(&shard_fd, &temp, digest) {
-        let _ = fsys::unlinkat(&shard_fd, &temp);
-        return Err(io_problem(&e, digest));
-    }
+    fsys::commit_atomic_temp(&shard_fd, &temp, digest, true).map_err(|e| io_problem(&e, digest))?;
     state.mark_recent(digest);
     account_and_evict_cas_locked(
         &mut state,

@@ -16,6 +16,8 @@ sw-boundary = []
 sw-contract-guard = ["sw-digest"]
 # Runtime-free closed identifier grammars shared across kernel, config, families, and clients.
 sw-ident = []
+# Runtime-free privileged host-file O_NOFOLLOW/ownership/RENAME_NOREPLACE primitives.
+sw-hostfile = []
 # Runtime-free shared typed Intent argument structs shared between families and clients.
 sw-intent-types = ["sw-ident"]
 # sw-broker parses what a guest sends, so it reaches no workspace crate: no kernel, no
@@ -56,7 +58,7 @@ sw-client-core = ["sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw
 # sits outside [runtime_free] and feeds sw-client-core's synchronous StreamConnector seam.
 sw-client-remote = ["sw-client-core", "sw-ident"]
 # Rust multicall CLI (`somewhere` / `sw`) built directly on sw-client-core with zero forge-core edges (Rule 5b).
-sw-client-cli-core = ["sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
+sw-client-cli-core = ["sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-hostfile", "sw-ident", "sw-intent-types", "sw-names"]
 sw-client-cli-workspace = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
 sw-client-cli-compute = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
 sw-client-cli-admin = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
@@ -133,7 +135,7 @@ sw-provider-apple = ["sw-compute", "sw-conformance", "sw-kernel-types", "sw-stor
 # development edges only: its tests run the conformance suite through that process.
 sw-provider-docker = ["sw-bundle", "sw-compute", "sw-conformance", "sw-kernel-types", "sw-sdk"]
 sw-provider-fake = ["sw-compute", "sw-conformance", "sw-kernel-types"]
-sw-provider-firecracker = ["sw-compute", "sw-conformance", "sw-guest-protocol", "sw-kernel-types"]
+sw-provider-firecracker = ["sw-compute", "sw-conformance", "sw-guest-protocol", "sw-kernel-types", "sw-runtime-wire"]
 sw-provider-hostdir = ["sw-compute", "sw-kernel-types", "sw-store"]
 # sw-power-loss and sw-store: the power-loss sweep, behind the faults feature only;
 # sw-store's faults feature plants the missing sync that sweep must catch.
@@ -157,7 +159,8 @@ sw-transport = ["sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-kernel"
 sw-verb = ["sw-kernel", "sw-kernel-types"]
 # Shared guest control protocol v1 (provisioning-on-verbs.md, decision 1): zero external
 # dependencies and runtime-free, shared by sw-guestd and sw-provider-firecracker.
-sw-guest-protocol = []
+sw-guest-protocol = ["sw-guest-protocol-derive"]
+sw-guest-protocol-derive = []
 sw-guestd = ["sw-guest-protocol"]
 sw-emu-bridge = []
 # Test only: golden snapshot blessing and comparison helpers with CI-bless guard.
@@ -182,7 +185,8 @@ sw-testcloud = ["sw-tools-core"]
 sw-testconn = ["sw-contract", "sw-digest", "sw-tools-core"]
 boundary-drill = ["sw-client-core", "sw-names", "sw-tools-core"]
 # Rust Linux host runtime (sw-machined) crates under runtime/crates/*.
-sw-machined-core = ["sw-compute"]
+sw-runtime-wire = []
+sw-machined-core = ["sw-compute", "sw-runtime-wire"]
 sw-machined-guest = ["sw-digest", "sw-guest-protocol", "sw-machined-core"]
 sw-machined-store = ["sw-compute", "sw-machined-core"]
 sw-machined-base = ["sw-machined-core"]
@@ -190,7 +194,7 @@ sw-machined-drivers = ["sw-compute", "sw-machined-core"]
 # sw-provider-firecracker is a development edge only: server integration tests drive the real Firecracker Runtime client over a Unix socket.
 sw-machined-server = ["sw-compute", "sw-machined-core", "sw-machined-drivers", "sw-machined-guest", "sw-machined-store", "sw-provider-firecracker"]
 # sw-compute is a development edge only: CLI integration tests start an in-process RuntimeServer.
-sw-machined = ["sw-compute", "sw-guest-protocol", "sw-machined-base", "sw-machined-core", "sw-machined-drivers", "sw-machined-guest", "sw-machined-server", "sw-machined-store"]
+sw-machined = ["sw-compute", "sw-guest-protocol", "sw-hostfile", "sw-machined-base", "sw-machined-core", "sw-machined-drivers", "sw-machined-guest", "sw-machined-server", "sw-machined-store"]
 
 # Rule 6: only composition roots register. A provider or family crate is a normal
 # dependency of a root only; any crate may take one as a development dependency. An
@@ -215,7 +219,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-golden", "sw-guest-protocol", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-golden", "sw-guest-protocol", "sw-guest-protocol-derive", "sw-hostfile", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-runtime-wire", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own
@@ -338,7 +342,6 @@ slack = 25
 "providers/compute/docker/src/export.rs" = { limit = 785, reason = "over 600 when the ratchet began" }
 "providers/compute/docker/src/instance.rs" = { limit = 1055, reason = "over 600 when the ratchet began" }
 "testing/provider-fake/src/state.rs" = { limit = 663, reason = "over 600 when the ratchet began" }
-"providers/compute/firecracker/src/captures.rs" = { limit = 766, reason = "over 600 when the ratchet began" }
 "testing/scenario/src/agents.rs" = { limit = 1057, reason = "over 600 when the ratchet began" }
 "testing/scenario/src/capabilities.rs" = { limit = 791, reason = "over 600 when the ratchet began" }
 "testing/scenario/src/load.rs" = { limit = 1247, reason = "over 600 when the ratchet began" }

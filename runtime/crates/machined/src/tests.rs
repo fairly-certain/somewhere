@@ -16,6 +16,43 @@ fn clap_command_tree_debug_assert() {
 }
 
 #[test]
+fn runtime_verbs_table_matches_clap_subcommands_1_to_1() {
+    use std::collections::BTreeSet;
+
+    use crate::verbs::{CUSTOM_VERB_NAMES, all_verbs};
+
+    let root = build_root_command();
+    let host = root.find_subcommand("host").expect("host subcommand");
+    let runtime = host.find_subcommand("runtime").expect("runtime subcommand");
+    let clap_names: BTreeSet<&str> = runtime.get_subcommands().map(|c| c.get_name()).collect();
+
+    let mut table_names: BTreeSet<&str> = BTreeSet::new();
+    let mut verb_count = 0usize;
+    for verb in all_verbs() {
+        verb_count += 1;
+        assert!(
+            table_names.insert(verb.name),
+            "duplicate VERBS entry: {}",
+            verb.name
+        );
+    }
+    for &custom in CUSTOM_VERB_NAMES {
+        assert!(
+            table_names.insert(custom),
+            "duplicate or conflicting CUSTOM_VERB_NAMES entry: {custom}"
+        );
+    }
+    assert_eq!(
+        clap_names, table_names,
+        "clap subcommands and VERBS/CUSTOM_VERB_NAMES diverged"
+    );
+    assert_eq!(
+        runtime.get_subcommands().count(),
+        verb_count + CUSTOM_VERB_NAMES.len()
+    );
+}
+
+#[test]
 fn version_json_schema() {
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -358,6 +395,132 @@ fn stop_destroy_canary_stop_and_retire_processes_send_force() {
     );
     assert_eq!(captured[5].body["force"], true);
     assert_eq!(captured[5].body["request_id"], req_id);
+}
+
+#[cfg(unix)]
+#[test]
+fn all_declarative_verbs_match_server_routes_and_methods() {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use crate::verbs::{Shape, all_verbs};
+    use sw_compute::{Clock, SystemClock};
+    use sw_machined_drivers::HostDrivers;
+    use sw_machined_server::RuntimeServer;
+    use sw_machined_store::RegistryStore;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("swm-rt-")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_dir = tmp.path().join("run");
+    std::fs::create_dir(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let socket = sock_dir.join("api.sock");
+    use std::os::unix::fs::MetadataExt as _;
+    let gid = std::fs::metadata(&sock_dir).unwrap().gid();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let store = Arc::new(RegistryStore::open(&state_dir, clock).unwrap());
+    let drivers = Arc::new(HostDrivers::fake());
+    let server = rt.block_on(async {
+        RuntimeServer::start(Arc::clone(&store), drivers, socket.clone(), gid).unwrap()
+    });
+
+    let probe_id = "00000000000000000000000000000000";
+    for verb in all_verbs() {
+        let (method, path) = match verb.shape {
+            Shape::List { path } | Shape::BodyGet { path } => ("GET", path.to_owned()),
+            Shape::Body { path, .. } => ("POST", path.to_owned()),
+            Shape::IdGet {
+                collection, suffix, ..
+            } => ("GET", format!("/v1/{collection}/{probe_id}/{suffix}")),
+            Shape::IdPost {
+                collection, suffix, ..
+            } => ("POST", format!("/v1/{collection}/{probe_id}/{suffix}")),
+            Shape::IdPostInject { target, .. } => ("POST", target.to_owned()),
+        };
+
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        use std::io::Write as _;
+        let body = if method == "POST" { "{}" } else { "" };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-Sw-Runtime-Protocol: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let status_line = raw.lines().next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert_ne!(
+            status, 405,
+            "verb `{}` sent {method} {path}, which sw-machined-server rejected with 405 Method Not Allowed",
+            verb.name
+        );
+        assert!(
+            status != 404 || raw.contains("application/json"),
+            "verb `{}` sent {method} {path}, which matched no route on sw-machined-server (status {status}): {raw}",
+            verb.name
+        );
+    }
+
+    // Explicitly verify the three Wave 4 CLI method fixes via real CLI dispatch.
+    let sock_str = socket.to_str().unwrap();
+    let check_cli = |args: &[&str]| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run(args.iter().copied(), Cursor::new([]), &mut out, &mut err);
+        let combined = match res {
+            Ok(()) => String::from_utf8_lossy(&out).into_owned(),
+            Err(e) => format!("{e:?}"),
+        };
+        assert!(
+            !combined.contains("405") && !combined.contains("Method Not Allowed"),
+            "CLI {args:?} hit 405 Method Not Allowed: {combined}"
+        );
+    };
+    check_cli(&[
+        "sw-machined",
+        "host",
+        "runtime",
+        "launch-plan",
+        probe_id,
+        "--socket",
+        sock_str,
+    ]);
+    check_cli(&[
+        "sw-machined",
+        "host",
+        "runtime",
+        "inspect-builder",
+        probe_id,
+        "--socket",
+        sock_str,
+    ]);
+    check_cli(&[
+        "sw-machined",
+        "host",
+        "runtime",
+        "prepare-public-base-seal-inputs",
+        "--socket",
+        sock_str,
+    ]);
+
+    rt.block_on(server.shutdown()).unwrap();
 }
 
 #[test]

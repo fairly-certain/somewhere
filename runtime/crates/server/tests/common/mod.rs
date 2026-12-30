@@ -22,7 +22,7 @@ use sw_provider_firecracker::wire::{
     ApiError, ApplicationBaseHead, CaptureRequest, CaptureRestore, ChannelRequest, CloneRequest,
     DestroyRequest, GenerationClone, LaunchAttempt, LaunchPage, MachineCapture,
     MachineDestructionReceipt, Observation, Observations, PROTOCOL, PublicationCloneRequest,
-    RestoreRequest, RetireRequest, StartRequest, Status, StopReceipt, StopRequest,
+    RestoreRequest, RetireRequest, StartRequest, Status, StatusExt as _, StopReceipt, StopRequest,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -250,7 +250,9 @@ impl LocalRuntime {
     }
 
     pub async fn start(&self, machine: &str, request_id: &str) -> Result<LaunchAttempt> {
-        let body = Self::body(&StartRequest { request_id })?;
+        let body = Self::body(&StartRequest {
+            request_id: request_id.to_owned(),
+        })?;
         self.exchange(
             "start",
             "POST",
@@ -286,7 +288,7 @@ impl LocalRuntime {
         .await
     }
 
-    pub async fn capture(&self, machine: &str, req: &CaptureRequest<'_>) -> Result<MachineCapture> {
+    pub async fn capture(&self, machine: &str, req: &CaptureRequest) -> Result<MachineCapture> {
         let body = Self::body(req)?;
         self.exchange(
             "capture",
@@ -297,7 +299,7 @@ impl LocalRuntime {
         .await
     }
 
-    pub async fn restore(&self, capture: &str, req: &RestoreRequest<'_>) -> Result<CaptureRestore> {
+    pub async fn restore(&self, capture: &str, req: &RestoreRequest) -> Result<CaptureRestore> {
         let body = Self::body(req)?;
         self.exchange(
             "restore",
@@ -308,7 +310,7 @@ impl LocalRuntime {
         .await
     }
 
-    pub async fn retire(&self, capture: &str, req: &RetireRequest<'_>) -> Result<MachineCapture> {
+    pub async fn retire(&self, capture: &str, req: &RetireRequest) -> Result<MachineCapture> {
         let body = Self::body(req)?;
         self.exchange(
             "retire",
@@ -319,14 +321,16 @@ impl LocalRuntime {
         .await
     }
 
-    pub async fn clone_generation(&self, req: &CloneRequest<'_>) -> Result<GenerationClone> {
+    pub async fn clone_generation(&self, req: &CloneRequest) -> Result<GenerationClone> {
         let body = Self::body(req)?;
         self.exchange("clone", "POST", "/v1/generation-clones".into(), Some(body))
             .await
     }
 
     pub async fn bind_channel(&self, machine: &str, directory: &str) -> Result<serde_json::Value> {
-        let body = Self::body(&ChannelRequest { directory })?;
+        let body = Self::body(&ChannelRequest {
+            directory: directory.to_owned(),
+        })?;
         self.exchange(
             "broker channel",
             "PUT",
@@ -348,7 +352,7 @@ impl LocalRuntime {
 
     pub async fn clone_publication(
         &self,
-        req: &PublicationCloneRequest<'_>,
+        req: &PublicationCloneRequest,
     ) -> Result<GenerationClone> {
         let body = Self::body(req)?;
         self.exchange(
@@ -363,7 +367,7 @@ impl LocalRuntime {
     pub async fn destroy(
         &self,
         machine: &str,
-        req: &DestroyRequest<'_>,
+        req: &DestroyRequest,
     ) -> Result<MachineDestructionReceipt> {
         let body = Self::body(req)?;
         self.exchange(

@@ -49,7 +49,7 @@ pub struct BaseVerificationRecord {
     pub source_machine: Machine,
     pub sealing_sha256: String,
     pub data_result_sha256: String,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub clones: Vec<BaseVerificationClone>,
     pub actor_uid: u32,
     pub request_id: String,
@@ -162,7 +162,7 @@ pub struct BaseCampaignRecord {
     pub storage_layout_id: String,
     pub plan_sha256: String,
     pub snapshot_set_sha256: String,
-    #[serde(default, deserialize_with = "crate::wire::null_as_default")]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub members: Vec<BaseCampaignMember>,
     pub actor_uid: u32,
     pub request_id: String,

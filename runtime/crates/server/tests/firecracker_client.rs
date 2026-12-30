@@ -13,8 +13,8 @@ use sw_machined_core::wire::{
     DefineMachineRequest, MachineSpec,
 };
 use sw_provider_firecracker::wire::{
-    CaptureRequest, CloneRequest, DestroyRequest, PublicationCloneRequest, RestoreRequest,
-    RetireRequest,
+    CaptureRequest, CloneRequest, DestroyRequest, GenerationCloneExt as _, PublicationCloneRequest,
+    RestoreRequest, RetireRequest, StatusExt as _,
 };
 
 #[tokio::test]
@@ -112,8 +112,8 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
         .capture(
             &machine_id,
             &CaptureRequest {
-                request_id: &cap_req_id,
-                name: "snap-1",
+                request_id: cap_req_id,
+                name: "snap-1".to_owned(),
             },
         )
         .await?;
@@ -127,9 +127,9 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
     let clone_req_id = random_hex_id();
     let clone = rt
         .clone_generation(&CloneRequest {
-            request_id: &clone_req_id,
-            generation_id: &gen_id,
-            name: "alpha-clone",
+            request_id: clone_req_id,
+            generation_id: gen_id.clone(),
+            name: "alpha-clone".to_owned(),
             cpus: 2,
             memory_mib: 1024,
         })
@@ -145,8 +145,8 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
         .restore(
             &cap.id,
             &RestoreRequest {
-                request_id: &restore_req_id,
-                machine_id: &machine_id,
+                request_id: restore_req_id,
+                machine_id: machine_id.clone(),
             },
         )
         .await?;
@@ -159,7 +159,7 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
         .retire(
             &cap.id,
             &RetireRequest {
-                request_id: &random_hex_id(),
+                request_id: random_hex_id(),
             },
         )
         .await
@@ -171,7 +171,7 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
         .destroy(
             &clone.machine.id,
             &DestroyRequest {
-                request_id: &random_hex_id(),
+                request_id: random_hex_id(),
                 force: false,
             },
         )
@@ -182,7 +182,7 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
         .retire(
             &cap.id,
             &RetireRequest {
-                request_id: &random_hex_id(),
+                request_id: random_hex_id(),
             },
         )
         .await?;
@@ -212,7 +212,7 @@ async fn firecracker_client_full_lifecycle_and_captures() -> Result<()> {
         .destroy(
             &machine_id,
             &DestroyRequest {
-                request_id: &random_hex_id(),
+                request_id: random_hex_id(),
                 force: false,
             },
         )
@@ -483,9 +483,9 @@ async fn firecracker_client_application_base_and_clone_publication() -> Result<(
 
     let clone = rt
         .clone_publication(&PublicationCloneRequest {
-            publication_id: &pub_id,
-            request_id: &random_hex_id(),
-            name: "pub-clone",
+            publication_id: pub_id.clone(),
+            request_id: random_hex_id(),
+            name: "pub-clone".to_owned(),
             cpus: 2,
             memory_mib: 1024,
         })

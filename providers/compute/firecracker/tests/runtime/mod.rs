@@ -289,7 +289,26 @@ impl FakeRuntime {
             "request": {"request_id": request},
             "source": {
                 "id": "33333333333333333333333333333333",
-                "machine": {"id": "44444444444444444444444444444444", "spec": {"image_sha256": ""}}
+                "machine": {
+                    "id": "44444444444444444444444444444444",
+                    "created_at": self.clock.now().to_string(),
+                    "architecture": "amd64",
+                    "spec": {"name": "source", "image_sha256": ""}
+                },
+                "layout": {
+                    "id": "1a10000000000000000000000000000a",
+                    "machine_id": "44444444444444444444444444444444",
+                    "actor_uid": 1000,
+                    "request_id": request,
+                    "storage": {"layout": 2, "machine_id": "44444444444444444444444444444444", "volumes": []},
+                    "published_at": self.clock.now().to_string()
+                },
+                "actor_uid": 1000,
+                "request_id": request,
+                "stage": "ready",
+                "snapshots": [],
+                "created_at": self.clock.now().to_string(),
+                "updated_at": self.clock.now().to_string()
             },
             "machine": observation["machine"],
         });
@@ -365,10 +384,34 @@ impl FakeRuntime {
             .machines
             .get(held["machine_id"].as_str().unwrap_or(""))
             .map(|m| m.observation["machine"].clone())
-            .unwrap_or_else(|| json!({"id": held["machine_id"], "spec": {"image_sha256": ""}}));
+            .unwrap_or_else(|| {
+                json!({
+                    "id": held["machine_id"],
+                    "created_at": self.clock.now().to_string(),
+                    "architecture": "amd64",
+                    "spec": {"name": "source", "image_sha256": ""}
+                })
+            });
         let clone = json!({
             "id": Self::id(state, 0xc1c1_0000), "stage": "ready", "request": {"request_id": request},
-            "source": {"id": held["generation_id"], "machine": source},
+            "source": {
+                "id": held["generation_id"],
+                "machine": source,
+                "layout": {
+                    "id": "1a10000000000000000000000000000a",
+                    "machine_id": held["machine_id"],
+                    "actor_uid": 1000,
+                    "request_id": request,
+                    "storage": {"layout": 2, "machine_id": held["machine_id"], "volumes": []},
+                    "published_at": self.clock.now().to_string()
+                },
+                "actor_uid": 1000,
+                "request_id": request,
+                "stage": "ready",
+                "snapshots": [],
+                "created_at": self.clock.now().to_string(),
+                "updated_at": self.clock.now().to_string()
+            },
             "machine": observation["machine"],
         });
         state.machines.insert(id, Machine { observation });

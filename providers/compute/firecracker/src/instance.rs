@@ -31,7 +31,7 @@ use crate::client::{Runtime, RuntimeError};
 use crate::guest::GuestChannel;
 use crate::members::{Member, with_copies};
 use crate::reconcile::launch_native;
-use crate::wire::{Observation, Status};
+use crate::wire::{Observation, ObservationExt as _, Status, StatusExt as _};
 
 /// The launch stages in which a start is still under way.
 pub(crate) const STARTING: &[&str] = &["planned", "preparing", "prepared", "starting"];
@@ -237,7 +237,8 @@ pub fn resource(member: &Member) -> Resource {
             os: "linux".into(),
             arch: observation.machine.architecture.clone(),
         },
-        memory_mib: observation.machine.spec.memory_mib,
+        memory_mib: (observation.machine.spec.memory_mib > 0)
+            .then_some(observation.machine.spec.memory_mib),
         actions: actions(&observation.state),
         idle_since: None,
         provenance: Some(member.provenance.clone()),

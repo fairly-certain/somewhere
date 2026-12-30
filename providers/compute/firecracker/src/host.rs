@@ -77,7 +77,7 @@ pub fn active_vm_accounting(observations: &[Observation]) -> ActiveVmAccounting 
         if ACTIVE_MEMORY_STATES.contains(&obs.state.as_str()) {
             accounting.active_memory_mib = accounting
                 .active_memory_mib
-                .saturating_add(u64::from(obs.machine.spec.memory_mib.unwrap_or(0)));
+                .saturating_add(u64::from(obs.machine.spec.memory_mib));
         }
     }
     accounting
@@ -371,32 +371,84 @@ mod tests {
         Observation {
             machine: Machine {
                 id: id.into(),
+                request_id: String::new(),
+                owner_uid: 0,
                 created_at: Timestamp::UNIX_EPOCH,
+                state: String::new(),
                 architecture: "amd64".into(),
                 guest_user: Some("dev".into()),
+                guest_protocol: 0,
+                runtime_version: String::new(),
+                kernel_release: String::new(),
+                vsock_cid: 0,
+                mac: String::new(),
                 spec: MachineSpec {
                     name: name.into(),
-                    memory_mib,
-                    cpus: Some(4),
-                    purpose: String::new(),
-                    generation_id: None,
+                    memory_mib: memory_mib.unwrap_or(0),
+                    cpus: 4,
+                    ..MachineSpec::default()
                 },
             },
+            root_disk: None,
             state: state.into(),
             desired: state.into(),
+            source: String::new(),
+            reason: None,
             attempt_id: None,
+            attempt_mode: None,
             stage: None,
             attempt_started_at: None,
             journal_updated_at: None,
             control_ready: state == "running",
             address: None,
             error_code: None,
+            memory_limit_bytes: 0,
+            journal_reservation_bytes: 0,
+            snapshot_reservation_bytes: 0,
+            memory_current_bytes: None,
             suspension: None,
             resume: None,
-            retirement: retired.then(|| json!({"reason": "retired"})),
+            retirement: retired.then(|| crate::wire::MachineRetirement {
+                id: String::new(),
+                account_cleanup_id: String::new(),
+                reservation_id: String::new(),
+                machine: Machine {
+                    id: id.into(),
+                    request_id: String::new(),
+                    owner_uid: 0,
+                    created_at: Timestamp::UNIX_EPOCH,
+                    state: String::new(),
+                    architecture: "amd64".into(),
+                    guest_user: Some("dev".into()),
+                    guest_protocol: 0,
+                    runtime_version: String::new(),
+                    kernel_release: String::new(),
+                    vsock_cid: 0,
+                    mac: String::new(),
+                    spec: MachineSpec {
+                        name: name.into(),
+                        memory_mib: memory_mib.unwrap_or(0),
+                        cpus: 4,
+                        ..MachineSpec::default()
+                    },
+                },
+                actor_uid: 0,
+                request_id: "req-retired".into(),
+                retired_at: None,
+            }),
+            account_cleanup: None,
+            storage_cleanup: None,
+            network_cleanup: None,
+            file_cleanup: None,
+            process_retirement: None,
+            physical_state: None,
+            destruction_reservation: None,
+            root_restore: None,
+            root_checkpoint: None,
             capture_restore: None,
             broker_channel: None,
             guest_version: None,
+            admitted_restore: None,
         }
     }
 

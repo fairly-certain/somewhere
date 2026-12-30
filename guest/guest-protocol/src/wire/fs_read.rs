@@ -1,8 +1,10 @@
 //! `fs.read`: a batch of line- or byte-range reads, each with the whole file's SHA-256.
 
-use super::{Method, Problem, Wire, each};
+use sw_guest_protocol_derive::Wire;
+
+use super::{Method, Problem, Wire};
 use crate::json::Value;
-use crate::jsonw::{DecodeError, Members, ObjectWriter, array};
+use crate::jsonw::{DecodeError, Members};
 
 /// Default byte budget for the whole batch.
 pub const DEFAULT_TOTAL_BYTES: u64 = 64 << 10;
@@ -23,7 +25,8 @@ pub struct ReadItem {
     pub max_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.read", deny_unknown)]
 pub struct ReadRequest {
     pub root: String,
     pub items: Vec<ReadItem>,
@@ -34,7 +37,8 @@ pub struct ReadRequest {
 
 /// One item's outcome. `error` codes: `invalid_path`, `escape_refused`, `not_found`,
 /// `is_directory`, `not_regular`, `binary_file`, `too_large`, `permission_denied`, `io`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.read result")]
 pub struct ReadResult {
     pub path: String,
     pub exists: bool,
@@ -50,7 +54,8 @@ pub struct ReadResult {
     pub error: Option<Problem>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.read response")]
 pub struct ReadResponse {
     pub items: Vec<ReadResult>,
     pub total_bytes: u64,
@@ -61,9 +66,9 @@ impl Method for ReadRequest {
     type Reply = ReadResponse;
 }
 
-impl ReadItem {
+impl Wire for ReadItem {
     fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
+        crate::jsonw::ObjectWriter::new()
             .str("path", &self.path)
             .opt_u64("start_line", self.start_line)
             .opt_u64("end_line", self.end_line)
@@ -89,81 +94,6 @@ impl ReadItem {
         };
         m.deny_unknown()?;
         Ok(item)
-    }
-}
-
-impl Wire for ReadRequest {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .raw("items", &array(&self.items, ReadItem::encode))
-            .opt_u64("max_total_bytes", self.max_total_bytes)
-            .bool("include_line_numbers", self.include_line_numbers)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.read")?;
-        let request = Self {
-            root: m.string("root")?,
-            items: each(m.array("items")?, ReadItem::decode)?,
-            max_total_bytes: m.u64("max_total_bytes")?,
-            include_line_numbers: m.flag("include_line_numbers")?,
-        };
-        m.deny_unknown()?;
-        Ok(request)
-    }
-}
-
-impl ReadResult {
-    fn encode(&self) -> Vec<u8> {
-        let mut o = ObjectWriter::new();
-        o.str("path", &self.path)
-            .bool("exists", self.exists)
-            .opt_u64("size", self.size)
-            .opt_str("sha256", self.sha256.as_deref())
-            .opt_u64("total_lines", self.total_lines)
-            .opt_u64("start_line", self.start_line)
-            .opt_u64("end_line", self.end_line)
-            .bool("truncated", self.truncated)
-            .opt_u64("next_byte_offset", self.next_byte_offset)
-            .str("content", &self.content);
-        Problem::put(&mut o, "error", &self.error);
-        o.finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.read result")?;
-        Ok(Self {
-            path: m.string("path")?,
-            exists: m.flag("exists")?,
-            size: m.u64("size")?,
-            sha256: m.str("sha256")?,
-            total_lines: m.u64("total_lines")?,
-            start_line: m.u64("start_line")?,
-            end_line: m.u64("end_line")?,
-            truncated: m.flag("truncated")?,
-            next_byte_offset: m.u64("next_byte_offset")?,
-            content: m.string("content")?,
-            error: Problem::take(&mut m, "error")?,
-        })
-    }
-}
-
-impl Wire for ReadResponse {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .raw("items", &array(&self.items, ReadResult::encode))
-            .u64("total_bytes", self.total_bytes)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.read response")?;
-        Ok(Self {
-            items: each(m.array("items")?, ReadResult::decode)?,
-            total_bytes: m.u64("total_bytes")?.unwrap_or(0),
-        })
     }
 }
 

@@ -16,7 +16,7 @@ use crate::instance::{
     Firecracker, HistoryAbsence, RequestRetention, RuntimeGeneration, STARTING, request_id,
 };
 use crate::members::Member;
-use crate::wire::LaunchAttempt;
+use crate::wire::{LaunchAttempt, ObservationExt as _};
 
 impl Firecracker {
     async fn reconciled(

@@ -2,6 +2,8 @@
 //! every edit in memory first and writes nothing if any fails; then it writes each changed
 //! file to a sibling temporary file and renames it into place, keeping its mode.
 
+use sw_guest_protocol_derive::Wire;
+
 use super::{Method, Wire, each, u32_field};
 use crate::b64;
 use crate::json::Value;
@@ -44,7 +46,8 @@ pub struct Edit {
     pub op: EditOp,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.patch", deny_unknown)]
 pub struct PatchRequest {
     pub root: String,
     pub edits: Vec<Edit>,
@@ -65,15 +68,18 @@ pub struct BeforeSnapshot {
     pub omitted: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "after digest")]
 pub struct AfterDigest {
     pub path: String,
     pub exists: bool,
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "context line")]
 pub struct ContextLine {
+    #[wire(default)]
     pub line: u64,
     pub text: String,
 }
@@ -97,7 +103,8 @@ pub struct PatchError {
     pub rollback_errors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Wire)]
+#[wire(context = "fs.patch response")]
 pub struct PatchResponse {
     pub applied: bool,
     pub touched: Vec<String>,
@@ -129,7 +136,7 @@ fn take_bytes(m: &mut Members, text: &str, base64: &str) -> Result<Option<Vec<u8
     }
 }
 
-impl Edit {
+impl Wire for Edit {
     fn encode(&self) -> Vec<u8> {
         let mut o = ObjectWriter::new();
         o.str("path", &self.path)
@@ -215,30 +222,7 @@ impl Edit {
     }
 }
 
-impl Wire for PatchRequest {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("root", &self.root)
-            .raw("edits", &array(&self.edits, Edit::encode))
-            .opt_u64("return_before_bytes_limit", self.return_before_bytes_limit)
-            .bool("fsync", self.fsync)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.patch")?;
-        let request = Self {
-            root: m.string("root")?,
-            edits: each(m.array("edits")?, Edit::decode)?,
-            return_before_bytes_limit: m.u64("return_before_bytes_limit")?,
-            fsync: m.flag("fsync")?,
-        };
-        m.deny_unknown()?;
-        Ok(request)
-    }
-}
-
-impl BeforeSnapshot {
+impl Wire for BeforeSnapshot {
     fn encode(&self) -> Vec<u8> {
         let mut o = ObjectWriter::new();
         o.str("path", &self.path)
@@ -264,42 +248,6 @@ impl BeforeSnapshot {
     }
 }
 
-impl AfterDigest {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .str("path", &self.path)
-            .bool("exists", self.exists)
-            .opt_str("sha256", self.sha256.as_deref())
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "after digest")?;
-        Ok(Self {
-            path: m.string("path")?,
-            exists: m.flag("exists")?,
-            sha256: m.str("sha256")?,
-        })
-    }
-}
-
-impl ContextLine {
-    fn encode(&self) -> Vec<u8> {
-        ObjectWriter::new()
-            .u64("line", self.line)
-            .str("text", &self.text)
-            .finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "context line")?;
-        Ok(Self {
-            line: m.u64("line")?.unwrap_or(0),
-            text: m.string("text")?,
-        })
-    }
-}
-
 impl PatchError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
@@ -308,7 +256,9 @@ impl PatchError {
             ..Self::default()
         }
     }
+}
 
+impl Wire for PatchError {
     fn encode(&self) -> Vec<u8> {
         let lines: Vec<String> = self.lines.iter().map(u64::to_string).collect();
         let mut o = ObjectWriter::new();
@@ -344,37 +294,6 @@ impl PatchError {
             lines,
             context: each(m.array("context")?, ContextLine::decode)?,
             rollback_errors: m.strs("rollback_errors")?.unwrap_or_default(),
-        })
-    }
-}
-
-impl Wire for PatchResponse {
-    fn encode(&self) -> Vec<u8> {
-        let mut o = ObjectWriter::new();
-        o.bool("applied", self.applied)
-            .strs("touched", &self.touched)
-            .raw(
-                "before_snapshots",
-                &array(&self.before_snapshots, BeforeSnapshot::encode),
-            )
-            .raw(
-                "after_digests",
-                &array(&self.after_digests, AfterDigest::encode),
-            );
-        if let Some(error) = &self.error {
-            o.raw("error", &error.encode());
-        }
-        o.finish()
-    }
-
-    fn decode(value: Value) -> Result<Self, DecodeError> {
-        let mut m = Members::new(value, "fs.patch response")?;
-        Ok(Self {
-            applied: m.flag("applied")?,
-            touched: m.strs("touched")?.unwrap_or_default(),
-            before_snapshots: each(m.array("before_snapshots")?, BeforeSnapshot::decode)?,
-            after_digests: each(m.array("after_digests")?, AfterDigest::decode)?,
-            error: m.take("error").map(PatchError::decode).transpose()?,
         })
     }
 }

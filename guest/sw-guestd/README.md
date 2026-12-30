@@ -56,7 +56,9 @@ not affected: their requests, readiness and replies are unchanged.
 - A connection opens as in version 1. A `REQUEST` with `"protocol": 2`,
   `"method": "session"` and a `user` (and optionally `expected_boot_id`) gets a `READY` with
   `"protocol": 2` and `capabilities` listing `exec`, `ping`, `fs.read`, `fs.patch`,
-  `fs.search`, `fs.stat`, `fs.list` and `exec.warm`. The session is bound to that user: an
+  `fs.search`, `fs.stat`, `fs.list`, `exec.warm`, `transfer.stat`, `transfer.read`,
+  `transfer.stage_write`, `transfer.commit`, `transfer.abort`, `cas.manifest`, `cas.missing`,
+  `cas.put`, and `cas.apply`. The session is bound to that user: an
   empty user, root or an unknown account is refused before `READY`, and a call that names
   another user fails with `user_mismatch`. An agent that only speaks version 1 answers
   `FAILURE`, and the host falls back to version 1 `exec`.

@@ -21,7 +21,9 @@ use sw_kernel_types::{Disposition, EffectFuture, Observation as KernelObservatio
 
 use crate::client::RuntimeError;
 use crate::instance::{Firecracker, generation, request_id, resource, state};
-use crate::wire::{CloneStage, DestroyRequest, PublicationCloneRequest};
+use crate::wire::{
+    CloneStage, DestroyRequest, GenerationCloneExt as _, PublicationCloneRequest, StatusExt as _,
+};
 
 const ID_PREFIX: &str = "res_firecracker_";
 const DEFAULT_CPUS: u32 = 8;
@@ -215,7 +217,17 @@ impl Firecracker {
                             ),
                         ));
                     }
-                    Some(clone) if clone.stage == CloneStage::Ready => (clone, true),
+                    Some(clone) if clone.clone_stage() == CloneStage::Ready => (clone, true),
+                    Some(clone) if clone.clone_stage() == CloneStage::Unknown => {
+                        return Err(ProviderError::OutcomeUnknown {
+                            action,
+                            operation: op.attempt.operation,
+                            cause: format!(
+                                "clone {} under request {ours} reports unrecognised stage {:?}",
+                                clone.id, clone.stage
+                            ),
+                        });
+                    }
                     _ => {
                         let captures = if status.captures().is_ok() {
                             self.runtime
@@ -260,9 +272,9 @@ impl Firecracker {
                             .runtime
                             .clone_publication(
                                 &PublicationCloneRequest {
-                                    publication_id: &publication.id,
-                                    request_id: &ours,
-                                    name: &name,
+                                    publication_id: publication.id.clone(),
+                                    request_id: ours.clone(),
+                                    name: name.clone(),
                                     cpus: spec.cpus.unwrap_or(DEFAULT_CPUS),
                                     memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
                                 },
@@ -362,7 +374,7 @@ impl Firecracker {
                     .destroy(
                         &member.observation.machine.id,
                         &DestroyRequest {
-                            request_id: &ours,
+                            request_id: ours.clone(),
                             force: false,
                         },
                         deadline,
@@ -441,17 +453,29 @@ impl Firecracker {
                 };
                 let native = json!({
                     "clone": found.id,
-                    "stage": format!("{:?}", found.stage),
+                    "stage": found.stage,
                     "machine_id": found.machine.id,
                 });
-                if found.stage != CloneStage::Ready {
-                    return Ok(Disposition::absent(
-                        observation(native),
-                        format!(
-                            "clone {} under request {ours} rests unfinished with no request driving it",
-                            found.id
-                        ),
-                    ));
+                match found.clone_stage() {
+                    CloneStage::Ready => {}
+                    CloneStage::Preparing
+                    | CloneStage::IdentityPreparing
+                    | CloneStage::IdentityReboot
+                    | CloneStage::Activating
+                    | CloneStage::Stopping => {
+                        return Ok(Disposition::absent(
+                            observation(native),
+                            format!(
+                                "clone {} under request {ours} rests unfinished with no request driving it",
+                                found.id
+                            ),
+                        ));
+                    }
+                    CloneStage::Unknown => {
+                        return Ok(Disposition::Unknown {
+                            observation: observation(native),
+                        });
+                    }
                 }
                 let Some(member) = self.find(&name, None).await.map_err(unread)? else {
                     return Ok(Disposition::Unknown {
@@ -667,7 +691,26 @@ mod tests {
                         "candidate_id": cand_id,
                         "source": {
                             "id": gen_id,
-                            "machine": {"id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "spec": {"image_sha256": ""}}
+                            "machine": {
+                                "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                                "created_at": "2026-11-21T09:00:00Z",
+                                "architecture": "amd64",
+                                "spec": {"name": "source", "image_sha256": ""}
+                            },
+                            "layout": {
+                                "id": "layout-1",
+                                "machine_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                                "actor_uid": 1000,
+                                "request_id": req_id,
+                                "storage": {"layout": 2, "machine_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "volumes": []},
+                                "published_at": "2026-11-21T09:00:00Z"
+                            },
+                            "actor_uid": 1000,
+                            "request_id": req_id,
+                            "stage": "ready",
+                            "snapshots": [],
+                            "created_at": "2026-11-21T09:00:00Z",
+                            "updated_at": "2026-11-21T09:00:00Z"
                         },
                         "machine": machine,
                         "request": {"request_id": req_id}
@@ -876,7 +919,26 @@ mod tests {
             "source": {
                 "id": "33333333333333333333333333333333",
                 "seal_id": "44444444444444444444444444444444",
-                "machine": {"spec": {"image_sha256": "deadbeef"}}
+                "machine": {
+                    "id": "55555555555555555555555555555555",
+                    "created_at": "2026-12-05T09:00:00Z",
+                    "architecture": "amd64",
+                    "spec": {"name": "source", "image_sha256": "deadbeef"}
+                },
+                "layout": {
+                    "id": "layout-1",
+                    "machine_id": "55555555555555555555555555555555",
+                    "actor_uid": 1000,
+                    "request_id": "req-1",
+                    "storage": {"layout": 2, "machine_id": "55555555555555555555555555555555", "volumes": []},
+                    "published_at": "2026-12-05T09:00:00Z"
+                },
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "stage": "ready",
+                "snapshots": [],
+                "created_at": "2026-12-05T09:00:00Z",
+                "updated_at": "2026-12-05T09:00:00Z"
             },
             "machine": {
                 "id": failed_mid,
@@ -930,6 +992,82 @@ mod tests {
         assert_eq!(
             clone_gets, 1,
             "expected a single /v1/generation-clones fetch across warm + create + delete"
+        );
+    }
+
+    #[test]
+    fn reconcile_allocation_treats_unrecognised_clone_stage_as_unknown() {
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let fake = FakeRuntime::with_base("pub01");
+        let attempt = sw_kernel_types::faults::attempt(
+            OperationId::from_parts(clock.now(), 77),
+            RestartCount::ZERO,
+            1,
+        );
+        let ours = request_id(&attempt);
+        let mid = "f".repeat(32);
+        fake.clones.lock().unwrap().push(json!({
+            "id": "cln_future",
+            "stage": "future-unknown-stage",
+            "publication_id": "pub01",
+            "request": {
+                "request_id": ours,
+                "generation_id": "gen01",
+                "name": "unknown-stage-vm",
+                "cpus": 4,
+                "memory_mib": 4096
+            },
+            "source": {
+                "id": "gen01",
+                "seal_id": "44444444444444444444444444444444",
+                "machine": {
+                    "id": "55555555555555555555555555555555",
+                    "created_at": "2026-12-05T09:00:00Z",
+                    "architecture": "amd64",
+                    "spec": {"name": "source", "image_sha256": "deadbeef"}
+                },
+                "layout": {
+                    "id": "lay01",
+                    "machine_id": "55555555555555555555555555555555",
+                    "actor_uid": 1000,
+                    "request_id": "req-1",
+                    "storage": {"layout": 2, "machine_id": "55555555555555555555555555555555", "volumes": []},
+                    "published_at": "2026-12-05T09:00:00Z"
+                },
+                "actor_uid": 1000,
+                "request_id": "req-1",
+                "stage": "ready",
+                "snapshots": [],
+                "created_at": "2026-12-05T09:00:00Z",
+                "updated_at": "2026-12-05T09:00:00Z"
+            },
+            "machine": {
+                "id": mid,
+                "created_at": "2026-12-05T09:06:14Z",
+                "architecture": "amd64",
+                "guest_user": "dev",
+                "spec": {"name": "unknown-stage-vm", "purpose": "generation-clone"}
+            }
+        }));
+        let provider = fc(fake, clock);
+        let lookup = sw_compute::LookupContext::new(
+            attempt,
+            DaemonIdentity::alone(DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1)),
+            CapabilityName::new("machine.create.v1").unwrap(),
+        );
+        let req = AllocationRequest::Create {
+            name: Some("unknown-stage-vm".into()),
+            spec: Spec::default(),
+            purpose: None,
+            metadata: Default::default(),
+            ttl_seconds: None,
+            reap_action: None,
+            lease_until: None,
+        };
+        let disposition = block(provider.reconcile_allocation(&lookup, &req)).unwrap();
+        assert!(
+            matches!(disposition, Disposition::Unknown { .. }),
+            "unrecognised clone stage must fail closed as Unknown (never Absent/retryable), got {disposition:?}"
         );
     }
 }

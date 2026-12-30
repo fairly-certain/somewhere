@@ -449,27 +449,32 @@ async fn serve_relay(
 ) {
     let mut conns = JoinSet::new();
     loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((guest, _)) => {
-                        let dir = directory.clone();
-                        conns.spawn(async move {
-                            match dial_broker_channel(&dir, actor_uid).await {
-                                Ok(mut broker) => {
-                                    let mut guest = guest;
-                                    let _ = tokio::io::copy_bidirectional(&mut guest, &mut broker).await;
-                                }
-                                Err(_) => {
-                                    drop(guest);
-                                }
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
+        let next = std::future::poll_fn(|cx| {
+            if std::pin::Pin::new(&mut shutdown).poll(cx).is_ready() {
+                return std::task::Poll::Ready(None);
             }
+            match listener.poll_accept(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await;
+        match next {
+            Some(Ok((guest, _))) => {
+                let dir = directory.clone();
+                conns.spawn(async move {
+                    match dial_broker_channel(&dir, actor_uid).await {
+                        Ok(mut broker) => {
+                            let mut guest = guest;
+                            let _ = tokio::io::copy_bidirectional(&mut guest, &mut broker).await;
+                        }
+                        Err(_) => {
+                            drop(guest);
+                        }
+                    }
+                });
+            }
+            Some(Err(_)) | None => break,
         }
         while conns.try_join_next().is_some() {}
     }

@@ -4690,6 +4690,7 @@ dependencies = [
  "sw-config",
  "sw-contract",
  "sw-digest",
+ "sw-hostfile",
  "sw-ident",
  "sw-intent-types",
  "sw-names",
@@ -5397,6 +5398,13 @@ dependencies = [
 [[package]]
 name = "sw-guest-protocol"
 version = "0.2.0"
+dependencies = [
+ "sw-guest-protocol-derive",
+]
+
+[[package]]
+name = "sw-guest-protocol-derive"
+version = "0.2.0"
 
 [[package]]
 name = "sw-guestd"
@@ -5413,6 +5421,14 @@ version = "0.2.0"
 dependencies = [
  "serde_json",
  "sw-client-core",
+]
+
+[[package]]
+name = "sw-hostfile"
+version = "0.2.0"
+dependencies = [
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -5509,6 +5525,7 @@ dependencies = [
  "serde_json",
  "sw-compute",
  "sw-guest-protocol",
+ "sw-hostfile",
  "sw-machined-base",
  "sw-machined-core",
  "sw-machined-drivers",
@@ -5549,6 +5566,7 @@ dependencies = [
  "sha2 0.11.1",
  "signal-hook",
  "sw-compute",
+ "sw-runtime-wire",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -5566,6 +5584,7 @@ dependencies = [
  "serde_json",
  "sw-compute",
  "sw-machined-core",
+ "sw-machined-drivers",
  "tempfile",
  "tokio",
  "tracing",
@@ -5725,6 +5744,7 @@ dependencies = [
  "sw-conformance",
  "sw-guest-protocol",
  "sw-kernel-types",
+ "sw-runtime-wire",
  "thiserror 2.0.21",
 ]
 
@@ -5757,6 +5777,15 @@ dependencies = [
  "sw-tools-core",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sw-runtime-wire"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

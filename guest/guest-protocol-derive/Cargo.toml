@@ -1,0 +1,16 @@
+[package]
+name = "sw-guest-protocol-derive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency compile-time #[derive(Wire)] macro for sw-guest-protocol."
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+
+[lints]
+workspace = true
