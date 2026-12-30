@@ -22,8 +22,8 @@ real_tools="$real_root/tools"
 typos_version="$(sed -n 's/^TYPOS_VERSION ?= //p' "$real_root/Makefile")"
 printf 'GOLANGCI_LINT_VERSION ?= v0\nGITLEAKS_VERSION ?= v0\nACTIONLINT_VERSION ?= v0\nZIZMOR_VERSION ?= 0\nTYPOS_VERSION ?= %s\n' "$typos_version" >Makefile
 printf 'package demo\n\nfunc A() int { return 1 }\n' >tools/internal/demo/a.go
-# The hook builds sw-lane from the primary checkout's tools/: copy the module files and hooks.
-cp "$real_tools/go.mod" "$real_tools/go.sum" tools/
+# The hook builds sw-lane from the primary checkout's tools/: copy the lane crate and hooks.
+printf 'module example.com/demo\n\ngo 1.24\n' >tools/go.mod
 cp -R "$real_tools/internal/lane" tools/internal/
 cp "$hook" tools/scripts/git-hooks/pre-commit.sh
 cp "$real_tools/scripts/lib/check-tool.sh" tools/scripts/lib/check-tool.sh

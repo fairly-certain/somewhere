@@ -132,28 +132,18 @@ pub struct GoModule {
 
 /// Runtime Go module path.
 pub const RUNTIME_MODULE: &str = "github.com/fairly-certain/somewhere/runtime";
-/// Tools Go module path.
-pub const TOOLS_MODULE: &str = "github.com/fairly-certain/somewhere/tools";
 
 /// All Go modules in deterministic order.
-pub const GO_MODULES: &[GoModule] = &[
-    GoModule {
-        dir: "runtime",
-        path: RUNTIME_MODULE,
-        has_commands: true,
-    },
-    GoModule {
-        dir: "tools",
-        path: TOOLS_MODULE,
-        has_commands: false,
-    },
-];
+pub const GO_MODULES: &[GoModule] = &[GoModule {
+    dir: "runtime",
+    path: RUNTIME_MODULE,
+    has_commands: true,
+}];
 
 /// Returns modules depending on `mod_dir` (including `mod_dir` itself).
 pub(crate) fn go_module_dependants(mod_dir: &str) -> &'static [&'static str] {
     match mod_dir {
         "runtime" => &["runtime"],
-        "tools" => &["tools"],
         _ => &[],
     }
 }
@@ -476,10 +466,10 @@ pub(crate) fn clippy_args(goos: &str, crates: &[String]) -> Vec<String> {
 
 /// Returns the Go module root directory containing `file`, or `None`.
 ///
-/// Rust workspace crates housed under `runtime/crates/` or `tools/crates/` belong to the
-/// Rust workspace rather than any Go module, so editing them never requires `go list`.
+/// Rust workspace crates housed under `runtime/crates/` belong to the Rust workspace rather
+/// than any Go module, so editing them never requires `go list`.
 pub(crate) fn go_module_dir(file: &str) -> Option<&'static str> {
-    if file.starts_with("runtime/crates/") || file.starts_with("tools/crates/") {
+    if file.starts_with("runtime/crates/") {
         return None;
     }
     GO_MODULES

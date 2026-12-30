@@ -110,21 +110,21 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
         (
             "sw-family-claims",
             Target {
-                gates_run: &["^TestForgedRustOptimisedBinary"],
+                gates_run: &["test_forged_rust_optimised_binary"],
                 ..empty_target()
             },
         ),
         (
             "sw-family-ingress",
             Target {
-                gates_run: &["^TestForgedRustOptimisedBinary"],
+                gates_run: &["test_forged_rust_optimised_binary"],
                 ..empty_target()
             },
         ),
         (
             "sw-family-network",
             Target {
-                gates_run: &["^TestForgedRustOptimisedBinary"],
+                gates_run: &["test_forged_rust_optimised_binary"],
                 ..empty_target()
             },
         ),
@@ -132,7 +132,7 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
             "sw-family-work",
             Target {
                 make: &["rust-boundary"],
-                gates_run: &["^TestForgedRustOptimisedBinary"],
+                gates_run: &["test_forged_rust_optimised_binary"],
                 ..empty_target()
             },
         ),
@@ -181,17 +181,17 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
                 sweep: &["S23"],
                 kill: &[ALL],
                 gates_run: &[
-                    "^TestForgedServesTheMachines",
-                    "^TestTheCLIsWake",
-                    "^TestTheCLIsProvision",
-                    "^TestAProvision",
-                    "^TestACancelOfAProvision",
-                    "^TestADelete",
-                    "^TestACreateKilled",
-                    "^TestTheCLIsUndo",
-                    "^TestACancelledCreate",
-                    "^TestForgeLogsFollowsAMachinesLog",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_forged_serves_the_machines",
+                    "test_the_clis_wake",
+                    "test_the_clis_provision",
+                    "test_a_provision",
+                    "test_a_cancel_of_a_provision",
+                    "test_a_delete",
+                    "test_a_create_killed",
+                    "test_the_clis_undo",
+                    "test_a_cancelled_create",
+                    "test_forge_logs_follows_a_machines_log",
+                    "test_forged_rust_optimised_binary",
                 ],
                 live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker-export"],
                 ..empty_target()
@@ -202,7 +202,10 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
             Target {
                 why: "the planted reset that skips the revoke",
                 kill: &["pool-reset", "pool-fill"],
-                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                gates_run: &[
+                    "test_forged_rust_optimised_binary",
+                    "test_forge_daemon_status",
+                ],
                 tests: &[&["-p", "sw-family-pools", "--features", "planted"]],
                 live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker-pool"],
                 ..empty_target()
@@ -212,7 +215,10 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
             "sw-family-access",
             Target {
                 why: "the planted decision that skips the epoch",
-                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                gates_run: &[
+                    "test_forged_rust_optimised_binary",
+                    "test_forge_daemon_status",
+                ],
                 tests: &[&[
                     "-p",
                     "sw-family-access",
@@ -228,21 +234,30 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
         (
             "sw-family-accounts",
             Target {
-                gates_run: &["^TestAnAWSLoginRequest", "^TestForgedRustOptimisedBinary"],
+                gates_run: &[
+                    "test_an_aws_login_request",
+                    "test_forged_rust_optimised_binary",
+                ],
                 ..empty_target()
             },
         ),
         (
             "sw-family-compute",
             Target {
-                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                gates_run: &[
+                    "test_forged_rust_optimised_binary",
+                    "test_forge_daemon_status",
+                ],
                 ..empty_target()
             },
         ),
         (
             "sw-family-secrets",
             Target {
-                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                gates_run: &[
+                    "test_forged_rust_optimised_binary",
+                    "test_forge_daemon_status",
+                ],
                 ..empty_target()
             },
         ),
@@ -250,8 +265,8 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
             "sw-family-vpn",
             Target {
                 gates_run: &[
-                    "^TestMultiVPNProfileLifecycleAndStatusThroughSwd",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_multi_vpn_profile_lifecycle_and_status_through_swd",
+                    "test_forged_rust_optimised_binary",
                 ],
                 ..empty_target()
             },
@@ -259,7 +274,10 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
         (
             "sw-family-workspace",
             Target {
-                gates_run: &["^TestForgedRustOptimisedBinary", "^TestForgeDaemonStatus"],
+                gates_run: &[
+                    "test_forged_rust_optimised_binary",
+                    "test_forge_daemon_status",
+                ],
                 ..empty_target()
             },
         ),
@@ -290,16 +308,16 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
                 why: "the planted start that skips the executable's digest",
                 kill: BUNDLE_ROWS,
                 gates_run: &[
-                    "^TestACompiledCapabilitysTimeout",
-                    "^TestAWedgedCompiledHandler",
-                    "^TestADrainingModule",
-                    "^TestTheSubprocessHost",
-                    "^TestAConnectorThat",
-                    "^TestASlowConnector",
-                    "^TestABundle",
-                    "^TestAnExecutableReplaced",
-                    "^TestTheConfirmAsk",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_a_compiled_capabilitys_timeout",
+                    "test_a_wedged_compiled_handler",
+                    "test_a_draining_module",
+                    "test_the_subprocess_host",
+                    "test_a_connector_that",
+                    "test_a_slow_connector",
+                    "test_a_bundle",
+                    "test_an_executable_replaced",
+                    "test_the_confirm_ask",
+                    "test_forged_rust_optimised_binary",
                 ],
                 make: &["compat-check"],
                 tests: &[&[
@@ -321,11 +339,11 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
             Target {
                 kill: BUNDLE_ROWS,
                 gates_run: &[
-                    "^TestADockerInstanceServedByItsBundle",
-                    "^TestTheSubprocessHost",
-                    "^TestABundle",
-                    "^TestAnExecutableReplaced",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_a_docker_instance_served_by_its_bundle",
+                    "test_the_subprocess_host",
+                    "test_a_bundle",
+                    "test_an_executable_replaced",
+                    "test_forged_rust_optimised_binary",
                 ],
                 live: &["make live-untrusted"],
                 ..empty_target()
@@ -337,11 +355,11 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
                 kill: BUNDLE_ROWS,
                 make: &["rust-boundary"],
                 gates_run: &[
-                    "^TestADockerInstanceServedByItsBundle",
-                    "^TestTheSubprocessHost",
-                    "^TestABundle",
-                    "^TestAnExecutableReplaced",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_a_docker_instance_served_by_its_bundle",
+                    "test_the_subprocess_host",
+                    "test_a_bundle",
+                    "test_an_executable_replaced",
+                    "test_forged_rust_optimised_binary",
                 ],
                 live: &["make live-untrusted"],
                 ..empty_target()
@@ -352,8 +370,8 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
             Target {
                 kill: &[ALL],
                 gates_run: &[
-                    "^TestADockerInstanceServedByItsBundle",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_a_docker_instance_served_by_its_bundle",
+                    "test_forged_rust_optimised_binary",
                 ],
                 live: &["SOMEWHERE_DOCKER_LIVE=1 make live-docker"],
                 ..empty_target()
@@ -397,14 +415,14 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
             "sw-federation",
             Target {
                 gates_run: &[
-                    "^TestPair",
-                    "^TestRebuildCatalogue",
-                    "^TestForgeLogsFollowsAMachineOnTheOtherHost",
-                    "^TestARelay",
-                    "^TestARunsIntent",
-                    "^TestTheWorkflowOwner",
-                    "^TestAHungPeer",
-                    "^TestForgedRustOptimisedBinary",
+                    "test_pair",
+                    "test_rebuild_catalogue",
+                    "test_forge_logs_follows_a_machine_on_the_other_host",
+                    "test_a_relay",
+                    "test_a_runs_intent",
+                    "test_the_workflow_owner",
+                    "test_a_hung_peer",
+                    "test_forged_rust_optimised_binary",
                 ],
                 ..empty_target()
             },

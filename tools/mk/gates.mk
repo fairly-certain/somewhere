@@ -10,10 +10,12 @@ swd-rust:
 	cargo run --quiet --locked -p sw-land -- harness -- $(MAKE) -C "$(CURDIR)" --no-print-directory swd-rust-gates
 
 SOMEWHERE_GATES_RUN ?=
-# The statechart check below reads these two gates' journals even for a scoped Go run.
-GATES_JOURNAL_TESTS := ^TestTheCLIsProvisionRunsAsAComposite|^TestACancelledCreateStopsTheMachineItBootedAndItsUndoDeletesIt
+# The statechart check below reads these two gates' journals even for a scoped run.
+GATES_JOURNAL_TESTS := test_the_clis_provision_runs_as_a_composite test_a_cancelled_create_stops_the_machine_it_booted_and_its_undo_deletes_it
+GATES_DOLLAR := $$
+GATES_RUN_TOKENS = $(strip $(subst ^,,$(subst $(GATES_DOLLAR), ,$(subst |, ,$(value SOMEWHERE_GATES_RUN)))))
 swd-rust-gates:
-	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 $(GO) -C tools test -count=1 $(if $(SOMEWHERE_GATES_RUN),-run '$(SOMEWHERE_GATES_RUN)|$(GATES_JOURNAL_TESTS)') ./internal/gates/
+	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 cargo test --locked -p sw-gates$(if $(GATES_RUN_TOKENS), -- $(GATES_RUN_TOKENS) $(GATES_JOURNAL_TESTS))
 	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 \
 		cargo test -p sw-scenario --locked --test statechart -- the_gates_journals --nocapture
 	SOMEWHERE_GATES_REQUIRED=1 \

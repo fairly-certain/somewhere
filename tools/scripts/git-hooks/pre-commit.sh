@@ -139,7 +139,6 @@ for file in "${staged[@]}"; do
   case "$file" in
     cli/go.mod | cli/go.sum) tidy_mods+=(cli) ;;
     runtime/go.mod | runtime/go.sum) tidy_mods+=(runtime) ;;
-    tools/go.mod | tools/go.sum) tidy_mods+=(tools) ;;
   esac
 done
 if [[ ${#tidy_mods[@]} -gt 1 ]]; then

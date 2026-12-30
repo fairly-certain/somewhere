@@ -74,7 +74,7 @@ pub struct Target {
     pub make: &'static [&'static str],
     /// Whether `make swd-rust` must run.
     pub gates: bool,
-    /// Regex patterns scoping `SOMEWHERE_GATES_RUN` (empty means all gates).
+    /// Rust test name prefixes scoping `SOMEWHERE_GATES_RUN` (empty means all gates).
     pub gates_run: &'static [&'static str],
     /// Live gates suggested for owner approval.
     pub live: &'static [&'static str],

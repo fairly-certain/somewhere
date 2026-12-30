@@ -401,11 +401,11 @@ fn add_gate_and_make_steps(
         if !gates_all && !gates_run.is_empty() {
             env.push(format!("SOMEWHERE_GATES_RUN={}", gates_run.join("|")));
             b.say(format!(
-                "Gates: dev swd with scoped Go gates ({} patterns): SOMEWHERE_HARNESS_PROFILE=dev make swd-rust",
+                "Gates: dev swd with scoped gates ({} patterns): SOMEWHERE_HARNESS_PROFILE=dev make swd-rust",
                 gates_run.len()
             ));
         } else {
-            b.say("Gates: dev swd with all Go gates: SOMEWHERE_HARNESS_PROFILE=dev make swd-rust");
+            b.say("Gates: dev swd with all gates: SOMEWHERE_HARNESS_PROFILE=dev make swd-rust");
         }
         b.add(Step {
             group: Group::Last,

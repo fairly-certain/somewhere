@@ -25,7 +25,6 @@ jobs:
           go-version-file: runtime/go.mod
           cache-dependency-path: |
             runtime/go.sum
-            tools/go.sum
           cache: false
       - name: Download pinned private Go module
         env:

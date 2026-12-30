@@ -42,13 +42,11 @@ paths = [
     "Makefile",
     "tools/mk/",
     ".golangci.yml",
-    "tools/lint/",
+    "runtime/lint/",
+    "runtime/internal/boundary/",
     "tools/internal/checktier/",
-    "tools/internal/landqueue/",
-    "tools/internal/worktree/",
     "tools/internal/lane/",
     "tools/internal/register/",
-    "tools/internal/scorecard/",
     # The judge's own code: the lane tool, the merge queue and the other check tools build from
     # these packages too, so no builder lane may change them (closure_test.go in internal/lane
     # holds every package the check tools build from to checks or the orchestrator).
@@ -111,7 +109,6 @@ paths = [
 paths = [
     "testing/gates/",
     "testing/scenario/",
-    "tools/internal/gates/",
     "docs/proposals/forge/core-platform/fixtures/",
 ]
 
@@ -123,8 +120,6 @@ paths = [
     "bun.lock",
     "runtime/go.mod",
     "runtime/go.sum",
-    "tools/go.mod",
-    "tools/go.sum",
     # The scorecard's ratchets: a lane adds its own lines and tightens limits; forge-lane check
     # refuses a removed line or a loosened limit from any lane but the orchestrator.
     "tools/testdata/scorecard/thresholds.json",

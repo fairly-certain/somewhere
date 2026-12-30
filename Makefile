@@ -25,7 +25,7 @@ endif
 endif
 endif
 export GOPRIVATE ?= github.com/fairly-certain/*
-GO_MODULES := runtime tools
+GO_MODULES := runtime
 GOLANGCI_LINT_VERSION ?= v2.15.0
 GITLEAKS_VERSION ?= v8.30.1
 ACTIONLINT_VERSION ?= v1.7.12
@@ -95,7 +95,7 @@ include $(TOOLS_MK)/loop.mk
 # every change: it compiles every crate and Go package, then formats, lints and tests only the
 # crates and packages the change touches, with their direct dependants' unit tests. targeted is
 # the check for a finished feature: smoke, then the crash-sweep files, extra tests and gates
-# the change reaches, from the map in tools/internal/checktier/targets.go, and eval-quick and
+# the change reaches, from the map in tools/crates/checks/src/targets_core.rs, and eval-quick and
 # descriptor-counts, checked as scorecard-local checks them, when the change reaches what they
 # measure; a path the map cannot place runs the whole sweep. Neither runs a live gate: targeted prints the live gate commands
 # for the owner to approve. The change is what differs from the merge base with origin/main,

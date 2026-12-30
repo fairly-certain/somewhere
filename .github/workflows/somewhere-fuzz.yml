@@ -84,7 +84,6 @@ jobs:
           go-version-file: runtime/go.mod
           cache-dependency-path: |
             runtime/go.sum
-            tools/go.sum
           # Read-only mutants job; never downloads somewhere-net.
           cache: true
       - run: cargo install --locked cargo-nextest --version 0.9.154

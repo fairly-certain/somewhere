@@ -9,10 +9,10 @@ P7_PROFILE ?= release
 P7_HARNESS = target/$(P7_PROFILE)/swd-harness
 
 p7:
-	@$(MAKE) --no-print-directory p7-run P7_FLAG=-p7 P7_KIND=full P7_TIMEOUT=90m P7_RUNS=1
+	@$(MAKE) --no-print-directory p7-run P7_KIND=full P7_RUNS=1
 
 p7-quick:
-	@$(MAKE) --no-print-directory p7-run P7_FLAG=-p7quick P7_KIND=quick P7_TIMEOUT=20m P7_RUNS=3
+	@$(MAKE) --no-print-directory p7-run P7_KIND=quick P7_RUNS=3
 
 P7_STORES ?= $(HOME)/.cache
 p7-run: swd-debug
@@ -27,8 +27,8 @@ p7-run: swd-debug
 	worst=0; failed() { echo "p7-$(P7_KIND): $$1 failed with status $$2; the run goes on to the next step" >&2; [ "$$2" -le $$worst ] || worst=$$2; }; \
 	run=1; while :; do \
 		attempt=; [ "$(P7_RUNS)" -eq 1 ] || { attempt=$$run; echo "p7-$(P7_KIND): run $$run of up to $(P7_RUNS)"; }; \
-		SOMEWHERE_SCORECARD_ATTEMPT="$$attempt" $(GO) -C tools test -p 1 -count=1 -timeout $(P7_TIMEOUT) -run 'TestP7' -v ./internal/gates/ -args $(P7_FLAG) >"$$log" 2>&1; status=$$?; \
-		grep -E '(P7|quality|kernel) \||^(--- |ok |FAIL)' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the P7 measurements" $$status; break; }; \
+		SOMEWHERE_P7_MODE="$(P7_KIND)" SOMEWHERE_SCORECARD_ATTEMPT="$$attempt" cargo test --locked -p sw-gates --test p7_gates -- --nocapture --test-threads=1 >"$$log" 2>&1; status=$$?; \
+		grep -E '(P7|quality|kernel) \||^(test |test result:|running )' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the P7 measurements" $$status; break; }; \
 		[ $$run -lt $(P7_RUNS) ] || break; \
 		cargo run --quiet --locked -p sw-scorecard -- retry --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" "$(abspath $(SCORECARD))"; status=$$?; \
 		[ $$status -ne 0 ] || break; [ $$status -eq 1 ] || { failed "the retry check" $$status; break; }; \
@@ -36,7 +36,7 @@ p7-run: swd-debug
 	done; \
 	{ { [ "$(P7_KIND)" != quick ] || cargo run --quiet --locked -p sw-scorecard -- descriptor-counts --registry "$$tmp/registry.json" --commit "$(SCORECARD_COMMIT)" --out "$(abspath $(SCORECARD))"; } && \
 		{ [ "$(P7_KIND)" != full ] || (SOMEWHERE_SCORECARD_RUN=full cargo test -p sw-core --locked --test step -- --nocapture); }; } >"$$log" 2>&1; status=$$?; \
-	grep -E '(P7|quality|kernel) \||^(--- |ok |FAIL)' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the $(if $(filter quick,$(P7_KIND)),descriptor counts,step loop's p99)" $$status; }; \
+	grep -E '(P7|quality|kernel) \||^(test |test result:|running )' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the $(if $(filter quick,$(P7_KIND)),descriptor counts,step loop's p99)" $$status; }; \
 	cargo run --quiet --locked -p sw-scorecard -- check --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" --commit "$(SCORECARD_COMMIT)" --complete "$(P7_KIND)" "$(abspath $(SCORECARD))" || failed "the scorecard check" $$?; \
 	exit $$worst
 

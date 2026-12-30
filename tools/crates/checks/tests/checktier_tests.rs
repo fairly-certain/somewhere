@@ -10,10 +10,10 @@ use sw_checks::{
     FULL_IMPORTERS_ENV, GoTime, Group, Inputs, KILL_GATE, KILL_SCENARIOS, LockChange, LockDep,
     MAC_CRATES, MAC_GATE, MOLD_FLAG, MOLD_INSTALL, Package, Plan, REGISTERS, REMEASURE_SECONDS,
     RUNTIME_MODULE, SCORECARD_CHAIN, SCORECARD_FILE, SWEEP_CHAIN, SWEEP_CRATE, SWEEP_REPORTS,
-    TOOLS_MODULE, TestTarget, Tier, Tools, all_crate_targets, choose, choose_ci, crate_target,
-    diff_lock, gate_runs, go_times, linker_preflight, linker_preflight_with_env, lock_key,
-    measure_go_times, parse_metadata, parse_resolve, rule_for, runs_tests_of, rust_test_command,
-    slow_packages, unit_name, with_dev, wrapper_preflight,
+    TestTarget, Tier, Tools, all_crate_targets, choose, choose_ci, crate_target, diff_lock,
+    gate_runs, go_times, linker_preflight, linker_preflight_with_env, lock_key, measure_go_times,
+    parse_metadata, parse_resolve, rule_for, runs_tests_of, rust_test_command, slow_packages,
+    unit_name, with_dev, wrapper_preflight,
 };
 
 fn repo_root() -> PathBuf {
@@ -126,45 +126,19 @@ fn test_crates() -> Vec<Crate> {
 fn test_packages() -> Vec<Package> {
     vec![
         Package {
-            path: format!("{TOOLS_MODULE}/internal/gatetypes"),
-            dir: "tools/internal/gatetypes".into(),
-            ..Default::default()
-        },
-        Package {
-            path: format!("{TOOLS_MODULE}/internal/gates"),
-            dir: "tools/internal/gates".into(),
-            imports: vec![format!("{TOOLS_MODULE}/internal/gatetypes")],
-            ..Default::default()
-        },
-        Package {
-            path: format!("{TOOLS_MODULE}/internal/eval"),
-            dir: "tools/internal/eval".into(),
-            ..Default::default()
-        },
-        Package {
-            path: format!("{TOOLS_MODULE}/internal/scorecard"),
-            dir: "tools/internal/scorecard".into(),
-            ..Default::default()
-        },
-        Package {
-            path: format!("{TOOLS_MODULE}/cmd/sw-eval"),
-            dir: "tools/cmd/sw-eval".into(),
-            imports: vec![format!("{TOOLS_MODULE}/internal/eval")],
-            deps: vec![
-                format!("{TOOLS_MODULE}/internal/gatetypes"),
-                format!("{TOOLS_MODULE}/internal/eval"),
-                format!("{TOOLS_MODULE}/internal/scorecard"),
-            ],
-        },
-        Package {
-            path: format!("{TOOLS_MODULE}/cmd/sw-scorecard"),
-            dir: "tools/cmd/sw-scorecard".into(),
-            imports: vec![format!("{TOOLS_MODULE}/internal/scorecard")],
-            deps: vec![format!("{TOOLS_MODULE}/internal/scorecard")],
-        },
-        Package {
             path: format!("{RUNTIME_MODULE}/internal/multivpn"),
             dir: "runtime/internal/multivpn".into(),
+            ..Default::default()
+        },
+        Package {
+            path: format!("{RUNTIME_MODULE}/internal/gateway"),
+            dir: "runtime/internal/gateway".into(),
+            imports: vec![format!("{RUNTIME_MODULE}/internal/multivpn")],
+            ..Default::default()
+        },
+        Package {
+            path: format!("{RUNTIME_MODULE}/internal/baseinputs"),
+            dir: "runtime/internal/baseinputs".into(),
             ..Default::default()
         },
     ]
@@ -435,41 +409,52 @@ fn make_files_and_lint_files_are_placed() {
 
 #[test]
 fn go_changes_importers_and_cross_os_vet() {
-    let smoke = choose_for(Tier::Smoke, &["tools/internal/gatetypes/types.go"]);
+    let smoke = choose_for(Tier::Smoke, &["runtime/internal/multivpn/vpn.go"]);
     assert_has(
         &smoke,
         &[
-            "(cd tools && go vet ./internal/gatetypes)",
-            "(cd tools && go test ./internal/gatetypes ./internal/gates)",
-            "golangci-lint@v2 run --config ../.golangci.yml ./internal/gatetypes)",
+            "(cd runtime && go vet ./internal/multivpn)",
+            "(cd runtime && go test ./internal/multivpn ./internal/gateway)",
+            "golangci-lint@v2 run --config ../.golangci.yml ./internal/multivpn)",
         ],
     );
     assert_has_not(&smoke, &["go test ./...", "cargo check", "GOOS=darwin"]);
 
-    let targeted = choose_for(Tier::Targeted, &["tools/internal/gatetypes/types.go"]);
+    let targeted = choose_for(Tier::Targeted, &["runtime/internal/multivpn/vpn.go"]);
     assert_has(
         &targeted,
-        &["(cd tools && GOOS=darwin go vet ./...)", "make go-boundary"],
-    );
-    let gates = choose_for(
-        Tier::Targeted,
-        &["tools/internal/gates/docker_kill_test.go"],
-    );
-    assert_has(
-        &gates,
         &[
-            "(cd tools && go test ./internal/gates)",
-            "SOMEWHERE_HARNESS_PROFILE=dev make swd-rust",
+            "(cd runtime && GOOS=darwin go vet ./...)",
+            "make go-boundary",
         ],
     );
+    let kill_gates = choose_for(
+        Tier::Targeted,
+        &["testing/gates/tests/live_docker_gates/kill.rs"],
+    );
+    assert_has(
+        &kill_gates,
+        &["SOMEWHERE_HARNESS_PROFILE=dev make swd-rust"],
+    );
+    assert_has_not(&kill_gates, &["(cd runtime && go build", "(cd tools &&"]);
     assert!(
-        gates
+        kill_gates
             .suggest
             .contains(&concat!("SOMEWHERE_DOCKER_", "LIVE=1 make live-docker-kill").to_owned())
     );
 
-    let gomod = choose_for(Tier::Smoke, &["tools/go.mod"]);
-    assert!(commands(&gomod).contains(&"(cd tools && go test ./...)".to_owned()));
+    let core_gates = choose_for(Tier::Targeted, &["testing/gates/tests/core_gates.rs"]);
+    assert_has(
+        &core_gates,
+        &["SOMEWHERE_HARNESS_PROFILE=dev make swd-rust"],
+    );
+    assert_has_not(
+        &core_gates,
+        &["(cd runtime && go build", "live-docker-kill"],
+    );
+
+    let gomod = choose_for(Tier::Smoke, &["runtime/go.mod"]);
+    assert!(commands(&gomod).contains(&"(cd runtime && go test ./...)".to_owned()));
 }
 
 #[test]
@@ -590,7 +575,7 @@ fn steps_are_grouped_and_ordered() {
         Tier::Targeted,
         &[
             "families/pools/src/reset.rs",
-            "tools/internal/gatetypes/types.go",
+            "runtime/internal/multivpn/vpn.go",
             "tools/scripts/install.sh",
             &f192,
             "docs/somewhere-development-reference.md",
@@ -630,14 +615,14 @@ fn steps_are_grouped_and_ordered() {
 fn smoke_leaves_slow_importers_to_targeted() {
     let mut times = BTreeMap::new();
     times.insert(
-        "tools/internal/gates".into(),
+        "runtime/internal/gateway".into(),
         GoTime {
             seconds: 30.4,
             commit: "c".into(),
         },
     );
     times.insert(
-        "tools/internal/gatetypes".into(),
+        "runtime/internal/multivpn".into(),
         GoTime {
             seconds: 500.0,
             commit: "c".into(),
@@ -646,7 +631,7 @@ fn smoke_leaves_slow_importers_to_targeted() {
 
     let mut inputs = Inputs {
         base: "base".into(),
-        changed: vec!["tools/internal/gatetypes/types.go".into()],
+        changed: vec!["runtime/internal/multivpn/vpn.go".into()],
         crates: test_crates(),
         packages: test_packages(),
         goos: "linux".into(),
@@ -655,11 +640,11 @@ fn smoke_leaves_slow_importers_to_targeted() {
         ..Default::default()
     };
     let smoke = choose(Tier::Smoke, &inputs);
-    assert_has(&smoke, &["(cd tools && go test ./internal/gatetypes)"]);
+    assert_has(&smoke, &["(cd runtime && go test ./internal/multivpn)"]);
     assert_said(
         &smoke,
         &format!(
-            "Go: importers over the 30 s budget, left to targeted: tools/internal/gates (30 s); {FULL_IMPORTERS_ENV}=1 runs them in smoke"
+            "Go: importers over the 30 s budget, left to targeted: runtime/internal/gateway (30 s); {FULL_IMPORTERS_ENV}=1 runs them in smoke"
         ),
     );
 
@@ -667,7 +652,7 @@ fn smoke_leaves_slow_importers_to_targeted() {
     let full = choose(Tier::Smoke, &inputs);
     assert_has(
         &full,
-        &["(cd tools && go test ./internal/gatetypes ./internal/gates)"],
+        &["(cd runtime && go test ./internal/multivpn ./internal/gateway)"],
     );
     assert_said(
         &full,
@@ -683,34 +668,38 @@ fn gotimes_table_and_measurement() {
     assert!(!table.is_empty());
     for (k, v) in &table {
         assert!(!k.is_empty() && !v.commit.is_empty() && v.seconds >= 0.0);
+        assert!(
+            k.starts_with("runtime/"),
+            "unexpected non-runtime gotimes entry: {k}"
+        );
     }
 
     let s1 = format!(
-        r#"{{"Action":"run","Package":"{TOOLS_MODULE}/internal/gates","Test":"TestA"}}
-{{"Action":"pass","Package":"{TOOLS_MODULE}/internal/gates","Test":"TestA","Elapsed":3}}
-{{"Action":"pass","Package":"{TOOLS_MODULE}/internal/gates","Elapsed":29.84}}
+        r#"{{"Action":"run","Package":"{RUNTIME_MODULE}/internal/workvpn","Test":"TestA"}}
+{{"Action":"pass","Package":"{RUNTIME_MODULE}/internal/workvpn","Test":"TestA","Elapsed":3}}
+{{"Action":"pass","Package":"{RUNTIME_MODULE}/internal/workvpn","Elapsed":29.84}}
 {{"Action":"fail","Package":"{RUNTIME_MODULE}/internal/baseinputs","Elapsed":78.66}}
-{{"Action":"skip","Package":"{TOOLS_MODULE}/cmd/none","Elapsed":0}}
+{{"Action":"skip","Package":"{RUNTIME_MODULE}/cmd/none","Elapsed":0}}
 # comment
 "#
     );
     let s2 = format!(
         r#"{{"Action":"pass","Package":"{RUNTIME_MODULE}/internal/baseinputs","Elapsed":61.04}}
-{{"Action":"pass","Package":"{TOOLS_MODULE}/internal/gates","Elapsed":31}}
+{{"Action":"pass","Package":"{RUNTIME_MODULE}/internal/workvpn","Elapsed":31}}
 "#
     );
     let mut c1 = Cursor::new(s1.as_bytes());
     let mut c2 = Cursor::new(s2.as_bytes());
     let mut runs: Vec<&mut dyn std::io::Read> = vec![&mut c1, &mut c2];
     let measured = measure_go_times("abc", &mut runs).expect("measure");
-    assert_eq!(measured["tools/internal/gates"].seconds, 29.8);
+    assert_eq!(measured["runtime/internal/workvpn"].seconds, 29.8);
     assert_eq!(measured["runtime/internal/baseinputs"].seconds, 61.0);
 
     let mut slow_in = Cursor::new(s1.as_bytes());
     let slow = slow_packages(&mut slow_in, REMEASURE_SECONDS).expect("slow");
     assert_eq!(
         slow,
-        vec!["runtime/internal/baseinputs", "tools/internal/gates"]
+        vec!["runtime/internal/baseinputs", "runtime/internal/workvpn"]
     );
 }
 
@@ -766,7 +755,7 @@ fn ci_scope_rules() {
         (vec!["clients/assets/skills/x/SKILL.md"], true, true),
         (vec!["core/contract/src/lib.rs"], true, true),
         (vec!["providers/compute/apple/src/lib.rs"], true, true),
-        (vec!["tools/internal/gatetypes/types.go"], true, true),
+        (vec!["runtime/internal/multivpn/vpn.go"], true, true),
         (vec!["Cargo.lock"], true, true),
     ] {
         let inputs = Inputs {

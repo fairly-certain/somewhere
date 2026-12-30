@@ -7,7 +7,7 @@
 # dead-code, skills-check, names-check, doc-links, workflow-lint, secret-scan and rust-boundary.
 # go-boundary: every Go package is classified and imports only what its class allows.
 go-boundary:
-	$(GO) -C tools test -count=1 ./internal/boundary/...
+	$(GO) -C runtime test -count=1 ./internal/boundary/...
 
 # config-reference: docs/cli/config.md's table matches the configuration's field metadata.
 config-reference:
@@ -33,7 +33,7 @@ define ensure_go_tool
 	@if [ ! -x "$(1)" ]; then \
 		mkdir -p "$(TOOLS_BIN)" || exit 1; \
 		tmp="$$(mktemp -d "$(TOOLS_BIN)/.install.XXXXXX")" || exit 1; \
-		GOBIN="$$tmp" $(GO) -C tools install "$(2)" || { rm -rf "$$tmp"; exit 1; }; \
+		GOBIN="$$tmp" $(GO) -C runtime install "$(2)" || { rm -rf "$$tmp"; exit 1; }; \
 		mv -f "$$tmp/$(3)" "$(1)" || { rm -rf "$$tmp"; exit 1; }; \
 		rm -rf "$$tmp"; \
 	fi

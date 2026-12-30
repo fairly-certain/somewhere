@@ -200,9 +200,6 @@ pub(crate) fn go_build_needed(c: &Change) -> bool {
             &[
                 "the app contract",
                 "the kernel's fixtures",
-                "the gates",
-                "the gates' kill driver",
-                "the evaluation's harness tests",
                 "the generated capability names",
             ],
         )
@@ -247,16 +244,6 @@ pub(crate) fn affected_go_build_modules(c: &Change) -> Vec<GoModule> {
     }
     for pkg in &c.readers {
         mark_pkg(&mut hit, pkg);
-    }
-    if has_any_rule(
-        c,
-        &[
-            "the gates",
-            "the gates' kill driver",
-            "the evaluation's harness tests",
-        ],
-    ) {
-        mark(&mut hit, "tools");
     }
     let mods = filter_go_modules(&hit);
     if mods.is_empty() {

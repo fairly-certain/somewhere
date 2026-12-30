@@ -601,8 +601,8 @@ fn host_goos_maps_macos_to_darwin_and_darwin_plan_excludes_guestd_and_cross_comp
         },
     ];
     let packages = vec![Package {
-        dir: "tools/internal/foo".to_owned(),
-        path: "github.com/fairly-certain/somewhere/tools/internal/foo".to_owned(),
+        dir: "runtime/internal/foo".to_owned(),
+        path: "github.com/fairly-certain/somewhere/runtime/internal/foo".to_owned(),
         imports: Vec::new(),
         deps: Vec::new(),
     }];
@@ -613,7 +613,7 @@ fn host_goos_maps_macos_to_darwin_and_darwin_plan_excludes_guestd_and_cross_comp
             changed: vec![
                 "Cargo.toml".to_owned(),
                 "daemon/sw-guestd/src/main.rs".to_owned(),
-                "tools/internal/foo/foo.go".to_owned(),
+                "runtime/internal/foo/foo.go".to_owned(),
             ],
             crates,
             packages,

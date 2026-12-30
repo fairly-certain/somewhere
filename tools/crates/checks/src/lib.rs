@@ -66,8 +66,8 @@ pub use crate::targets::{
 pub use crate::tier::{
     AST_GREP_CACHE, Crate, GO_COMPILE_DIR, GO_MODULES, GoModule, Group, Inputs, PHASES, Package,
     Plan, RUNTIME_MODULE, SCORECARD_CHAIN, SCORECARD_FILE, SWEEP_CHAIN, SWEEP_REPORTS, Step,
-    TOOLS_MODULE, TestTarget, Tier, Tools, WORKSPACE_FILES, affected_go_modules, direct_go_modules,
-    needs_crates, needs_packages, plan_needs_rust_preflight, rust_test_command, short_path,
+    TestTarget, Tier, Tools, WORKSPACE_FILES, affected_go_modules, direct_go_modules, needs_crates,
+    needs_packages, plan_needs_rust_preflight, rust_test_command, short_path,
 };
 pub use crate::trace::{TRACE_ENV, Tracer};
 pub use crate::wrapper::{WRAPPER_RECOVERY, cargo_home, wrapper_preflight};

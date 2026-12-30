@@ -33,10 +33,11 @@ pub struct Rule {
 }
 
 fn match_kill_driver(p: &str) -> bool {
-    p.starts_with("tools/internal/gates/docker_kill") || p.starts_with("tools/internal/gates/live_")
+    p.starts_with("testing/gates/tests/live_docker_gates/")
+        || p.starts_with("testing/gates/src/live/")
 }
 fn match_gates(p: &str) -> bool {
-    p.starts_with("tools/internal/gates/")
+    p.starts_with("testing/gates/")
 }
 fn match_eval_harness(p: &str) -> bool {
     p.starts_with("tools/crates/eval/")
