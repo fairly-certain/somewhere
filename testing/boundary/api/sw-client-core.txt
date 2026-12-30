@@ -306,6 +306,11 @@ sw_client_core::IntentState::Refused: Refused
 sw_client_core::IntentState::Sent: Sent
 sw_client_core::IntentState::Settled: Settled
 sw_client_core::IntentState::Unknown: Unknown
+sw_client_core::InteractionPrompt.attempt: String
+sw_client_core::InteractionPrompt.kind: String
+sw_client_core::InteractionPrompt.purpose: String
+sw_client_core::InteractionPrompt.secret: bool
+sw_client_core::InteractionPrompt: struct InteractionPrompt {}  #[derive(Clone, Debug, Eq, PartialEq)]
 sw_client_core::Interrupter: impl Interrupter :: fn interrupt(&self)
 sw_client_core::Interrupter: impl Interrupter :: fn new(shutdown: impl Fn() + Send + Sync + 'static) -> Self
 sw_client_core::Interrupter: impl fmt::Debug for Interrupter
@@ -779,6 +784,13 @@ sw_client_core::VersionSkew.detail: String
 sw_client_core::VersionSkew.direction: SkewDirection
 sw_client_core::VersionSkew.sync_command: Option<&'static str>
 sw_client_core::VersionSkew: struct VersionSkew {}  #[derive(Clone, Debug, Eq, PartialEq)]
+sw_client_core::ViewDocument.cached: bool
+sw_client_core::ViewDocument.cursor: Option<String>
+sw_client_core::ViewDocument.first_page: Value
+sw_client_core::ViewDocument.fold: Option<String>
+sw_client_core::ViewDocument.name: String
+sw_client_core::ViewDocument.rows: Vec<Value>
+sw_client_core::ViewDocument: struct ViewDocument {}  #[derive(Clone, Debug)]
 sw_client_core::ViewPage.age_ms: u64
 sw_client_core::ViewPage.body: String
 sw_client_core::ViewPage.cached: bool
@@ -927,6 +939,7 @@ sw_client_core::deny_intent_body: fn deny_intent_body(operation: &str, attempt: 
 sw_client_core::error: mod
 sw_client_core::error::CoreError: pub use sw_client_core::CoreError
 sw_client_core::error::Result: type Result<T, E = CoreError> = std::result::Result<T, E>
+sw_client_core::extract_interaction_prompt: fn extract_interaction_prompt(op: &OperationRecord) -> Option<InteractionPrompt>
 sw_client_core::fake: mod  #[cfg(feature = "fake-daemon")]
 sw_client_core::fake::DaemonCounters.effects: u64  #[cfg(feature = "fake-daemon")]
 sw_client_core::fake::DaemonCounters.epoch: i64  #[cfg(feature = "fake-daemon")]
@@ -1104,6 +1117,8 @@ sw_client_core::http::stream_via: fn stream_via(connector: &dyn StreamConnector,
 sw_client_core::http::stream_with_headers: fn stream_with_headers(socket: &Path, target: &str, extra: &[(&str, &str)], timeout: Duration, idle: Duration) -> Result<Streaming, HttpError>
 sw_client_core::intents: mod
 sw_client_core::intents::check_schema: fn check_schema(capability: &str, schema: &Value, arguments: &Value) -> Result<()>
+sw_client_core::intents::is_valid_intent_key: pub use sw_client_core::is_valid_intent_key
+sw_client_core::is_valid_intent_key: fn is_valid_intent_key(key: &str) -> bool
 sw_client_core::json_digest: fn json_digest(text: String) -> Result<String>
 sw_client_core::operations: mod
 sw_client_core::operations::ABANDON: const ABANDON: &str = sw_names::KERNEL_OPERATION_ABANDON_V1
@@ -1111,9 +1126,11 @@ sw_client_core::operations::ANSWER: const ANSWER: &str = sw_names::KERNEL_OPERAT
 sw_client_core::operations::CANCEL: const CANCEL: &str = sw_names::KERNEL_OPERATION_CANCEL_V1
 sw_client_core::operations::DEFAULT_HYDRATE_MAX_BYTES: const DEFAULT_HYDRATE_MAX_BYTES: usize = 4 * 1024 * 1024
 sw_client_core::operations::GIVE_WAY: const GIVE_WAY: &str = sw_names::KERNEL_OPERATION_GIVE_WAY_V1
+sw_client_core::operations::InteractionPrompt: pub use sw_client_core::InteractionPrompt
 sw_client_core::operations::MIGRATE: const MIGRATE: &str = "kernel.operation.migrate.v1"
 sw_client_core::operations::TRIGGER: const TRIGGER: &str = sw_names::KERNEL_OPERATION_TRIGGER_V1
 sw_client_core::operations::UNDO: const UNDO: &str = sw_names::KERNEL_OPERATION_UNDO_V1
+sw_client_core::operations::extract_interaction_prompt: pub use sw_client_core::extract_interaction_prompt
 sw_client_core::output: mod
 sw_client_core::output::OutputEnd: pub use sw_client_core::OutputEnd
 sw_client_core::output::OutputListener: pub use sw_client_core::OutputListener
@@ -1123,6 +1140,7 @@ sw_client_core::output::spawn: fn spawn(inner: Arc<Inner>, machine: String, quer
 sw_client_core::parse_reload_signal: fn parse_reload_signal(payload: &str) -> Option<ClientReloadSignal>
 sw_client_core::preview: mod
 sw_client_core::preview::PreviewUrl: pub use sw_client_core::PreviewUrl
+sw_client_core::read_all_pages: fn read_all_pages(session: &crate::session::Session, name: &str, args: &[(String, String)], extra_headers: &[(&str, &str)]) -> Result<ViewDocument>
 sw_client_core::rollout_bucket: fn rollout_bucket(client_id: &str) -> u64
 sw_client_core::runtime: mod
 sw_client_core::runtime::HostClock: pub use sw_client_core::HostClock
@@ -1269,6 +1287,7 @@ sw_client_core::transport::StreamError: pub use sw_client_core::StreamError
 sw_client_core::transport::UnixStreamConnector: pub use sw_client_core::UnixStreamConnector
 sw_client_core::typed_intents: mod
 sw_client_core::typed_intents::CapabilityName: pub use sw_client_core::CapabilityName
+sw_client_core::typed_intents::is_valid_intent_key: pub use sw_client_core::is_valid_intent_key
 sw_client_core::update_requests: mod
 sw_client_core::update_requests::FleetConvergeRequest: pub use sw_client_core::FleetConvergeRequest
 sw_client_core::update_requests::HostUpgradeRequest: pub use sw_client_core::HostUpgradeRequest
@@ -1295,5 +1314,7 @@ sw_client_core::views::REGISTRY: const REGISTRY: &str = "registry"
 sw_client_core::views::Target: enum Target  #[derive(Clone, Debug)]
 sw_client_core::views::Target::Operation: Operation(String)
 sw_client_core::views::Target::View: View(String)
+sw_client_core::views::ViewDocument: pub use sw_client_core::ViewDocument
 sw_client_core::views::ViewRows: pub use sw_client_core::ViewRows
+sw_client_core::views::read_all_pages: pub use sw_client_core::read_all_pages
 sw_client_core::views::spawn: fn spawn(inner: Arc<Inner>, target: Target, from: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>

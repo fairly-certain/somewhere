@@ -7,7 +7,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # mixed invocations, and dev-install DEV_PROFILE=dist are left untouched.
 OHM_DEV_GOALS := rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep \
 	rust-power-loss rust-deny rust-boundary rust-contract-check client-core swd-debug \
-	skills skills-check skills-registry names names-check contract-check compat-check \
+	registry-export registry-bless registry-check skills skills-check skills-registry names names-check contract-check compat-check \
 	check smoke targeted dev-install conform-mock worktree-add worktree-remove \
 	worktree-list worktree-prune sccache-setup sccache-unset sccache-setup-check \
 	lane-show finding-new log-new registers-generate registers-lint registers-check \
@@ -64,7 +64,7 @@ SHELL_FILES = $(eval SHELL_FILES := $(shell find tools/scripts clients/assets/ho
 
 # Shared by more than one of the files under tools/mk/.
 TOOLS_CARGO_TARGET_DIR = $(or $(CARGO_TARGET_DIR),target)
-SWD_DEBUG := target/debug/swd
+SWD_DEBUG := $(TOOLS_CARGO_TARGET_DIR)/debug/swd
 SKILLS_CATALOGUE := clients/assets/skills-catalogue.yaml
 PRINT_REGISTRY = $(SWD_DEBUG) --print-registry --config $(SKILLS_CATALOGUE) --store "$$tmp/swd.db" --socket "$$tmp/swd.sock"
 

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sw_client_core::{
     Frame, HostClock, OperationRecord, Outcome, StreamListener, StreamState, SystemClock, ViewPage,
 };
@@ -43,18 +43,7 @@ impl Default for FollowOptions {
     }
 }
 
-/// Extracted interaction details from a waiting `OperationRecord` JSON body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InteractionPrompt {
-    /// Attempt key to pass to `core.answer(op_id, attempt, ...)`.
-    pub attempt: String,
-    /// Interaction kind (`confirm`, `browser_sign_in`, `code_entry`, `mfa`, `input`, `select`, or `""` for decision ask).
-    pub kind: String,
-    /// Human-readable purpose message.
-    pub purpose: String,
-    /// True when the input should be treated as secret.
-    pub secret: bool,
-}
+pub use sw_client_core::{InteractionPrompt, extract_interaction_prompt};
 
 enum FollowEvent {
     Frame(Frame),
@@ -80,49 +69,6 @@ impl StreamListener for ChannelListener {
     fn on_state(&self, state: StreamState) {
         let _ = self.tx.send(FollowEvent::State(state));
     }
-}
-
-/// Extracts an open interaction/decision prompt from a waiting Operation record.
-pub fn extract_interaction_prompt(op: &OperationRecord) -> Option<InteractionPrompt> {
-    if op.state != "waiting" {
-        return None;
-    }
-    let val: Value = serde_json::from_str(&op.body).ok()?;
-    let attempt = val
-        .get("waiting")
-        .and_then(|w| w.get("subjects"))
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(|s| s.get("subject").and_then(Value::as_str))
-                .find_map(|s| s.strip_prefix("attempt:").and_then(|r| r.split('/').nth(1)))
-        })
-        .unwrap_or("")
-        .to_owned();
-    let interaction = val.get("interaction").filter(|v| !v.is_null());
-    if attempt.is_empty() && interaction.is_none() {
-        return None;
-    }
-    let kind = interaction
-        .and_then(|i| i.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let purpose = interaction
-        .and_then(|i| i.get("purpose"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let secret = interaction
-        .and_then(|i| i.get("secret_path"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty() && s != "none");
-    Some(InteractionPrompt {
-        attempt,
-        kind,
-        purpose,
-        secret,
-    })
 }
 
 impl DaemonClient {

@@ -67,6 +67,8 @@ pub use crate::fleet_convergence::{
     SandboxConvergenceNode, SnoozeRow, UpdatesConvergenceSnapshot, approve_intent_body,
     deny_intent_body, snooze_intent_body,
 };
+pub use crate::intents::is_valid_intent_key;
+pub use crate::operations::{InteractionPrompt, extract_interaction_prompt};
 pub use crate::output::{OutputEnd, OutputListener, OutputQuery, RawOutput};
 pub use crate::preview::PreviewUrl;
 pub use crate::runtime::{HostClock, SystemClock};
@@ -93,7 +95,7 @@ pub use crate::updates::{
     UpdateChannel, UpdateClientCatalogEntry, UpdateClientTarget, UpdateState, UpdateStatusError,
     UpdatesSnapshot, parse_reload_signal, rollout_bucket,
 };
-pub use crate::views::ViewRows;
+pub use crate::views::{ViewDocument, ViewRows, read_all_pages};
 
 use crate::core::Inner;
 use crate::error::Result;

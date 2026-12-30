@@ -1,7 +1,7 @@
 //! Atomic symlink flipping and rollback snapshot management.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use sw_client_cli_core::error::{CliError, CliResult};
@@ -183,6 +183,60 @@ pub fn preflight_links(home: &Path, platform: &str, apply_daemon: bool) -> CliRe
     Ok(snap)
 }
 
+fn files_have_identical_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let n_a = read_full_or_eof(&mut fa, &mut buf_a)?;
+        let n_b = read_full_or_eof(&mut fb, &mut buf_b)?;
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return Ok(false);
+        }
+        if n_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full_or_eof(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Returns `"sw"` only when the release directory ships a distinct regular non-symlink `sw`
+/// binary whose bytes differ from `somewhere` (or when `somewhere` does not exist); otherwise
+/// returns `"somewhere"` so activation symlinks `~/.local/bin/sw` directly to the signed
+/// `somewhere` binary without keeping two separate executables or re-signing it.
+pub fn sw_alias_target_name(release_dir: &Path, platform: &str) -> &'static str {
+    let dir = release_dir.join(platform);
+    let sw_path = dir.join("sw");
+    let somewhere_path = dir.join("somewhere");
+    let Ok(sw_meta) = fs::symlink_metadata(&sw_path) else {
+        return "somewhere";
+    };
+    if !sw_meta.file_type().is_file() {
+        return "somewhere";
+    }
+    if let Ok(somewhere_meta) = fs::metadata(&somewhere_path)
+        && somewhere_meta.is_file()
+        && somewhere_meta.len() == sw_meta.len()
+        && files_have_identical_bytes(&sw_path, &somewhere_path).unwrap_or(false)
+    {
+        return "somewhere";
+    }
+    "sw"
+}
+
 /// Flips `previous`, `current`, and `~/.local/bin/*` symlinks atomically without ever
 /// clobbering foreign/unmanaged binaries. Emits a stderr notice if another `sw` shadows
 /// `~/.local/bin/sw` on `PATH`.
@@ -245,11 +299,7 @@ pub fn activate_release(
     }
 
     let sw_link = bin_path(home, "sw");
-    let sw_name = if release_dir.join(platform).join("sw").is_file() {
-        "sw"
-    } else {
-        "somewhere"
-    };
+    let sw_name = sw_alias_target_name(release_dir, platform);
     match is_managed_bin_link(&sw_link, &root) {
         Err(_) => {
             let _ = writeln!(

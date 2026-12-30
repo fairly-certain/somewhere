@@ -7,9 +7,15 @@ pub(crate) mod lifecycle;
 pub(crate) mod ops;
 pub(crate) mod query;
 
+use std::collections::HashMap;
+
 use clap::{ArgMatches, Command};
+use serde_json::Value;
 use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::error::{CliError, CliResult};
+
+use crate::helpers::{ResolvedMachine, read_view, unwrap_view_row};
 
 /// Username reported for a provider kind that [`default_machine_username`] does not know,
 /// such as a third-party bundle: never guessed, so no SSH target is built on one.
@@ -29,6 +35,116 @@ pub fn default_machine_username(provider: &str) -> &'static str {
         | "freestyle" | "blaxel" | "unikraft-cloud" => "root",
         _ => UNKNOWN_MACHINE_USERNAME,
     }
+}
+
+/// Resolves a machine's guest username, preferring a provider manifest's optional
+/// `default_username` when present and non-empty before falling back to
+/// [`default_machine_username`].
+pub fn resolve_machine_username<'a>(provider: &str, manifest_default: Option<&'a str>) -> &'a str
+where
+    'static: 'a,
+{
+    manifest_default
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_machine_username(provider))
+}
+
+/// Resolves a machine's guest username from a parsed [`sw_contract::BundleProvider`] manifest
+/// when available, falling back to [`default_machine_username`].
+pub fn machine_username_from_bundle<'a>(
+    provider: &str,
+    manifest: Option<&'a sw_contract::BundleProvider>,
+) -> &'a str {
+    resolve_machine_username(
+        provider,
+        manifest.and_then(|m| m.default_username.as_deref()),
+    )
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn default_username_from_entry(entry: &Value) -> Option<String> {
+    non_empty_trimmed(entry.get("default_username").and_then(Value::as_str)).or_else(|| {
+        non_empty_trimmed(
+            entry
+                .get("provider")
+                .and_then(|p| p.get("default_username"))
+                .and_then(Value::as_str),
+        )
+    })
+}
+
+/// Extracts an optional `default_username` declared for `machine` from the machine row itself,
+/// the `providers` View rows, or the `modules` View rows.
+pub(crate) fn provider_default_username_from_views(
+    machine: &ResolvedMachine,
+    provider_rows: &[Value],
+    module_rows: &[Value],
+) -> Option<String> {
+    if let Some(found) = default_username_from_entry(&machine.raw) {
+        return Some(found);
+    }
+    if !machine.provider_instance.is_empty() {
+        for row in provider_rows {
+            let cur = unwrap_view_row(row);
+            if cur.get("instance").and_then(Value::as_str)
+                == Some(machine.provider_instance.as_str())
+                && let Some(found) = default_username_from_entry(cur)
+            {
+                return Some(found);
+            }
+        }
+    }
+    if !machine.provider.is_empty() {
+        for row in provider_rows {
+            let cur = unwrap_view_row(row);
+            if cur.get("kind").and_then(Value::as_str) == Some(machine.provider.as_str())
+                && let Some(found) = default_username_from_entry(cur)
+            {
+                return Some(found);
+            }
+        }
+        for row in module_rows {
+            let cur = unwrap_view_row(row);
+            let matches_provider = cur
+                .get("provider")
+                .and_then(|p| p.get("kind"))
+                .and_then(Value::as_str)
+                == Some(machine.provider.as_str())
+                || cur.get("id").and_then(Value::as_str) == Some(machine.provider.as_str())
+                || cur.get("bundle").and_then(Value::as_str) == Some(machine.provider.as_str());
+            if matches_provider && let Some(found) = default_username_from_entry(cur) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Looks up a machine's guest username via `providers` / `modules` View metadata when present,
+/// falling back to [`default_machine_username`] when unavailable or unset.
+pub(crate) fn lookup_machine_username(client: &DaemonClient, machine: &ResolvedMachine) -> String {
+    if let Some(found) = default_username_from_entry(&machine.raw) {
+        return resolve_machine_username(&machine.provider, Some(&found)).to_owned();
+    }
+    let provider_rows = read_view(client, "providers", false, HashMap::new())
+        .map(|v| v.rows)
+        .unwrap_or_default();
+    if let Some(found) = provider_default_username_from_views(machine, &provider_rows, &[]) {
+        return resolve_machine_username(&machine.provider, Some(&found)).to_owned();
+    }
+    let module_rows = read_view(client, "modules", false, HashMap::new())
+        .map(|v| v.rows)
+        .unwrap_or_default();
+    let manifest_default =
+        provider_default_username_from_views(machine, &provider_rows, &module_rows);
+    resolve_machine_username(&machine.provider, manifest_default.as_deref()).to_owned()
 }
 
 /// Returns true for compute providers that allocate machines locally on this host.
@@ -199,11 +315,116 @@ mod tests {
             default_machine_username("acme-cloud"),
             UNKNOWN_MACHINE_USERNAME
         );
+        assert_eq!(
+            resolve_machine_username("acme-cloud", Some("sandbox")),
+            "sandbox"
+        );
+        assert_eq!(resolve_machine_username("boat", Some("custom")), "custom");
+        assert_eq!(resolve_machine_username("boat", Some("  ")), "user");
+        assert_eq!(
+            resolve_machine_username("acme-cloud", None),
+            UNKNOWN_MACHINE_USERNAME
+        );
+        let bundle = sw_contract::BundleProvider {
+            class: sw_contract::BundleProviderClass::EvidenceOnly,
+            constraints: serde_json::Map::new(),
+            default_username: Some("builder".to_owned()),
+            economics: None,
+            file_transfer: None,
+            kind: "acme-cloud".parse().expect("kind"),
+            narrowing: None,
+            ready: Vec::new(),
+            sealed: serde_json::from_value(serde_json::json!({
+                "pointers": ["/id"],
+                "pattern": "^[a-z]+$"
+            }))
+            .expect("sealed"),
+            sockets: Vec::new(),
+            tty_attach: None,
+            verbs: vec![sw_contract::BundleProviderVerbsItem::Inventory],
+        };
+        assert_eq!(
+            machine_username_from_bundle("acme-cloud", Some(&bundle)),
+            "builder"
+        );
+        assert_eq!(machine_username_from_bundle("boat", None), "user");
         assert!(is_local_compute_provider("firecracker"));
         assert!(is_local_compute_provider("apple"));
         assert!(is_local_compute_provider("lima"));
         assert!(!is_local_compute_provider("boat"));
         assert!(!is_local_compute_provider("acme-cloud"));
+    }
+
+    #[test]
+    fn custom_provider_default_username_flows_to_ssh_env_and_inspect() {
+        let machine = ResolvedMachine {
+            machine: "acme-1/box-1".to_owned(),
+            name: "box-1".to_owned(),
+            provider: "acme-cloud".to_owned(),
+            provider_instance: "acme-1".to_owned(),
+            host: "local".to_owned(),
+            owner: "local".to_owned(),
+            observed: "running".to_owned(),
+            generation: Some(1),
+            external_id: "ext-1".to_owned(),
+            address: "10.20.30.40".to_owned(),
+            raw: serde_json::json!({"machine": "acme-1/box-1"}),
+        };
+
+        // Without any view metadata, unknown provider stays UNKNOWN_MACHINE_USERNAME and SSH is bare.
+        assert_eq!(
+            provider_default_username_from_views(&machine, &[], &[]),
+            None
+        );
+        assert_eq!(ops::ssh_destination(&machine, None), "10.20.30.40");
+        assert_eq!(
+            query::env_payload(&machine, None)["user"],
+            serde_json::json!(UNKNOWN_MACHINE_USERNAME)
+        );
+
+        // From `providers` view row.
+        let provider_rows = vec![serde_json::json!({
+            "current": {
+                "instance": "acme-1",
+                "kind": "acme-cloud",
+                "default_username": "builder",
+            }
+        })];
+        let from_provider = provider_default_username_from_views(&machine, &provider_rows, &[]);
+        assert_eq!(from_provider.as_deref(), Some("builder"));
+        assert_eq!(
+            ops::ssh_destination(&machine, from_provider.as_deref()),
+            "builder@10.20.30.40"
+        );
+        assert_eq!(
+            query::env_payload(&machine, from_provider.as_deref())["user"],
+            serde_json::json!("builder")
+        );
+        assert_eq!(
+            query::inspect_payload(&machine, from_provider.as_deref())["username"],
+            serde_json::json!("builder")
+        );
+
+        // From `modules` view row (nested `provider.default_username`).
+        let module_rows = vec![serde_json::json!({
+            "current": {
+                "id": "acme-bundle",
+                "provider": {
+                    "kind": "acme-cloud",
+                    "default_username": "builder",
+                }
+            }
+        })];
+        let from_module = provider_default_username_from_views(&machine, &[], &module_rows);
+        assert_eq!(from_module.as_deref(), Some("builder"));
+        assert_eq!(
+            ops::ssh_destination(&machine, from_module.as_deref()),
+            "builder@10.20.30.40"
+        );
+        assert_eq!(
+            query::env_payload(&machine, from_module.as_deref())["user"],
+            serde_json::json!("builder")
+        );
     }
 
     #[test]

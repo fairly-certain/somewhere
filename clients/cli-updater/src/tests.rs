@@ -14,6 +14,7 @@ use crate::layout::{
     STATE_CURRENT, UpdateState, UpdaterClock, bin_path, current_link, install_root, previous_link,
     read_dev_override, write_update_state,
 };
+use crate::links::{ActivateRequest, activate_release, restore_snapshot, sw_alias_target_name};
 use crate::manifest::{
     CHANNEL_CANARY, CHANNEL_LOCAL, CHANNEL_STABLE, ComponentRelease, DEV_RELEASE_NAMESPACE,
     MANIFEST_FILENAME, MANIFEST_SIGNATURE_FILENAME, PlatformRelease, RELEASE_NAMESPACE,
@@ -441,5 +442,148 @@ fn local_from_dist_staging_symlink_flip_foreign_sw_receipts_and_rollback() {
     assert_eq!(
         fs::read(&foreign_sw).expect("foreign still untouched"),
         b"foreign-sw-tool"
+    );
+}
+
+#[test]
+fn activate_release_aliases_sw_to_somewhere_symlink_without_copying() {
+    let home = TempDir::new().expect("home");
+    let root = install_root(home.path());
+    let platform = "darwin-arm64";
+    let rel1 = root.join("releases/v1.0.0-111111111111");
+    let rel2 = root.join("releases/v1.0.1-222222222222");
+    write_exec(
+        &rel1.join(platform).join("somewhere"),
+        b"signed-somewhere-v1",
+    );
+    write_exec(
+        &rel2.join(platform).join("somewhere"),
+        b"signed-somewhere-v2",
+    );
+    std::os::unix::fs::symlink(
+        rel2.join(platform).join("somewhere"),
+        rel2.join(platform).join("sw"),
+    )
+    .expect("symlink sw in release");
+
+    let manifest = ReleaseManifest {
+        build_version: String::new(),
+        schema_version: 2,
+        version: "v1.0.0".to_owned(),
+        channel: CHANNEL_STABLE.to_owned(),
+        commit: "111111111111".to_owned(),
+        dirty: false,
+        build_date: "2026-12-30T00:00:00Z".to_owned(),
+        protocols: default_protocols(),
+        platforms: BTreeMap::new(),
+        clients: BTreeMap::new(),
+    };
+
+    // Release 1 ships only `somewhere`: activation symlinks both `somewhere` and `sw` to it.
+    let mut err = Vec::new();
+    let act1 = activate_release(
+        &ActivateRequest {
+            home: home.path(),
+            platform,
+            release_dir: &rel1,
+            manifest: &manifest,
+            apply_daemon: false,
+            daemon_managed: false,
+            path_env: "",
+        },
+        &mut err,
+    )
+    .expect("activate rel1");
+    let expected = current_link(&root).join(platform).join("somewhere");
+    assert_eq!(sw_alias_target_name(&rel1, platform), "somewhere");
+    assert_eq!(
+        fs::read_link(bin_path(home.path(), "somewhere")).expect("somewhere link"),
+        expected
+    );
+    assert_eq!(
+        fs::read_link(bin_path(home.path(), "sw")).expect("sw link"),
+        expected
+    );
+
+    // Release 2 ships `sw` as a symlink to `somewhere`: activation still points `sw` directly
+    // at `somewhere` so macOS preserves the single signed binary's identity.
+    assert_eq!(sw_alias_target_name(&rel2, platform), "somewhere");
+    let act2 = activate_release(
+        &ActivateRequest {
+            home: home.path(),
+            platform,
+            release_dir: &rel2,
+            manifest: &manifest,
+            apply_daemon: false,
+            daemon_managed: false,
+            path_env: "",
+        },
+        &mut err,
+    )
+    .expect("activate rel2");
+    assert_eq!(
+        fs::read_link(bin_path(home.path(), "sw")).expect("sw link rel2"),
+        expected
+    );
+    assert_eq!(act1.snapshot.companion_snapshot.len(), 1);
+    assert!(act2.snapshot.companion_snapshot.is_empty());
+
+    // A distinct regular `sw` binary in a release keeps its own link target, and rollback
+    // restores the prior `sw` -> `somewhere` symlink cleanly.
+    let rel3 = root.join("releases/v1.0.2-333333333333");
+    write_exec(
+        &rel3.join(platform).join("somewhere"),
+        b"signed-somewhere-v3",
+    );
+    write_exec(&rel3.join(platform).join("sw"), b"distinct-sw-v3");
+    assert_eq!(sw_alias_target_name(&rel3, platform), "sw");
+    let act3 = activate_release(
+        &ActivateRequest {
+            home: home.path(),
+            platform,
+            release_dir: &rel3,
+            manifest: &manifest,
+            apply_daemon: false,
+            daemon_managed: false,
+            path_env: "",
+        },
+        &mut err,
+    )
+    .expect("activate rel3");
+    assert_eq!(
+        fs::read_link(bin_path(home.path(), "sw")).expect("sw link rel3"),
+        current_link(&root).join(platform).join("sw")
+    );
+    restore_snapshot(home.path(), platform, &act3.snapshot, &rel3).expect("restore rel2");
+    assert_eq!(
+        fs::read_link(bin_path(home.path(), "sw")).expect("sw link restored"),
+        expected
+    );
+
+    // A regular non-symlink `sw` that is byte-identical to `somewhere` aliases to `somewhere`
+    // so activation keeps a single executable target instead of duplicate files.
+    let rel4 = root.join("releases/v1.0.3-444444444444");
+    write_exec(
+        &rel4.join(platform).join("somewhere"),
+        b"signed-somewhere-v4",
+    );
+    write_exec(&rel4.join(platform).join("sw"), b"signed-somewhere-v4");
+    assert_eq!(sw_alias_target_name(&rel4, platform), "somewhere");
+    activate_release(
+        &ActivateRequest {
+            home: home.path(),
+            platform,
+            release_dir: &rel4,
+            manifest: &manifest,
+            apply_daemon: false,
+            daemon_managed: false,
+            path_env: "",
+        },
+        &mut err,
+    )
+    .expect("activate rel4");
+    assert_eq!(
+        fs::read_link(bin_path(home.path(), "sw")).expect("sw link rel4"),
+        expected
     );
 }

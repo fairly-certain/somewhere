@@ -16,6 +16,7 @@ use crate::core::{
 use crate::error::{CoreError, Result};
 use crate::http::escape;
 use crate::store::{IntentRecord, IntentState};
+use serde_json::Value;
 use sw_digest::{Payload, digest};
 
 pub const CANCEL: &str = sw_names::KERNEL_OPERATION_CANCEL_V1;
@@ -265,6 +266,62 @@ impl Inner {
         let key = format!("trigger-{}", self.new_key());
         self.operation_intent(operation, TRIGGER, &key, "{}", None)
     }
+}
+
+/// Extracted interaction details from a waiting [`OperationRecord`] JSON body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionPrompt {
+    /// Attempt key to pass to `core.answer(op_id, attempt, ...)`.
+    pub attempt: String,
+    /// Interaction kind (`confirm`, `browser_sign_in`, `code_entry`, `mfa`, `input`, `select`, or `""` for decision ask).
+    pub kind: String,
+    /// Human-readable purpose message.
+    pub purpose: String,
+    /// True when the input should be treated as secret.
+    pub secret: bool,
+}
+
+/// Extracts an open interaction/decision prompt from a waiting [`OperationRecord`].
+pub fn extract_interaction_prompt(op: &OperationRecord) -> Option<InteractionPrompt> {
+    if op.state != "waiting" {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&op.body).ok()?;
+    let attempt = val
+        .get("waiting")
+        .and_then(|w| w.get("subjects"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("subject").and_then(Value::as_str))
+                .find_map(|s| s.strip_prefix("attempt:").and_then(|r| r.split('/').nth(1)))
+        })
+        .unwrap_or("")
+        .to_owned();
+    let interaction = val.get("interaction").filter(|v| !v.is_null());
+    if attempt.is_empty() && interaction.is_none() {
+        return None;
+    }
+    let kind = interaction
+        .and_then(|i| i.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let purpose = interaction
+        .and_then(|i| i.get("purpose"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let secret = interaction
+        .and_then(|i| i.get("secret_path"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && s != "none");
+    Some(InteractionPrompt {
+        attempt,
+        kind,
+        purpose,
+        secret,
+    })
 }
 
 #[cfg(test)]

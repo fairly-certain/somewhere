@@ -90,11 +90,11 @@ impl EnrolledClientDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollClientDeviceRequest {
     /// The ID to record; the store names one when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     pub device_key: String,
     /// The person the device acts for; the local caller when absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<Principal>,
     pub login_or_owner_grant: String,
     pub allowed_contexts: BTreeSet<ContextId>,

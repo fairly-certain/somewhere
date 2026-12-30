@@ -14,7 +14,7 @@ use crate::helpers::{
     ResolvedMachine, host_arg, open_daemon, or_dash, read_view, resolve_machine, submit_intent_cmd,
     unwrap_view_row, write_line, write_structured,
 };
-use crate::machine::default_machine_username;
+use crate::machine::{lookup_machine_username, resolve_machine_username};
 
 pub(crate) fn list_command() -> Command {
     Command::new("list")
@@ -305,22 +305,15 @@ pub(crate) fn cmd_inspect(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
     cmd_inspect_by_arg(ctx, sub, key)
 }
 
-fn cmd_inspect_by_arg(ctx: &mut CliCtx<'_>, sub: &ArgMatches, arg_name: &str) -> CliResult<()> {
-    let target = sub
-        .get_one::<String>(arg_name)
-        .map(String::as_str)
-        .unwrap_or("");
-    let host = sub.get_one::<String>("host").map(String::as_str);
-    let client = open_daemon(ctx)?;
-    let m = resolve_machine(&client, target, host)?;
-    let username = default_machine_username(&m.provider);
+pub(super) fn inspect_payload(m: &ResolvedMachine, manifest_default: Option<&str>) -> Value {
+    let username = resolve_machine_username(&m.provider, manifest_default);
     let title = m
         .raw
         .get("fleet")
         .and_then(|f| f.get("title"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let item = json!({
+    json!({
         "id": m.external_id,
         "name": m.name,
         "machine": m.machine,
@@ -331,7 +324,20 @@ fn cmd_inspect_by_arg(ctx: &mut CliCtx<'_>, sub: &ArgMatches, arg_name: &str) ->
         "username": username,
         "address": m.address,
         "title": title,
-    });
+    })
+}
+
+fn cmd_inspect_by_arg(ctx: &mut CliCtx<'_>, sub: &ArgMatches, arg_name: &str) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>(arg_name)
+        .map(String::as_str)
+        .unwrap_or("");
+    let host = sub.get_one::<String>("host").map(String::as_str);
+    let client = open_daemon(ctx)?;
+    let m = resolve_machine(&client, target, host)?;
+    let username = lookup_machine_username(&client, &m);
+    let item = inspect_payload(&m, Some(&username));
+    let title = item.get("title").and_then(Value::as_str).unwrap_or("");
     if ctx.opts.format.is_structured() {
         return write_structured(ctx, &item);
     }
@@ -548,6 +554,17 @@ pub(crate) fn cmd_ports(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()>
     write_line(&mut *ctx.io.stdout, format!("ports {}: {ports}", m.machine))
 }
 
+pub(super) fn env_payload(m: &ResolvedMachine, manifest_default: Option<&str>) -> Value {
+    json!({
+        "machine": m.machine,
+        "provider": m.provider,
+        "instance": m.provider_instance,
+        "host": m.host,
+        "address": m.address,
+        "user": resolve_machine_username(&m.provider, manifest_default),
+    })
+}
+
 pub(crate) fn cmd_env(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
     let target = sub
         .get_one::<String>("machine")
@@ -556,14 +573,8 @@ pub(crate) fn cmd_env(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
     let host = sub.get_one::<String>("host").map(String::as_str);
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, host)?;
-    let payload = json!({
-        "machine": m.machine,
-        "provider": m.provider,
-        "instance": m.provider_instance,
-        "host": m.host,
-        "address": m.address,
-        "user": default_machine_username(&m.provider),
-    });
+    let username = lookup_machine_username(&client, &m);
+    let payload = env_payload(&m, Some(&username));
     if ctx.opts.format.is_structured() {
         return write_structured(ctx, &payload);
     }

@@ -291,6 +291,121 @@ impl Inner {
     }
 }
 
+/// Parsed whole View document combining cursor, fold, first-page metadata, and rows across pages.
+#[derive(Debug, Clone)]
+pub struct ViewDocument {
+    /// View name.
+    pub name: String,
+    /// Log cursor at which the pages were read.
+    pub cursor: Option<String>,
+    /// Projection fold digest, when present.
+    pub fold: Option<String>,
+    /// Parsed JSON rows collected across all pages.
+    pub rows: Vec<Value>,
+    /// Full first-page JSON body (for single-page callers or metadata inspection).
+    pub first_page: Value,
+    /// True when served from the local offline cache.
+    pub cached: bool,
+}
+
+/// Reads every page of a View at a single log cursor directly over `session`, without opening
+/// or writing `client.sqlite`.
+pub fn read_all_pages(
+    session: &crate::session::Session,
+    name: &str,
+    args: &[(String, String)],
+    extra_headers: &[(&str, &str)],
+) -> Result<ViewDocument> {
+    if name.is_empty() {
+        return Err(CoreError::Invalid {
+            detail: "a View has a name".into(),
+        });
+    }
+    let mut base_args: Vec<(&str, &str)> =
+        args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    base_args.sort_unstable();
+    if let Some((key, _)) = base_args
+        .iter()
+        .find(|(k, _)| k.is_empty() || matches!(*k, "cursor" | "rows" | "bytes"))
+    {
+        return Err(CoreError::Invalid {
+            detail: format!("{key:?} is not a View argument"),
+        });
+    }
+
+    for _ in 0..MAX_VIEW_READS {
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut fold: Option<String> = None;
+        let mut first_page = Value::Null;
+        let mut continuation: Option<String> = None;
+        let mut moved = false;
+
+        loop {
+            let mut query = Vec::new();
+            for (key, value) in &base_args {
+                if continuation.is_some() && matches!(*key, "max_age" | "wait" | "freshness") {
+                    continue;
+                }
+                query.push(format!("{}={}", escape(key), escape(value)));
+            }
+            if let Some(c) = continuation.as_deref() {
+                query.push(format!("cursor={}", escape(c)));
+            }
+            query.push("rows=1000".to_owned());
+            query.push(format!("bytes={}", 1u32 << 20));
+            let target = format!("/v1/views/{}?{}", escape(name), query.join("&"));
+            let (response, _) = session.json_with_headers("GET", &target, None, extra_headers)?;
+            let page = page_of(
+                name,
+                String::from_utf8_lossy(&response.body).into_owned(),
+                false,
+                0,
+            )?;
+            let parsed: Value =
+                serde_json::from_str(&page.body).map_err(|e| CoreError::Protocol {
+                    detail: format!("view {name}: {e}"),
+                })?;
+
+            if continuation.is_none() {
+                cursor.clone_from(&page.cursor);
+                fold.clone_from(&page.fold);
+                first_page = parsed.clone();
+            } else if name != "evidence" && page.cursor != cursor {
+                moved = true;
+                break;
+            }
+
+            let page_rows = parsed
+                .get("rows")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let empty = page_rows.is_empty();
+            rows.extend(page_rows);
+
+            match page.continuation.filter(|c| !c.is_empty()) {
+                Some(next) if !empty => continuation = Some(next),
+                _ => break,
+            }
+        }
+
+        if !moved {
+            return Ok(ViewDocument {
+                name: name.to_owned(),
+                cursor,
+                fold,
+                rows,
+                first_page,
+                cached: false,
+            });
+        }
+    }
+    Err(CoreError::Protocol {
+        detail: format!("the {name} View moved under every read of its pages"),
+    })
+}
+
 fn page_of(name: &str, body: String, cached: bool, age_ms: u64) -> Result<ViewPage> {
     let view: View = decode("View", body.as_bytes())?;
     Ok(ViewPage {

@@ -1387,6 +1387,9 @@ impl ::std::convert::TryFrom<::std::string::String> for BundleNetworkVerbsItem {
 pub struct BundleProvider {
     pub class: BundleProviderClass,
     pub constraints: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    ///Default guest username reported by the CLI for machines of this provider kind when known.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub default_username: ::std::option::Option<::std::string::String>,
     ///True when the bundle implements economics.observe.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub economics: ::std::option::Option<bool>,

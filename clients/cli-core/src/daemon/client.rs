@@ -22,25 +22,7 @@ use crate::error::{CliError, CliResult};
 /// Default timeout for unary Unix-socket requests to `swd`.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Maximum number of retries when a multi-page View shifts cursors between pages.
-const MAX_VIEW_READS: usize = 3;
-
-/// Parsed whole View document combining cursor, coverage, and rows across pages.
-#[derive(Debug, Clone)]
-pub struct ViewDocument {
-    /// View name.
-    pub name: String,
-    /// Log cursor at which the pages were read.
-    pub cursor: Option<String>,
-    /// Projection fold digest, when present.
-    pub fold: Option<String>,
-    /// Parsed JSON rows collected across all pages.
-    pub rows: Vec<Value>,
-    /// Full first-page JSON body (for single-page callers or metadata inspection).
-    pub first_page: Value,
-    /// True when served from the local offline cache.
-    pub cached: bool,
-}
+pub use sw_client_core::ViewDocument;
 
 /// Streaming response from `POST /v1/mcp` over the local Unix socket.
 pub struct McpStreamResponse {
@@ -277,72 +259,25 @@ impl DaemonClient {
         name: &str,
         args: &HashMap<String, String>,
     ) -> CliResult<ViewDocument> {
-        for _ in 0..MAX_VIEW_READS {
-            let mut rows = Vec::new();
-            let mut cursor: Option<String> = None;
-            let mut fold: Option<String> = None;
-            let mut first_page = Value::Null;
-            let mut continuation: Option<String> = None;
-            let mut cached = false;
-            let mut moved = false;
-
-            loop {
-                let mut page_args = args.clone();
-                if continuation.is_some() {
-                    page_args.remove("max_age");
-                    page_args.remove("wait");
-                    page_args.remove("freshness");
-                }
-                let page = self.view_with(
-                    name,
-                    page_args,
-                    continuation.as_deref(),
-                    Some(1000),
-                    Some(1 << 20),
-                )?;
-                let parsed: Value = serde_json::from_str(&page.body).map_err(|e| {
-                    CliError::new("SW_DAEMON_PROTOCOL", format!("view {name}: {e}"))
-                })?;
-
-                if continuation.is_none() {
-                    cursor.clone_from(&page.cursor);
-                    fold.clone_from(&page.fold);
-                    cached = page.cached;
-                    first_page = parsed.clone();
-                } else if name != "evidence" && page.cursor != cursor {
-                    moved = true;
-                    break;
-                }
-
-                let page_rows = parsed
-                    .get("rows")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let empty = page_rows.is_empty();
-                rows.extend(page_rows);
-
-                match page.continuation.filter(|c| !c.is_empty()) {
-                    Some(next) if !empty => continuation = Some(next),
-                    _ => break,
-                }
-            }
-
-            if !moved {
-                return Ok(ViewDocument {
-                    name: name.to_owned(),
-                    cursor,
-                    fold,
-                    rows,
-                    first_page,
-                    cached,
-                });
-            }
+        let mut owned_args: Vec<(String, String)> =
+            args.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        owned_args.sort_unstable();
+        let has_explicit_ctx = args.contains_key("context") || args.contains_key("all_contexts");
+        let ctx = self.paths.effective_context();
+        let mut extra_refs: Vec<(&str, &str)> = Vec::new();
+        if !has_explicit_ctx && ctx != "default" {
+            extra_refs.push((CONTEXT_HEADER, ctx));
         }
-        Err(CliError::new(
-            "SW_VIEW_MOVING",
-            format!("the {name} View changed under every read of its pages; try again"),
-        ))
+        sw_client_core::read_all_pages(&self.session, name, &owned_args, &extra_refs).map_err(|e| {
+            match &e {
+                sw_client_core::CoreError::Protocol { detail }
+                    if detail.contains("moved under every read of its pages") =>
+                {
+                    CliError::new("SW_VIEW_MOVING", format!("{detail}; try again"))
+                }
+                _ => core_err_to_cli(e),
+            }
+        })
     }
 
     /// Sends a `GET` over the Unix socket and parses a JSON response body.

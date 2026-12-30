@@ -9,6 +9,12 @@ use crate::Core;
 use crate::core::{Inner, Submission};
 use crate::error::{CoreError, Result};
 
+/// Returns true if `key` satisfies Somewhere's Intent key rules:
+/// 1..=128 ASCII letters, digits, `.`, `_`, or `-`, starting with an ASCII letter or digit.
+pub fn is_valid_intent_key(key: &str) -> bool {
+    sw_ident::IntentKey::new(key).is_ok()
+}
+
 /// A capability name carried on the client transport (`Cow<'static, str>` so built-in
 /// `sw_names::*` constants allocate nothing).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

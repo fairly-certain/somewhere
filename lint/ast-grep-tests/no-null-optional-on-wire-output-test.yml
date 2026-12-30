@@ -1,0 +1,36 @@
+id: no-null-optional-on-wire-output
+valid:
+  - |
+    #[derive(Serialize)]
+    pub struct Out {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub note: Option<String>,
+    }
+  - |
+    #[derive(::serde::Serialize)]
+    pub struct GeneratedOut {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub note: ::std::option::Option<String>,
+    }
+  - |
+    #[derive(::serde::Serialize)]
+    pub struct NullableOut {
+        #[serde(deserialize_with = "::std::option::Option::deserialize")]
+        pub previous: ::std::option::Option<String>,
+    }
+  - |
+    #[derive(Debug, Clone)]
+    pub struct Internal {
+        pub maybe: Option<String>,
+    }
+invalid:
+  - |
+    #[derive(Serialize)]
+    pub struct Out {
+        pub note: Option<String>,
+    }
+  - |
+    #[derive(::serde::Serialize)]
+    pub struct WireOut {
+        pub note: ::std::option::Option<String>,
+    }

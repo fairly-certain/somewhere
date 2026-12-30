@@ -1,0 +1,16 @@
+# Do not build a `serde_json::Map` / `Value::Object` and pass it back through
+# `serde_json::from_value(Value::Object(...))` in the transport layer. Construct
+# the contract's typed `wire::*` structs directly instead.
+id: no-double-conversion-from-value-object
+language: rust
+severity: error
+message: serde_json::from_value(Value::Object(...)) double-converts through an untyped JSON tree
+note: Construct the typed wire struct directly instead of inserting into a serde_json::Map and decoding Value::Object back with from_value.
+files:
+  - "daemon/transport/src/**/*.rs"
+rule:
+  any:
+    - pattern: serde_json::from_value(serde_json::Value::Object($OBJ))
+    - pattern: serde_json::from_value(Value::Object($OBJ))
+    - pattern: from_value(serde_json::Value::Object($OBJ))
+    - pattern: from_value(Value::Object($OBJ))

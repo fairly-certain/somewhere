@@ -27,6 +27,7 @@ pub use crate::compute::{
 };
 pub use crate::machine::{
     UNKNOWN_MACHINE_USERNAME, default_machine_username, is_local_compute_provider,
+    machine_username_from_bundle, resolve_machine_username,
 };
 pub use crate::provider::render_providers_view_table;
 

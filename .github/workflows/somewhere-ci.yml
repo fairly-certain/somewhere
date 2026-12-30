@@ -652,10 +652,8 @@ jobs:
         run: make image-lint
       - name: Unreachable code
         run: make dead-code
-      - name: Generated skills drift
-        run: make skills-check
-      - name: Generated capability names drift
-        run: make names-check
+      - name: Generated skills and capability names drift
+        run: make registry-check
       - name: Documentation links
         run: make doc-links
       - name: Spelling

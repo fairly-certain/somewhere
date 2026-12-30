@@ -8,11 +8,11 @@ use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::process::CommandSpec;
 
 use crate::helpers::{
-    host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value, parse_optional_duration,
-    parse_remote_path, render_operation_outcome, resolve_machine, submit_intent_cmd,
-    submit_typed_cmd, write_line, write_structured,
+    ResolvedMachine, host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value,
+    parse_optional_duration, parse_remote_path, render_operation_outcome, resolve_machine,
+    submit_intent_cmd, submit_typed_cmd, write_line, write_structured,
 };
-use crate::machine::default_machine_username;
+use crate::machine::{UNKNOWN_MACHINE_USERNAME, lookup_machine_username, resolve_machine_username};
 
 pub(crate) fn ssh_command() -> Command {
     Command::new("ssh")
@@ -163,16 +163,9 @@ pub(crate) fn component_command() -> Command {
         .arg(Arg::new("command").last(true).num_args(0..))
 }
 
-pub(crate) fn cmd_ssh(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let target = sub
-        .get_one::<String>("machine")
-        .map(String::as_str)
-        .unwrap_or("");
-    let host = sub.get_one::<String>("host").map(String::as_str);
-    let client = open_daemon(ctx)?;
-    let m = resolve_machine(&client, target, host)?;
-    let user = default_machine_username(&m.provider);
-    let dest = if user == "-" {
+pub(super) fn ssh_destination(m: &ResolvedMachine, manifest_default: Option<&str>) -> String {
+    let user = resolve_machine_username(&m.provider, manifest_default);
+    if user == UNKNOWN_MACHINE_USERNAME {
         m.address.clone()
     } else {
         format!(
@@ -183,7 +176,19 @@ pub(crate) fn cmd_ssh(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
                 &m.address
             }
         )
-    };
+    }
+}
+
+pub(crate) fn cmd_ssh(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let target = sub
+        .get_one::<String>("machine")
+        .map(String::as_str)
+        .unwrap_or("");
+    let host = sub.get_one::<String>("host").map(String::as_str);
+    let client = open_daemon(ctx)?;
+    let m = resolve_machine(&client, target, host)?;
+    let user = lookup_machine_username(&client, &m);
+    let dest = ssh_destination(&m, Some(&user));
     let mut spec = CommandSpec::new("ssh").arg(dest);
     if let Some(cmd) = sub.get_many::<String>("command") {
         spec = spec.args(cmd.cloned());

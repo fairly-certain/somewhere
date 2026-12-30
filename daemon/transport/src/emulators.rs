@@ -54,16 +54,6 @@ pub(crate) fn project_row(view: &str, row: Value) -> Result<Map<String, Value>, 
     }
 }
 
-pub(crate) fn project_page(view: &str, members: &mut Map<String, Value>) {
-    if view == "machines"
-        && let Some(rows) = members.get_mut("rows").and_then(Value::as_array_mut)
-    {
-        rows.iter_mut()
-            .filter_map(Value::as_object_mut)
-            .for_each(project);
-    }
-}
-
 pub(crate) fn project(row: &mut Map<String, Value>) {
     for slot in ["current", "previous"] {
         let Some(record) = row.get_mut(slot).and_then(Value::as_object_mut) else {

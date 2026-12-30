@@ -223,12 +223,10 @@ pub fn write_host_component_receipts(
     let dev_override = manifest.channel == CHANNEL_LOCAL;
     let cur = current_link(&install_root(home));
 
-    let sw_name = if plat_release.is_some_and(|p| p.components.contains_key("sw"))
-        || release_dir.join(&platform).join("sw").is_file()
-    {
+    let sw_name = if plat_release.is_some_and(|p| p.components.contains_key("sw")) {
         "sw"
     } else {
-        "somewhere"
+        crate::links::sw_alias_target_name(release_dir, &platform)
     };
     let sw_sha = component_manifest_sha(
         plat_release,

@@ -399,6 +399,7 @@ sw_contract::BundleNetworkVerbsItem::Release: Release
 sw_contract::BundleNetworkVerbsItem::Verify: Verify
 sw_contract::BundleProvider.class: BundleProviderClass
 sw_contract::BundleProvider.constraints: ::serde_json::Map<::std::string::String, ::serde_json::Value>
+sw_contract::BundleProvider.default_username: ::std::option::Option<::std::string::String>
 sw_contract::BundleProvider.economics: ::std::option::Option<bool>
 sw_contract::BundleProvider.file_transfer: ::std::option::Option<bool>
 sw_contract::BundleProvider.kind: BundleProviderKind

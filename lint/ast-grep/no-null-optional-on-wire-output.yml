@@ -1,0 +1,44 @@
+# Optional fields on wire `#[derive(Serialize)]` structs must omit `None` on the wire
+# instead of serializing `"field": null`. OpenAPI-nullable fields explicitly opt in via
+# `#[serde(deserialize_with = "::std::option::Option::deserialize")]`.
+id: no-null-optional-on-wire-output
+language: rust
+severity: error
+message: "Option<T> field on a Serialize wire struct lacks #[serde(skip_serializing_if = \"Option::is_none\")]"
+note: "Add #[serde(skip_serializing_if = \"Option::is_none\")] so absent values omit the key instead of serializing null, or mark explicitly nullable fields with deserialize_with = \"Option::deserialize\" / ast-grep-ignore."
+files:
+  - "core/contract/src/**/*.rs"
+  - "core/intent-types/src/**/*.rs"
+  - "daemon/transport/src/**/*.rs"
+  - "families/*/src/**/*.rs"
+rule:
+  kind: field_declaration
+  all:
+    - has:
+        field: type
+        any:
+          - kind: generic_type
+            regex: '^(::std::option::)?Option\s*<'
+          - kind: scoped_type_identifier
+            regex: 'Option\s*<'
+    - inside:
+        kind: field_declaration_list
+        inside:
+          kind: struct_item
+          follows:
+            kind: attribute_item
+            regex: '\bSerialize\b'
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+    - not:
+        follows:
+          kind: attribute_item
+          regex: '(skip_serializing(\s|,|\))|skip_serializing_if\s*=\s*"(::std::option::)?Option::is_none"|deserialize_with\s*=\s*"(::std::option::)?Option::deserialize")'
+          stopBy:
+            not:
+              any:
+                - kind: attribute_item
+                - kind: line_comment

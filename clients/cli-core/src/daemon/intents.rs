@@ -5,11 +5,7 @@ use sw_client_core::{CancelStatus, IntentRecord, OperationRecord, ReconcileResul
 use super::{DaemonClient, core_err_to_cli};
 use crate::error::{CliError, CliResult};
 
-/// Returns true if `key` satisfies Somewhere's Intent key rules:
-/// 1..=128 ASCII letters, digits, `.`, `_`, or `-`, starting with an ASCII letter or digit.
-pub fn is_valid_intent_key(key: &str) -> bool {
-    sw_ident::IntentKey::new(key).is_ok()
-}
+pub use sw_client_core::is_valid_intent_key;
 
 impl DaemonClient {
     /// Submits a root Intent via `sw-client-core`, persisting it in SQLite before send

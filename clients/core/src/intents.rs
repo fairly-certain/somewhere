@@ -48,6 +48,8 @@ use sw_digest::{Payload, digest};
 /// The header naming the dedupe outcome of a submission.
 const OUTCOME_HEADER: &str = "Sw-Intent-Outcome";
 
+pub use crate::typed_intents::is_valid_intent_key;
+
 fn parse_arguments(arguments: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(arguments).map_err(|e| CoreError::Invalid {
         detail: format!("the arguments are not JSON: {e}"),

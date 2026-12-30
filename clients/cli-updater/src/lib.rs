@@ -77,7 +77,7 @@ pub use layout::{
 pub use links::{
     ActivateRequest, ActivatedLinks, LinkSnapshot, activate_release, atomic_symlink,
     is_managed_bin_link, is_managed_swd_link, preflight_links, restore_snapshot,
-    shadowed_sw_on_path, version_from_target,
+    shadowed_sw_on_path, sw_alias_target_name, version_from_target,
 };
 pub use manifest::{
     BundleReleaseEntry, CHANNEL_BETA, CHANNEL_CANARY, CHANNEL_LOCAL, CHANNEL_STABLE, ClientRelease,

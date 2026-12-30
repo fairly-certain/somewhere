@@ -6,19 +6,32 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 
+use std::str::FromStr;
+
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sw_contract as wire;
-use sw_core::{DaemonInfo, Load, OperationRead};
+use sw_core::{DaemonInfo, Load};
 use sw_digest::{Fold, Payload};
 use sw_kernel::{
-    CapabilityName, Code, Cursor, Delegation, EffectClass, GenerationMismatch, GenerationValue,
-    Intent, IntentKey, OperationIntent, Principal, Reason, Refusal, Reply, Secret, Subject,
-    ViewPage,
+    CapabilityName, Code, CoverageStatus, Cursor, Delegation, Freshness, GenerationMismatch,
+    GenerationValue, Intent, IntentKey, OperationIntent, Principal, Reason, Refusal, Reply, Secret,
+    Subject, ViewPage,
 };
 
 use crate::guard::Caller;
 use crate::stream_metrics::{LoadMetrics, daemon_load_json};
+
+mod operation;
+
+pub use operation::operation;
+#[cfg(test)]
+use operation::result_to_map;
+use operation::value_as_map;
+#[cfg(test)]
+use operation::while_failing_seconds;
+#[cfg(test)]
+use sw_kernel::ResultRecorded;
 
 /// The mapping's own reasons.
 pub mod reason {
@@ -40,195 +53,162 @@ fn bad(reason: Reason, message: impl Into<String>) -> Refusal {
     Refusal::new(Code::Failed, reason, message)
 }
 
-/// One Operation as the contract's `Operation`. `effect_of` names a child's effect class.
-pub fn operation(
-    read: &OperationRead,
-    info: &DaemonInfo,
-    effect_of: &dyn Fn(&CapabilityName) -> Option<EffectClass>,
-) -> Result<wire::Operation, serde_json::Error> {
-    let r = &read.record;
-    let epoch = r.pinned.daemon_epoch.unwrap_or(info.epoch);
-    let mut intent = Map::new();
-    intent.insert("key".into(), json!(r.key));
-    intent.insert("principal".into(), json!(r.principal.to_string()));
-    if let Some(parent) = r.parent {
-        intent.insert("parent".into(), json!(parent.to_string()));
+fn de_err<E: std::fmt::Display>(err: E) -> serde_json::Error {
+    serde::de::Error::custom(err)
+}
+
+fn parse_wire<T>(text: &str) -> Result<T, serde_json::Error>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    text.parse().map_err(de_err)
+}
+
+fn contract_version() -> Result<wire::ContractVersion, serde_json::Error> {
+    wire::ContractVersion::try_from(i64::from(wire::CONTRACT_VERSION)).map_err(de_err)
+}
+
+fn map_coverage_status(status: CoverageStatus) -> wire::CoverageEntryStatus {
+    match status {
+        CoverageStatus::Checked => wire::CoverageEntryStatus::Checked,
+        CoverageStatus::Unchecked => wire::CoverageEntryStatus::Unchecked,
+        CoverageStatus::Unsupported => wire::CoverageEntryStatus::Unsupported,
+        CoverageStatus::Unavailable => wire::CoverageEntryStatus::Unavailable,
     }
-    let mut o = Map::new();
-    o.insert("contract_version".into(), json!(wire::CONTRACT_VERSION));
-    o.insert("id".into(), json!(r.id.to_string()));
-    o.insert(
-        "authority".into(),
-        json!({"daemon": info.id.to_string(), "epoch": epoch}),
-    );
-    o.insert("intent".into(), Value::Object(intent));
-    o.insert("capability".into(), json!(r.capability));
-    o.insert("effect".into(), json!(r.effect));
-    o.insert("arguments".into(), r.arguments.clone());
-    o.insert("pinned".into(), serde_json::to_value(&r.pinned)?);
-    o.insert("state".into(), json!(r.state.as_str()));
-    if let Some(waiting) = &r.waiting {
-        // An interaction's deadline and check instants carry their purpose, as Go's do.
-        // A recurring read's wait names why it reads next, and that a trigger only
-        // schedules an early read.
-        let next_read = r.schedule.as_ref().and_then(|s| s.cause);
-        let purpose = |subject: &sw_kernel::WaitSubject| match (subject, waiting.deadline) {
-            (sw_kernel::WaitSubject::Time(at), Some(deadline)) if *at == deadline => {
-                Some("attempt expiry")
-            }
-            (sw_kernel::WaitSubject::Time(_), Some(_)) => Some("check"),
-            (sw_kernel::WaitSubject::Time(_), None)
-                if r.capability.as_str() == sw_kernel::delegation::GRANT =>
-            {
-                Some("delegation expiry")
-            }
-            (sw_kernel::WaitSubject::Time(_), None) => next_read.map(|c| c.purpose()),
-            (sw_kernel::WaitSubject::OperationTrigger(_), _) => {
-                Some("trigger; schedules an early read")
-            }
-            // Why a handler waits on an event, such as a requirement that is not ready.
-            (sw_kernel::WaitSubject::External(_), _) => waiting.purpose.as_deref(),
-            _ => None,
-        };
-        let subjects: Vec<Value> = waiting
-            .subjects
-            .iter()
-            .map(|s| {
-                let mut subject =
-                    json!({"subject": s.subject.to_string(), "satisfied": s.satisfied});
-                if let Some(purpose) = purpose(&s.subject) {
-                    subject["purpose"] = json!(purpose);
-                }
-                subject
-            })
-            .collect();
-        let mut w = Map::new();
-        // What the wait is on, from its first subject's kind (fixtures decision 18).
-        if let Some(first) = waiting.subjects.first() {
-            w.insert("on".into(), json!(first.subject.kind()));
-        }
-        w.insert("subjects".into(), Value::Array(subjects));
-        w.insert("policy".into(), json!(waiting.policy));
-        if let Some(until) = waiting.until {
-            w.insert("until".into(), json!(until));
-        }
-        o.insert("waiting".into(), Value::Object(w));
-        if let Some(interaction) = &waiting.interaction {
-            o.insert("interaction".into(), serde_json::to_value(interaction)?);
-        }
+}
+
+fn map_freshness(freshness: Freshness) -> wire::CoverageEntryFreshness {
+    match freshness {
+        Freshness::Current => wire::CoverageEntryFreshness::Current,
+        Freshness::Stale => wire::CoverageEntryFreshness::Stale,
+        Freshness::Unknown => wire::CoverageEntryFreshness::Unknown,
     }
-    o.insert("cancel_requested".into(), json!(r.cancel_requested));
-    o.insert("restarts".into(), json!(r.restarts));
-    o.insert("restart_limit".into(), json!(r.restart_limit));
-    let children: Vec<Value> = r
-        .children
+}
+
+fn view_from_parts(
+    page: &ViewPage,
+    rows: Vec<Map<String, Value>>,
+) -> Result<wire::View, serde_json::Error> {
+    let budget = wire::ViewBudget {
+        rows: page
+            .budget
+            .rows
+            .map(i64::try_from)
+            .transpose()
+            .map_err(de_err)?,
+        bytes: page
+            .budget
+            .bytes
+            .map(i64::try_from)
+            .transpose()
+            .map_err(de_err)?,
+    };
+    let coverage = page
+        .coverage
         .iter()
-        .map(|c| {
-            let mut child = Map::new();
-            child.insert("key".into(), json!(c.key));
-            child.insert("capability".into(), json!(c.capability));
-            child.insert(
-                "effect".into(),
-                json!(effect_of(&c.capability).unwrap_or(EffectClass::RepeatableRead)),
-            );
-            if let Some(id) = c.id {
-                child.insert("id".into(), json!(id.to_string()));
-            }
-            if c.background {
-                child.insert("background".into(), json!(true));
-            }
-            Value::Object(child)
+        .map(|entry| wire::CoverageEntry {
+            complete: entry.complete,
+            detail: entry.detail.clone(),
+            freshness: map_freshness(entry.freshness),
+            observed_at: entry.observed_at,
+            received_at: entry.received_at,
+            source: entry.source.clone(),
+            status: map_coverage_status(entry.status),
         })
         .collect();
-    o.insert("children".into(), Value::Array(children));
-    let leases: Vec<String> = r.leases.iter().map(ToString::to_string).collect();
-    if !leases.is_empty() || !r.settled() {
-        o.insert("leases".into(), json!(leases));
-    }
-    let decisions: Vec<String> = read.decisions.iter().map(ToString::to_string).collect();
-    o.insert("decisions".into(), json!(decisions));
-    o.insert("retention".into(), json!(r.retention));
-    if let Some(schedule) = &r.schedule {
-        let mut s = serde_json::to_value(&schedule.recorded)?;
-        if let Some(next) = schedule.next_at {
-            s["next_at"] = json!(next);
-        }
-        s["delayed_seconds"] = json!(schedule.delayed_seconds);
-        o.insert("schedule".into(), s);
-    }
-    if r.retention == sw_kernel::Retention::LatestOnly && r.runs > 0 {
-        // The previous distinct read as its result entry holds it.
-        let previous = r
-            .previous
-            .and_then(|seq| read.journal.iter().find(|e| e.seq == seq))
-            .and_then(|e| match &e.body {
-                sw_kernel::Body::Result(result) => serde_json::to_value(result).ok(),
-                _ => None,
-            })
-            .unwrap_or(Value::Null);
-        o.insert(
-            "retained".into(),
-            json!({"runs": r.runs, "changes": r.changes, "previous": previous}),
-        );
-    }
-    if let Some(compensation) = r.compensation {
-        o.insert("compensation".into(), json!(compensation.to_string()));
-    }
-    if let Some(owner) = r.owner {
-        o.insert("owner".into(), json!(owner.to_string()));
-    }
-    if let Some(delegation) = &r.delegation {
-        // The kernel writes a delegation as the contract does, a proxy's members flat beside
-        // the grant's.
-        o.insert("delegation".into(), serde_json::to_value(delegation)?);
-    }
-    if let Some(result) = &r.result {
-        let mut members = match serde_json::to_value(result)? {
-            Value::Object(members) => members,
-            _ => Map::new(),
-        };
-        members.remove("state");
-        if members
-            .get("artifacts")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        {
-            members.remove("artifacts");
-        }
-        o.insert("result".into(), Value::Object(members));
-    }
-    o.insert("accepted_at".into(), json!(r.accepted_at));
-    let cursor = Cursor {
-        authority: info.id,
-        epoch,
-        seq: r.cursor,
+    let omissions = wire::ViewOmissions {
+        bytes: Some(i64::try_from(page.omissions.bytes).map_err(de_err)?),
+        continuation: page
+            .omissions
+            .continuation
+            .map(|c| parse_wire(&c.to_string()))
+            .transpose()?,
+        detail: page.omissions.detail.clone(),
+        rows: Some(i64::try_from(page.omissions.rows).map_err(de_err)?),
     };
-    o.insert("cursor".into(), json!(cursor.to_string()));
-    serde_json::from_value(Value::Object(o))
+    let contradictions = page
+        .contradictions
+        .iter()
+        .map(|c| wire::Contradiction {
+            cause: c.cause.clone(),
+            detail: c.detail.clone(),
+            field: c.field.clone(),
+            values: c.values.clone(),
+        })
+        .collect();
+    let evidence = page
+        .evidence
+        .iter()
+        .map(|ev| {
+            Ok(wire::EvidenceRef {
+                content: Some(parse_wire(&ev.content.to_string())?),
+                operation: Some(parse_wire(&ev.operation.to_string())?),
+                ref_: parse_wire(&ev.reference.to_string())?,
+                selector: if ev.selector.is_empty() {
+                    None
+                } else {
+                    Some(ev.selector.clone())
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+    let arguments = page
+        .arguments
+        .as_ref()
+        .map(|v| value_as_map(v, "view arguments"))
+        .transpose()?
+        .unwrap_or_default();
+    let scope = page
+        .scope
+        .as_ref()
+        .map(|v| value_as_map(v, "view scope"))
+        .transpose()?
+        .unwrap_or_default();
+    let mut extra = Map::new();
+    if let Some(current) = &page.current {
+        extra.insert("current".into(), current.clone());
+    }
+    if !page.skipped.is_empty() {
+        extra.insert("skipped".into(), serde_json::to_value(&page.skipped)?);
+    }
+    Ok(wire::View {
+        actions: Vec::new(),
+        arguments,
+        budget,
+        contract_version: contract_version()?,
+        contradictions,
+        coverage,
+        cursor: parse_wire(&page.cursor.to_string())?,
+        evidence,
+        extra,
+        fold: parse_wire(&page.fold.to_string())?,
+        omissions,
+        rows,
+        rules: Vec::new(),
+        scope,
+        view: page.view.clone(),
+    })
 }
 
 /// A View page as the contract's `View`.
 pub fn view(page: &ViewPage) -> Result<wire::View, serde_json::Error> {
-    let mut members = match serde_json::to_value(page)? {
-        Value::Object(members) => members,
-        _ => Map::new(),
-    };
-    crate::emulators::project_page(&page.view, &mut members);
-    members.insert("contract_version".into(), json!(wire::CONTRACT_VERSION));
-    members.entry("contradictions").or_insert_with(|| json!([]));
-    serde_json::from_value(Value::Object(members))
+    let rows = page
+        .rows
+        .iter()
+        .map(|row| crate::emulators::project_row(&page.view, row.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    view_from_parts(page, rows)
 }
 
 /// Keep the same contract checks on page metadata, but move the already
 /// decoded row objects into the response instead of rebuilding their JSON trees.
 pub(crate) fn into_view(mut page: ViewPage) -> Result<wire::View, serde_json::Error> {
-    let rows = std::mem::take(&mut page.rows);
-    let mut wire = view(&page)?;
-    wire.rows = rows
+    let rows = std::mem::take(&mut page.rows)
         .into_iter()
         .map(|row| crate::emulators::project_row(&page.view, row))
-        .collect::<Result<_, _>>()?;
-    Ok(wire)
+        .collect::<Result<Vec<_>, _>>()?;
+    view_from_parts(&page, rows)
 }
 
 /// The `readiness` View as a client reads it: each row the step as its check last read
@@ -349,37 +329,54 @@ pub fn daemon_view_with_metrics(
     }
     let fold: sw_digest::Digest<Fold> =
         sw_digest::digest(&json!({"view": "daemon", "builtin": true}).to_string())
-            .map_err(serde::de::Error::custom)?;
-    serde_json::from_value(json!({
-        "contract_version": wire::CONTRACT_VERSION,
-        "view": "daemon",
-        "arguments": {"daemon": id},
-        "fold": fold.to_string(),
-        "cursor": cursor.to_string(),
-        "budget": {"bytes": 16384},
-        "coverage": [{
-            "source": id,
-            "status": "checked",
-            "freshness": "current",
-            "complete": true,
-            "observed_at": now,
-            "received_at": now,
+            .map_err(de_err)?;
+    let mut arguments = Map::new();
+    arguments.insert("daemon".into(), Value::String(id.clone()));
+    let mut row = Map::new();
+    row.insert("key".into(), Value::String(id.clone()));
+    row.insert("source".into(), Value::String(id.clone()));
+    row.insert("current".into(), current);
+    row.insert("previous".into(), Value::Null);
+    row.insert("changes".into(), Value::from(0));
+    row.insert("runs".into(), Value::from(1));
+    row.insert(
+        "observed_at".into(),
+        serde_json::to_value(heartbeat.unwrap_or(info.started))?,
+    );
+    row.insert("received_at".into(), serde_json::to_value(now)?);
+    row.insert("freshness".into(), Value::String("current".into()));
+    row.insert("load".into(), daemon_load_json(load, metrics));
+    Ok(wire::View {
+        actions: Vec::new(),
+        arguments,
+        budget: wire::ViewBudget {
+            bytes: Some(16384),
+            rows: None,
+        },
+        contract_version: contract_version()?,
+        contradictions: Vec::new(),
+        coverage: vec![wire::CoverageEntry {
+            source: id,
+            status: wire::CoverageEntryStatus::Checked,
+            freshness: wire::CoverageEntryFreshness::Current,
+            complete: true,
+            observed_at: Some(now),
+            received_at: Some(now),
+            detail: None,
         }],
-        "omissions": {"rows": 0},
-        "contradictions": [],
-        "rows": [{
-            "key": id,
-            "source": id,
-            "current": current,
-            "previous": null,
-            "changes": 0,
-            "runs": 1,
-            "observed_at": heartbeat.unwrap_or(info.started),
-            "received_at": now,
-            "freshness": "current",
-            "load": daemon_load_json(load, metrics),
-        }],
-    }))
+        cursor: parse_wire(&cursor.to_string())?,
+        evidence: Vec::new(),
+        extra: Map::new(),
+        fold: parse_wire(&fold.to_string())?,
+        omissions: wire::ViewOmissions {
+            rows: Some(0),
+            ..Default::default()
+        },
+        rows: vec![row],
+        rules: Vec::new(),
+        scope: Map::new(),
+        view: "daemon".into(),
+    })
 }
 
 /// The members of a wire Intent the kernel reads, as JSON.
@@ -787,12 +784,46 @@ mod tests {
             json!({"key": "a", "nested": [1, null]}),
             json!({"key": "b"}),
         ];
-        assert_eq!(
-            json!(into_view(page.clone()).expect("owned view")),
-            json!(view(&page).expect("borrowed view"))
-        );
+        page.current = Some(json!({"registry": 4}));
+        page.skipped = vec![sw_kernel::Seq::new(9)];
+        let owned = json!(into_view(page.clone()).expect("owned view"));
+        let borrowed = json!(view(&page).expect("borrowed view"));
+        assert_eq!(owned, borrowed);
+        assert_eq!(owned["current"], json!({"registry": 4}));
+        assert_eq!(owned["skipped"], json!([9]));
         page.rows.push(json!(42));
         assert!(into_view(page).is_err());
+    }
+
+    #[test]
+    fn result_to_map_preserves_output_collision_envelope_and_omits_empty_artifacts() {
+        let result = ResultRecorded {
+            state: sw_kernel::TerminalKind::Succeeded,
+            summary: "ok".into(),
+            artifacts: Vec::new(),
+            error: None,
+            last_entry: None,
+            sealed: None,
+            output_artifact: None,
+            diagnostic_artifact: None,
+            output: Map::from_iter([
+                ("state".into(), json!("not checked")),
+                ("machine".into(), json!("m1")),
+                ("_output".into(), json!({"nested": true})),
+            ]),
+        };
+        let op_result = Value::Object(result_to_map(&result, false).expect("op result"));
+        assert!(op_result.get("state").is_none());
+        assert!(op_result.get("artifacts").is_none());
+        assert_eq!(op_result["summary"], json!("ok"));
+        assert_eq!(op_result["machine"], json!("m1"));
+        assert_eq!(op_result["_output"]["state"], json!("not checked"));
+        assert_eq!(op_result["_output"]["_output"], json!({"nested": true}));
+
+        let retained_prev = Value::Object(result_to_map(&result, true).expect("retained prev"));
+        assert_eq!(retained_prev["state"], json!("succeeded"));
+        assert_eq!(retained_prev["artifacts"], json!([]));
+        assert_eq!(retained_prev["_output"]["state"], json!("not checked"));
     }
 
     /// A step the composition reads at the moment of the read, as forged reads the disk
@@ -1080,6 +1111,42 @@ mod tests {
             err.message.contains("host channel"),
             "unexpected message: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn value_as_map_rejects_null_and_non_objects() {
+        let err = value_as_map(&Value::Null, "operation arguments")
+            .expect_err("null arguments must be rejected");
+        assert!(
+            err.to_string()
+                .contains("operation arguments must be a JSON object"),
+            "unexpected error: {err}"
+        );
+        for other in [json!([]), json!("text"), json!(7), json!(true)] {
+            assert!(
+                value_as_map(&other, "operation arguments").is_err(),
+                "expected error for {other}"
+            );
+        }
+        assert_eq!(
+            value_as_map(&json!({"a": 1}), "operation arguments").expect("object"),
+            Map::from_iter([("a".into(), json!(1))])
+        );
+    }
+
+    #[test]
+    fn while_failing_seconds_rejects_zero() {
+        let err = while_failing_seconds(Some(0)).expect_err("Some(0) must be rejected");
+        assert!(
+            err.to_string()
+                .contains("schedule while_failing_seconds must be non-zero"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(while_failing_seconds(None).expect("None"), None);
+        assert_eq!(
+            while_failing_seconds(Some(15)).expect("Some(15)"),
+            Some(std::num::NonZeroU64::new(15).expect("non-zero"))
         );
     }
 }

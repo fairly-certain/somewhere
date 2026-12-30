@@ -1,7 +1,7 @@
 # The Rust workspace's gates, the client core and guest agent, the app contract and the
 # generated skills. Included by root Makefile; recipes run at the repository root.
 
-.PHONY: contract contract-check contract-drift compat-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
+.PHONY: contract contract-check contract-drift compat-check registry-export registry-bless registry-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
 
 # The app contract: contract/openapi.yaml generates Rust wire types and daemon routes.
 contract:
@@ -27,37 +27,61 @@ CLI_DEBUG := $(TOOLS_CARGO_TARGET_DIR)/debug/somewhere
 cli-debug:
 	cargo build -p sw-client-cli --locked --bin somewhere
 
-skills: swd-debug cli-debug
-	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	"$(CLI_DEBUG)" skills generate --registry "$$tmp/registry.json" --dir "$(CURDIR)/clients/assets/skills"
+REGISTRY_EXPORT := $(TOOLS_CARGO_TARGET_DIR)/sw-registry.json
+REGISTRY_EXPORT_SHA := $(REGISTRY_EXPORT).sha256
+REGISTRY_INPUT = $(if $(SKILLS_REGISTRY),$(SKILLS_REGISTRY),$(REGISTRY_EXPORT))
 
-skills-registry: swd-debug
+registry-export: swd-debug
+	@mkdir -p "$(dir $(REGISTRY_EXPORT))"; \
+	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	$(PRINT_REGISTRY) >"$$tmp/sw-registry.json" || exit 1; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		sum="$$(sha256sum "$$tmp/sw-registry.json")" || { echo "registry-export: sha256sum failed" >&2; exit 1; }; \
+	else \
+		sum="$$(shasum -a 256 "$$tmp/sw-registry.json")" || { echo "registry-export: shasum failed" >&2; exit 1; }; \
+	fi; \
+	digest="$$(printf '%s\n' "$$sum" | awk 'NR==1 {print $$1}')" || { echo "registry-export: failed to parse checksum" >&2; exit 1; }; \
+	printf '%s\n' "$$digest" | grep -Eq '^[0-9a-f]{64}$$' || { echo "registry-export: invalid sha256 digest: $$digest" >&2; exit 1; }; \
+	printf '%s\n' "$$digest" >"$$tmp/sw-registry.json.sha256" || exit 1; \
+	mv "$$tmp/sw-registry.json" "$(REGISTRY_EXPORT)" && \
+	mv "$$tmp/sw-registry.json.sha256" "$(REGISTRY_EXPORT_SHA)"
+
+registry-bless: $(if $(SKILLS_REGISTRY),,registry-export) cli-debug
+	"$(CLI_DEBUG)" internal names-generate --registry "$(REGISTRY_INPUT)" --root "$(CURDIR)"
+	"$(CLI_DEBUG)" skills generate --registry "$(REGISTRY_INPUT)" --dir "$(CURDIR)/clients/assets/skills"
+
+registry-check: $(if $(SKILLS_REGISTRY),,registry-export) cli-debug
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	"$(CLI_DEBUG)" internal names-generate --registry "$(REGISTRY_INPUT)" --root "$$tmp/root" >/dev/null || exit 1; \
+	status=0; for f in $(NAMES_FILES); do \
+		diff -u "$$tmp/root/$$f" "$$f" || { echo "$$f differs from swd's registry: run make registry-bless, review and commit it" >&2; status=1; }; \
+	done; \
+	"$(CLI_DEBUG)" skills generate --registry "$(REGISTRY_INPUT)" --dir "$$tmp/skills" >/dev/null || exit 1; \
+	diff -ru "$$tmp/skills" clients/assets/skills || { echo "clients/assets/skills differs from swd's registry: run make registry-bless, review and commit it" >&2; status=1; }; \
+	exit $$status
+
+skills: $(if $(SKILLS_REGISTRY),,registry-export) cli-debug
+	"$(CLI_DEBUG)" skills generate --registry "$(REGISTRY_INPUT)" --dir "$(CURDIR)/clients/assets/skills"
+
+skills-registry: registry-export
 	@test -n "$(OUT)" || { echo "usage: make skills-registry OUT=<path>" >&2; exit 2; }
-	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	$(PRINT_REGISTRY) >"$(OUT)"
+	@cp "$(REGISTRY_EXPORT)" "$(OUT)"
 
-skills-check: $(if $(SKILLS_REGISTRY),,swd-debug) cli-debug
+skills-check: $(if $(SKILLS_REGISTRY),,registry-export) cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	reg="$(SKILLS_REGISTRY)"; \
-	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
-	"$(CLI_DEBUG)" skills generate --registry "$$reg" --dir "$$tmp/skills" >/dev/null || exit 1; \
-	diff -ru "$$tmp/skills" clients/assets/skills || { echo "clients/assets/skills differs from swd's registry: run make skills, review and commit it" >&2; exit 1; }
+	"$(CLI_DEBUG)" skills generate --registry "$(REGISTRY_INPUT)" --dir "$$tmp/skills" >/dev/null || exit 1; \
+	diff -ru "$$tmp/skills" clients/assets/skills || { echo "clients/assets/skills differs from swd's registry: run make registry-bless, review and commit it" >&2; exit 1; }
 
 NAMES_FILES := core/names/src/generated.rs
 
-names: swd-debug cli-debug
-	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	$(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; \
-	"$(CLI_DEBUG)" internal names-generate --registry "$$tmp/registry.json" --root "$(CURDIR)"
+names: $(if $(SKILLS_REGISTRY),,registry-export) cli-debug
+	"$(CLI_DEBUG)" internal names-generate --registry "$(REGISTRY_INPUT)" --root "$(CURDIR)"
 
-names-check: $(if $(SKILLS_REGISTRY),,swd-debug) cli-debug
+names-check: $(if $(SKILLS_REGISTRY),,registry-export) cli-debug
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	reg="$(SKILLS_REGISTRY)"; \
-	if [ -z "$$reg" ]; then $(PRINT_REGISTRY) >"$$tmp/registry.json" || exit 1; reg="$$tmp/registry.json"; fi; \
-	"$(CLI_DEBUG)" internal names-generate --registry "$$reg" --root "$$tmp/root" >/dev/null || exit 1; \
+	"$(CLI_DEBUG)" internal names-generate --registry "$(REGISTRY_INPUT)" --root "$$tmp/root" >/dev/null || exit 1; \
 	status=0; for f in $(NAMES_FILES); do \
-		diff -u "$$tmp/root/$$f" "$$f" || { echo "$$f differs from swd's registry: run make names, review and commit it" >&2; status=1; }; \
+		diff -u "$$tmp/root/$$f" "$$f" || { echo "$$f differs from swd's registry: run make registry-bless, review and commit it" >&2; status=1; }; \
 	done; exit $$status
 
 rust: rust-fmt rust-clippy rust-test rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check
