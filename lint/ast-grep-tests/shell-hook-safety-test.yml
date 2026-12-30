@@ -64,3 +64,15 @@ invalid:
     if ! some_cmd; then
       exit $?
     fi
+---
+id: shell-test-no-and-fail
+valid:
+  - |
+    if grep -q bad out; then
+      fail "unexpected match"
+    fi
+  - '! grep -q bad out || fail "unexpected match"'
+  - 'some_cmd && echo "ok"'
+invalid:
+  - 'grep -q bad out && fail "unexpected match"'
+  - 'cat out | grep -q bad && fail "pipeline match"'

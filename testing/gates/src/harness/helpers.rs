@@ -221,6 +221,7 @@ pub fn install_docker_bundle(home: &Path) -> Result<(), String> {
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {

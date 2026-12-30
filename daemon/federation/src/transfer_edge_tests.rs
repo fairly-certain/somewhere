@@ -23,7 +23,7 @@ use crate::peers::Peer;
 use crate::transfer::{
     OpenedPeerTransfer, PeerTransferBackend, PeerTransferCommitReceipt, PeerTransferCommitRequest,
     PeerTransferDirection, PeerTransferOpenRequest, PeerTransferOpenResponse,
-    PeerTransferRangeData, PeerTransferTarget, TRANSFER_PROOF_HEADER, reason, sha256_hex_bytes,
+    PeerTransferRangeData, PeerTransferTarget, TRANSFER_PROOF_HEADER, reason, sha256_hex,
 };
 use crate::transfer_client::{
     PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport, copy_peer_to_peer,
@@ -282,7 +282,7 @@ impl PeerTransferBackend for EdgeBackend {
             let slice = g.src_bytes[start..end].to_vec();
             let eof = end >= g.src_bytes.len();
             Ok(PeerTransferRangeData {
-                chunk_sha256: sha256_hex_bytes(&slice),
+                chunk_sha256: sha256_hex(&slice),
                 total_size: g.src_advertised_size.unwrap_or(g.src_bytes.len() as u64),
                 eof,
                 bytes: slice,
@@ -333,7 +333,7 @@ impl PeerTransferBackend for EdgeBackend {
                 });
             }
             let data = g.staged.remove(&sid).unwrap_or_default();
-            let sha = sha256_hex_bytes(&data);
+            let sha = sha256_hex(&data);
             g.committed.insert(sid.clone(), data.clone());
             Ok(PeerTransferCommitReceipt {
                 session_id: sid,
@@ -419,7 +419,7 @@ async fn failed_commit_cleans_staging_and_preserves_retryable_abort_handle() {
         TRANSFER_PROOF_HEADER,
         axum::http::HeaderValue::from_str(&opened.transfer_proof).unwrap(),
     );
-    let sha = sha256_hex_bytes(b"test");
+    let sha = sha256_hex(b"test");
     assert_eq!(
         tx.exchange(PeerTransferHttpRequest {
             method: axum::http::Method::PUT,

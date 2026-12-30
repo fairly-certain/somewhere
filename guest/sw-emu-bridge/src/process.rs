@@ -45,7 +45,10 @@ pub(crate) fn status_timeout(cmd: &mut Command, timeout: Duration) -> io::Result
 
 pub(crate) fn output(cmd: &mut Command) -> io::Result<Vec<u8>> {
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let pipe = child.stdout.take().expect("piped");
+    let pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
     thread::scope(|scope| {
         let reader = scope.spawn(move || {
             let mut data = Vec::new();
@@ -55,6 +58,8 @@ pub(crate) fn output(cmd: &mut Command) -> io::Result<Vec<u8>> {
         if !wait(&mut child, DEFAULT_TIMEOUT)?.success() {
             return Err(io::Error::other("simulator command failed"));
         }
-        reader.join().expect("output reader")
+        reader
+            .join()
+            .map_err(|_| io::Error::other("output reader panicked"))?
     })
 }

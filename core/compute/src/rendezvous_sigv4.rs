@@ -62,11 +62,13 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         ipad[i] ^= k_block[i];
         opad[i] ^= k_block[i];
     }
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut inner = Sha256::new();
     inner.update(ipad);
     inner.update(data);
     let inner_hash = inner.finalize();
 
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_hash);

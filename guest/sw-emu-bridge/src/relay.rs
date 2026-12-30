@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -27,11 +27,15 @@ struct ActiveRelay {
     conns: Mutex<ConnTable>,
 }
 
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl ActiveRelay {
     fn abort_streams(&self) -> usize {
         self.revoked.store(true, Ordering::Release);
         let drained: Vec<_> = {
-            let mut conns = self.conns.lock().expect("relay conns");
+            let mut conns = lock_unpoison(&self.conns);
             std::mem::take(&mut conns.active).into_values().collect()
         };
         let count = drained.len();
@@ -50,7 +54,7 @@ impl ActiveRelay {
     }
 
     fn info(&self) -> Value {
-        let active_streams = self.conns.lock().expect("relay conns").active.len();
+        let active_streams = lock_unpoison(&self.conns).active.len();
         json!({
             "remote_port": self.remote_port,
             "local_port": self.local_port,
@@ -92,7 +96,7 @@ impl RouteRelay {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid owner"));
         }
 
-        let mut routes = self.routes.lock().expect("routes");
+        let mut routes = lock_unpoison(&self.routes);
         if let Some(existing) = routes.get(&remote_port) {
             if !existing.revoked.load(Ordering::Acquire)
                 && existing.local_port == local_port
@@ -128,7 +132,7 @@ impl RouteRelay {
     }
 
     pub(crate) fn route_revoke(&self, remote_port: u16) -> usize {
-        let removed = self.routes.lock().expect("routes").remove(&remote_port);
+        let removed = lock_unpoison(&self.routes).remove(&remote_port);
         match removed {
             Some(relay) => relay.abort_all(),
             None => 0,
@@ -137,7 +141,7 @@ impl RouteRelay {
 
     pub(crate) fn route_revoke_all(&self) -> usize {
         let drained: Vec<_> = {
-            let mut routes = self.routes.lock().expect("routes");
+            let mut routes = lock_unpoison(&self.routes);
             std::mem::take(&mut *routes).into_values().collect()
         };
         let mut total = 0usize;
@@ -148,13 +152,7 @@ impl RouteRelay {
     }
 
     pub(crate) fn route_list(&self) -> Vec<Value> {
-        let relays: Vec<_> = self
-            .routes
-            .lock()
-            .expect("routes")
-            .values()
-            .cloned()
-            .collect();
+        let relays: Vec<_> = lock_unpoison(&self.routes).values().cloned().collect();
         relays.into_iter().map(|r| r.info()).collect()
     }
 }
@@ -177,7 +175,7 @@ fn is_transient_accept_error(err: &io::Error) -> bool {
 
 fn retire_relay(routes: &Mutex<BTreeMap<u16, Arc<ActiveRelay>>>, relay: &Arc<ActiveRelay>) {
     let removed = {
-        let mut map = routes.lock().expect("routes");
+        let mut map = lock_unpoison(routes);
         if map
             .get(&relay.remote_port)
             .is_some_and(|current| Arc::ptr_eq(current, relay))
@@ -233,7 +231,7 @@ fn accept_loop<'s>(
             break;
         }
         {
-            let conns = relay.conns.lock().expect("relay conns");
+            let conns = lock_unpoison(&relay.conns);
             if conns.active.len() >= MAX_CONNS_PER_RELAY {
                 let _ = client.shutdown(Shutdown::Both);
                 continue;
@@ -254,7 +252,7 @@ fn accept_loop<'s>(
         };
 
         let conn_id = {
-            let mut conns = relay.conns.lock().expect("relay conns");
+            let mut conns = lock_unpoison(&relay.conns);
             if relay.revoked.load(Ordering::Acquire) {
                 let _ = client_reg.shutdown(Shutdown::Both);
                 let _ = upstream_reg.shutdown(Shutdown::Both);
@@ -274,20 +272,10 @@ fn accept_loop<'s>(
         let relay_conn = Arc::clone(&relay);
         let spawned = thread::Builder::new().spawn_scoped(scope, move || {
             proxy_connection(client, upstream);
-            relay_conn
-                .conns
-                .lock()
-                .expect("relay conns")
-                .active
-                .remove(&conn_id);
+            lock_unpoison(&relay_conn.conns).active.remove(&conn_id);
         });
         if spawned.is_err()
-            && let Some((c, u)) = relay
-                .conns
-                .lock()
-                .expect("relay conns")
-                .active
-                .remove(&conn_id)
+            && let Some((c, u)) = lock_unpoison(&relay.conns).active.remove(&conn_id)
         {
             let _ = c.shutdown(Shutdown::Both);
             let _ = u.shutdown(Shutdown::Both);

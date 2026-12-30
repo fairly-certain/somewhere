@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use crate::LandError;
 use crate::harness_meta::{Crate, DIST_CONFIG};
@@ -309,14 +308,7 @@ pub(crate) fn harness_stamp(key: &HarnessKey) -> BTreeMap<String, String> {
     ])
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
+pub(crate) use sw_tools_core::hash::sha256_hex;
 
 #[derive(Debug, Clone)]
 pub(crate) struct KeyInputs {

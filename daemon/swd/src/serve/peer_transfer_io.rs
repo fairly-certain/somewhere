@@ -85,6 +85,7 @@ pub(super) async fn stream_local_to_temp_file(
             format!("create private transfer temp file: {e}"),
         )
     })?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut offset = 0u64;
     let mut chunks = 0u32;
@@ -384,6 +385,7 @@ pub(super) async fn pull_peer_to_local(
     }
     let expected_total = opened.total_size;
     let stream_res: Result<(u64, u32, String), EffectError> = async {
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let mut offset = 0u64;
         let mut chunks = 0u32;

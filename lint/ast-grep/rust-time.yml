@@ -24,8 +24,6 @@ files:
 ignores:
   - "**/tests/*.rs"
   - "**/tests/**/*.rs"
-  - "**/benches/*.rs"
-  - "**/benches/**/*.rs"
   - "**/examples/*.rs"
   - "**/examples/**/*.rs"
   - "**/src/**/tests.rs"
@@ -90,8 +88,6 @@ note: Take a Clock (sw_compute::deps), such as ManualClock, or run on tokio's pa
 files:
   - "**/tests/*.rs"
   - "**/tests/**/*.rs"
-  - "**/benches/*.rs"
-  - "**/benches/**/*.rs"
   - "**/examples/*.rs"
   - "**/examples/**/*.rs"
   - "**/src/**/tests.rs"

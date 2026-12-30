@@ -70,6 +70,7 @@ async fn download_to_file(
         .open(&stage_path)
         .await?;
     let _guard = StageGuard::new(stage_path.clone());
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = expected_sha256.map(|_| Sha256::new());
     let mut written = 0u64;
     while let Some(frame) = body.frame().await {

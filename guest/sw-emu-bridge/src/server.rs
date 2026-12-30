@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -38,14 +38,13 @@ struct ClientGuard<'a, 's> {
     id: u64,
 }
 
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Drop for ClientGuard<'_, '_> {
     fn drop(&mut self) {
-        self.bridge
-            .clients
-            .lock()
-            .expect("clients")
-            .entries
-            .remove(&self.id);
+        lock_unpoison(&self.bridge.clients).entries.remove(&self.id);
     }
 }
 
@@ -84,7 +83,7 @@ impl Control {
 impl<'s> Bridge<'s> {
     pub(crate) fn revoke_viewers(&self) -> usize {
         let drained: Vec<_> = {
-            let mut clients = self.clients.lock().expect("clients");
+            let mut clients = lock_unpoison(&self.clients);
             std::mem::take(&mut clients.entries).into_values().collect()
         };
         let count = drained.len();
@@ -98,7 +97,7 @@ impl<'s> Bridge<'s> {
     fn register_client(&self, socket: &TcpStream) -> io::Result<(u64, Arc<AtomicBool>)> {
         let clone = socket.try_clone()?;
         let revoked = Arc::new(AtomicBool::new(false));
-        let mut clients = self.clients.lock().expect("clients");
+        let mut clients = lock_unpoison(&self.clients);
         let id = clients.next;
         clients.next += 1;
         clients.entries.insert(id, (clone, Arc::clone(&revoked)));
@@ -161,7 +160,7 @@ impl<'s> Bridge<'s> {
             })?;
         }
         let video = {
-            let mut slot = self.video.lock().expect("encoder");
+            let mut slot = lock_unpoison(&self.video);
             if let Some(video) = slot.upgrade() {
                 if video.boot != req.boot {
                     return Err(Status::BootMismatch);

@@ -1,0 +1,29 @@
+id: no-bare-thread-spawn-in-hot-paths
+valid:
+  - |
+    fn run(pool: &WorkerPool) {
+        pool.submit(|| work());
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn spawn_helper() {
+            let _ = std::thread::spawn(|| {});
+        }
+    }
+  - |
+    #[test]
+    fn spawns_in_test() {
+        let _ = std::thread::spawn(|| {});
+    }
+invalid:
+  - |
+    fn run() {
+        let _ = std::thread::spawn(|| work());
+    }
+  - |
+    fn handle(tx: Sender<()>) {
+        std::thread::spawn(move || {
+            let _ = tx.send(());
+        });
+    }

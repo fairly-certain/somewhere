@@ -122,6 +122,7 @@ pub(crate) async fn gcs_upload_stream<R: Read>(
     }
 
     let part_size = coord.config.part_size_bytes as usize;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut offset = 0u64;
     let mut part_num = 1u32;

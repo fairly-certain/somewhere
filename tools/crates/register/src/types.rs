@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use sw_tools_core::atomic::write_atomic;
 
 use crate::RegisterError;
@@ -80,22 +78,56 @@ pub const LOG: Kind = Kind {
 /// Both registers in canonical order.
 pub const KINDS: &[Kind] = &[FINDINGS, LOG];
 
-pub(crate) fn finding_name_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^F([1-9][0-9]*)$").expect("valid regex"))
+pub(crate) fn is_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit())
 }
 
-pub(crate) fn log_name_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})-([0-9]{4})-([a-z0-9][a-z0-9-]*)$")
-            .expect("valid regex")
+fn is_finding_name(id: &str) -> bool {
+    let Some(digits) = id.strip_prefix('F') else {
+        return false;
+    };
+    let Some((&first, rest)) = digits.as_bytes().split_first() else {
+        return false;
+    };
+    matches!(first, b'1'..=b'9') && rest.iter().all(u8::is_ascii_digit)
+}
+
+fn log_name_slug(id: &str) -> Option<&str> {
+    let b = id.as_bytes();
+    if !id.is_ascii() || b.len() < 17 || !is_iso_date(&id[..10]) || b[10] != b'-' || b[15] != b'-' {
+        return None;
+    }
+    if !b[11..15].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let slug = &id[16..];
+    let sb = slug.as_bytes();
+    let (&first, rest) = sb.split_first()?;
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return None;
+    }
+    if !rest
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    {
+        return None;
+    }
+    Some(slug)
+}
+
+pub(crate) fn finding_row_ids(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').filter_map(|line| {
+        let rest = line.strip_prefix("| ")?;
+        let end = rest.find(" |")?;
+        let id = &rest[..end];
+        is_finding_name(id).then_some(id)
     })
-}
-
-pub(crate) fn finding_row_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^\| (F[1-9][0-9]*) \|").expect("valid regex"))
 }
 
 /// One parsed register entry.
@@ -109,11 +141,10 @@ pub struct Entry {
 
 /// Parses a finding's numeric ID (`F12` -> `12`), or `0` if not a finding ID.
 pub fn finding_number(id: &str) -> u64 {
-    finding_name_re()
-        .captures(id)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<u64>().ok())
-        .unwrap_or(0)
+    if !is_finding_name(id) {
+        return 0;
+    }
+    id[1..].parse::<u64>().unwrap_or(0)
 }
 
 pub(crate) type RegisterFolder = (Vec<u8>, BTreeMap<String, Vec<u8>>);
@@ -234,15 +265,9 @@ impl Kind {
     /// Checks whether `id` matches the register's filename grammar.
     pub fn valid_name(&self, id: &str) -> bool {
         if self.grouped {
-            finding_name_re().is_match(id)
+            is_finding_name(id)
         } else {
-            log_name_re()
-                .captures(id)
-                .and_then(|c| c.get(3))
-                .is_some_and(|m| {
-                    let s = m.as_str();
-                    s.len() <= MAX_SLUG && !s.ends_with('-')
-                })
+            log_name_slug(id).is_some_and(|s| s.len() <= MAX_SLUG && !s.ends_with('-'))
         }
     }
 

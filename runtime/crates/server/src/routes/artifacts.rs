@@ -356,6 +356,7 @@ fn verify_extracted_bundle(
                 format!("open {}: {err}", full.display()),
             )
         })?;
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let mut seen: i64 = 0;
         let mut buf = [0u8; 32 << 10];

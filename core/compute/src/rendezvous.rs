@@ -498,6 +498,7 @@ impl<'a> RendezvousCoordinator<'a> {
         self.config.validate(resource)?;
         let expected_sha = normalize_sha256_hex(expected_sha256, resource)?;
 
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let mut offset = 0u64;
         let step = self.config.part_size_bytes;

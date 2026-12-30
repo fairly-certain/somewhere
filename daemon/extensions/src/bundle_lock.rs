@@ -50,6 +50,7 @@ pub(crate) fn input_revision(
     config_dir: &Path,
 ) -> String {
     use sha2::{Digest as _, Sha256};
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     hasher.update(inst.generation.to_string().as_bytes());
     hasher.update(b"\0");

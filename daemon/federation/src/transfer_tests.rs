@@ -32,7 +32,7 @@ use crate::peers::Peer;
 use crate::transfer::{
     OpenedPeerTransfer, PeerTransferBackend, PeerTransferCommitReceipt, PeerTransferCommitRequest,
     PeerTransferDirection, PeerTransferOpenRequest, PeerTransferOpenResponse,
-    PeerTransferRangeData, PeerTransferTarget, TRANSFER_PROOF_HEADER, reason, sha256_hex_bytes,
+    PeerTransferRangeData, PeerTransferTarget, TRANSFER_PROOF_HEADER, reason, sha256_hex,
 };
 use crate::transfer_client::{
     PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport, copy_peer_to_peer,
@@ -201,7 +201,7 @@ impl PeerTransferBackend for MockTransferBackend {
                     };
                     Ok(OpenedPeerTransfer {
                         total_size: Some(bytes.len() as u64),
-                        sha256: Some(sha256_hex_bytes(bytes)),
+                        sha256: Some(sha256_hex(bytes)),
                         generation: Some(*generation),
                         mode: Some(*_mode),
                         max_chunk_bytes: 32 * 1024,
@@ -250,7 +250,7 @@ impl PeerTransferBackend for MockTransferBackend {
             let end = start.saturating_add(length as usize).min(bytes.len());
             let slice = bytes[start..end].to_vec();
             Ok(PeerTransferRangeData {
-                chunk_sha256: sha256_hex_bytes(&slice),
+                chunk_sha256: sha256_hex(&slice),
                 total_size: bytes.len() as u64,
                 eof: end >= bytes.len(),
                 bytes: slice,
@@ -289,7 +289,7 @@ impl PeerTransferBackend for MockTransferBackend {
         Box::pin(async move {
             let mut g = state.lock().unwrap();
             let data = g.staged.remove(&sid).unwrap_or_default();
-            let actual_sha = sha256_hex_bytes(&data);
+            let actual_sha = sha256_hex(&data);
             if data.len() as u64 != commit.expected_size || actual_sha != commit.expected_sha256 {
                 return Err(mock_err(
                     reason::SW_TRANSFER_INTEGRITY,
@@ -462,7 +462,7 @@ async fn linux_to_mac_copy_boat_relay_midstream_revocation_and_no_network_gate()
     let payload: Vec<u8> = (0..(96 * 1024 + 777))
         .map(|i| ((i * 29) % 251) as u8)
         .collect();
-    let expected_sha = sha256_hex_bytes(&payload);
+    let expected_sha = sha256_hex(&payload);
     linux_state.lock().unwrap().files.insert(
         ("docker/app".into(), "dist/server.bin".into()),
         (payload.clone(), 0o755, 42),
@@ -549,7 +549,7 @@ async fn linux_to_mac_copy_boat_relay_midstream_revocation_and_no_network_gate()
     let boat_artifact: Vec<u8> = (0..(70 * 1024 + 19))
         .map(|i| ((i * 53) % 251) as u8)
         .collect();
-    let boat_sha = sha256_hex_bytes(&boat_artifact);
+    let boat_sha = sha256_hex(&boat_artifact);
     let mut boat_reader = Cursor::new(&boat_artifact);
     let relayed = relay_reader_to_peer(
         &mut boat_reader,
@@ -604,7 +604,7 @@ async fn linux_to_mac_copy_boat_relay_midstream_revocation_and_no_network_gate()
     assert!(!format!("{opened:?}").contains(&opened.transfer_proof));
 
     let put = |offset: u64, bytes: Vec<u8>, hdrs: axum::http::HeaderMap| {
-        let sha = sha256_hex_bytes(&bytes);
+        let sha = sha256_hex(&bytes);
         let pq = format!(
             "/v1/peers/transfers/{}/ranges?offset={offset}&chunk_sha256={sha}",
             opened.session_id

@@ -31,8 +31,6 @@ files:
 ignores:
   - "**/tests/*.rs"
   - "**/tests/**/*.rs"
-  - "**/benches/*.rs"
-  - "**/benches/**/*.rs"
   - "**/examples/*.rs"
   - "**/examples/**/*.rs"
   - "**/src/**/tests.rs"
@@ -109,8 +107,6 @@ note: Mark it bound(timeout) when it bounds an event, or debt(timeout) when its 
 files:
   - "**/tests/*.rs"
   - "**/tests/**/*.rs"
-  - "**/benches/*.rs"
-  - "**/benches/**/*.rs"
   - "**/examples/*.rs"
   - "**/examples/**/*.rs"
   - "**/src/**/tests.rs"

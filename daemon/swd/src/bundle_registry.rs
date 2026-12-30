@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 use sw_bundle::registry_role::DynArtifactRegistry;
 use sw_compute::Clock;
 use sw_config::{BundleDesiredConfig, BundleRegistryConfig, BundleRegistryKind, BundleTrust};
@@ -415,12 +414,7 @@ impl BundleFetcher for OciBundleFetcher {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use sw_digest::sha256_hex;
 
 fn verify_sha256_digest(bytes: &[u8], expected: &str) -> Result<(), FetchError> {
     let want = expected.strip_prefix("sha256:").unwrap_or(expected);

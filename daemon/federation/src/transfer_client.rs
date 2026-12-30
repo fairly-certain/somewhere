@@ -22,7 +22,7 @@ mod pipeline;
 use crate::transfer::{
     DEFAULT_PEER_TRANSFER_CHUNK_BYTES, PeerTransferCommitReceipt, PeerTransferCommitRequest,
     PeerTransferDirection, PeerTransferOpenRequest, PeerTransferOpenResponse, PeerTransferTarget,
-    TRANSFER_PROOF_HEADER, reason,
+    TRANSFER_PROOF_HEADER, reason, sha256_hex,
 };
 use pipeline::{copy_pipelined, fetch_remote_range};
 
@@ -93,16 +93,6 @@ fn err_with(reason_code: Reason, msg: impl Into<String>) -> EffectError {
         chain: Vec::new(),
         retryable: false,
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 fn check_peer_network_scope(network_scope: &str) -> Result<(), EffectError> {
@@ -332,6 +322,7 @@ pub async fn copy_peer_to_peer(
         .clamp(4096, DEFAULT_PEER_TRANSFER_CHUNK_BYTES);
 
     let copy_res: Result<(PeerTransferCommitReceipt, u32), EffectError> = async {
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let expected_total = src_open.total_size;
         let (offset, chunks) = if let Some(total) = expected_total.filter(|t| *t > 0) {
@@ -507,6 +498,7 @@ pub async fn relay_reader_to_peer<R: Read>(
     let outcome: Result<(PeerTransferCommitReceipt, u32), EffectError> = async {
         let mut offset = 0u64;
         let mut chunks = 0u32;
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; step];
         loop {

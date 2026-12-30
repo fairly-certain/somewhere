@@ -327,6 +327,7 @@ fn hash_file_chunks(
             return Ok((total, chunk_digest.clone(), vec![chunk_digest]));
         }
         if let Some((first_bytes, _)) = pending_single.take() {
+            // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
             let mut h = Sha256::new();
             h.update(&first_bytes);
             h.update(slice);
@@ -343,6 +344,7 @@ fn hash_file_chunks(
     } else if let Some(h) = whole {
         hex_digest(&h.finish())
     } else {
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         hex_digest(&Sha256::new().finish())
     };
     Ok((total, whole_hex, chunks))

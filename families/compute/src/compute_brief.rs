@@ -366,11 +366,11 @@ fn build_payload_with_owners(
             .map(|e| e.billing_model)
             .or_else(|| row.cost.as_ref().map(|_| BillingModel::Payg))
             .or_else(|| is_unpriced_local_free(row).then_some(BillingModel::LocalFree));
-        match billing {
-            Some(BillingModel::Payg) => {
+        match (billing, row.economics.as_ref()) {
+            (Some(BillingModel::Payg), _) => {
                 payg_entries.push((row.instance.clone(), format_payg_entry(row)));
             }
-            Some(BillingModel::LocalFree) => {
+            (Some(BillingModel::LocalFree), _) => {
                 let reserved = ledgers.get(&row.instance).map_or(0, |l| l.reserved_mib);
                 let cap_avail = row
                     .capacity
@@ -426,7 +426,7 @@ fn build_payload_with_owners(
                     },
                 );
             }
-            None => {
+            (None, _) | (Some(BillingModel::IncludedPool), None) => {
                 let key = format!("2:unknown:{}", row.instance);
                 let running = (row.resources > 0).then(|| row.resources.to_string());
                 pools_by_key.insert(
@@ -461,8 +461,7 @@ fn build_payload_with_owners(
                 };
                 payg_entries.push((row.instance.clone(), entry));
             }
-            Some(BillingModel::IncludedPool) => {
-                let econ = row.economics.as_ref().expect("included_pool has economics");
+            (Some(BillingModel::IncludedPool), Some(econ)) => {
                 let scope_key = econ
                     .account_scope
                     .as_deref()

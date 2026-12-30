@@ -99,6 +99,7 @@ pub fn receive_tree<R: Read>(
 
     let mut reader = input;
     let mut archive_bytes = Vec::new();
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let copied = copy_hashed_exact(&mut reader, &mut archive_bytes, &mut hasher, meta.size)?;
     if copied != meta.size {

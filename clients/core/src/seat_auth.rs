@@ -18,7 +18,6 @@
 #![forbid(unsafe_code)]
 
 mod pair_uri;
-mod sha256;
 mod types;
 
 use std::sync::Arc;
@@ -123,14 +122,14 @@ pub fn lowercase_hex(bytes: &[u8]) -> String {
 /// The controller key ID of an SPKI DER: `p256:` and the lowercase hex SHA-256 of the DER.
 #[must_use]
 pub fn key_id_from_spki(spki_der: &[u8]) -> String {
-    format!("p256:{}", lowercase_hex(&sha256::sha256(spki_der)))
+    format!("p256:{}", sw_digest::sha256_hex(spki_der))
 }
 
 /// Deterministic 12-char Crockford Base32 verification code (`XXXX-XXXX-XXXX`, 60 bits)
 /// derived from the first 60 bits (8 bytes) of `SHA-256(spki_der)`.
 #[must_use]
 pub fn controller_short_code_from_spki_der(spki_der: &[u8]) -> String {
-    let digest = sha256::sha256(spki_der);
+    let digest = sw_digest::sha256_bytes(spki_der);
     let bits = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]) >> 4;
@@ -156,7 +155,7 @@ pub fn controller_short_code(spki_b64: &str) -> Result<String, SeatAuthError> {
 /// The SHA-256 of `bytes` as 64 lowercase hex digits.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    lowercase_hex(&sha256::sha256(bytes))
+    sw_digest::sha256_hex(bytes)
 }
 
 /// Normalises a public key to `SubjectPublicKeyInfo` DER: SPKI DER passes through after a

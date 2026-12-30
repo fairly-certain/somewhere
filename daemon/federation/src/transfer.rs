@@ -56,7 +56,7 @@ impl Federation {
     }
 }
 
-fn sha256_hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -433,7 +433,7 @@ async fn handle_write_range(
             ),
         );
     }
-    let actual_sha = sha256_hex_bytes(&body);
+    let actual_sha = sha256_hex(&body);
     if actual_sha != query.chunk_sha256.trim().to_ascii_lowercase() {
         return transfer_refusal(
             StatusCode::BAD_REQUEST,

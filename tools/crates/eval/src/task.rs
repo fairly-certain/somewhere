@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::EvalError;
-use crate::digest::{Sha256, sha256_prefixed};
+use crate::digest::sha256_prefixed;
 
 /// Tool surface: generated Agent Skills (`sw mcp call`).
 pub const SURFACE_SKILLS: &str = "skills";
@@ -346,17 +346,17 @@ fn load_entries(files: &[(&str, &[u8])]) -> Result<(Vec<Task>, String), EvalErro
     if files.is_empty() {
         return Err(EvalError::Message("no task files found".to_owned()));
     }
-    let mut dataset = Sha256::new();
+    let mut dataset = Vec::new();
     let mut parsed = Vec::with_capacity(files.len());
     for (name, data) in files {
         let task = parse(data).map_err(|e| EvalError::Message(format!("{name}: {e}")))?;
         let header = format!("{name}\n{}\n", data.len());
-        dataset.update(header.as_bytes());
-        dataset.update(data);
+        dataset.extend_from_slice(header.as_bytes());
+        dataset.extend_from_slice(data);
         parsed.push(task);
     }
     parsed.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok((parsed, format!("sha256:{}", dataset.finalize_hex())))
+    Ok((parsed, sha256_prefixed(&dataset)))
 }
 
 /// Strictly parses and validates one YAML task document.

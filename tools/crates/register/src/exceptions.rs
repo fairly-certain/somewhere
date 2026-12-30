@@ -1,9 +1,7 @@
 //! Reviewed register lint exception list embedded from `tools/internal/register/exceptions.json`.
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::RegisterError;
@@ -20,9 +18,10 @@ pub const VERIFIED: &str = "index equals generated";
 
 const EXCEPTIONS_JSON: &str = include_str!("../../../internal/register/exceptions.json");
 
-fn full_sha_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{40}$").expect("valid regex"))
+fn is_full_sha(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 /// One reviewed commit exempt from the trailer and index-only commit rules.
@@ -62,7 +61,7 @@ pub(crate) fn parse_exceptions_with_ceiling(
     let mut seen = BTreeSet::new();
     for (idx, entry) in list.iter().enumerate() {
         let pos = idx + 1;
-        if !full_sha_re().is_match(&entry.commit) {
+        if !is_full_sha(&entry.commit) {
             return Err(RegisterError::Message(format!(
                 "{EXCEPTIONS_FILE}: entry {pos}: commit {:?} is not a full 40-character lowercase SHA-1; a short one can become ambiguous",
                 entry.commit

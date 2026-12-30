@@ -72,7 +72,7 @@ pub fn validate_digest(digest: &str) -> Result<String, EffectError> {
 
 /// Computes the canonical `sha256:<64-lowercase-hex>` digest of `bytes`.
 pub fn compute_digest(bytes: &[u8]) -> String {
-    digest_of(Sha256::new_with_prefix(bytes))
+    format!("sha256:{}", crate::transfer::sha256_hex(bytes))
 }
 
 /// The canonical digest a finished hash names.
@@ -248,6 +248,7 @@ async fn verify_file_streaming(
     file: &mut tokio::fs::File,
     canonical: &str,
 ) -> Result<u64, EffectError> {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut total = 0u64;
@@ -404,6 +405,7 @@ impl PeerBlobStore {
             canonical,
             max_bytes,
             total: 0,
+            // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
             hasher: Sha256::new(),
             sink,
         })

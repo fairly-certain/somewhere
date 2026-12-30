@@ -6,14 +6,12 @@ use sha2::{Digest as _, Sha256};
 
 /// Returns the 32-byte SHA-256 digest of `bytes`.
 pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
+    Sha256::digest(bytes).into()
 }
 
 /// Returns the lowercase 64-character hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex_lower(&sha256_bytes(bytes))
+    sw_compute::sha256_hex(bytes)
 }
 
 /// Encodes `bytes` as lowercase hexadecimal.

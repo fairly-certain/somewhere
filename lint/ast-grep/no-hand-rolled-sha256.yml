@@ -1,0 +1,34 @@
+# One-shot SHA-256 hashing belongs in the canonical helpers (`sw_digest::sha256_hex`,
+# `sw_digest::sha256_bytes`, `sw_compute::sha256_hex`, or `sw_tools_core::hash`). Streaming
+# file/chunk hashers that genuinely need incremental updates mark their site explicitly with
+# `// ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash`.
+id: no-hand-rolled-sha256
+language: rust
+severity: error
+message: direct Sha256::new() / Sha256::new_with_prefix() outside canonical digest helpers
+note: "Use `sw_digest::sha256_hex` / `sw_digest::sha256_bytes` (or `sw_compute::sha256_hex` / `sw_tools_core::hash`) for one-shot hashing, or annotate legitimate streaming hashers with `// ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash`."
+files:
+  - "**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/tests_*.rs"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+  - "guest/guest-protocol/src/sha256.rs"
+rule:
+  any:
+    - pattern: Sha256::new()
+    - pattern: sha2::Sha256::new()
+    - pattern: Sha256::new_with_prefix($$$A)
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

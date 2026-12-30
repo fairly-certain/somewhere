@@ -348,6 +348,7 @@ where
         .as_deref()
         .map(|s| normalize_sha256_hex(s, machine))
         .transpose()?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut offset: u64 = 0;
 

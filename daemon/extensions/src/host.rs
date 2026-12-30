@@ -720,6 +720,7 @@ fn pinned_copy(installed: &Installed, dir: &Path) -> Result<PathBuf, (Reason, St
         .mode(0o500)
         .open(&copy)
         .map_err(|e| io("its executable's copy", e))?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0u8; 64 << 10];
     loop {

@@ -219,8 +219,14 @@ impl<'s> Encoder<'s> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut pipe = child.stdin.take().expect("piped");
-        let out = child.stdout.take().expect("piped");
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing encoder stdin"))?;
+        let out = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing encoder stdout"))?;
         let guest = guest.clone();
         let req = Request {
             interactive: false,

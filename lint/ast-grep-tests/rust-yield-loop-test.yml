@@ -1,0 +1,42 @@
+id: no-unbounded-while-yield-in-tests
+valid:
+  - |
+    async fn bounded(ready: &AtomicBool) {
+        for _ in 0..10_000 {
+            if ready.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+  - |
+    async fn timed(ready: &AtomicBool) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while !ready.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+  - |
+    async fn timed_bare(ready: &AtomicBool) {
+        let _ = timeout(Duration::from_secs(1), async {
+            while !ready.load(Ordering::SeqCst) {
+                yield_now().await;
+            }
+        })
+        .await;
+    }
+invalid:
+  - |
+    async fn spin(ready: &AtomicBool) {
+        while !ready.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+  - |
+    async fn spin_bare(flag: &AtomicBool) {
+        while !flag.load(Ordering::SeqCst) {
+            yield_now().await;
+        }
+    }

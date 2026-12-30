@@ -117,6 +117,7 @@ fn hex(bytes: &[u8]) -> String {
 /// A file's SHA-256 and size, read a megabyte at a time.
 fn digest_file(path: &Path) -> std::io::Result<(String, u64)> {
     let mut file = std::fs::File::open(path)?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut total = 0u64;

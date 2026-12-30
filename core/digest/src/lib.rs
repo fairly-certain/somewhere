@@ -95,10 +95,27 @@ pub fn digest<K: DigestKind>(text: &str) -> Result<Digest<K>, CanonicalError> {
     Ok(Digest::of_canonical(canonicalize(text)?.as_bytes()))
 }
 
+/// The 32-byte SHA-256 digest of raw `bytes`.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The SHA-256 digest of raw `bytes` as 64 lowercase hex digits.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in sha256_bytes(bytes) {
+        use fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 impl<K: DigestKind> Digest<K> {
     fn of_canonical(canonical: &[u8]) -> Self {
         Self {
-            bytes: Sha256::digest(canonical).into(),
+            bytes: sha256_bytes(canonical),
             kind: PhantomData,
         }
     }
@@ -232,6 +249,23 @@ mod tests {
         ] {
             assert_eq!(text.parse::<Digest<Schema>>(), Err(want), "{text}");
         }
+    }
+
+    #[test]
+    fn sha256_helpers_match_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(sha256_bytes(b"abc")[0..4], [0xba, 0x78, 0x16, 0xbf]);
     }
 
     #[test]

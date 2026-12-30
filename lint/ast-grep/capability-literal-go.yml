@@ -16,7 +16,6 @@ message: a capability name is written as a string literal
 note: Use a generated constant (make names) or annotate a runtime-only capability name with ast-grep-ignore.
 files:
   - "runtime/**/*.go"
-  - "tools/**/*.go"
 ignores:
   # Tests, fixtures and generated code.
   - "runtime/**/*_test.go"

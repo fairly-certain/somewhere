@@ -345,6 +345,7 @@ fn stream_verify_sha256(
 ) -> CoreResult<i64> {
     let mut file =
         File::open(path).map_err(|err| CoreError::io(format!("open {}", path.display()), err))?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0i64;

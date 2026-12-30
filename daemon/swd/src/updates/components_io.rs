@@ -144,6 +144,7 @@ pub(super) fn normalize_sha256(raw: &str) -> Option<String> {
 pub(super) fn sha256_file(path: &Path) -> std::io::Result<String> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_BINARY_BYTES + 1));
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;

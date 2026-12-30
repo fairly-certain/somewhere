@@ -83,6 +83,7 @@ async fn download_to_file(
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let _guard = StageGuard::new(stage_path.clone());
     let mut file = tokio::fs::File::from_std(std_file);
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = expected_sha256.map(|_| Sha256::new());
     let mut written = 0u64;
     while let Some(frame) = body.frame().await {

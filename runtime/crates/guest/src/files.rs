@@ -470,6 +470,7 @@ pub fn unpack_file<R: Read>(target: &Path, mut reader: R, meta: &FileMetadata) -
         .prefix(".sw-upload-")
         .tempfile_in(parent)
         .map_err(|err| GuestError::io("create temp staging file", err))?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let copied = copy_hashed_exact(&mut reader, &mut staged, &mut hasher, meta.size)?;
     if copied != meta.size {

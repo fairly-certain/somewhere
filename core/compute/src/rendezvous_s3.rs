@@ -251,6 +251,7 @@ pub(crate) async fn s3_upload_stream<R: Read>(
     }
 
     let part_size = planned_part_size as usize;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut total_read = 0u64;
     let mut part_num = 1u32;

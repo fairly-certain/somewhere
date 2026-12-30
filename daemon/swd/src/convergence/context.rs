@@ -109,6 +109,7 @@ impl StepContext {
     /// readable prefix and a digest of `(run, wave, target, version, attempt, verb)`, within
     /// [`sw_kernel::IntentKey::MAX`].
     pub fn key(&self, verb: &str, target: &str, version: &str) -> String {
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hash = Sha256::new();
         for part in [
             self.run.as_str(),

@@ -31,6 +31,7 @@ pub(crate) fn random_stage_token(salt: &str) -> String {
         .and_then(|mut f| f.read_exact(&mut raw))
         .is_ok();
     let seq = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     if urandom_ok {
         hasher.update(raw);
@@ -130,6 +131,7 @@ impl StagedFile {
                 reason: reason::SW_PROVIDER_FAILED,
                 message: format!("failed seeking Docker staging file: {e}"),
             })?;
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;

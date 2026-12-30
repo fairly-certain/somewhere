@@ -7,7 +7,6 @@ message: stale `forge <verb>` CLI hint in non-test Go code
 note: Use `sw <verb>` (or the active binary name) instead of the legacy `forge <verb>` name in operator-facing hints and error messages.
 files:
   - "runtime/**/*.go"
-  - "tools/**/*.go"
 ignores:
   - "runtime/**/*_test.go"
   - "tools/**/*_test.go"

@@ -305,6 +305,7 @@ fn assemble_file(
                 }
             };
         let mut chunk_file = File::from(chunk_fd);
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut chunk_hasher = Sha256::new();
         loop {
             let n = chunk_file.read(&mut buf).map_err(|e| {

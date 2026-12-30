@@ -1,0 +1,39 @@
+id: no-hand-rolled-sha256
+valid:
+  - |
+    fn digest_one_shot(bytes: &[u8]) -> String {
+        sw_digest::sha256_hex(bytes)
+    }
+  - |
+    fn digest_compute(bytes: &[u8]) -> String {
+        sw_compute::sha256_hex(bytes)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn test_hash() {
+            let mut h = Sha256::new();
+            h.update(b"abc");
+        }
+    }
+  - |
+    #[test]
+    fn checks_hash() {
+        let _ = sha2::Sha256::new();
+    }
+invalid:
+  - |
+    fn bad_new(bytes: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher.finalize().into()
+    }
+  - |
+    fn bad_qualified(bytes: &[u8]) {
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+    }
+  - |
+    fn bad_prefix(bytes: &[u8]) {
+        let _ = Sha256::new_with_prefix(bytes);
+    }

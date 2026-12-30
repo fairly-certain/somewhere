@@ -151,14 +151,28 @@ fn ws_header(opcode: u8, len: usize) -> ([u8; 10], usize) {
 
 impl Writer<'_> {
     fn frame(&mut self, opcode: u8, data: &[u8]) -> io::Result<()> {
-        let _guard = self.lock.as_ref().map(|l| l.lock().expect("frame writer"));
+        let _guard = self
+            .lock
+            .as_ref()
+            .map(|l| {
+                l.lock()
+                    .map_err(|_| io::Error::other("frame writer lock poisoned"))
+            })
+            .transpose()?;
         let (hdr, hlen) = ws_header(opcode, data.len());
         let mut slices = [IoSlice::new(&hdr[..hlen]), IoSlice::new(data)];
         write_all_slices(&mut &*self.socket, &mut slices)
     }
 
     fn frame_parts(&mut self, opcode: u8, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let _guard = self.lock.as_ref().map(|l| l.lock().expect("frame writer"));
+        let _guard = self
+            .lock
+            .as_ref()
+            .map(|l| {
+                l.lock()
+                    .map_err(|_| io::Error::other("frame writer lock poisoned"))
+            })
+            .transpose()?;
         let total: usize = bufs.iter().map(|b| b.len()).sum();
         let (hdr, hlen) = ws_header(opcode, total);
         let mut slices = Vec::with_capacity(1 + bufs.len());

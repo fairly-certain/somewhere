@@ -189,7 +189,8 @@ struct StoreLock(File);
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        // Best effort: closing `self.0` immediately afterwards releases the advisory lock too.
+        drop(self.0.unlock());
     }
 }
 
@@ -549,7 +550,11 @@ impl Reader {
             ));
         }
         let partial = dest.with_extension("partial");
-        let _ = std::fs::remove_file(&partial);
+        if let Err(e) = std::fs::remove_file(&partial)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(StoreError::io(&partial, e));
+        }
         // query_only refuses VACUUM INTO, which writes only the new file; read-only mode
         // keeps the source untouched.
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;

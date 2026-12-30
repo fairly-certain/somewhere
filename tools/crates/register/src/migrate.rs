@@ -3,19 +3,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use sw_tools_core::atomic::{ensure_dir, write_atomic};
 
 use crate::RegisterError;
 use crate::markdown::{join_row, rewrite_links, slug, split_row, to_entry};
-use crate::types::{Entry, KINDS, Kind, ROWS_MARKER, TEMPLATE, clip, finding_number};
-
-fn log_date_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$").expect("valid regex"))
-}
+use crate::types::{Entry, KINDS, Kind, ROWS_MARKER, TEMPLATE, clip, finding_number, is_iso_date};
 
 struct ParsedRow {
     line: usize,
@@ -31,7 +24,7 @@ impl ParsedRow {
         };
         let mut s = format!("line {} ({first}", self.line);
         if let Some(second) = self.cells.get(1)
-            && log_date_re().is_match(first)
+            && is_iso_date(first)
         {
             s.push_str(", ");
             s.push_str(&clip(second));
@@ -187,7 +180,7 @@ impl Kind {
                 last.insert(row.group.clone(), row);
                 continue;
             }
-            if !log_date_re().is_match(id) {
+            if !is_iso_date(id) {
                 list.push(format!("{}: {id:?} is not a date", row.label()));
                 repairable = false;
                 continue;

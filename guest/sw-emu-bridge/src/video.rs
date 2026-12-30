@@ -6,11 +6,15 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard, PoisonError,
     mpsc::{self, Receiver, SyncSender},
 };
 use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Default)]
 struct Broadcast {
@@ -98,7 +102,7 @@ impl<'s> Video<'s> {
                         1 => 2,
                         _ => 3,
                     };
-                    target.lock().expect("broadcast").send(Frame {
+                    lock_unpoison(&target).send(Frame {
                         kind,
                         pts: n * 33_333,
                         data: Arc::from([
@@ -131,9 +135,9 @@ impl<'s> Video<'s> {
             let (encoder, display, out) = ios::Encoder::start(scope, guest, boot, rx)?;
             let reader = scope.spawn(move || {
                 let _ = annexb::stream(out, display.codec, |frame| {
-                    target.lock().expect("broadcast").send(frame);
+                    lock_unpoison(&target).send(frame);
                 });
-                target.lock().expect("broadcast").stop();
+                lock_unpoison(&target).stop();
             });
             (display, None, Some(encoder), reader)
         } else {
@@ -151,9 +155,9 @@ impl<'s> Video<'s> {
                         break;
                     }
                     frames = frames.wrapping_add(1);
-                    target.lock().expect("broadcast").send(frame);
+                    lock_unpoison(&target).send(frame);
                 }
-                target.lock().expect("broadcast").stop();
+                lock_unpoison(&target).stop();
             });
             (display, Some(server), None, reader)
         };
@@ -169,15 +173,12 @@ impl<'s> Video<'s> {
     }
 
     pub(crate) fn state(&self, controller: &str, exclude: Option<u64>) {
-        self.bus
-            .lock()
-            .expect("broadcast")
-            .broadcast(Frame::state(self.display, controller), exclude);
+        lock_unpoison(&self.bus).broadcast(Frame::state(self.display, controller), exclude);
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>, socket: &TcpStream) -> io::Result<Subscription<'s>> {
         let (tx, rx) = mpsc::sync_channel(32);
-        let mut bus = self.bus.lock().expect("broadcast");
+        let mut bus = lock_unpoison(&self.bus);
         if bus.stopped {
             return Err(io::Error::other("encoder exited"));
         }
@@ -233,7 +234,7 @@ impl Subscription<'_> {
 
 impl Video<'_> {
     pub(crate) fn unsubscribe(&self, id: u64) {
-        self.bus.lock().expect("broadcast").peers.remove(&id);
+        lock_unpoison(&self.bus).peers.remove(&id);
     }
 }
 impl Drop for Subscription<'_> {

@@ -386,9 +386,12 @@ pub(super) fn cleanup_plan(cancelled: &Cancelled<'_>) -> Cleanup {
     match pending.len() {
         0 => Cleanup::Nothing,
         1 => {
+            let Ok(cleanup_key) = IntentKey::new(CLEANUP_KEY) else {
+                return Cleanup::Nothing;
+            };
             let (capability, _, arguments) = pending.remove(0);
             Cleanup::Child(ChildSpec {
-                key: Some(IntentKey::new(CLEANUP_KEY).expect("static cleanup key")),
+                key: Some(cleanup_key),
                 capability,
                 arguments,
                 background: false,
@@ -397,6 +400,9 @@ pub(super) fn cleanup_plan(cancelled: &Cancelled<'_>) -> Cleanup {
             })
         }
         _ => {
+            let Ok(cleanup_key) = IntentKey::new(CLEANUP_KEY) else {
+                return Cleanup::Nothing;
+            };
             let Ok(cleanup_cap) = CapabilityName::new(super::WORK_CLEANUP) else {
                 return Cleanup::Nothing;
             };
@@ -413,7 +419,7 @@ pub(super) fn cleanup_plan(cancelled: &Cancelled<'_>) -> Cleanup {
                 )
                 .collect();
             Cleanup::Child(ChildSpec {
-                key: Some(IntentKey::new(CLEANUP_KEY).expect("static cleanup key")),
+                key: Some(cleanup_key),
                 capability: cleanup_cap,
                 arguments: json!(WorkCleanupInput {
                     plan_id: format!("{}:cleanup:{}", validated.plan.plan_id, cancelled.operation),

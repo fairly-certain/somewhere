@@ -13,7 +13,7 @@ use sw_tools_core::fs::{flock_exclusive, flock_unlock};
 use crate::RegisterError;
 use crate::git::{Repo, lines};
 use crate::markdown::{MAX_SLUG, bare_pipe, slug};
-use crate::types::{Entry, FINDINGS, LOG, finding_number, finding_row_re, markers};
+use crate::types::{Entry, FINDINGS, LOG, finding_number, finding_row_ids, markers};
 
 /// Shared lock filename under `<common>/somewhere/`.
 pub const LOCK_FILE: &str = "findings.lock";
@@ -126,10 +126,8 @@ fn highest_finding(repo: &Repo) -> Result<u64, RegisterError> {
         && repo.exists("main", &index_rel)
     {
         let index = repo.git(&["show", &format!("main:{index_rel}")])?;
-        for cap in finding_row_re().captures_iter(&index) {
-            if let Some(m) = cap.get(1) {
-                highest = highest.max(finding_number(m.as_str()));
-            }
+        for id in finding_row_ids(&index) {
+            highest = highest.max(finding_number(id));
         }
     }
     let trees = repo.git(&["worktree", "list", "--porcelain"])?;

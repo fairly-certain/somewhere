@@ -293,4 +293,6 @@ fn entry_is_read_strictly() {
     assert!(LOG.valid_name("2026-11-17-1432-k4"));
     assert!(!LOG.valid_name("2026-11-17-14-k4"));
     assert!(!LOG.valid_name(&format!("2026-11-17-1432-{}", "a".repeat(MAX_SLUG + 1))));
+    // Multibyte UTF-8 character spanning byte index 10 must return None instead of panicking.
+    assert!(!LOG.valid_name("2026-01-0é-0001-slug"));
 }

@@ -50,6 +50,7 @@ pub fn unpack_tree_tar_gz<R: Read>(
     })?;
 
     let mut archive_buf = Vec::new();
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let copied = copy_hashed_exact(&mut reader, &mut archive_buf, &mut hasher, expected_size)?;
     if copied != expected_size {

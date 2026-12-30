@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use super::alerts::extract_alerts;
 use super::humanize::{
@@ -42,10 +41,7 @@ pub(super) fn bool_field(obj: &Value, key: &str) -> bool {
 }
 
 fn short_hash_hex(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    let d = hasher.finalize();
-    format!("{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+    sw_digest::sha256_hex(text.as_bytes())[..8].to_owned()
 }
 
 pub(super) fn collect_alert_issues(

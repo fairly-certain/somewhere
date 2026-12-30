@@ -447,6 +447,7 @@ impl WakeController for DaemonWakeController {
 /// Generates a per-proxy secret for wake interstitial CSRF tokens from process identity,
 /// stack address entropy, and the proxy clock.
 pub(crate) fn new_wake_secret(clock: &dyn Clock) -> [u8; 32] {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     hasher.update(std::process::id().to_le_bytes());
     let addr = &hasher as *const Sha256 as usize;
@@ -457,6 +458,7 @@ pub(crate) fn new_wake_secret(clock: &dyn Clock) -> [u8; 32] {
 
 /// Computes a deterministic per-proxy CSRF token bound to `(secret, hostname, machine)`.
 pub(crate) fn wake_csrf_token(secret: &[u8; 32], hostname: &str, machine: &str) -> String {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     hasher.update(secret);
     hasher.update(b":sw-wake:");

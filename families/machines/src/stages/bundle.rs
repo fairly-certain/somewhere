@@ -64,6 +64,7 @@ pub fn bundle_digest() -> String {
         .filter(|f| !f.rel.ends_with(".md"))
         .collect();
     files.sort_by_key(|f| f.rel);
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut outer = Sha256::new();
     for file in files {
         let inner = Sha256::digest(file.bytes);

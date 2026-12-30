@@ -161,6 +161,7 @@ pub(crate) fn build_condition_row(
 }
 
 fn fault_signature_of(bundle: &str, scope: &str, reason: &str) -> String {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut h = Sha256::new();
     h.update(bundle.as_bytes());
     h.update(b"\0");

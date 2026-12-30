@@ -333,6 +333,7 @@ fn scan_dir(
                 break;
             }
             if let Some((first_bytes, _)) = pending_single.take() {
+                // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
                 let mut h = Sha256::new();
                 h.update(&first_bytes);
                 h.update(slice);

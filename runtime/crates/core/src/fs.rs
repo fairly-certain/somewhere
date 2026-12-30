@@ -5,7 +5,6 @@ use std::io::{Read as _, Write as _};
 use std::path::{Component, Path};
 
 use rand::RngExt as _;
-use sha2::{Digest as _, Sha256};
 use tempfile::Builder;
 
 use crate::error::{CoreError, CoreResult};
@@ -331,24 +330,13 @@ pub fn free_bytes(_path: &Path) -> CoreResult<u64> {
 
 /// Computes lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_lower(&digest)
+    sw_compute::sha256_hex(bytes)
 }
 
 /// Generates a random 32-character lowercase hexadecimal resource/request ID.
 pub fn random_hex_id() -> String {
     let random: u128 = rand::make_rng::<rand::rngs::StdRng>().random();
     format!("{random:032x}")
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 /// Strict root-confined file operations refusing symlinks, escapes, and unsafe modes.

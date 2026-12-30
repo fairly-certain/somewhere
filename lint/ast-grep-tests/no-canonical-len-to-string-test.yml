@@ -1,0 +1,31 @@
+id: no-canonical-len-to-string
+valid:
+  - |
+    fn measure(value: &Value) -> usize {
+        canonical_value_len(value)
+    }
+  - |
+    fn measure_raw(s: &str) -> usize {
+        canonical_len(s)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn test_measure(value: &Value) -> usize {
+            canonical_len(&value.to_string())
+        }
+    }
+  - |
+    #[test]
+    fn checks_len() {
+        let _ = sw_digest::canonical_len(&v.to_string());
+    }
+invalid:
+  - |
+    fn measure(value: &Value) -> usize {
+        canonical_len(&value.to_string())
+    }
+  - |
+    fn measure_qualified(value: &Value) -> usize {
+        sw_digest::canonical_len(&value.to_string())
+    }

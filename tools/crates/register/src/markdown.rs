@@ -1,20 +1,25 @@
 //! Small Markdown scanner for register tables, inline links, and slugs.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
-
 /// Longest slug a log entry's filename takes.
 pub const MAX_SLUG: usize = 40;
 
-fn scheme_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*:").expect("valid regex"))
-}
-
-fn not_slug_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").expect("valid regex"))
+fn has_scheme(dest: &str) -> bool {
+    let bytes = dest.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in rest {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Returns the byte offset just after the closing backtick run for the code span starting at `i`.
@@ -142,10 +147,7 @@ pub(crate) fn unsafe_link(text: &str) -> Option<String> {
 }
 
 fn is_relative(dest: &str) -> bool {
-    !dest.is_empty()
-        && !scheme_re().is_match(dest)
-        && !dest.starts_with('/')
-        && !dest.starts_with('#')
+    !dest.is_empty() && !has_scheme(dest) && !dest.starts_with('/') && !dest.starts_with('#')
 }
 
 /// Rewrites every relative inline link/image and line-leading reference definition outside code spans.
@@ -246,10 +248,19 @@ pub(crate) fn to_index(folder: &str, dest: &str) -> String {
 /// Converts `text` to a lower-case hyphenated slug matching `tools/internal/register/markdown.go`.
 pub(crate) fn slug(text: &str, limit: usize) -> String {
     let lowered = text.to_lowercase().replace(['\'', '\u{2019}'], "");
-    let mut s = not_slug_re()
-        .replace_all(&lowered, "-")
-        .trim_matches('-')
-        .to_owned();
+    let mut s = String::with_capacity(lowered.len());
+    let mut pending_dash = false;
+    for ch in lowered.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            if pending_dash && !s.is_empty() {
+                s.push('-');
+            }
+            s.push(ch);
+            pending_dash = false;
+        } else {
+            pending_dash = true;
+        }
+    }
     if limit > 0 && s.len() > limit {
         s.truncate(limit);
         if let Some(cut) = s.rfind('-')

@@ -1623,3 +1623,445 @@ fn choose(kind: &str) -> bool {
         "planted kind names must be caught: {hits:?}"
     );
 }
+
+#[derive(Debug, Clone)]
+struct AstGrepRule {
+    file: String,
+    id: String,
+    files: Vec<String>,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some((inner, _)) = rest.split_once('"')
+    {
+        return inner.to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'')
+        && let Some((inner, _)) = rest.split_once('\'')
+    {
+        return inner.to_owned();
+    }
+    trimmed
+        .split_once(" #")
+        .map_or(trimmed, |(before, _)| before)
+        .trim()
+        .to_owned()
+}
+
+fn parse_ast_grep_docs(text: &str) -> Vec<(Option<String>, Vec<String>)> {
+    let mut docs = Vec::new();
+    let mut current_id: Option<String> = None;
+    let mut current_files: Vec<String> = Vec::new();
+    let mut in_files = false;
+
+    let flush = |docs: &mut Vec<(Option<String>, Vec<String>)>,
+                 id: &mut Option<String>,
+                 files: &mut Vec<String>| {
+        if id.is_some() || !files.is_empty() {
+            docs.push((id.take(), std::mem::take(files)));
+        }
+    };
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed == "---" {
+            flush(&mut docs, &mut current_id, &mut current_files);
+            in_files = false;
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_top_level = raw.chars().next().is_some_and(|c| !c.is_whitespace());
+        if is_top_level {
+            in_files = false;
+            if let Some(rest) = trimmed.strip_prefix("id:") {
+                let id = unquote_yaml_scalar(rest);
+                if !id.is_empty() {
+                    current_id = Some(id);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("files:") {
+                let rest = rest.trim();
+                if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    for item in inner.split(',') {
+                        let glob = unquote_yaml_scalar(item);
+                        if !glob.is_empty() {
+                            current_files.push(glob);
+                        }
+                    }
+                } else if rest.is_empty() {
+                    in_files = true;
+                }
+            }
+        } else if in_files && let Some(item) = trimmed.strip_prefix('-') {
+            let glob = unquote_yaml_scalar(item);
+            if !glob.is_empty() {
+                current_files.push(glob);
+            }
+        }
+    }
+    flush(&mut docs, &mut current_id, &mut current_files);
+    docs
+}
+
+fn segment_match(pat: &str, text: &str) -> bool {
+    let pat_chars: Vec<char> = pat.chars().collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text_chars.len() {
+        match (pat_chars.get(pi).copied(), text_chars.get(ti).copied()) {
+            (Some('*'), _) => {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+            }
+            (Some('?'), Some(_)) => {
+                pi += 1;
+                ti += 1;
+            }
+            (Some(pc), Some(tc)) if pc == tc => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => {
+                if let Some(sp) = star_pi {
+                    pi = sp + 1;
+                    star_ti += 1;
+                    ti = star_ti;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    pat_chars.iter().skip(pi).all(|&c| c == '*')
+}
+
+fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    let mut dp = vec![false; path_segs.len() + 1];
+    if let Some(first) = dp.first_mut() {
+        *first = true;
+    }
+    for pat_seg in pat_segs {
+        let mut next = vec![false; path_segs.len() + 1];
+        if pat_seg == "**" {
+            let mut seen = false;
+            for (j, slot) in next.iter_mut().enumerate() {
+                if dp.get(j).copied().unwrap_or(false) {
+                    seen = true;
+                }
+                *slot = seen;
+            }
+        } else {
+            for (j, path_seg) in path_segs.iter().enumerate() {
+                if dp.get(j).copied().unwrap_or(false)
+                    && segment_match(pat_seg, path_seg)
+                    && let Some(slot) = next.get_mut(j + 1)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp.last().copied().unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+struct AstGrepFixture {
+    file: String,
+    id: String,
+    invalid_count: usize,
+}
+
+fn parse_ast_grep_fixtures(file: &str, text: &str) -> Vec<AstGrepFixture> {
+    let mut fixtures = Vec::new();
+    let mut current_id: Option<String> = None;
+    let mut invalid_count = 0usize;
+    let mut in_invalid = false;
+
+    let flush = |fixtures: &mut Vec<AstGrepFixture>, id: &mut Option<String>, count: &mut usize| {
+        if let Some(id) = id.take() {
+            fixtures.push(AstGrepFixture {
+                file: file.to_owned(),
+                id,
+                invalid_count: *count,
+            });
+        }
+        *count = 0;
+    };
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed == "---" {
+            flush(&mut fixtures, &mut current_id, &mut invalid_count);
+            in_invalid = false;
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_top_level = raw.chars().next().is_some_and(|c| !c.is_whitespace());
+        if is_top_level {
+            in_invalid = false;
+            if let Some(rest) = trimmed.strip_prefix("id:") {
+                let id = unquote_yaml_scalar(rest);
+                if !id.is_empty() {
+                    current_id = Some(id);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("invalid:") {
+                let rest = rest.trim();
+                if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    invalid_count += inner
+                        .split(',')
+                        .map(unquote_yaml_scalar)
+                        .filter(|s| !s.is_empty())
+                        .count();
+                } else if rest.is_empty() {
+                    in_invalid = true;
+                } else {
+                    invalid_count += 1;
+                }
+            }
+        } else if in_invalid && trimmed.starts_with('-') {
+            invalid_count += 1;
+        }
+    }
+    flush(&mut fixtures, &mut current_id, &mut invalid_count);
+    fixtures
+}
+
+fn check_ast_grep_rules(
+    rules: &[AstGrepRule],
+    fixtures: &[AstGrepFixture],
+    repo_files: &[String],
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let mut tested_ids = BTreeSet::new();
+    for fixture in fixtures {
+        tested_ids.insert(fixture.id.as_str());
+        if fixture.invalid_count == 0 {
+            findings.push(format!(
+                "{}: fixture {} has no invalid: entries",
+                fixture.file, fixture.id
+            ));
+        }
+    }
+    for rule in rules {
+        if !tested_ids.contains(rule.id.as_str()) {
+            findings.push(format!(
+                "{}: rule {} has no planted fixture in lint/ast-grep-tests/",
+                rule.file, rule.id
+            ));
+        }
+        for glob in &rule.files {
+            if !repo_files.iter().any(|f| glob_match(glob, f)) {
+                findings.push(format!(
+                    "{} [{}]: files glob {glob:?} matches 0 files",
+                    rule.file, rule.id
+                ));
+            }
+        }
+    }
+    findings
+}
+
+fn yml_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn repo_files_from_git(root: &Path) -> Result<Vec<String>> {
+    let output = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--deduplicate",
+        ])
+        .current_dir(root)
+        .output()
+        .context("running git ls-files")?;
+    ensure!(
+        output.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut files = Vec::new();
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8(raw.to_vec()).context("non-UTF-8 path in git ls-files")?;
+        if root.join(&rel).is_file() {
+            files.push(rel);
+        }
+    }
+    Ok(files)
+}
+
+#[test]
+fn every_ast_grep_rule_has_a_fixture_and_nonempty_files_glob() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().context("the repository root")?;
+    let rules_dir = root.join("lint/ast-grep");
+    let tests_dir = root.join("lint/ast-grep-tests");
+
+    let mut rules = Vec::new();
+    for path in yml_files_in(&rules_dir)? {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        for (id, files) in parse_ast_grep_docs(&text) {
+            if let Some(id) = id {
+                rules.push(AstGrepRule {
+                    file: rel.clone(),
+                    id,
+                    files,
+                });
+            }
+        }
+    }
+    ensure!(
+        !rules.is_empty(),
+        "no ast-grep rules found in {}, so the meta-guard checks nothing",
+        rules_dir.display()
+    );
+
+    let mut fixtures = Vec::new();
+    for path in yml_files_in(&tests_dir)? {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        fixtures.extend(parse_ast_grep_fixtures(&rel, &text));
+    }
+
+    let repo_files = repo_files_from_git(&root)?;
+    let findings = check_ast_grep_rules(&rules, &fixtures, &repo_files);
+    report(
+        "ast-grep rules must have planted fixtures and non-empty files globs",
+        findings,
+    )
+}
+
+#[test]
+fn planted_ast_grep_meta_guard_violations_fail() {
+    let rule_without_fixture_yml = r#"
+id: synthetic-missing-fixture
+language: rust
+files:
+  - "core/**/*.rs"
+"#;
+    let rule_with_dead_glob_yml = r#"
+id: synthetic-dead-glob
+language: go
+files:
+  - "deleted/**/*.go"
+---
+id: synthetic-missing-invalid
+language: rust
+files:
+  - "**/*.rs"
+---
+id: synthetic-empty-invalid
+language: rust
+files:
+  - "**/*.rs"
+---
+id: synthetic-valid
+language: rust
+files:
+  - "**/*.rs"
+"#;
+    let mut rules = Vec::new();
+    for (file, text) in [
+        ("lint/ast-grep/a.yml", rule_without_fixture_yml),
+        ("lint/ast-grep/b.yml", rule_with_dead_glob_yml),
+    ] {
+        for (id, files) in parse_ast_grep_docs(text) {
+            if let Some(id) = id {
+                rules.push(AstGrepRule {
+                    file: file.to_owned(),
+                    id,
+                    files,
+                });
+            }
+        }
+    }
+    let fixtures_yml = r#"
+id: synthetic-dead-glob
+invalid:
+  - "bad()"
+---
+id: synthetic-missing-invalid
+valid:
+  - "ok()"
+---
+id: synthetic-empty-invalid
+valid:
+  - "ok()"
+invalid: []
+---
+id: synthetic-valid
+valid:
+  - "ok()"
+invalid:
+  - "bad()"
+"#;
+    let fixtures = parse_ast_grep_fixtures("lint/ast-grep-tests/t.yml", fixtures_yml);
+    let repo_files = vec!["core/kernel/src/lib.rs".to_owned()];
+
+    let findings = check_ast_grep_rules(&rules, &fixtures, &repo_files);
+    assert_eq!(findings.len(), 4, "unexpected findings: {findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("synthetic-missing-fixture") && f.contains("no planted fixture")),
+        "missing-fixture rule must fail loudly: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("synthetic-dead-glob") && f.contains("deleted/**/*.go")),
+        "dead-glob rule must fail loudly: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("synthetic-missing-invalid") && f.contains("no invalid: entries")),
+        "fixture missing invalid: must fail loudly: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("synthetic-empty-invalid") && f.contains("no invalid: entries")),
+        "fixture with empty invalid: [] must fail loudly: {findings:?}"
+    );
+}

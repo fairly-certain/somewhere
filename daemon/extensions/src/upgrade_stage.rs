@@ -7,7 +7,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_kernel::{Code, EffectError, OperationId, ProviderClass, Reason};
 
 use crate::ExtensionError;
@@ -65,12 +64,7 @@ pub(crate) fn rolled_back_error(
     )
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+pub(crate) use sw_digest::sha256_hex;
 
 pub(crate) fn write_atomic_via(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), EffectError> {
     #[expect(

@@ -1,0 +1,28 @@
+id: no-stage-write-sync-data
+valid:
+  - |
+    fn commit(file: &File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn test_sync(file: &File) {
+            let _ = file.sync_data();
+        }
+    }
+  - |
+    #[test]
+    fn verifies_sync() {
+        let _ = f.sync_data();
+    }
+invalid:
+  - |
+    fn stage_write(file: &File) -> std::io::Result<()> {
+        file.sync_data()
+    }
+  - |
+    fn write_chunk(writer: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+        writer.write_all(bytes)?;
+        writer.sync_data()
+    }

@@ -270,6 +270,7 @@ async fn run_upload(
     let chunk_cap = (max_request_bytes as usize).clamp(4096, MAX_TRANSFER_CHUNK_BYTES as usize);
     let parallel = usize::from(max_parallel).clamp(1, 8);
     let stage_id = format!("tx_{}", &sha256_hex(transfer_id.as_bytes())[..16]);
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; chunk_cap];
     let mut offset = 0u64;

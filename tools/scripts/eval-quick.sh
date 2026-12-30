@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cached runner for make eval-quick (scripted agent evaluation against forged-harness).
-# Keyed by the SHA-256 of the compiled forge-eval binary, the forged-harness binary, the task
-# files under internal/eval/tasks and the host name/OS/arch. A cache hit rewrites only the
+# Keyed by the SHA-256 of the compiled sw-eval binary, the swd-harness binary, the task
+# files under tools/internal/eval/tasks and the host name/OS/arch. A cache hit rewrites only the
 # recorded commit to SCORECARD_COMMIT and appends the lines to SCORECARD, so scorecard-check
 # still checks every line against the current thresholds and known-failures files.
 # Set SOMEWHERE_EVAL_FRESH=1 or SOMEWHERE_EVAL_HOOK=<hook> to bypass the cache.
@@ -12,7 +12,6 @@ cli_dir="$(cd "$script_dir/.." && pwd)"
 # shellcheck source=lib/portable.sh
 source "$script_dir/lib/portable.sh"
 
-: "${GO:=go}"
 : "${SOMEWHERE_SWD_HARNESS:?SOMEWHERE_SWD_HARNESS must name the swd-harness binary}"
 : "${SCORECARD:?SCORECARD must name the output scorecard file}"
 : "${SCORECARD_COMMIT:?SCORECARD_COMMIT must name the commit}"
@@ -31,6 +30,7 @@ fi
 
 repo_root="$(cd "$cli_dir/.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+[[ "$target_dir" = /* ]] || target_dir="$repo_root/$target_dir"
 eval_bin="${SOMEWHERE_EVAL_BIN:-$target_dir/debug/sw-eval}"
 cli_bin="${SOMEWHERE_EVAL_CLI_BIN:-$target_dir/debug/somewhere}"
 build_pkgs=()
@@ -70,7 +70,7 @@ fi
 key_inputs() {
   printf 'v2 %s %s %s\n' "$(uname -s)" "$(uname -m)" "$(hostname)"
   sha256 "$eval_bin" "$cli_bin" "$SOMEWHERE_SWD_HARNESS" | awk '{print $1}'
-  for dir_path in "$repo_root/tools/crates/eval/tasks" "$repo_root/clients/assets/skills"; do
+  for dir_path in "$repo_root/tools/internal/eval/tasks" "$repo_root/clients/assets/skills"; do
     if [ -d "$dir_path" ]; then
       find "$dir_path" -type f | LC_ALL=C sort | while IFS= read -r f; do
         printf '%s ' "${f#"$repo_root"/}"

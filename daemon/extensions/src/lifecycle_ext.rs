@@ -448,6 +448,7 @@ pub(crate) fn scoped_start_key(prefix: &str, id: &str, ctx: &ContextId, epoch: u
         return candidate;
     }
     use sha2::Digest as _;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = sha2::Sha256::new();
     hasher.update(prefix.as_bytes());
     hasher.update(b"\0");

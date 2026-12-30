@@ -25,6 +25,7 @@ pub fn file_sha256_and_size(path: &Path) -> CliResult<(String, i64)> {
         )
         .with_cause(e)
     })?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: i64 = 0;
@@ -47,7 +48,7 @@ pub fn file_sha256_and_size(path: &Path) -> CliResult<(String, i64)> {
 
 /// Computes lowercase hex SHA-256 of `bytes`.
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    hex_lower(&Sha256::digest(bytes))
+    sw_digest::sha256_hex(bytes)
 }
 
 /// Verifies `path`'s SHA-256 matches `want_hex`.
@@ -166,6 +167,7 @@ pub fn archive_component_digest_and_size(
                 "invalid binary size",
             ));
         }
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total = 0u64;

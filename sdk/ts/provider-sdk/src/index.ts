@@ -89,29 +89,6 @@ export {
 } from "./broker.ts";
 
 export {
-  AttemptActionFiberRef,
-  AttemptKeyFiberRef,
-  BROKER_PLACEHOLDER_TOKEN,
-  BrokerHttpClientLayer,
-  createBoatBrokerCredentials,
-  createBrokerHttpClient,
-  createDistilledBrokerCredentials,
-  createStaticGcpAuthStub,
-  deterministicRequestId,
-  disableDistilledRetries,
-  extractOutcomeUnknown,
-  isMutatingHttpMethod,
-  noWriteRetryPolicy,
-  pollOperationEffect,
-  withAttemptKey,
-  type BoatBrokerCredentialsConfig,
-  type BrokerHttpClientOptions,
-  type BrokerRouteBinding,
-  type ReadRetryOptions,
-  type StaticGcpCredentialsConfig,
-} from "./effect-http.ts";
-
-export {
   buildForgeMetadata,
   cleanMetadata,
   commentMatchesVmName,

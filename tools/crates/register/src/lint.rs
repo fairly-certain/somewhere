@@ -10,7 +10,7 @@ use crate::exceptions::{EXCEPTIONS_FILE, Exception, stale_exceptions};
 use crate::git::{Repo, lines};
 use crate::markdown::{bare_pipe, unsafe_link};
 use crate::types::{
-    Entry, FINDINGS, KINDS, Kind, LOG, TEMPLATE, finding_number, finding_row_re, markers,
+    Entry, FINDINGS, KINDS, Kind, LOG, TEMPLATE, finding_number, finding_row_ids, markers,
 };
 
 /// Commit trailer allowing a commit to update the generated index files.
@@ -226,10 +226,8 @@ fn base_findings(repo: &Repo, mb: &str, kind: Kind) -> Result<BTreeSet<String>, 
     if repo.exists(mb, &index_rel) {
         let index = repo.git(&["show", &format!("{mb}:{index_rel}")])?;
         if kind.is_generated(&index) {
-            for cap in finding_row_re().captures_iter(&index) {
-                if let Some(m) = cap.get(1) {
-                    ids.insert(m.as_str().to_owned());
-                }
+            for id in finding_row_ids(&index) {
+                ids.insert(id.to_owned());
             }
         }
     }

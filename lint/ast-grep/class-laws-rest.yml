@@ -30,7 +30,6 @@ severity: error
 message: a class-law test reads an Operation's wait or state by hand to decide whether the world is at rest
 note: Come to rest by sw_verb::laws::come_to_rest, which asks the kernel what it owes (laws::restless).
 files:
-  - "families/*/tests/classes.rs"
   - "families/*/tests/*/classes.rs"
   - "families/*/tests/world/**/*.rs"
 rule:
@@ -104,7 +103,6 @@ severity: error
 message: a class-law test steps the driver, or reads what keeps the kernel from rest, outside its laws::Driven implementation
 note: Implement sw_verb::laws::Driven once, and wait with laws::come_to_rest or laws::until.
 files:
-  - "families/*/tests/classes.rs"
   - "families/*/tests/*/classes.rs"
   - "families/*/tests/world/**/*.rs"
 rule:

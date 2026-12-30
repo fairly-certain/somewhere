@@ -158,6 +158,7 @@ fn scan_meta_capped(
 ) -> Result<ReadMeta, Problem> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| path_guard::io_problem(&e, path))?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; SCAN_CHUNK_BYTES];
     let mut pending = Vec::with_capacity(SCAN_CHUNK_BYTES + 4);

@@ -123,9 +123,11 @@ impl Store {
             .map_err(|e| StoreError::sqlite(&self.path, e))?;
         let reclaimed = u64::try_from(free_before.saturating_sub(free_after)).unwrap_or(0);
         if reclaimed > 0 {
-            let _ = self
-                .writer
-                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            // Passive checkpoint is best effort; a busy reader simply leaves WAL pages for later.
+            drop(
+                self.writer
+                    .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())),
+            );
         }
         Ok(reclaimed)
     }

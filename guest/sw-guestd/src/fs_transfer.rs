@@ -153,6 +153,7 @@ fn stage_filename(stage_id: &str, canonical_path: &str) -> String {
 pub(crate) fn hash_file(file: &mut File, path: &str) -> Result<(u64, String), Problem> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| io_problem(&e, path))?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; IO_BUF_BYTES];
     let mut total = 0u64;

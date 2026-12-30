@@ -387,8 +387,10 @@ if [[ $tier == 1 || $tier == all ]]; then
     failed+=(tier1)
   else
     if [[ -z "$forge_eval" ]]; then
-      forge_eval="$out/sw-eval"
-      (cd "$repo_root/tools" && go build -o "$forge_eval" ./cmd/sw-eval)
+      target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+      [[ "$target_dir" = /* ]] || target_dir="$repo_root/$target_dir"
+      (cd "$repo_root" && cargo build --locked --quiet -p sw-eval --bin sw-eval)
+      forge_eval="$target_dir/debug/sw-eval"
     fi
     # forged-harness rejects Unix socket paths over 103 bytes, so clamp a long TMPDIR.
     tier1_tmpdir=${TMPDIR:-/tmp}

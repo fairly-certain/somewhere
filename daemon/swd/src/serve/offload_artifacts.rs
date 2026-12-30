@@ -495,6 +495,7 @@ impl OffloadArtifactStore for DiskOffloadArtifactStore {
             run_scope: run_scope.map(str::to_owned),
             stage_name,
             file: Some(File::from(fd)),
+            // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
             hasher: Sha256::new(),
             size_bytes: 0,
             reserved_bytes: 0,

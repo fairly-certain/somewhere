@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 /// Optional guest upgrade and version-tracking options passed beside [`crate::ContextOptions`]
 /// so existing composition roots remain compatible.
@@ -209,15 +208,7 @@ pub(crate) struct UpgradeEvidence {
     pub(crate) boot_id: Option<String>,
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+pub(crate) use sw_digest::sha256_hex;
 
 pub(crate) fn host_arch_name() -> &'static str {
     match std::env::consts::ARCH {
