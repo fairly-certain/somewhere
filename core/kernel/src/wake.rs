@@ -680,7 +680,7 @@ fn operation_read_since(
     let WaitSubject::OperationRead(read_id) = subject else {
         return false;
     };
-    if core.journals.get(read_id).is_some_and(|journal| {
+    if core.records.journal(read_id).is_some_and(|journal| {
         journal.iter().any(|entry| {
             entry.seq > since
                 && match &entry.body {

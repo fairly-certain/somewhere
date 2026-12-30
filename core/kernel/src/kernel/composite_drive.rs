@@ -26,7 +26,7 @@ use crate::state::{EffectClass, Retention, TerminalKind, WaitPolicy, WaitSubject
 /// (`CompositeAt::ChildFailed` vs `Planned::wait_for`), whereas waits on non-child Operations
 /// (such as a sibling `after` dependency) still cancel the Operation before its effect runs.
 pub(super) fn waited_on_a_failure(core: &Core, record: &Operation, is_composite: bool) -> bool {
-    core.journals.get(&record.id).is_some_and(|journal| {
+    core.records.journal(&record.id).is_some_and(|journal| {
         journal.iter().any(|e| {
             if let Body::Admitted(Admitted::Event {
                 subject: WaitSubject::OperationSettled(waited_id),
@@ -68,9 +68,9 @@ pub(crate) fn dispatch_children(
     // Children are admitted under the parent, which must be live in memory to Admit; it
     // leaves memory again whatever happens, and enters it for good once the transaction
     // commits.
-    core.records.insert(parent, record.clone());
+    core.records.overlay_insert(parent, record.clone());
     let dispatched = dispatch_planned(core, tx, &record, &composite, now);
-    core.records.remove(&parent);
+    core.records.overlay_restore(parent, None);
     dispatched.map(|_| ())
 }
 

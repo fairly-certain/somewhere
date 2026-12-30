@@ -302,11 +302,9 @@ impl<'a> Read<'a> {
     /// journal is read whole: no more than the fold that absorbing an entry already makes.
     #[cfg(debug_assertions)]
     fn at_commit(kernel: &'a Kernel, touched: Vec<OperationId>) -> Self {
-        let all_in_memory = touched
-            .iter()
-            .all(|id| kernel.core.journals.contains_key(id));
+        let all_in_memory = touched.iter().all(|id| kernel.core.records.has_journal(id));
         let journals = if all_in_memory {
-            Cow::Borrowed(&kernel.core.journals)
+            Cow::Borrowed(kernel.core.records.journals_map())
         } else {
             let mut owned = BTreeMap::new();
             for &id in &touched {

@@ -129,11 +129,7 @@ impl Router {
             fold: fold_digest,
             cursor,
             budget,
-            rows: page
-                .kept
-                .iter()
-                .filter_map(|&i| rows.get(i).cloned())
-                .collect(),
+            rows: crate::records::take_by_index(rows, &page.kept),
             coverage: active_fold.coverage(now),
             omissions: page.omissions,
             skipped: active_fold.skipped().to_vec(),

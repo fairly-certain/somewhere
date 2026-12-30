@@ -52,8 +52,10 @@ pub mod durable;
 mod error;
 #[cfg(feature = "faults")]
 pub mod faults;
+pub mod guarded;
 mod headroom;
 mod history;
+mod inspect;
 mod maintenance;
 mod rebuild;
 
@@ -68,8 +70,11 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 pub use catalogue::{ARTIFACTS, Catalogue, RecordType};
 pub use error::StoreError;
+pub use guarded::{Guarded, GuardedError};
 pub use headroom::{Gauge, Headroom, Volume};
 pub use history::{Addition, Breaking, History, Retired, check, schema};
+pub use inspect::{Contents, Journal, contents, recover_journal};
+use inspect::{rename_aside, roll_back_hot_journal};
 pub use maintenance::ReclaimReport;
 
 /// The `application_id` every Somewhere store carries, "SWDB", so a foreign SQLite file is
@@ -213,6 +218,52 @@ pub struct Store {
     _lock: StoreLock,
 }
 
+enum OpenPolicy {
+    Standard,
+    Rebuildable,
+}
+
+enum Resolved {
+    Existing,
+    Created,
+    Kept,
+    Converted,
+    Replaced(PathBuf),
+    Rebuilt,
+}
+
+fn set_pragma<V: rusqlite::types::ToSql>(
+    conn: &Connection,
+    path: &Path,
+    name: &str,
+    value: V,
+) -> Result<(), StoreError> {
+    conn.pragma_update(None, name, value)
+        .map_err(|e| StoreError::sqlite(path, e))
+}
+
+fn open_connection(path: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(files): the store opens its SQLite connection"
+    )]
+    let conn = Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| StoreError::sqlite(path, e))?;
+    Ok(conn)
+}
+
+fn open_configured(
+    path: &Path,
+    flags: OpenFlags,
+    cache_kib: u32,
+) -> Result<Connection, StoreError> {
+    let conn = open_connection(path, flags)?;
+    set_pragma(&conn, path, "temp_store", "DEFAULT")?;
+    set_pragma(&conn, path, "cache_size", -i64::from(cache_kib))?;
+    Ok(conn)
+}
+
 impl Store {
     /// Opens the store at `path` with `catalogue`, creating it when it is missing or empty,
     /// and renaming it aside when this build cannot read it.
@@ -233,36 +284,20 @@ impl Store {
         writer_cache_kib: u32,
         reader_cache_kib: u32,
     ) -> Result<(Self, Opening), StoreError> {
-        let lock = lock(path)?;
-        roll_back_hot_journal(path)?;
-        let opening = match contents(path, catalogue)? {
-            Contents::Ours => Opening::Existing,
-            Contents::Kept => Opening::Kept,
-            Contents::Converted => Opening::Converted,
-            Contents::Empty => Opening::Created,
-            Contents::Unreadable => Opening::Replaced {
-                aside: rename_aside(path)?,
-            },
-            // A newer build wrote it: it is left exactly as it is (the downgrade rule).
-            Contents::Newer => {
-                return Err(StoreError::Newer {
-                    path: path.to_path_buf(),
-                });
-            }
+        let (store, opening) = Self::open_with_policy(
+            path,
+            catalogue,
+            OpenPolicy::Standard,
+            writer_cache_kib,
+            reader_cache_kib,
+        )?;
+        let opening = match opening {
+            Resolved::Existing => Opening::Existing,
+            Resolved::Kept => Opening::Kept,
+            Resolved::Converted => Opening::Converted,
+            Resolved::Replaced(aside) => Opening::Replaced { aside },
+            Resolved::Created | Resolved::Rebuilt => Opening::Created,
         };
-        let creating = matches!(opening, Opening::Created | Opening::Replaced { .. });
-        let mut store =
-            Self::open_writer_with_cache(path, lock, creating, writer_cache_kib, reader_cache_kib)?;
-        match opening {
-            Opening::Existing => {}
-            Opening::Kept | Opening::Converted => store.record_history(catalogue)?,
-            Opening::Created | Opening::Replaced { .. } => store.create(catalogue)?,
-        }
-        // The store's names in its folder, a new database and its WAL or a store renamed aside,
-        // are on the disk before the first commit anyone is answered for. The bundled SQLite's
-        // unix VFS syncs the folder on its first sync of the WAL it opens, which already covers
-        // this; the store does not rely on a VFS detail it does not own.
-        durable::sync_folder(durable::folder_of(path))?;
         Ok((store, opening))
     }
 
@@ -291,19 +326,39 @@ impl Store {
         writer_cache_kib: u32,
         reader_cache_kib: u32,
     ) -> Result<(Self, CacheOpening), StoreError> {
+        let (store, opening) = Self::open_with_policy(
+            path,
+            catalogue,
+            OpenPolicy::Rebuildable,
+            writer_cache_kib,
+            reader_cache_kib,
+        )?;
+        let opening = match opening {
+            Resolved::Existing => CacheOpening::Existing,
+            Resolved::Created => CacheOpening::Created,
+            Resolved::Kept => CacheOpening::Kept,
+            Resolved::Converted => CacheOpening::Converted,
+            Resolved::Rebuilt | Resolved::Replaced(_) => CacheOpening::Rebuilt,
+        };
+        Ok((store, opening))
+    }
+
+    fn open_with_policy(
+        path: &Path,
+        catalogue: &Catalogue,
+        policy: OpenPolicy,
+        writer_cache_kib: u32,
+        reader_cache_kib: u32,
+    ) -> Result<(Self, Resolved), StoreError> {
         let lock = lock(path)?;
-        let opening = match roll_back_hot_journal(path) {
-            Ok(()) => match contents(path, catalogue)? {
-                Contents::Ours => CacheOpening::Existing,
-                Contents::Kept => CacheOpening::Kept,
-                Contents::Converted => CacheOpening::Converted,
-                Contents::Empty => CacheOpening::Created,
-                Contents::Unreadable | Contents::Newer => {
-                    durable::remove_with_sidecars(path)?;
-                    CacheOpening::Rebuilt
-                }
-            },
-            Err(err) if err.is_sqlite() => {
+        let opening = match (policy, roll_back_hot_journal(path)) {
+            (OpenPolicy::Standard, Err(err)) | (OpenPolicy::Rebuildable, Err(err))
+                if !err.is_sqlite() =>
+            {
+                return Err(err);
+            }
+            (OpenPolicy::Standard, Err(err)) => return Err(err),
+            (OpenPolicy::Rebuildable, Err(_)) => {
                 if let Some(application_id) = durable::foreign_sqlite_header(path, APPLICATION_ID) {
                     return Err(StoreError::Foreign {
                         path: path.to_path_buf(),
@@ -311,18 +366,42 @@ impl Store {
                     });
                 }
                 durable::remove_with_sidecars(path)?;
-                CacheOpening::Rebuilt
+                Resolved::Rebuilt
             }
-            Err(err) => return Err(err),
+            (policy, Ok(())) => match (policy, contents(path, catalogue)?) {
+                (_, Contents::Ours) => Resolved::Existing,
+                (_, Contents::Kept) => Resolved::Kept,
+                (_, Contents::Converted) => Resolved::Converted,
+                (_, Contents::Empty) => Resolved::Created,
+                (OpenPolicy::Standard, Contents::Unreadable) => {
+                    Resolved::Replaced(rename_aside(path)?)
+                }
+                // A newer build wrote it: leave it exactly as it is (the downgrade rule).
+                (OpenPolicy::Standard, Contents::Newer) => {
+                    return Err(StoreError::Newer {
+                        path: path.to_path_buf(),
+                    });
+                }
+                (OpenPolicy::Rebuildable, Contents::Unreadable | Contents::Newer) => {
+                    durable::remove_with_sidecars(path)?;
+                    Resolved::Rebuilt
+                }
+            },
         };
-        let creating = matches!(opening, CacheOpening::Created | CacheOpening::Rebuilt);
+        let creating = matches!(
+            opening,
+            Resolved::Created | Resolved::Replaced(_) | Resolved::Rebuilt
+        );
         let mut store =
             Self::open_writer_with_cache(path, lock, creating, writer_cache_kib, reader_cache_kib)?;
         match opening {
-            CacheOpening::Existing => {}
-            CacheOpening::Kept | CacheOpening::Converted => store.record_history(catalogue)?,
-            CacheOpening::Created | CacheOpening::Rebuilt => store.create(catalogue)?,
+            Resolved::Existing => {}
+            Resolved::Kept | Resolved::Converted => store.record_history(catalogue)?,
+            Resolved::Created | Resolved::Replaced(_) | Resolved::Rebuilt => {
+                store.create(catalogue)?
+            }
         }
+        // The store's names in its folder are durable before the first commit is answered.
         durable::sync_folder(durable::folder_of(path))?;
         Ok((store, opening))
     }
@@ -367,22 +446,10 @@ impl Store {
         writer_cache_kib: u32,
         reader_cache_kib: u32,
     ) -> Result<Self, StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): the store opens its writer connection"
-        )]
-        let writer =
-            Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
-        writer
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(|e| StoreError::sqlite(path, e))?;
+        let writer = open_configured(path, flags, writer_cache_kib)?;
         if creating {
-            // Enable incremental auto-vacuum before WAL or DDL writes page 1 on a new store,
-            // so bounded incremental_vacuum passes after log compaction can return freed pages
-            // to the OS without blocking writers with a full VACUUM (finding F206).
-            writer
-                .pragma_update(None, "auto_vacuum", "INCREMENTAL")
-                .map_err(|e| StoreError::sqlite(path, e))?;
+            // Enable incremental auto-vacuum before WAL or DDL writes page 1 (F206).
+            set_pragma(&writer, path, "auto_vacuum", "INCREMENTAL")?;
             let mode: i64 = writer
                 .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
                 .map_err(|e| StoreError::sqlite(path, e))?;
@@ -392,24 +459,9 @@ impl Store {
                     .map_err(|e| StoreError::sqlite(path, e))?;
             }
         }
-        writer
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| StoreError::sqlite(path, e))?;
-        // Every sync the writer asks for is SQLITE_SYNC_FULL: F_FULLFSYNC on the Mac, which
-        // asks the drive to flush its cache, and the same fdatasync as before on Linux. A
-        // `Full` commit syncs the WAL with it; a `Normal` commit syncs nothing, as before; a
-        // checkpoint, of either, syncs the WAL and the database with it, so
-        // checkpoint_fullfsync would add nothing (finding F79; durability/storage-loss.md).
-        // The pragma takes effect outside a transaction, so it is set here, before the first.
-        writer
-            .pragma_update(None, "fullfsync", true)
-            .map_err(|e| StoreError::sqlite(path, e))?;
-        writer
-            .pragma_update(None, "temp_store", "DEFAULT")
-            .map_err(|e| StoreError::sqlite(path, e))?;
-        writer
-            .pragma_update(None, "cache_size", -i64::from(writer_cache_kib))
-            .map_err(|e| StoreError::sqlite(path, e))?;
+        set_pragma(&writer, path, "journal_mode", "WAL")?;
+        // F79: SQLITE_SYNC_FULL maps to F_FULLFSYNC on Mac and fdatasync on Linux.
+        set_pragma(&writer, path, "fullfsync", true)?;
         Ok(Self {
             path: path.to_path_buf(),
             writer,
@@ -499,24 +551,8 @@ fn open_readonly(path: &Path, cache_kib: u32) -> Result<Connection, StoreError> 
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): the store opens a read-only inspection"
-    )]
-    let connection =
-        Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
-    connection
-        .busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| StoreError::sqlite(path, e))?;
-    connection
-        .pragma_update(None, "query_only", true)
-        .map_err(|e| StoreError::sqlite(path, e))?;
-    connection
-        .pragma_update(None, "temp_store", "DEFAULT")
-        .map_err(|e| StoreError::sqlite(path, e))?;
-    connection
-        .pragma_update(None, "cache_size", -i64::from(cache_kib))
-        .map_err(|e| StoreError::sqlite(path, e))?;
+    let connection = open_configured(path, flags, cache_kib)?;
+    set_pragma(&connection, path, "query_only", true)?;
     Ok(connection)
 }
 
@@ -558,15 +594,7 @@ impl Reader {
         // query_only refuses VACUUM INTO, which writes only the new file; read-only mode
         // keeps the source untouched.
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): the store opens the snapshot it wrote"
-        )]
-        let connection =
-            Connection::open_with_flags(&path, flags).map_err(|e| StoreError::sqlite(&path, e))?;
-        connection
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(|e| StoreError::sqlite(&path, e))?;
+        let connection = open_connection(&path, flags)?;
         let target = partial.to_string_lossy().into_owned();
         connection
             .execute("VACUUM INTO ?1", [target])
@@ -580,26 +608,67 @@ impl Reader {
     }
 }
 
+/// Outcome of a typed transactional closure that can abort with a caller-supplied error `E`
+/// without smuggling it through a fabricated SQLite error.
+#[derive(Debug)]
+pub enum RunError<E> {
+    /// The closure returned its own typed abort error and the transaction was rolled back.
+    Aborted(E),
+    /// A SQLite or store error occurred before, during, or when committing the transaction.
+    Store(StoreError),
+}
+
+impl<E> From<StoreError> for RunError<E> {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
 impl Store {
+    /// Runs `f` in a `synchronous=FULL` transaction that may abort with a caller-typed error `E`.
+    pub fn try_full<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Txn<'_, Full>) -> Result<T, RunError<E>>,
+    ) -> Result<T, RunError<E>> {
+        self.try_run(f)
+    }
+
+    /// Runs `f` in a `synchronous=NORMAL` transaction that may abort with a caller-typed error `E`.
+    pub fn try_normal<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Txn<'_, Normal>) -> Result<T, RunError<E>>,
+    ) -> Result<T, RunError<E>> {
+        self.try_run(f)
+    }
+
     fn run<D: Durability, T>(
         &mut self,
         f: impl FnOnce(&mut Txn<'_, D>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        match self.try_run::<D, T, std::convert::Infallible>(|tx| f(tx).map_err(RunError::Store)) {
+            Ok(out) => Ok(out),
+            Err(RunError::Store(err)) => Err(err),
+            Err(RunError::Aborted(never)) => match never {},
+        }
+    }
+
+    fn try_run<D: Durability, T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Txn<'_, D>) -> Result<T, RunError<E>>,
+    ) -> Result<T, RunError<E>> {
         // synchronous applies to the connection's next commits; it is set before BEGIN.
         #[cfg(feature = "faults")]
         let synchronous = faults::synchronous(&self.path, D::SYNCHRONOUS);
         #[cfg(not(feature = "faults"))]
         let synchronous = D::SYNCHRONOUS;
         if self.synchronous != synchronous {
-            self.writer
-                .pragma_update(None, "synchronous", synchronous)
-                .map_err(|e| StoreError::sqlite(&self.path, e))?;
+            set_pragma(&self.writer, &self.path, "synchronous", synchronous)?;
             self.synchronous = synchronous;
         }
         let tx = self
             .writer
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+            .map_err(|e| RunError::Store(StoreError::sqlite(&self.path, e)))?;
         let mut txn = Txn {
             tx,
             durability: PhantomData,
@@ -607,34 +676,11 @@ impl Store {
         let out = f(&mut txn)?;
         txn.tx
             .commit()
-            .map_err(|e| StoreError::sqlite(&self.path, e))?;
+            .map_err(|e| RunError::Store(StoreError::sqlite(&self.path, e)))?;
         #[cfg(feature = "faults")]
         faults::slow_commit(synchronous);
         Ok(out)
     }
-}
-
-/// What a store file holds for a build with one catalogue, read before the writer opens it:
-/// what [`Store::open`] would do with it, which the install check reports without changing
-/// anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Contents {
-    /// This build's catalogue: the store opens as it is.
-    Ours,
-    /// Nothing: no file, an empty file, or a database with no tables and no application ID.
-    /// The store is created.
-    Empty,
-    /// A Forge store this build cannot read, such as one from before the cut or the Go
-    /// daemon's, or a file that is not a database. The store is renamed aside and created
-    /// empty.
-    Unreadable,
-    /// This build's shapes with an earlier list of its optional additions: the store is kept.
-    Kept,
-    /// A shape this build retired: the store is opened and its old rows are converted on read.
-    Converted,
-    /// A store a newer build wrote: it knows an addition or a retired shape this build does
-    /// not. The store is refused and left as it is.
-    Newer,
 }
 
 /// `<name>.lock` beside the database, locked exclusively.
@@ -662,155 +708,6 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-/// Whether [`recover_journal`] found a hot rollback journal beside a store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Journal {
-    /// No journal, or an empty one: nothing to roll back.
-    Clean,
-    /// A hot journal, rolled back.
-    RolledBack,
-}
-
-/// Rolls back a hot rollback journal beside the store at `path` under the store's lock, as
-/// [`Store::open`] does, for a caller that judges the store before it opens it: a restore and
-/// the install check (F163). The rollback is the one SQLite makes on any writer's first read,
-/// so no committed state changes. Without a hot journal it takes no lock and touches nothing.
-/// While a daemon holds the store it is refused [`StoreError::Locked`]; that daemon's open has
-/// already rolled any journal back.
-pub fn recover_journal(path: &Path) -> Result<Journal, StoreError> {
-    let hot = path.exists()
-        && std::fs::metadata(sibling(path, "-journal")).is_ok_and(|meta| meta.len() > 0);
-    if !hot {
-        return Ok(Journal::Clean);
-    }
-    let _lock = lock(path)?;
-    roll_back_hot_journal(path)?;
-    Ok(Journal::RolledBack)
-}
-
-/// Rolls back a hot rollback journal beside the store at `path`, as SQLite does on a writer's
-/// first read (F162). The store is in WAL mode once open, but a placed checkpoint export's
-/// snapshot is in rollback mode until its first open changes that, and a power loss during the
-/// change leaves a hot journal. [`contents`] reads through a read-only connection, which cannot
-/// roll a journal back and fails, so without this a store with a hot journal was judged
-/// unreadable and renamed aside. The caller holds the store's lock.
-fn roll_back_hot_journal(path: &Path) -> Result<(), StoreError> {
-    let journal = sibling(path, "-journal");
-    match std::fs::metadata(&journal) {
-        Ok(meta) if meta.len() > 0 => {}
-        _ => return Ok(()),
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): the store opens a database to roll back its hot journal"
-    )]
-    let connection =
-        Connection::open_with_flags(path, flags).map_err(|e| StoreError::sqlite(path, e))?;
-    connection
-        .busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| StoreError::sqlite(path, e))?;
-    // Any read finds the journal hot and rolls it back before it answers.
-    connection
-        .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
-        .map_err(|e| StoreError::sqlite(path, e))?;
-    Ok(())
-}
-
-/// What the file at `path` holds for `catalogue`, read through a read-only connection with no
-/// lock, so it changes nothing. A SQLite file with another application's ID is refused.
-pub fn contents(path: &Path, catalogue: &Catalogue) -> Result<Contents, StoreError> {
-    match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Contents::Empty),
-        Err(e) => return Err(StoreError::io(path, e)),
-        Ok(meta) if meta.len() == 0 => return Ok(Contents::Empty),
-        Ok(_) => {}
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): the store opens a database to read its contents"
-    )]
-    let Ok(connection) = Connection::open_with_flags(path, flags) else {
-        return Ok(Contents::Unreadable);
-    };
-    let Ok(application_id) =
-        connection.pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))
-    else {
-        return Ok(Contents::Unreadable);
-    };
-    let Ok(tables) = catalogue::tables(&connection) else {
-        return Ok(Contents::Unreadable);
-    };
-    match application_id {
-        APPLICATION_ID => {}
-        // A store from before the application ID, or a fresh database.
-        0 if tables.is_empty() => return Ok(Contents::Empty),
-        0 => return Ok(Contents::Unreadable),
-        other => {
-            return Err(StoreError::Foreign {
-                path: path.to_path_buf(),
-                application_id: other,
-            });
-        }
-    }
-    let Ok(recorded) = catalogue::recorded(&connection) else {
-        return Ok(Contents::Unreadable);
-    };
-    let Some(standings) = catalogue.standings(&tables, &recorded)? else {
-        return Ok(Contents::Unreadable);
-    };
-    use history::Standing;
-    let any = |f: fn(&Standing) -> bool| standings.iter().any(|(_, s)| f(s));
-    Ok(if any(|s| *s == Standing::Newer) {
-        Contents::Newer
-    } else if any(|s| *s == Standing::Foreign) {
-        Contents::Unreadable
-    } else if any(|s| matches!(s, Standing::Retired { .. })) {
-        Contents::Converted
-    } else if any(|s| *s == Standing::Earlier) {
-        Contents::Kept
-    } else {
-        Contents::Ours
-    })
-}
-
-/// Renames the database (and any non-empty WAL) to `<name>.unreadable-<UTC time>`, never over
-/// an earlier one, removes transient `-shm` / empty `-wal` / `-journal` sidecars so no
-/// orphaned sidecar debris remains, and returns the database's new path.
-fn rename_aside(path: &Path) -> Result<PathBuf, StoreError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(time): the stamp on a store renamed aside comes from the wall clock"
-    )]
-    let stamp = jiff::Timestamp::now()
-        .strftime("%Y%m%dT%H%M%SZ")
-        .to_string();
-    let mut suffix = format!(".unreadable-{stamp}");
-    let mut attempt = 1;
-    while sibling(path, &suffix).exists() {
-        attempt += 1;
-        suffix = format!(".unreadable-{stamp}.{attempt}");
-    }
-    let aside = sibling(path, &suffix);
-    // Each rename is synced into the folder before the next, so a power loss never leaves a
-    // new store's name over a store that was not yet aside.
-    let wal = sibling(path, "-wal");
-    if wal.exists() {
-        if std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 0) {
-            durable::rename(&wal, &sibling(&aside, "-wal"))?;
-        } else {
-            durable::remove(&wal)?;
-        }
-    }
-    // `-shm` is a transient SQLite WAL index regenerated from `-wal` on open; removing it
-    // avoids leaving an orphaned `<aside>-shm` or stale `<path>-shm` behind.
-    durable::remove(&sibling(path, "-shm"))?;
-    durable::remove(&sibling(path, "-journal"))?;
-    durable::rename(path, &aside)?;
-    Ok(aside)
 }
 
 #[cfg(test)]

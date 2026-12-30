@@ -15,13 +15,11 @@ use crate::bundle::{BundleFailure, Loaded, Module, ModuleAt, Modules, Offered, V
 use crate::context::ContextId;
 use crate::error::{Code, Refusal};
 use crate::fold::{Continuation, Coverage, CoverageStatus, Freshness, Omissions, ViewPage};
-use crate::id::OperationId;
 use crate::kernel::{Core, ViewRequest};
 use crate::operation::Operation;
 use crate::principal::{CapabilityName, Principal};
 use crate::reason;
 use crate::registry::Registry;
-use crate::retention::RetentionState;
 
 impl Modules {
     pub(crate) fn current_in(
@@ -118,29 +116,13 @@ impl Modules {
     }
 }
 
-pub(crate) fn untrack_live_bundle(
-    retention: &mut RetentionState,
-    id: OperationId,
-    old: &Operation,
-) {
-    if !old.settled()
-        && let Some(d) = old.pinned.bundle
-        && let Some(set) = retention.live_by_bundle.get_mut(&(d, old.context.clone()))
-    {
-        set.remove(&id);
-        if set.is_empty() {
-            retention.live_by_bundle.remove(&(d, old.context.clone()));
-        }
-    }
-}
-
 pub(crate) fn live_ops_for_bundle(
-    retention: &RetentionState,
+    records: &crate::records::Records,
     digest: &sw_digest::Digest<sw_digest::Bundle>,
     context: &ContextId,
 ) -> Vec<String> {
-    retention
-        .live_by_bundle
+    records
+        .live_by_bundle()
         .get(&(*digest, context.clone()))
         .map(|ids| ids.iter().map(ToString::to_string).collect())
         .unwrap_or_default()
@@ -405,7 +387,7 @@ fn format_loaded_row(core: &Core, ctx: &ContextId, id: &str, m: &Module, last: &
     let modules: &Modules = &core.modules;
     let registry: &Registry = &core.registry;
     let capabilities: Vec<String> = last.decls.keys().map(ToString::to_string).collect();
-    let in_flight = live_ops_for_bundle(&core.retention, &last.digest, ctx);
+    let in_flight = live_ops_for_bundle(&core.records, &last.digest, ctx);
     let missing: Vec<String> = last
         .requires
         .iter()

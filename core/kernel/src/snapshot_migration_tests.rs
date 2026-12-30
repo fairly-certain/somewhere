@@ -190,7 +190,7 @@ fn compact_and_snapshot(kernel: &mut Kernel, ops: &[OperationId], at: i64) {
         .collect();
     assert_eq!(plans.len(), ops.len(), "expected compactable runs");
     let Kernel { store, core } = kernel;
-    let journals_copy = core.journals.clone();
+    let journals_copy = core.records.journals_map().clone();
     let (deleted, appended) = store
         .full(|tx| {
             crate::compact::delete(
@@ -210,7 +210,7 @@ fn compact_and_snapshot(kernel: &mut Kernel, ops: &[OperationId], at: i64) {
     for (_, entry) in appended {
         core.retention.last_seq = core.retention.last_seq.max(entry.seq);
         let op = entry.operation;
-        core.journals.entry(op).or_default().push(entry);
+        core.records.journal_entry_mut(op).push(entry);
     }
     let through = core.retention.last_seq;
     store

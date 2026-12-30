@@ -546,7 +546,7 @@ fn compaction_and_sqlite_reopen_preserve_capped_backoff_interval() {
     let rec = kernel.operation(op).unwrap().clone();
     let plan = crate::compact::plan(&rec, kernel.journal(op)).expect("compactable plan");
     let Kernel { store, core } = &mut kernel;
-    let journals_copy = core.journals.clone();
+    let journals_copy = core.records.journals_map().clone();
     store
         .full(|tx| {
             crate::compact::delete(

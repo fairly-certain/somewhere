@@ -198,3 +198,147 @@ fn a_store_outside_every_enrolled_folder_is_refused_a_cut() {
     assert!(cut(&path).is_err());
     assert_eq!(rows(&path), ["full", "normal"]);
 }
+
+/// Multi-fault durability test: injects `EIO` (write failure), `ENOSPC` (`Loss::Full`), and
+/// failed `fsync` in one test sequence, verifies every single injected fault fired (sometimes
+/// check) and surfaced loudly as the expected SQLite error code, and confirms the database
+/// remains intact afterwards.
+#[test]
+fn multi_fault_eio_enospc_and_failed_fsync_surface_loudly() {
+    install().expect("install");
+    let probe = tempfile::tempdir().expect("probe dir");
+    let _probe_enrolled = enroll(probe.path()).expect("enroll probe");
+    let probe_path = probe.path().join("s.db");
+    drop(store(&probe_path));
+    let before = sw_power_loss::calls(probe.path())
+        .expect("calls before")
+        .len();
+    let conn = open(&probe_path);
+    insert(&conn, "FULL", "probe-row");
+    let probe_calls = sw_power_loss::calls(probe.path()).expect("calls after");
+    drop(conn);
+    let write_rel = (before..probe_calls.len())
+        .find(|&i| {
+            probe_calls[i].file == sw_power_loss::FileKind::Wal
+                && probe_calls[i].kind == sw_power_loss::CallKind::Write
+        })
+        .expect("probe WAL write")
+        - before;
+    let sync_rel = (before..probe_calls.len())
+        .find(|&i| {
+            probe_calls[i].file == sw_power_loss::FileKind::Wal
+                && probe_calls[i].kind == sw_power_loss::CallKind::Sync
+        })
+        .expect("probe WAL sync")
+        - before;
+
+    // 1. EIO via Loss::Failed on the WAL write.
+    let eio_dir = tempfile::tempdir().expect("eio dir");
+    let _eio = enroll(eio_dir.path()).expect("enroll eio");
+    let eio_path = eio_dir.path().join("s.db");
+    drop(store(&eio_path));
+    let base = sw_power_loss::calls(eio_dir.path())
+        .expect("eio base")
+        .len();
+    sw_power_loss::arm_loss(
+        eio_dir.path(),
+        Loss::Failed {
+            at: base + write_rel,
+            errno: 5,
+        },
+    )
+    .expect("arm eio");
+    let conn = open(&eio_path);
+    conn.pragma_update(None, "synchronous", "FULL")
+        .expect("FULL");
+    let err = conn
+        .execute("INSERT INTO t (v) VALUES ('eio')", [])
+        .expect_err("EIO must surface loudly");
+    let sqlite_err = err.sqlite_error().expect("sqlite error on EIO");
+    assert_eq!(
+        sqlite_err.extended_code,
+        rusqlite::ffi::SQLITE_IOERR_WRITE,
+        "expected SQLITE_IOERR_WRITE, got {sqlite_err:?}"
+    );
+    assert_eq!(
+        sw_power_loss::injected_errors_fired(eio_dir.path())
+            .expect("fired")
+            .len(),
+        1
+    );
+    drop(conn);
+    assert_eq!(rows(&eio_path), ["full", "normal"]);
+
+    // 2. ENOSPC via Loss::Full on the WAL write.
+    let full_dir = tempfile::tempdir().expect("full dir");
+    let _full = enroll(full_dir.path()).expect("enroll full");
+    let full_path = full_dir.path().join("s.db");
+    drop(store(&full_path));
+    let base = sw_power_loss::calls(full_dir.path())
+        .expect("full base")
+        .len();
+    sw_power_loss::arm_loss(
+        full_dir.path(),
+        Loss::Full {
+            at: base + write_rel,
+        },
+    )
+    .expect("arm enospc");
+    let conn = open(&full_path);
+    conn.pragma_update(None, "synchronous", "FULL")
+        .expect("FULL");
+    let err = conn
+        .execute("INSERT INTO t (v) VALUES ('enospc')", [])
+        .expect_err("ENOSPC must surface loudly");
+    let sqlite_err = err.sqlite_error().expect("sqlite error on ENOSPC");
+    assert_eq!(
+        sqlite_err.code,
+        rusqlite::ErrorCode::DiskFull,
+        "expected DiskFull, got {sqlite_err:?}"
+    );
+    assert_eq!(
+        sw_power_loss::injected_errors_fired(full_dir.path())
+            .expect("fired")
+            .len(),
+        1
+    );
+    drop(conn);
+    assert_eq!(rows(&full_path), ["full", "normal"]);
+
+    // 3. Failed fsync via inject_error(FailedFsync) on the WAL sync.
+    let fsync_dir = tempfile::tempdir().expect("fsync dir");
+    let _fsync = enroll(fsync_dir.path()).expect("enroll fsync");
+    let fsync_path = fsync_dir.path().join("s.db");
+    drop(store(&fsync_path));
+    let base = sw_power_loss::calls(fsync_dir.path())
+        .expect("fsync base")
+        .len();
+    sw_power_loss::inject_error(
+        fsync_dir.path(),
+        sw_power_loss::InjectedError {
+            at: base + sync_rel,
+            kind: sw_power_loss::ErrorKind::FailedFsync { errno: 5 },
+        },
+    )
+    .expect("inject failed fsync");
+    let conn = open(&fsync_path);
+    conn.pragma_update(None, "synchronous", "FULL")
+        .expect("FULL");
+    let err = conn
+        .execute("INSERT INTO t (v) VALUES ('fsync-fail')", [])
+        .expect_err("failed fsync must surface loudly");
+    let sqlite_err = err.sqlite_error().expect("sqlite error on failed fsync");
+    assert_eq!(
+        sqlite_err.extended_code,
+        rusqlite::ffi::SQLITE_IOERR_FSYNC,
+        "expected SQLITE_IOERR_FSYNC, got {sqlite_err:?}"
+    );
+    assert_eq!(
+        sw_power_loss::injected_errors_fired(fsync_dir.path())
+            .expect("fired")
+            .len(),
+        1
+    );
+    drop(conn);
+    assert_eq!(rows(&fsync_path), ["full", "normal"]);
+}

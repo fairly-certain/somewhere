@@ -19,7 +19,11 @@ pub(super) fn admit(core: &Core, intent: &Intent) -> Result<(), Abort> {
         if pending_ops.contains_key(&op_id) {
             continue;
         }
-        let mut journal: Vec<Entry> = core.journals.get(&op_id).cloned().unwrap_or_default();
+        let mut journal: Vec<Entry> = core
+            .records
+            .journal(&op_id)
+            .map(<[Entry]>::to_vec)
+            .unwrap_or_default();
         journal.extend(
             core.pending
                 .iter()

@@ -13,23 +13,13 @@ use crate::principal::IntentKey;
 use crate::reason;
 use crate::state::{EffectClass, TerminalKind};
 
-use super::{GRANT, GrantAt, by_decision};
+use super::{GrantAt, by_decision};
 
-/// Every Operation ID in `core`, grants first so an expiring grant ends its run's
-/// Operations before the same step can start them.
-pub(crate) fn step_order(core: &Core) -> Vec<OperationId> {
-    let mut ids: Vec<OperationId> = core
-        .records
-        .iter()
-        .filter(|(_, r)| !r.settled())
-        .map(|(id, _)| *id)
-        .collect();
-    ids.sort_by_key(|id| {
-        core.records
-            .get(id)
-            .is_none_or(|r| r.capability.as_str() != GRANT)
-    });
-    ids
+/// Every live Operation ID in `core`, grants first so an expiring grant ends its run's
+/// Operations before the same step can start them (zero allocation via `Records::live_ops`).
+#[allow(dead_code)]
+pub(crate) fn step_order(core: &Core) -> impl Iterator<Item = OperationId> + '_ {
+    core.records.live_ops()
 }
 
 /// Whether `record` belongs to a delegation whose live grant has already expired or been

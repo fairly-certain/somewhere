@@ -7,6 +7,7 @@
 //! misses so late retries stay idempotent and detect payload conflicts.
 
 mod keys;
+mod prune;
 mod replay;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -18,7 +19,7 @@ use crate::cursor::Seq;
 use crate::entry::Entry;
 use crate::id::OperationId;
 use crate::intent::Scope;
-use crate::kernel::{Abort, Core, scope};
+use crate::kernel::{Abort, Core};
 use crate::operation::{EffectStart, Operation};
 use crate::principal::IntentKey;
 
@@ -30,6 +31,7 @@ pub(crate) use keys::{
     entry_window_before_seq_conn, load_decision_policies_for_conn, operation_last_seq_conn,
     record_intent_keys,
 };
+pub(crate) use prune::prune_expired_intent_keys;
 
 /// Default maximum number of unpinned settled Operation records kept in memory.
 pub(crate) const DEFAULT_SETTLED_WINDOW: usize = 256;
@@ -46,9 +48,6 @@ pub(crate) struct RetentionState {
     pub(crate) fold_starts: BTreeMap<OperationId, EffectStart>,
     pub(crate) last_begun: BTreeMap<OperationId, Seq>,
     pub(crate) latest_confirmed: BTreeMap<OperationId, OperationId>,
-    /// Reverse index of `Core::borrowed_by` so `evict_settled` drops evicted borrowers
-    /// without scanning every lease.
-    pub(crate) borrowed_leases_by_op: BTreeMap<OperationId, Vec<crate::id::LeaseId>>,
     record_cache: ReadCache<OperationId, Operation>,
     journal_cache: ReadCache<OperationId, Vec<Entry>>,
     pub(crate) last_seq: Seq,
@@ -59,19 +58,6 @@ pub(crate) struct RetentionState {
     /// Any `operations` View query with `after_seq >= evicted_max_seq` (or when `Seq::ZERO`)
     /// is guaranteed to be served completely from in-memory `Core::records`.
     pub(crate) evicted_max_seq: Seq,
-    /// Resident `Core::records` ordered by `(record.last_seq, op_id)` for O(log N + k) tail
-    /// range scans in the `operations` View without iterating all 1,024 resident records.
-    pub(crate) by_last_seq: BTreeSet<(Seq, OperationId)>,
-    /// Live (unsettled) Operations indexed by `(pinned_bundle_digest, context)` so the
-    /// `modules` View reads Context-scoped `in_flight` ops in O(log N) without scanning
-    /// retained settled history (P3).
-    pub(crate) live_by_bundle: BTreeMap<
-        (
-            sw_digest::Digest<sw_digest::Bundle>,
-            crate::context::ContextId,
-        ),
-        BTreeSet<OperationId>,
-    >,
 }
 
 impl RetentionState {
@@ -87,14 +73,11 @@ impl RetentionState {
             fold_starts: BTreeMap::new(),
             last_begun: BTreeMap::new(),
             latest_confirmed: BTreeMap::new(),
-            borrowed_leases_by_op: BTreeMap::new(),
             record_cache: ReadCache::default(),
             journal_cache: ReadCache::default(),
             last_seq: Seq::ZERO,
             last_entry_at: None,
             evicted_max_seq: Seq::ZERO,
-            by_last_seq: BTreeSet::new(),
-            live_by_bundle: BTreeMap::new(),
         }
     }
 
@@ -130,46 +113,24 @@ impl RetentionState {
 }
 
 impl Core {
-    /// Inserts `record` for `id` into `Core::records`, keeping `by_last_seq` and `live_by_bundle` in sync.
+    /// Inserts `record` for `id` into `Core::records`, keeping all derived indices in sync.
     pub(crate) fn insert_record(
         &mut self,
         id: OperationId,
         record: Operation,
     ) -> Option<Operation> {
-        let new_seq = record.last_seq;
-        let new_live = (!record.settled())
-            .then(|| record.pinned.bundle.map(|d| (d, record.context.clone())))
-            .flatten();
-        let prior = self.records.insert(id, record);
-        if let Some(ref old) = prior {
-            self.retention.by_last_seq.remove(&(old.last_seq, id));
-            crate::bundle_view::untrack_live_bundle(&mut self.retention, id, old);
-        }
-        self.retention.by_last_seq.insert((new_seq, id));
-        if let Some(key) = new_live {
-            self.retention
-                .live_by_bundle
-                .entry(key)
-                .or_default()
-                .insert(id);
-        }
-        prior
+        self.records.upsert(id, record)
     }
 
-    /// Removes `id` from `Core::records`, keeping `by_last_seq` and `live_by_bundle` in sync.
+    /// Removes `id` from `Core::records`, keeping all derived indices in sync.
     pub(crate) fn remove_record(&mut self, id: OperationId) -> Option<Operation> {
-        let removed = self.records.remove(&id);
-        if let Some(ref old) = removed {
-            self.retention.by_last_seq.remove(&(old.last_seq, id));
-            crate::bundle_view::untrack_live_bundle(&mut self.retention, id, old);
-        }
-        removed
+        self.records.remove(id)
     }
 
     /// One Operation's journal, serving settled Operations transparently from SQLite.
     pub(crate) fn journal_of(&self, id: OperationId) -> &[Entry] {
-        if let Some(journal) = self.journals.get(&id) {
-            return journal.as_slice();
+        if let Some(journal) = self.records.journal(&id) {
+            return journal;
         }
         self.retention
             .journal_cache
@@ -185,8 +146,8 @@ impl Core {
     /// One Operation's journal, serving settled Operations transparently from SQLite and
     /// returning `Cow::Owned` once `journal_cache` reaches `MAX_READ_CACHE_ENTRIES`.
     pub(crate) fn journal_of_cow(&self, id: OperationId) -> std::borrow::Cow<'_, [Entry]> {
-        if let Some(journal) = self.journals.get(&id) {
-            return std::borrow::Cow::Borrowed(journal.as_slice());
+        if let Some(journal) = self.records.journal(&id) {
+            return std::borrow::Cow::Borrowed(journal);
         }
         match self.retention.journal_cache.get_or_load_capped(
             id,
@@ -287,7 +248,7 @@ impl Core {
 
     /// Looks up `(scope, key)` in memory first, falling back to SQLite `intent_keys`.
     pub(crate) fn lookup_key(&self, scope: &Scope, key: &IntentKey) -> Option<OperationId> {
-        if let Some(id) = self.keys.get(&(scope.clone(), key.clone())).copied() {
+        if let Some(id) = self.records.key(scope, key) {
             return Some(id);
         }
         self.retention
@@ -304,7 +265,7 @@ impl Core {
         scope: &Scope,
         key: &IntentKey,
     ) -> Result<Option<OperationId>, Abort> {
-        if let Some(id) = self.keys.get(&(scope.clone(), key.clone())).copied() {
+        if let Some(id) = self.records.key(scope, key) {
             return Ok(Some(id));
         }
         Ok(keys::lookup_intent_key(tx, scope, key)?.map(|s| s.operation))
@@ -326,8 +287,7 @@ impl Core {
     pub(crate) fn retire_settled(&mut self) {
         let newly_settled = std::mem::take(&mut self.retention.just_settled);
         for op in newly_settled {
-            if self.records.get(&op).is_some_and(Operation::settled) {
-                self.journals.remove(&op);
+            if self.records.settle(op) {
                 self.retention.last_begun.remove(&op);
                 if self.retention.settled_queued.insert(op) {
                     self.retention.settled_order.push_back(op);
@@ -367,16 +327,15 @@ impl Core {
             }
         }
         record.outcome_unknown()
-            && self.leases.all().any(|l| {
-                self.borrowed_by
-                    .get(&l.id)
-                    .is_some_and(|b| b.contains(&record.id))
-            })
+            && self
+                .leases
+                .all()
+                .any(|l| self.records.is_borrowed_by(&l.id, record.id))
     }
 
-    /// Number of settled Operation records currently retained in memory.
+    /// Number of settled Operation records currently retained in memory (`O(1)`).
     pub(crate) fn settled_in_memory(&self) -> usize {
-        self.records.values().filter(|r| r.settled()).count()
+        self.records.settled_count()
     }
 
     /// Evicts unpinned settled Operation records and transient SQLite read caches down to at
@@ -396,27 +355,11 @@ impl Core {
         lease_id: crate::id::LeaseId,
         op: OperationId,
     ) {
-        let borrowers = self.borrowed_by.entry(lease_id).or_default();
-        if !borrowers.contains(&op) {
-            borrowers.push(op);
-        }
-        let tracked = self.retention.borrowed_leases_by_op.entry(op).or_default();
-        if !tracked.contains(&lease_id) {
-            tracked.push(lease_id);
-        }
+        self.records.record_borrowed_by(lease_id, op);
     }
 
     pub(in crate::retention) fn prune_borrowed_by(&mut self, op: OperationId) {
-        if let Some(leases) = self.retention.borrowed_leases_by_op.remove(&op) {
-            for lease_id in leases {
-                if let Some(borrowers) = self.borrowed_by.get_mut(&lease_id) {
-                    borrowers.retain(|&b| b != op);
-                    if borrowers.is_empty() {
-                        self.borrowed_by.remove(&lease_id);
-                    }
-                }
-            }
-        }
+        self.records.prune_borrowed_by(op);
     }
 
     fn evict_settled(&mut self) {
@@ -459,7 +402,7 @@ impl Core {
                 self.retention.pinned_settled.push(id);
                 continue;
             }
-            if let Some(evicted) = self.remove_record(id) {
+            if let Some(evicted) = self.records.evict(id) {
                 self.retention.evicted_max_seq =
                     self.retention.evicted_max_seq.max(evicted.last_seq);
                 for dec_id in &evicted.decisions {
@@ -479,10 +422,6 @@ impl Core {
                         self.spawned_children.remove(&parent);
                     }
                 }
-                let key = (scope(&evicted), evicted.key);
-                if self.keys.get(&key) == Some(&id) {
-                    self.keys.remove(&key);
-                }
             }
             if let Some(mut children) = self.spawned_children.remove(&id) {
                 children.retain(|c| self.records.get(c).is_some_and(|r| !r.settled()));
@@ -490,9 +429,7 @@ impl Core {
                     self.spawned_children.insert(id, children);
                 }
             }
-            self.prune_borrowed_by(id);
             self.wake.prune_settled(id);
-            self.journals.remove(&id);
             self.retention.fold_starts.remove(&id);
             self.retention.last_begun.remove(&id);
             self.retention.latest_confirmed.remove(&id);
@@ -631,12 +568,12 @@ mod wave2a_soak_tests {
             "{label}: spawned_children leaked"
         );
         assert_eq!(
-            kernel.core.borrowed_by.len(),
+            kernel.core.records.borrowed_by_len(),
             0,
             "{label}: borrowed_by leaked"
         );
         assert_eq!(
-            kernel.core.retention.borrowed_leases_by_op.len(),
+            kernel.core.records.borrowed_leases_by_op_len(),
             0,
             "{label}: borrowed_leases_by_op leaked"
         );
@@ -727,7 +664,7 @@ mod wave2a_soak_tests {
             .entry(dead_parent)
             .or_default()
             .push(oldest_resident);
-        if let Some(rec) = kernel.core.records.get_mut(&oldest_resident) {
+        if let Some(rec) = kernel.core.records.get_mut_for_test(&oldest_resident) {
             rec.parent = Some(dead_parent);
             rec.owner = Some(dead_owner);
         }
@@ -2348,9 +2285,9 @@ mod wave7a_soak_tests {
             .filter(|r| !r.settled())
             .count();
         assert!(
-            kernel.core.journals.len() <= open_count + 16,
+            kernel.core.records.journals_len() <= open_count + 16,
             "journals.len() {} > open {} + 16",
-            kernel.core.journals.len(),
+            kernel.core.records.journals_len(),
             open_count
         );
         let poll_journal_len = kernel.core.journal_of(poll_op).len();
@@ -2384,9 +2321,9 @@ mod wave7a_soak_tests {
 
         // 4. Keys & decision_policy.
         assert!(
-            kernel.core.keys.len() <= DEFAULT_SETTLED_WINDOW + 64,
+            kernel.core.records.keys_len() <= DEFAULT_SETTLED_WINDOW + 64,
             "keys.len() {}",
-            kernel.core.keys.len()
+            kernel.core.records.keys_len()
         );
         assert!(
             kernel.core.decision_policy.len() <= DEFAULT_SETTLED_WINDOW + 16,

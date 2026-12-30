@@ -711,11 +711,7 @@ pub(crate) fn page(
         fold,
         cursor: at,
         budget,
-        rows: kept
-            .kept
-            .iter()
-            .filter_map(|&i| rows.get(i).cloned())
-            .collect(),
+        rows: crate::records::take_by_index(rows, &kept.kept),
         coverage,
         omissions: kept.omissions,
         skipped: Vec::new(),

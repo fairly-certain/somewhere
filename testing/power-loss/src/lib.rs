@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use model::{Change, FileModel, Power};
-pub use model::{Left, Loss, Syncs};
+pub use model::{ErrorKind, InjectedError, Left, Loss, Syncs};
 
 /// Why the model cannot do what a test asked.
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +119,8 @@ enum Gate {
     /// The power is cut, now or earlier: the call fails, as a process that lost its host
     /// never makes it.
     Refuse,
+    /// An injected error fails this one call with a SQLite error code without cutting power.
+    Fail(i32),
 }
 
 /// Where a folder's numbered cut stands.
@@ -133,12 +135,14 @@ pub enum CutAt {
     Fired(usize),
 }
 
-/// One enrolled folder: every changing call its stores made, where a cut stands, and its
-/// entries as a power loss would leave them.
+/// One enrolled folder: every changing call its stores made, where a cut stands, any
+/// injected runtime errors, and its entries as a power loss would leave them.
 #[derive(Debug, Default)]
 struct Folder {
     calls: Vec<Call>,
     cut: CutAt,
+    injected: Vec<InjectedError>,
+    fired_errors: Vec<InjectedError>,
     directory: Directory,
     /// Why the model could not follow an event for this folder, reported by the next restore.
     faults: Vec<String>,
@@ -354,6 +358,64 @@ pub fn arm(folder: &Path, at: usize) -> Result<(), PowerLossError> {
     match registry().folders.get_mut(&folder) {
         Some(f) => {
             f.cut = CutAt::Armed(at);
+            Ok(())
+        }
+        None => Err(PowerLossError::NotEnrolled { path: folder }),
+    }
+}
+
+/// Arms an injected runtime error (`EIO`, `ENOSPC`, or failed `fsync`) at changing-call
+/// index `at` under `folder`. Multiple faults can be queued in one run; power stays on.
+pub fn inject_error(folder: &Path, fault: InjectedError) -> Result<(), PowerLossError> {
+    let folder = enrolled(folder)?;
+    match registry().folders.get_mut(&folder) {
+        Some(f) => {
+            f.injected.push(fault);
+            Ok(())
+        }
+        None => Err(PowerLossError::NotEnrolled { path: folder }),
+    }
+}
+
+/// Convenience wrapper for arming [`Loss::Failed`] or [`Loss::Full`] on `folder`.
+/// [`Loss::Unsynced`] and [`Loss::Reordered`] are restore-time losses and are no-ops here.
+pub fn arm_loss(folder: &Path, loss: Loss) -> Result<(), PowerLossError> {
+    match loss {
+        Loss::Failed { at, errno } => inject_error(
+            folder,
+            InjectedError {
+                at,
+                kind: ErrorKind::Io { errno },
+            },
+        ),
+        Loss::Full { at } => inject_error(
+            folder,
+            InjectedError {
+                at,
+                kind: ErrorKind::Full,
+            },
+        ),
+        Loss::Unsynced | Loss::Reordered { .. } => Ok(()),
+    }
+}
+
+/// Returns every injected runtime error that actually fired under `folder`, in firing order.
+pub fn injected_errors_fired(folder: &Path) -> Result<Vec<InjectedError>, PowerLossError> {
+    let folder = enrolled(folder)?;
+    registry()
+        .folders
+        .get(&folder)
+        .map(|f| f.fired_errors.clone())
+        .ok_or(PowerLossError::NotEnrolled { path: folder })
+}
+
+/// Clears any pending and recorded injected errors under `folder`.
+pub fn clear_injected_errors(folder: &Path) -> Result<(), PowerLossError> {
+    let folder = enrolled(folder)?;
+    match registry().folders.get_mut(&folder) {
+        Some(f) => {
+            f.injected.clear();
+            f.fired_errors.clear();
             Ok(())
         }
         None => Err(PowerLossError::NotEnrolled { path: folder }),
@@ -596,7 +658,8 @@ fn closed(path: &Path) {
 }
 
 /// A changing call on a followed file is about to go to the wrapped VFS. It is numbered in
-/// its folder's log, and refused when the power is cut or the cut is armed at it.
+/// its folder's log, checked against injected runtime errors, and refused when the power is
+/// cut or the cut is armed at it.
 fn before(path: &Path, kind: CallKind) -> Gate {
     let mut registry = registry();
     if registry
@@ -618,6 +681,11 @@ fn before(path: &Path, kind: CallKind) -> Gate {
         kind,
     });
     if !fire {
+        if let Some(pos) = folder.injected.iter().position(|f| f.at == index) {
+            let fault = folder.injected.remove(pos);
+            folder.fired_errors.push(fault);
+            return Gate::Fail(fault.sqlite_code(kind));
+        }
         return Gate::Proceed;
     }
     folder.cut = CutAt::Fired(index);

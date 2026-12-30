@@ -245,8 +245,8 @@ unsafe extern "C" fn x_write(
 ) -> c_int {
     // SAFETY: SQLite calls io methods on an open file only.
     let path = unsafe { tracked(file) };
-    if refused(path, CallKind::Write) {
-        return ffi::SQLITE_IOERR_WRITE;
+    if let Some(code) = refused_code(path, CallKind::Write, ffi::SQLITE_IOERR_WRITE) {
+        return code;
     }
     // SAFETY: SQLite calls io methods on an open file only.
     let (real, methods) = unsafe { real_methods(file) };
@@ -276,8 +276,8 @@ unsafe extern "C" fn x_write(
 unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
     // SAFETY: SQLite calls io methods on an open file only.
     let path = unsafe { tracked(file) };
-    if refused(path, CallKind::Truncate) {
-        return ffi::SQLITE_IOERR_TRUNCATE;
+    if let Some(code) = refused_code(path, CallKind::Truncate, ffi::SQLITE_IOERR_TRUNCATE) {
+        return code;
     }
     // SAFETY: SQLite calls io methods on an open file only.
     let (real, methods) = unsafe { real_methods(file) };
@@ -303,8 +303,8 @@ unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3
 unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     // SAFETY: SQLite calls io methods on an open file only.
     let path = unsafe { tracked(file) };
-    if refused(path, CallKind::Sync) {
-        return ffi::SQLITE_IOERR_FSYNC;
+    if let Some(code) = refused_code(path, CallKind::Sync, ffi::SQLITE_IOERR_FSYNC) {
+        return code;
     }
     // SAFETY: SQLite calls io methods on an open file only.
     let (real, methods) = unsafe { real_methods(file) };
@@ -329,9 +329,13 @@ unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int
     code
 }
 
-/// Whether the model refuses a changing call on a followed file because its power is cut.
-fn refused(path: Option<&Path>, kind: CallKind) -> bool {
-    path.is_some_and(|path| crate::before(path, kind) == Gate::Refuse)
+/// Returns the SQLite error code if the model refuses or injects a fault on a followed file.
+fn refused_code(path: Option<&Path>, kind: CallKind, cut_code: c_int) -> Option<c_int> {
+    match crate::before(path?, kind) {
+        Gate::Proceed => None,
+        Gate::Refuse => Some(cut_code),
+        Gate::Fail(code) => Some(code),
+    }
 }
 
 unsafe extern "C" fn x_file_size(

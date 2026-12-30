@@ -43,7 +43,7 @@ fn compact_op(kernel: &mut Kernel, op: crate::id::OperationId, at: jiff::Timesta
     let rec = kernel.operation(op).unwrap().clone();
     let plan = crate::compact::plan(&rec, kernel.journal(op)).expect("compactable plan");
     let Kernel { store, core } = kernel;
-    let journals_copy = core.journals.clone();
+    let journals_copy = core.records.journals_map().clone();
     let (deleted, _) = store
         .full(|tx| {
             crate::compact::delete(

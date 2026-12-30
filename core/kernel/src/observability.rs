@@ -181,8 +181,11 @@ fn settle_refused_recorded_child(
     }
     let mut saved: Vec<(OperationId, Option<Operation>)> = Vec::with_capacity(pending_ops.len());
     for op_id in pending_ops {
-        let mut journal: Vec<crate::entry::Entry> =
-            core.journals.get(&op_id).cloned().unwrap_or_default();
+        let mut journal: Vec<crate::entry::Entry> = core
+            .records
+            .journal(&op_id)
+            .map(<[crate::entry::Entry]>::to_vec)
+            .unwrap_or_default();
         journal.extend(
             core.pending
                 .iter()
@@ -191,8 +194,8 @@ fn settle_refused_recorded_child(
         );
         if let Ok(record) = crate::operation::fold(&journal) {
             // Overlay directly into `core.records` so temporary uncommitted parents/children
-            // never populate `retention.by_last_seq` or `retention.live_by_bundle`.
-            let prior = core.records.insert(op_id, record);
+            // never populate any derived index.
+            let prior = core.records.overlay_insert(op_id, record);
             saved.push((op_id, prior));
         }
     }
@@ -254,14 +257,7 @@ fn settle_refused_recorded_child(
         Ok((entries, settled_info))
     })();
     for (op_id, prior) in saved {
-        match prior {
-            Some(prev) => {
-                core.records.insert(op_id, prev);
-            }
-            None => {
-                core.records.remove(&op_id);
-            }
-        }
+        core.records.overlay_restore(op_id, prior);
     }
     let (entries, settled_info) = build_res?;
     core.append(tx, entries)?;

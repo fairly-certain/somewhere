@@ -181,7 +181,7 @@ pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<View
         let start = (Seq::new(after_seq.saturating_add(1)), min_operation_id());
         let mut rows = Vec::new();
         let mut truncated = false;
-        for &(_seq, op_id) in core.retention.by_last_seq.range(start..) {
+        for &(_seq, op_id) in core.records.by_last_seq().range(start..) {
             let Some(record) = core.records.get(&op_id) else {
                 continue;
             };
@@ -218,7 +218,7 @@ pub(crate) fn operations_page(core: &Core, request: &ViewRequest) -> Result<View
                 let mut candidates: BTreeSet<OperationId> =
                     window.entries.into_iter().map(|(_, op_id)| op_id).collect();
                 let start = (Seq::new(after_seq.saturating_add(1)), min_operation_id());
-                for &(seq, op_id) in core.retention.by_last_seq.range(start..) {
+                for &(seq, op_id) in core.records.by_last_seq().range(start..) {
                     if seq.get() > window_end {
                         break;
                     }

@@ -134,10 +134,8 @@ pub(crate) struct Core {
     pub(crate) ids: Box<dyn IdSource>,
     pub(crate) config: KernelConfig,
     pub(crate) facts: Vec<Box<dyn FactSource>>,
-    pub(crate) journals: BTreeMap<OperationId, Vec<Entry>>,
-    pub(crate) records: BTreeMap<OperationId, Operation>,
+    pub(crate) records: crate::records::Records,
     pub(crate) unreadable: BTreeMap<OperationId, crate::entry::Unreadable>,
-    pub(crate) keys: BTreeMap<(Scope, IntentKey), OperationId>,
     pub(crate) retention: crate::retention::RetentionState,
     pub(crate) wake: crate::wake::WakeIndex,
     pub(crate) leases: LeaseTable,
@@ -214,9 +212,6 @@ pub(crate) struct Core {
     /// Non-background children admitted with `parent: Some(p)` (rebuilt deterministically from
     /// `Body::Intent` during journal fold/replay).
     pub(crate) spawned_children: BTreeMap<OperationId, Vec<OperationId>>,
-    /// Every Operation that borrowed a given ancestor Lease (rebuilt deterministically from
-    /// `Accepted` / `Acquire` / `Answer` during journal fold/replay).
-    pub(crate) borrowed_by: BTreeMap<crate::id::LeaseId, Vec<OperationId>>,
     /// Effect conclusions deferred while a parent waits for live `host.invoke` spawned children
     /// to settle before publishing its result and releasing exclusive Leases.
     pub(crate) pending_conclusions: BTreeMap<OperationId, Conclusion>,
@@ -231,6 +226,8 @@ pub(crate) struct Core {
     deleted: Vec<(OperationId, Vec<Seq>)>,
     /// Notification expiry prune deferred until the surrounding SQLite transaction commits.
     pub(crate) pending_router_prune: Option<Timestamp>,
+    /// Operations whose `intent_keys` rows were pruned by compaction in the active transaction.
+    pub(crate) pending_pruned_keys: Vec<OperationId>,
     published: Vec<(Cursor, Entry)>,
     /// The `Commit` invariants' breaches kept under `OnBreach::Report` (crate::invariant).
     #[cfg(feature = "faults")]
@@ -1101,10 +1098,8 @@ impl Kernel {
             ids,
             config,
             facts,
-            journals: BTreeMap::new(),
-            records: BTreeMap::new(),
+            records: crate::records::Records::new(),
             unreadable: BTreeMap::new(),
-            keys: BTreeMap::new(),
             retention,
             wake: Default::default(),
             leases: LeaseTable::load(&reader)?,
@@ -1141,13 +1136,13 @@ impl Kernel {
             authority: crate::restore::Authority::Exclusive,
             gaps: crate::awake::Gaps::default(),
             spawned_children: BTreeMap::new(),
-            borrowed_by: BTreeMap::new(),
             pending_conclusions: BTreeMap::new(),
             pending_verified: Vec::new(),
             pending_decisions: Vec::new(),
             pending: Vec::new(),
             deleted: Vec::new(),
             pending_router_prune: None,
+            pending_pruned_keys: Vec::new(),
             published: Vec::new(),
             #[cfg(feature = "faults")]
             breaches: Default::default(),
@@ -1193,13 +1188,9 @@ impl Kernel {
                 Ok::<_, rusqlite::Error>(out)
             })??;
             for (op_id, decs) in loaded {
-                if let Some(record) = core.records.get_mut(&op_id) {
-                    for (id, generation) in decs {
-                        core.decision_policy.insert(id, generation);
-                        if !record.decisions.contains(&id) {
-                            record.decisions.push(id);
-                        }
-                    }
+                for (id, generation) in decs {
+                    core.decision_policy.insert(id, generation);
+                    core.records.push_decision(op_id, id);
                 }
             }
         }
@@ -1385,34 +1376,34 @@ impl Kernel {
         f: impl FnOnce(&mut Core, &mut Txn<'_, Full>) -> Result<T, Abort>,
     ) -> Result<T, KernelError> {
         let Kernel { store, core } = self;
-        let mut refused = None;
         #[cfg(feature = "faults")]
         let path = store.path().to_path_buf();
-        let result = store.full(|tx| {
+        let result: Result<T, sw_store::RunError<Box<Refusal>>> = store.try_full(|tx| {
             let value = f(core, tx).map_err(|abort| match abort {
-                Abort::Store(e) => e,
-                Abort::Refused(r) => {
-                    refused = Some(r);
-                    StoreError::Statement(rusqlite::Error::InvalidQuery)
-                }
+                Abort::Store(e) => sw_store::RunError::Store(e),
+                Abort::Refused(r) => sw_store::RunError::Aborted(r),
             })?;
             #[cfg(feature = "faults")]
             if core.config.faults.full() && !core.pending.is_empty() {
-                return Err(StoreError::Sqlite {
+                return Err(sw_store::RunError::Store(StoreError::Sqlite {
                     path,
                     source: rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
                         Some("database or disk is full".into()),
                     ),
-                });
+                }));
             }
             Ok(value)
         });
         let deleted = std::mem::take(&mut core.deleted);
         let pending_router_prune = core.pending_router_prune.take();
+        let pruned_keys = std::mem::take(&mut core.pending_pruned_keys);
         match result {
             Ok(value) => {
                 idle::apply_compacted_deletes(core, deleted);
+                for op_id in pruned_keys {
+                    core.records.remove_key_for(op_id);
+                }
                 if let Some(prune_at) = pending_router_prune
                     && let Some(router) = core.router.as_mut()
                 {
@@ -1427,12 +1418,8 @@ impl Kernel {
                 let seqs = crate::faults::committed(&committed);
                 #[cfg(debug_assertions)]
                 let mut steps = crate::invariant::Steps::new(&committed);
-                let artifact = |r| {
-                    store
-                        .with_reader(|conn| Ok(crate::log::LogReader::artifact_conn(conn, r)))
-                        .ok()
-                        .flatten()
-                };
+                let artifact_memo = idle::ArtifactMemo::new(store);
+                let artifact = |r| artifact_memo.get(r);
                 for (cursor, entry) in committed {
                     core.published.push((cursor, entry.clone()));
                     #[cfg(debug_assertions)]
@@ -1442,11 +1429,7 @@ impl Kernel {
                     steps.after(core);
                 }
                 for (op_id, dec_id) in decisions {
-                    if let Some(record) = core.records.get_mut(&op_id) {
-                        if !record.decisions.contains(&dec_id) {
-                            record.decisions.push(dec_id);
-                        }
-                    } else {
+                    if !core.records.push_decision(op_id, dec_id) {
                         core.decision_policy.remove(&dec_id);
                     }
                 }
@@ -1465,9 +1448,9 @@ impl Kernel {
             }
             Err(error) => {
                 idle::rollback_core(core, store)?;
-                match refused {
-                    Some(refusal) => Err(KernelError::Refused(*refusal)),
-                    None => Err(KernelError::Store(error)),
+                match error {
+                    sw_store::RunError::Aborted(refusal) => Err(KernelError::Refused(*refusal)),
+                    sw_store::RunError::Store(store_err) => Err(KernelError::Store(store_err)),
                 }
             }
         }
@@ -2274,13 +2257,18 @@ impl Kernel {
         })?;
         let truncated = crate::evidence_bound::bound_rows(&mut rows, budget_bytes);
         let at = cursor(&self.core);
-        let size = |row: &crate::evidence::EvidenceRow| {
-            serde_json::to_string(row)
-                .ok()
-                .and_then(|t| sw_digest::canonical_len(&t).ok())
-                .unwrap_or(usize::MAX / 2)
-        };
-        let cut = crate::fold::cut(&rows, size, |_| false, budget, at, request.offset);
+        let values: Vec<Value> = rows
+            .into_iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        let cut = crate::fold::cut(
+            &values,
+            crate::fold::canonical_value_len,
+            |_| false,
+            budget,
+            at,
+            request.offset,
+        );
         let mut omissions = cut.omissions;
         let complete = crate::evidence_bound::record_omissions(
             &mut omissions,
@@ -2298,11 +2286,7 @@ impl Kernel {
             fold,
             cursor: at,
             budget,
-            rows: cut
-                .kept
-                .iter()
-                .filter_map(|&i| rows.get(i).and_then(|r| serde_json::to_value(r).ok()))
-                .collect(),
+            rows: crate::records::take_by_index(values, &cut.kept),
             coverage: vec![crate::fold::Coverage {
                 source: artifact.operation.to_string(),
                 status: CoverageStatus::Checked,
@@ -2528,8 +2512,8 @@ impl Kernel {
 
 /// The `effect_begun` an interrupted or rerun effect continues from.
 pub(super) fn last_begun(core: &Core, operation: OperationId) -> Option<(Seq, Timestamp)> {
-    core.journals
-        .get(&operation)?
+    core.records
+        .journal(&operation)?
         .iter()
         .rev()
         .find_map(|e| match e.body {
@@ -2570,7 +2554,7 @@ enum LastLoss {
 
 impl LastLoss {
     fn of(core: &Core, operation: OperationId) -> LastLoss {
-        let newest = core.journals.get(&operation).and_then(|journal| {
+        let newest = core.records.journal(&operation).and_then(|journal| {
             journal.iter().rev().find_map(|e| match &e.body {
                 Body::EffectBegun(_) => Some(LastLoss::Run),
                 Body::Admitted(admitted) => {
@@ -2593,7 +2577,7 @@ impl LastLoss {
 /// Whether the write already began a run at `restart`: a second run at the same count would
 /// pass the restart limit unseen.
 fn ran_at(core: &Core, operation: OperationId, restart: RestartCount) -> bool {
-    core.journals.get(&operation).is_some_and(|journal| {
+    core.records.journal(&operation).is_some_and(|journal| {
         journal
             .iter()
             .any(|e| matches!(&e.body, Body::EffectBegun(b) if b.restart == restart))
@@ -2807,8 +2791,8 @@ fn effect_done(
                 .and_then(|o| o.budget_ends)
                 .map(|ends| {
                     let since = core
-                        .journals
-                        .get(&operation)
+                        .records
+                        .journal(&operation)
                         .and_then(|journal| {
                             journal
                                 .iter()
@@ -3261,30 +3245,48 @@ fn step(core: &mut Core, tx: &mut Txn<'_, Full>, now: Timestamp) -> Result<Stepp
         return Ok((started, handled, replan, true));
     }
 
-    for op in crate::delegation::step_order(core) {
+    let mut pending_ops = idle::PendingOps::new(core);
+    let mut live_cursor = None;
+    while let Some(live_key) = core.records.next_live_after(live_cursor) {
+        live_cursor = Some(live_key);
+        let op = live_key.1;
         // Memory takes entries only after the transaction commits, so an Operation that
         // already has an entry in this one waits for the next step rather than be read stale.
-        if core.running.contains_key(&op) || core.pending.iter().any(|(_, e)| e.operation == op) {
+        if pending_ops.contains(core, op) {
             continue;
         }
-        if core.records.get(&op).is_none_or(Operation::settled) {
+        let Some(action) = core
+            .records
+            .get(&op)
+            .and_then(|r| idle::actionable(core, op, r, now))
+        else {
             continue;
-        }
+        };
         let Some(record) = core.records.get(&op).cloned() else {
             continue;
         };
-        if kernel_owned(core, &record) {
-            // The heartbeat and the compaction are the kernel's own recurring Operations,
-            // and a resource's owner waits on its release: each runs in the kernel rather
-            // than through a handler.
-            if crate::owner::is_owner(&record) {
+        match action {
+            idle::Action::Owner => {
                 crate::owner::step(core, tx, &record, now)?;
-            } else if crate::restore::is_transfer(&record) {
-                crate::restore::step(core, tx, &record, now)?;
-            } else {
-                crate::own::step(core, tx, &record, now)?;
+                continue;
             }
-            continue;
+            idle::Action::Transfer => {
+                crate::restore::step(core, tx, &record, now)?;
+                continue;
+            }
+            idle::Action::Own => {
+                crate::own::step(core, tx, &record, now)?;
+                continue;
+            }
+            idle::Action::AskExpire => {
+                if let Some(waiting) = &record.waiting {
+                    crate::ask::expire(core, tx, &record, waiting, now)?;
+                }
+                continue;
+            }
+            idle::Action::DelegationOrCancel
+            | idle::Action::CompositeCheck
+            | idle::Action::Dispatch => {}
         }
         if crate::delegation::step(core, tx, &record, now)? {
             // The kernel holds a grant itself until it expires or is revoked, and holds a
@@ -3646,11 +3648,7 @@ pub(crate) fn page(
         fold,
         cursor,
         budget: request.budget,
-        rows: cut
-            .kept
-            .iter()
-            .filter_map(|&i| rows.get(i).cloned())
-            .collect(),
+        rows: crate::records::take_by_index(rows, &cut.kept),
         coverage: vec![Coverage {
             source: format!("kernel:{}", core.daemon),
             status: CoverageStatus::Checked,
@@ -3878,10 +3876,9 @@ fn packet_page(
         fold: packet.0.fold(),
         cursor: at,
         budget: request.budget,
-        rows: cut
-            .kept
-            .iter()
-            .filter_map(|&i| packed.rows.get(i).map(|r| r.row.clone()))
+        rows: crate::records::take_by_index(packed.rows, &cut.kept)
+            .into_iter()
+            .map(|r| r.row)
             .collect(),
         coverage: packed.coverage,
         omissions,

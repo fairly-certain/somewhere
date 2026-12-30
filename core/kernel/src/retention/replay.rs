@@ -88,7 +88,7 @@ impl Core {
                                 None
                             };
                             self.prune_spawned_children_for(op, removed_parent);
-                            self.journals.remove(&op);
+                            self.records.remove_journal(&op);
                             self.retention.fold_starts.remove(&op);
                             self.retention.last_begun.remove(&op);
                             self.retention.latest_confirmed.remove(&op);
@@ -111,6 +111,45 @@ impl Core {
             }
         }
         self.retire_settled();
+        self.drop_pruned_intent_keys()?;
+        Ok(())
+    }
+
+    /// Drops in-memory key mappings for resident settled Operations whose `(scope, key, op)`
+    /// row is no longer present in SQLite `intent_keys` (for example, pruned by compaction
+    /// before a restart).
+    fn drop_pruned_intent_keys(&mut self) -> Result<(), KernelError> {
+        let candidates: Vec<(
+            OperationId,
+            crate::intent::Scope,
+            crate::principal::IntentKey,
+        )> = self
+            .records
+            .values()
+            .filter(|record| record.settled())
+            .filter_map(|record| {
+                let s = scope(record);
+                (self.records.key(&s, &record.key) == Some(record.id))
+                    .then(|| (record.id, s, record.key.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let stale: Vec<OperationId> = self.retention.with_reader(|conn| {
+            let mut out = Vec::new();
+            for (op, s, key) in &candidates {
+                let alive = keys::lookup_intent_key(conn, s, key)?
+                    .is_some_and(|stored| stored.operation == *op);
+                if !alive {
+                    out.push(*op);
+                }
+            }
+            Ok::<_, sw_store::StoreError>(out)
+        })??;
+        for op in stale {
+            self.records.remove_key_for(op);
+        }
         Ok(())
     }
 
@@ -140,7 +179,7 @@ impl Core {
                     .ok()
                     .flatten();
             }
-            if !self.journals.contains_key(&op) {
+            if !self.records.has_journal(&op) {
                 let mut loaded = self
                     .retention
                     .with_reader(|conn| keys::load_journal_through_conn(conn, op, entry.seq))
@@ -153,8 +192,8 @@ impl Core {
                 if let Some(seq) = began(&loaded) {
                     self.retention.last_begun.insert(op, seq);
                 }
-                self.journals.insert(op, loaded);
-            } else if let Some(journal) = self.journals.get_mut(&op) {
+                self.records.insert_journal(op, loaded);
+            } else if let Some(journal) = self.records.journal_mut(&op) {
                 journal.push(entry.clone());
             }
         }
@@ -164,7 +203,7 @@ impl Core {
             && self.records.contains_key(&op)
             && self.retention.fold_starts.contains_key(&op)
         {
-            if let Some(journal) = self.journals.get_mut(&op) {
+            if let Some(journal) = self.records.journal_mut(&op) {
                 journal.push(entry.clone());
             }
             match (
@@ -178,19 +217,19 @@ impl Core {
                     }
                 }
                 _ => {
-                    let journal = self.journals.entry(op).or_default();
+                    let journal = self.records.journal_entry_mut(op);
                     fold_with_state(journal)
                 }
             }
         } else if is_reopen
             || matches!(entry.body, Body::Accepted(_) | Body::Intent(_))
-            || self.journals.contains_key(&op)
+            || self.records.has_journal(&op)
         {
             if !is_reopen {
-                let journal = self.journals.entry(op).or_default();
+                let journal = self.records.journal_entry_mut(op);
                 journal.push(entry.clone());
             }
-            let journal = self.journals.entry(op).or_default();
+            let journal = self.records.journal_entry_mut(op);
             fold_with_state(journal)
         } else {
             let (mut loaded, decisions) = self
@@ -230,7 +269,8 @@ impl Core {
                     }
                 }
                 if entry.kind() == EntryKind::Intent {
-                    self.keys.insert((scope(&record), record.key.clone()), op);
+                    self.records
+                        .insert_key(scope(&record), record.key.clone(), op);
                     if let Some(parent) = record.parent
                         && !record.background
                     {
@@ -295,7 +335,7 @@ impl Core {
                         .last_begun
                         .get(&op)
                         .copied()
-                        .or_else(|| self.journals.get(&op).and_then(|j| began(j)));
+                        .or_else(|| self.records.journal(&op).and_then(began));
                     fold_views(
                         &mut self.views,
                         Some(&mut self.resources),
@@ -307,7 +347,7 @@ impl Core {
                         None,
                     );
                 }
-                let journal_slice = self.journals.get(&op).map_or(&[][..], Vec::as_slice);
+                let journal_slice = self.records.journal(&op).unwrap_or(&[]);
                 fold_notifications(
                     self.router.as_mut(),
                     &self.views_through,

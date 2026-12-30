@@ -221,7 +221,8 @@ fn f202_200_intents_multi_context_evicts_and_dedupes_via_sqlite() {
     assert!(
         kernel
             .core
-            .journals
+            .records
+            .journals_map()
             .keys()
             .all(|id| *id == kernel.lifetime()),
         "settled journals should be dropped immediately (only lifetime remains)"

@@ -37,7 +37,41 @@ pub(crate) enum Power {
     Cut,
 }
 
-/// Which unsynced changes survive a power loss.
+/// What kind of runtime I/O error the VFS injects without cutting power.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Generic I/O failure (`errno`, e.g. `5` for `EIO`).
+    Io { errno: i32 },
+    /// Disk-full failure (`ENOSPC` / `SQLITE_FULL`).
+    Full,
+    /// Failed `fsync` (`errno`, e.g. `5` for `EIO`, mapped to `SQLITE_IOERR_FSYNC`).
+    FailedFsync { errno: i32 },
+}
+
+/// One error-injection fault armed at changing-call index `at` under an enrolled folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectedError {
+    pub at: usize,
+    pub kind: ErrorKind,
+}
+
+impl InjectedError {
+    /// Maps this fault and the SQLite call kind it intercepted to a SQLite error code.
+    pub(crate) fn sqlite_code(self, call: crate::CallKind) -> i32 {
+        match (self.kind, call) {
+            (ErrorKind::Full, _) => rusqlite::ffi::SQLITE_FULL,
+            (ErrorKind::FailedFsync { .. }, _) | (ErrorKind::Io { .. }, crate::CallKind::Sync) => {
+                rusqlite::ffi::SQLITE_IOERR_FSYNC
+            }
+            (ErrorKind::Io { .. }, crate::CallKind::Write) => rusqlite::ffi::SQLITE_IOERR_WRITE,
+            (ErrorKind::Io { .. }, crate::CallKind::Truncate) => {
+                rusqlite::ffi::SQLITE_IOERR_TRUNCATE
+            }
+        }
+    }
+}
+
+/// Which unsynced changes survive a power loss, or which injected error fails a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Loss {
     /// Every change since the file's last sync is lost: the disk holds what the last sync
@@ -46,6 +80,12 @@ pub enum Loss {
     /// A seeded subset of the unsynced changes survives, in any order, as a disk that
     /// writes back its cache out of order leaves it. Each change survives or is lost whole.
     Reordered { seed: u64 },
+    /// An I/O error (`errno`, e.g. `5` for `EIO`) injected at call index `at`. On `restore`,
+    /// unsynced changes are dropped because the failing write or sync never reached disk.
+    Failed { at: usize, errno: i32 },
+    /// An out-of-space (`ENOSPC`) error injected at call index `at`. On `restore`, unsynced
+    /// changes are dropped because the failing write or sync never reached disk.
+    Full { at: usize },
 }
 
 /// What the sync requests SQLite made on one file asked for, so a check on the flush a
@@ -135,13 +175,13 @@ impl FileModel {
     pub(crate) fn lose(&mut self, loss: Loss) -> Left {
         let mut image = self.durable.clone();
         let mut rng = SplitMix(match loss {
-            Loss::Unsynced => 0,
+            Loss::Unsynced | Loss::Failed { .. } | Loss::Full { .. } => 0,
             Loss::Reordered { seed } => seed,
         });
         let (mut kept, mut lost) = (0, 0);
         for change in self.pending.drain(..) {
             let survives = match loss {
-                Loss::Unsynced => false,
+                Loss::Unsynced | Loss::Failed { .. } | Loss::Full { .. } => false,
                 Loss::Reordered { .. } => rng.next() & 1 == 1,
             };
             if survives {
@@ -220,5 +260,21 @@ mod tests {
         assert_eq!(first, left(7));
         assert_eq!(first.kept + first.lost, 8);
         assert!(first.kept > 0 && first.lost > 0, "{first:?}");
+    }
+
+    #[test]
+    fn failed_and_full_losses_drop_unsynced_changes() {
+        let mut file = FileModel::new(b"init".to_vec());
+        file.change(write(4, b"ok"));
+        file.sync(0x03);
+        file.change(write(6, b"lost"));
+        let left = file.lose(Loss::Failed { at: 0, errno: 5 });
+        assert_eq!(left.image, b"initok");
+        assert_eq!((left.kept, left.lost), (0, 1));
+
+        file.change(write(6, b"full"));
+        let left = file.lose(Loss::Full { at: 1 });
+        assert_eq!(left.image, b"initok");
+        assert_eq!((left.kept, left.lost), (0, 1));
     }
 }

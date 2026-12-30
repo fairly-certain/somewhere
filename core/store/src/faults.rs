@@ -15,13 +15,112 @@
 //! The plants are keyed by folder, so tests that run beside each other in one process do not
 //! see each other's.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use crate::Durability as _;
 
 static PLANTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static NEXT_ERRORS: Mutex<VecDeque<(Option<PathBuf>, io::Error)>> = Mutex::new(VecDeque::new());
+static NEXT_SYNC_ERRORS: Mutex<VecDeque<(Option<PathBuf>, io::Error)>> =
+    Mutex::new(VecDeque::new());
+static NEXT_FOLDER_SYNC_ERRORS: Mutex<VecDeque<(Option<PathBuf>, io::Error)>> =
+    Mutex::new(VecDeque::new());
+
+fn push_error(
+    queue: &Mutex<VecDeque<(Option<PathBuf>, io::Error)>>,
+    folder: Option<PathBuf>,
+    err: io::Error,
+) {
+    queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back((folder, err));
+}
+
+fn take_matching_error(
+    queue: &Mutex<VecDeque<(Option<PathBuf>, io::Error)>>,
+    path: &Path,
+) -> Option<io::Error> {
+    let mut entries = queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let idx = entries
+        .iter()
+        .position(|(folder, _)| folder.as_deref().is_none_or(|f| path.starts_with(f)))?;
+    entries.remove(idx).map(|(_, err)| err)
+}
+
+/// Queues an `io::ErrorKind` (e.g. `StorageFull` for `ENOSPC` or `Other` for `EIO`) to be
+/// returned by the next [`crate::durable`] write, create, rename, remove, or sync call.
+pub fn inject_next_error(kind: io::ErrorKind) {
+    inject_next_io_error(io::Error::from(kind));
+}
+
+/// Queues an `io::ErrorKind` to be returned by the next [`crate::durable`] operation whose
+/// path is under `folder`.
+pub fn inject_next_error_under(folder: &Path, kind: io::ErrorKind) {
+    inject_next_io_error_under(folder, io::Error::from(kind));
+}
+
+/// Queues an exact `io::Error` (e.g. `io::Error::from_raw_os_error(5)` for `EIO`) to be
+/// returned by the next [`crate::durable`] operation.
+pub fn inject_next_io_error(err: io::Error) {
+    push_error(&NEXT_ERRORS, None, err);
+}
+
+/// Queues an exact `io::Error` to be returned by the next [`crate::durable`] operation whose
+/// path is under `folder`.
+pub fn inject_next_io_error_under(folder: &Path, err: io::Error) {
+    push_error(&NEXT_ERRORS, Some(folder.to_path_buf()), err);
+}
+
+/// Queues an `io::Error` to be returned specifically by the next file or folder `sync_all`
+/// inside [`crate::durable`], modelling a failed `fsync`.
+pub fn inject_next_sync_error(err: io::Error) {
+    push_error(&NEXT_SYNC_ERRORS, None, err);
+}
+
+/// Queues an `io::Error` to be returned by the next file or folder `sync_all` under `folder`
+/// inside [`crate::durable`], modelling a failed `fsync`.
+pub fn inject_next_sync_error_under(folder: &Path, err: io::Error) {
+    push_error(&NEXT_SYNC_ERRORS, Some(folder.to_path_buf()), err);
+}
+
+/// Queues an `io::Error` to be returned specifically by the next directory `sync_folder` call
+/// for `folder` (or a path under `folder`).
+pub fn inject_next_folder_sync_error_under(folder: &Path, err: io::Error) {
+    push_error(&NEXT_FOLDER_SYNC_ERRORS, Some(folder.to_path_buf()), err);
+}
+
+/// Clears any queued durable error injections.
+pub fn clear_injected_errors() {
+    NEXT_ERRORS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    NEXT_SYNC_ERRORS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    NEXT_FOLDER_SYNC_ERRORS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+pub(crate) fn take_next_error(path: &Path) -> Option<io::Error> {
+    take_matching_error(&NEXT_ERRORS, path)
+}
+
+pub(crate) fn take_next_sync_error(path: &Path) -> Option<io::Error> {
+    take_matching_error(&NEXT_SYNC_ERRORS, path)
+}
+
+pub(crate) fn take_next_folder_sync_error(folder: &Path) -> Option<io::Error> {
+    take_matching_error(&NEXT_FOLDER_SYNC_ERRORS, folder)
+}
 
 /// While it lives, every `Full` transaction of a store under its folder commits under
 /// `synchronous=NORMAL`.

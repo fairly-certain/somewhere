@@ -66,9 +66,11 @@ pub(crate) const INTENT_KEYS_DDL: &str = "CREATE TABLE IF NOT EXISTS intent_keys
     operation TEXT NOT NULL,
     payload_digest TEXT NOT NULL,
     expires_at TEXT,
+    effect_class TEXT,
     PRIMARY KEY (scope, key)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS intent_keys_operation ON intent_keys (operation);";
+CREATE INDEX IF NOT EXISTS intent_keys_operation ON intent_keys (operation);
+CREATE INDEX IF NOT EXISTS intent_keys_expires_at ON intent_keys (expires_at) WHERE expires_at IS NOT NULL;";
 
 /// One row from the SQLite `intent_keys` index.
 #[derive(Debug, Clone)]
@@ -87,6 +89,7 @@ pub(crate) fn encode_scope(scope: &Scope) -> String {
 /// Operations from `entries` in one atomic `Txn<Full>`.
 pub(crate) fn ensure_intent_keys(store: &mut Store) -> Result<(), KernelError> {
     store.ensure_auxiliary(INTENT_KEYS_TABLE, INTENT_KEYS_DDL, backfill_intent_keys)?;
+    super::prune::ensure_intent_keys_effect_class(store)?;
     Ok(())
 }
 
@@ -123,8 +126,8 @@ fn backfill_intent_keys(tx: &mut Txn<'_, Full>) -> Result<(), StoreError> {
     };
     let mut accepted_by_op: BTreeMap<String, Accepted> = BTreeMap::new();
     let mut insert = tx.prepare_cached(
-        "INSERT OR IGNORE INTO intent_keys (scope, key, operation, payload_digest, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR IGNORE INTO intent_keys (scope, key, operation, payload_digest, expires_at, effect_class)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (op_str, kind, body) in rows {
         if kind == EntryKind::Accepted.as_str() {
@@ -143,23 +146,24 @@ fn backfill_intent_keys(tx: &mut Txn<'_, Full>) -> Result<(), StoreError> {
                 &op_str,
                 accepted.payload_digest.to_string(),
                 expires,
+                intent.effect.as_str(),
             ))?;
         }
     }
     Ok(())
 }
 
-/// Inserts `(scope, key, operation, payload_digest, expires_at)` into `intent_keys` for any
-/// newly formed `(Accepted, Intent)` pair in `appended` (matching an `Accepted` in `appended`
-/// or `pending`). Runs in the same `Txn<Full>` as `entries`.
+/// Inserts `(scope, key, operation, payload_digest, expires_at, effect_class)` into
+/// `intent_keys` for any newly formed `(Accepted, Intent)` pair in `appended` (matching an
+/// `Accepted` in `appended` or `pending`). Runs in the same `Txn<Full>` as `entries`.
 pub(crate) fn record_intent_keys(
     tx: &mut Txn<'_, Full>,
     pending: &[(Cursor, Entry)],
     appended: &[(Cursor, Entry)],
 ) -> Result<(), Abort> {
     let mut insert = tx.prepare_cached(
-        "INSERT OR IGNORE INTO intent_keys (scope, key, operation, payload_digest, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR IGNORE INTO intent_keys (scope, key, operation, payload_digest, expires_at, effect_class)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (_, entry) in appended {
         let Body::Intent(intent) = &entry.body else {
@@ -196,6 +200,7 @@ pub(crate) fn record_intent_keys(
             entry.operation.to_string(),
             accepted.payload_digest.to_string(),
             expires,
+            intent.effect.as_str(),
         ))?;
     }
     Ok(())
@@ -429,7 +434,7 @@ pub(crate) fn check_existing_intent(
     now: Timestamp,
 ) -> Result<Option<OperationId>, Abort> {
     let (existing, stored_digest, stored_expires) =
-        if let Some(existing) = core.keys.get(&(scope.clone(), key.clone())).copied() {
+        if let Some(existing) = core.records.key(scope, key) {
             let Some(record) = core.records.get(&existing) else {
                 return Err(Abort::Refused(Box::new(Refusal::new(
                     Code::StaleGeneration,

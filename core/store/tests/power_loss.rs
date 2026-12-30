@@ -301,3 +301,146 @@ fn a_full_commit_survives_a_power_loss_and_a_normal_one_does_not() {
         .expect("rows");
     assert_eq!(bodies, ["full"]);
 }
+
+/// Multi-fault durability test + planted-defect proof:
+/// - Injects `EIO` (raw errno 5), `ENOSPC` (`StorageFull`), and failed `fsync` into `sw_store::durable`.
+/// - Proves `Guarded<T>` surfaces every error loudly and keeps in-memory state matching disk.
+/// - Proves that ignoring a `durable::replace` error (the planted bug #7 pattern) causes silent
+///   in-memory/disk divergence that this eval catches.
+#[test]
+fn multi_fault_injection_and_planted_silent_drop_proof() {
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::sync::Mutex;
+
+    use sw_store::{Guarded, GuardedError, durable};
+
+    fn encode(m: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(m).map_err(|e| e.to_string())
+    }
+    fn decode(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guarded_path = dir.path().join("guarded.json");
+    let guarded =
+        Guarded::<BTreeMap<String, String>>::load_or_default(guarded_path.clone(), encode, decode)
+            .expect("load guarded");
+    guarded
+        .mutate(|m| {
+            m.insert("host-a".to_owned(), "left".to_owned());
+        })
+        .expect("initial write succeeds");
+
+    // Queue EIO, ENOSPC, and failed fsync in sequence, scoped to this test's directory.
+    sw_store::faults::inject_next_io_error_under(dir.path(), io::Error::from_raw_os_error(5));
+    sw_store::faults::inject_next_error_under(dir.path(), io::ErrorKind::StorageFull);
+    sw_store::faults::inject_next_sync_error_under(dir.path(), io::Error::from_raw_os_error(5));
+
+    for (label, peer, edge) in [
+        ("EIO", "host-a", "right"),
+        ("ENOSPC", "host-b", "top"),
+        ("failed-fsync", "host-c", "bottom"),
+    ] {
+        let err = guarded
+            .mutate(|m| {
+                m.insert(peer.to_owned(), edge.to_owned());
+            })
+            .expect_err(&format!("{label} must surface loudly"));
+        assert!(
+            matches!(err, GuardedError::Persist { .. }),
+            "{label}: expected Persist, got {err:?}"
+        );
+        let mem = guarded.read(Clone::clone);
+        let disk = decode(&std::fs::read(&guarded_path).expect("read disk")).expect("decode disk");
+        assert_eq!(
+            mem, disk,
+            "{label}: Guarded in-memory state must match disk after failed write"
+        );
+    }
+
+    // Planted-defect proof: the buggy clone-then-drop(durable::replace) shape silently diverges
+    // from disk when EIO hits, proving the eval distinguishes the fix from the defect.
+    let buggy_path = dir.path().join("buggy.json");
+    let buggy_state: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let save_buggy = |peer: &str, edge: &str| {
+        let snapshot = {
+            let mut m = buggy_state.lock().expect("lock");
+            m.insert(peer.to_owned(), edge.to_owned());
+            m.clone()
+        };
+        let bytes = encode(&snapshot).expect("encode");
+        drop(durable::replace(&buggy_path, &bytes));
+    };
+    save_buggy("host-a", "left");
+    sw_store::faults::inject_next_io_error_under(dir.path(), io::Error::from_raw_os_error(5));
+    save_buggy("host-a", "right");
+    let buggy_mem = buggy_state.lock().expect("lock").clone();
+    let buggy_disk = decode(&std::fs::read(&buggy_path).expect("read buggy disk")).expect("decode");
+    assert_ne!(
+        buggy_mem, buggy_disk,
+        "planted silent-drop defect must diverge from disk on EIO"
+    );
+    assert_eq!(buggy_mem.get("host-a").map(String::as_str), Some("right"));
+    assert_eq!(buggy_disk.get("host-a").map(String::as_str), Some("left"));
+}
+
+/// Post-rename directory `fsync` failure must surface loudly AND keep `Guarded` aligned with
+/// the already-renamed file on disk so a subsequent unrelated mutation does not clobber it.
+#[test]
+fn guarded_post_rename_folder_sync_failure_preserves_published_state() {
+    use std::collections::BTreeMap;
+    use std::io;
+
+    use sw_store::{Guarded, GuardedError};
+
+    fn encode(m: &BTreeMap<String, String>) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(m).map_err(|e| e.to_string())
+    }
+    fn decode(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("guarded.json");
+    let guarded =
+        Guarded::<BTreeMap<String, String>>::load_or_default(path.clone(), encode, decode)
+            .expect("load guarded");
+    guarded
+        .mutate(|m| m.insert("host-a".to_owned(), "initial".to_owned()))
+        .expect("initial write succeeds");
+
+    sw_store::faults::inject_next_folder_sync_error_under(
+        dir.path(),
+        io::Error::from_raw_os_error(5),
+    );
+    let err = guarded
+        .mutate(|m| m.insert("host-a".to_owned(), "published".to_owned()))
+        .expect_err("post-rename folder fsync EIO must surface loudly");
+    assert!(matches!(err, GuardedError::Persist { .. }), "{err:?}");
+
+    let disk = decode(&std::fs::read(&path).expect("read disk")).expect("decode disk");
+    assert_eq!(disk.get("host-a").map(String::as_str), Some("published"));
+    assert_eq!(
+        guarded.read(Clone::clone),
+        disk,
+        "in-memory state must match already-renamed file on disk"
+    );
+
+    guarded
+        .mutate(|m| m.insert("host-b".to_owned(), "unrelated".to_owned()))
+        .expect("subsequent unrelated write succeeds");
+    let final_disk =
+        decode(&std::fs::read(&path).expect("read final disk")).expect("decode final disk");
+    assert_eq!(
+        final_disk.get("host-a").map(String::as_str),
+        Some("published"),
+        "unrelated mutation must preserve already-published key"
+    );
+    assert_eq!(
+        final_disk.get("host-b").map(String::as_str),
+        Some("unrelated")
+    );
+    assert_eq!(guarded.read(Clone::clone), final_disk);
+}

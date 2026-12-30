@@ -407,8 +407,8 @@ fn nested_child_settlement_does_not_pollute_retention_indexes() {
     )
     .expect("open");
 
-    let by_last_seq_before = kernel.core.retention.by_last_seq.clone();
-    let live_by_bundle_before = kernel.core.retention.live_by_bundle.clone();
+    let by_last_seq_before = kernel.core.records.by_last_seq().clone();
+    let live_by_bundle_before = kernel.core.records.live_by_bundle().clone();
     let records_len_before = kernel.core.records.len();
 
     // Case A: nested OnRefusal::Settle followed by outer sibling refusal.
@@ -418,12 +418,14 @@ fn nested_child_settlement_does_not_pollute_retention_indexes() {
     assert!(matches!(err, KernelError::Refused(_)), "{err:?}");
     assert_eq!(kernel.core.records.len(), records_len_before);
     assert_eq!(
-        kernel.core.retention.by_last_seq, by_last_seq_before,
-        "retention.by_last_seq must not gain phantom entries after nested settlement + outer refusal"
+        kernel.core.records.by_last_seq(),
+        &by_last_seq_before,
+        "records.by_last_seq must not gain phantom entries after nested settlement + outer refusal"
     );
     assert_eq!(
-        kernel.core.retention.live_by_bundle, live_by_bundle_before,
-        "retention.live_by_bundle must not gain phantom entries after nested settlement + outer refusal"
+        kernel.core.records.live_by_bundle(),
+        &live_by_bundle_before,
+        "records.live_by_bundle must not gain phantom entries after nested settlement + outer refusal"
     );
 
     // Case B: nested OnRefusal::Settle followed by outer transaction commit failure.
@@ -447,12 +449,14 @@ fn nested_child_settlement_does_not_pollute_retention_indexes() {
     assert!(matches!(err, KernelError::Store(_)), "{err:?}");
     assert_eq!(kernel.core.records.len(), records_len_before);
     assert_eq!(
-        kernel.core.retention.by_last_seq, by_last_seq_before,
-        "retention.by_last_seq must not gain phantom entries after nested settlement + outer commit failure"
+        kernel.core.records.by_last_seq(),
+        &by_last_seq_before,
+        "records.by_last_seq must not gain phantom entries after nested settlement + outer commit failure"
     );
     assert_eq!(
-        kernel.core.retention.live_by_bundle, live_by_bundle_before,
-        "retention.live_by_bundle must not gain phantom entries after nested settlement + outer commit failure"
+        kernel.core.records.live_by_bundle(),
+        &live_by_bundle_before,
+        "records.live_by_bundle must not gain phantom entries after nested settlement + outer commit failure"
     );
 }
 

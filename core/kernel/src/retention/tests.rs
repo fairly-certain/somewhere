@@ -152,7 +152,8 @@ fn settled_records_in_memory(kernel: &Kernel) -> usize {
 fn settled_journals_in_memory(kernel: &Kernel) -> usize {
     kernel
         .core
-        .journals
+        .records
+        .journals_map()
         .keys()
         .filter(|id| kernel.core.records.get(id).is_some_and(|r| r.settled()))
         .count()
@@ -169,8 +170,8 @@ fn settled_journals_drop_immediately_while_reads_serve_full_entries_from_sqlite(
 
     // 2a: settled journal vector is dropped from RAM immediately upon settling.
     assert!(
-        !kernel.core.journals.contains_key(&op),
-        "settled operation journal must not stay in core.journals"
+        !kernel.core.records.has_journal(&op),
+        "settled operation journal must not stay in core.records"
     );
 
     // Kernel::journal still transparently serves the full entry sequence from SQLite.
@@ -231,7 +232,7 @@ fn settled_journals_drop_immediately_while_reads_serve_full_entries_from_sqlite(
         .unwrap();
     assert_eq!(delivered, Submitted::Delivered { operation: op });
     assert!(
-        !kernel.core.journals.contains_key(&op),
+        !kernel.core.records.has_journal(&op),
         "post-settlement note must not pin journal in RAM"
     );
     assert_eq!(kernel.journal(op).len(), from_store.len() + 1);
@@ -279,7 +280,7 @@ fn bounded_settled_window_evicts_records_and_keys_while_preserving_idempotency_c
 
     assert_eq!(settled_journals_in_memory(&kernel), 0);
     assert!(
-        kernel.core.journals.contains_key(&active),
+        kernel.core.records.has_journal(&active),
         "active operation keeps its journal in RAM"
     );
     assert!(
@@ -289,9 +290,9 @@ fn bounded_settled_window_evicts_records_and_keys_while_preserving_idempotency_c
     assert_eq!(settled_records_in_memory(&kernel), 4);
     // In-memory keys are bounded to active ops (+ lifetime) + settled window.
     assert!(
-        kernel.core.keys.len() <= 4 + 2,
+        kernel.core.records.keys_len() <= 4 + 2,
         "in-memory keys grew unboundedly: {}",
-        kernel.core.keys.len()
+        kernel.core.records.keys_len()
     );
 
     let oldest = settled_ops[0];
@@ -302,11 +303,12 @@ fn bounded_settled_window_evicts_records_and_keys_while_preserving_idempotency_c
         "oldest settled op must be evicted from core.records"
     );
     assert!(
-        !kernel
+        kernel
             .core
-            .keys
-            .contains_key(&(oldest_scope.clone(), oldest_key.clone())),
-        "oldest settled op key must be evicted from core.keys"
+            .records
+            .key(&oldest_scope, &oldest_key)
+            .is_none(),
+        "oldest settled op key must be evicted from core.records.keys"
     );
 
     // Late retry of evicted op with SAME payload -> idempotent Existing.
@@ -518,9 +520,9 @@ fn default_1024_window_bounds_memory_past_1024_settled_operations_and_survives_r
     assert_eq!(settled_journals_in_memory(&kernel), 0);
     assert_eq!(settled_records_in_memory(&kernel), DEFAULT_SETTLED_WINDOW);
     assert!(
-        kernel.core.keys.len() <= DEFAULT_SETTLED_WINDOW + 2,
+        kernel.core.records.keys_len() <= DEFAULT_SETTLED_WINDOW + 2,
         "in-memory keys exceeded window: {}",
-        kernel.core.keys.len()
+        kernel.core.records.keys_len()
     );
 
     let first = ops[0];

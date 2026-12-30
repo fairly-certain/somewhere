@@ -97,11 +97,9 @@ impl ActiveLeases {
         if self.holders.contains(&op_id) {
             return true;
         }
-        self.ids.iter().any(|lease_id| {
-            core.borrowed_by
-                .get(lease_id)
-                .is_some_and(|borrowers| borrowers.contains(&op_id))
-        })
+        self.ids
+            .iter()
+            .any(|lease_id| core.records.is_borrowed_by(lease_id, op_id))
     }
 
     fn touches_record(&self, op_id: OperationId, record: &Operation) -> bool {
@@ -350,7 +348,7 @@ pub(super) fn online_operation_is_prunable(
             return Ok(false);
         }
         let keeps_evidence = decl.as_deref().is_some_and(|d| d.evidence);
-        if let Some(journal) = core.journals.get(&op_id) {
+        if let Some(journal) = core.records.journal(&op_id) {
             return Ok(journal_results_allow_prune(
                 tx,
                 journal,

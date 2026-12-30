@@ -67,7 +67,6 @@ mod allowance;
 mod end;
 pub use allowance::{GRANT_INPUT, GrantArguments};
 pub(crate) use allowance::{GRANT_OUTPUT, admit_intent_delegation};
-pub(crate) use end::step_order;
 
 /// The capability that grants a delegation.
 pub const GRANT: &str = "kernel.delegation.grant.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): the kernel's own name; forge-names is generated from the kernel, so the kernel takes no constant from it

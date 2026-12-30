@@ -84,7 +84,7 @@ impl Newest<'_> {
         if resident_after.saturating_add(1) < self.before_seq {
             let from = (Seq::new(resident_after + 1), min_operation_id());
             let to = (Seq::new(self.before_seq), min_operation_id());
-            for (_, id) in core.retention.by_last_seq.range(from..to).rev() {
+            for (_, id) in core.records.by_last_seq().range(from..to).rev() {
                 let Some(record) = core.records.get(id) else {
                     continue;
                 };

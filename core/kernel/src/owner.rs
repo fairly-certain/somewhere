@@ -147,8 +147,11 @@ impl OwnerAt {
         };
         let (owner, lease) = (lease.holder, lease.id);
         let is_releasing = if core.pending.iter().any(|(_, e)| e.operation == owner) {
-            let mut journal: Vec<crate::entry::Entry> =
-                core.journals.get(&owner).cloned().unwrap_or_default();
+            let mut journal: Vec<crate::entry::Entry> = core
+                .records
+                .journal(&owner)
+                .map(<[crate::entry::Entry]>::to_vec)
+                .unwrap_or_default();
             journal.extend(
                 core.pending
                     .iter()

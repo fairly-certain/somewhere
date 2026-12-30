@@ -500,8 +500,10 @@ pub(crate) fn compact(
         )
     };
     conclude(core, tx, &record, output, summary, now)?;
+    let (pruned_keys, pruned_key_ops) = crate::retention::prune_expired_intent_keys(core, tx, now)?;
+    core.pending_pruned_keys.extend(pruned_key_ops);
     let outbox_pruned = crate::compact::prune_outbox(tx, crate::compact::OUTBOX_RETAIN_ROWS)?;
-    Ok((deleted, outbox_pruned))
+    Ok((deleted, outbox_pruned.saturating_add(pruned_keys)))
 }
 
 /// Runs bounded incremental page reclamation on `store` once a compaction transaction

@@ -83,6 +83,7 @@ mod pipeline;
 mod pipeline_settle;
 mod preview;
 pub mod proxy;
+mod records;
 mod registry;
 pub mod replica;
 pub mod restore;

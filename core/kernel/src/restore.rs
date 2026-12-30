@@ -377,7 +377,7 @@ impl Recovery {
         if composite || record.settled() || record.result.is_some() {
             return Recovery::Settled;
         }
-        let newest = core.journals.get(&record.id).and_then(|journal| {
+        let newest = core.records.journal(&record.id).and_then(|journal| {
             journal.iter().rev().find(|e| {
                 matches!(
                     e.body,

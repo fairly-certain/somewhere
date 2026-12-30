@@ -229,7 +229,7 @@ pub(crate) fn seal(
     let Some(resource) = record.owner.and_then(|owner| resource_of(core, owner)) else {
         return Ok(None);
     };
-    let Some(seq) = core.journals.get(&record.id).and_then(|j| boundary(j)) else {
+    let Some(seq) = core.records.journal(&record.id).and_then(boundary) else {
         return Ok(None);
     };
     let epoch: i64 = tx.query_row(

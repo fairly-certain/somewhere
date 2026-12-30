@@ -177,7 +177,7 @@ pub(crate) fn active_sibling_borrower(
 /// Returns the first descendant Operation that borrowed `lease_id` and ended with an unresolved
 /// unknown outcome (F192), inspecting both committed `core.records` and uncommitted `core.pending`.
 pub(crate) fn unresolved_unknown_borrower(core: &Core, lease_id: LeaseId) -> Option<OperationId> {
-    if let Some(id) = core.borrowed_by.get(&lease_id).and_then(|borrowers| {
+    if let Some(id) = core.records.borrowed_by(&lease_id).and_then(|borrowers| {
         borrowers
             .iter()
             .copied()
@@ -304,7 +304,7 @@ fn crashed_waiting_on_children_kind(
     if core.pending_conclusions.contains_key(&record.id) {
         return None;
     }
-    let last_purpose = core.journals.get(&record.id).and_then(|journal| {
+    let last_purpose = core.records.journal(&record.id).and_then(|journal| {
         journal.iter().rev().find_map(|e| match &e.body {
             Body::Admitted(Admitted_::Wait { purpose, .. }) => purpose.as_deref(),
             Body::Accepted(_)
