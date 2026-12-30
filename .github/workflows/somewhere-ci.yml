@@ -24,11 +24,15 @@ on:
   # Rust workspace (the Rust crates, Cargo.toml, Cargo.lock, boundary.toml, fuzz) and other
   # inputs the jobs check.
   pull_request:
+    paths-ignore:
+      - ".offcut/**"
   push:
     branches:
       - main
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+    paths-ignore:
+      - ".offcut/**"
 
 permissions:
   contents: read
