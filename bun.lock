@@ -6,7 +6,7 @@
       "name": "forge-workspace",
       "devDependencies": {
         "@types/bun": "1.4.5",
-        "effect": "4.1.7",
+        "effect": "4.2.2",
         "typescript": "7.0.2",
       },
     },
@@ -14,7 +14,7 @@
       "name": "@somewhere/client",
       "version": "0.2.0",
       "dependencies": {
-        "effect": "4.1.7",
+        "effect": "4.2.2",
       },
     },
   },
