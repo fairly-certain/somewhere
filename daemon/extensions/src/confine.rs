@@ -118,6 +118,90 @@ pub enum Tier {
     Second,
 }
 
+/// Which role confinement profile governs a bundle's execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleProfile {
+    /// Standard compute provider bundle (no host binary argv actuation).
+    Compute,
+    /// Separate `IngressActuator` role carrying an explicit single-binary argv allowlist.
+    IngressActuator(sw_bundle::ingress_role::IngressActuatorProfile),
+}
+
+/// Checks whether a bundle running at `(tier, role_profile)` may invoke `argv` as an ingress
+/// actuator command. Tier-2 compute bundles are always refused, and `IngressActuator` bundles
+/// are restricted strictly to their explicit single-binary argv allowlist.
+pub fn authorize_actuator_exec(
+    tier: Tier,
+    profile: &RoleProfile,
+    argv: &[String],
+) -> Result<(), ConfineError> {
+    match (tier, profile) {
+        (Tier::Second, _) => Err(ConfineError::isolation(
+            "Tier-2 compute bundles cannot invoke IngressActuator exec",
+        )),
+        (Tier::First, RoleProfile::Compute) => Err(ConfineError::isolation(
+            "compute bundles cannot invoke IngressActuator exec; declare the separate IngressActuator role",
+        )),
+        (Tier::First, RoleProfile::IngressActuator(actuator)) => actuator
+            .authorize(argv)
+            .map_err(|e| ConfineError::isolation(e.to_string())),
+    }
+}
+
+/// Validates a bundle's host confinement matrix and `IngressActuator` role profile (plus
+/// optional actuator command `argv`) before allocating or spawning any process in `host.rs`.
+pub(crate) fn check_launch_actuator(
+    installed: &crate::installed::Installed,
+    actuator_argv: Option<&[String]>,
+) -> Result<(), ConfineError> {
+    let declares_cap = installed
+        .manifest
+        .caps()
+        .contains(&sw_bundle::role::BundleCap::IngressActuator);
+    if !declares_cap {
+        if let Some(argv) = actuator_argv {
+            authorize_actuator_exec(installed.tier(), &RoleProfile::Compute, argv)?;
+        }
+    } else {
+        if installed.manifest.ingress_role().is_none() {
+            return Err(ConfineError::isolation(
+                "ingress_actuator bundle must declare ingress_role",
+            ));
+        }
+        if installed.tier() == Tier::Second {
+            return Err(ConfineError::isolation(
+                "Tier-2 untrusted bundles cannot launch with the ingress_actuator cap",
+            ));
+        }
+        let profile = installed.manifest.ingress_actuator().ok_or_else(|| {
+            ConfineError::isolation(
+                "ingress_actuator bundle must declare an ingress_actuator binary/argv allowlist profile",
+            )
+        })?;
+        if !profile.binary.is_absolute() {
+            return Err(ConfineError::isolation(format!(
+                "ingress_actuator binary must be an absolute path, got {:?}",
+                profile.binary
+            )));
+        }
+        let role_profile = RoleProfile::IngressActuator(profile.clone());
+        match actuator_argv {
+            Some(argv) => authorize_actuator_exec(installed.tier(), &role_profile, argv)?,
+            None => {
+                if profile.allowed_argv_prefixes.is_empty() {
+                    return Err(ConfineError::isolation(
+                        "ingress_actuator bundle allowlist is empty; refusing launch",
+                    ));
+                }
+            }
+        }
+    }
+    if !cfg!(feature = "planted") {
+        Confine::check_matrix(Mechanism::here(), installed.tier(), installed.limits.any())?;
+    }
+    Ok(())
+}
+
 /// The directories of `/usr` the second tier links at the root, as a merged `/usr` has them.
 const USR_LINKS: [&str; 4] = ["lib", "lib64", "bin", "sbin"];
 

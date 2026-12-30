@@ -132,9 +132,20 @@
                 "Api-Version",
                 "1.56"
               ]
-            ],
-            "body": "eyJJZCI6ImMwIn0="
+            ]
           }
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "stream.chunk",
+        "params": {
+          "call": 7,
+          "seq": 0,
+          "bytes": "eyJJZCI6ImMwIn0="
         }
       }
     },
@@ -150,7 +161,10 @@
             "code": "outcome_unknown",
             "reason": "SW_OUTCOME_UNKNOWN",
             "message": "container create: no answer from the Docker engine",
-            "action": "create"
+            "retryable": false,
+            "provider": {
+              "action": "create"
+            }
           }
         }
       }
@@ -241,9 +255,20 @@
             "dir": "home",
             "timeout": "PT30S"
           },
-          "stdin": {
-            "inline": "eA=="
-          }
+          "stdin_stream": "run-1-5/stdin"
+        }
+      }
+    },
+    {
+      "from": "daemon",
+      "frame": {
+        "jsonrpc": "2.0",
+        "method": "stream.chunk",
+        "params": {
+          "stream": "run-1-5/stdin",
+          "seq": 0,
+          "bytes": "eA==",
+          "eof": true
         }
       }
     },
@@ -251,7 +276,7 @@
       "from": "process",
       "frame": {
         "jsonrpc": "2.0",
-        "method": "run.output",
+        "method": "stream.chunk",
         "params": {
           "call": 5,
           "seq": 0,

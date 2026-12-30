@@ -43,14 +43,12 @@ docker-bundle:
 	sum="$$( (sha256sum "$(DOCKER_BUNDLE_DIR)/sw-kind-docker" 2>/dev/null || shasum -a 256 "$(DOCKER_BUNDLE_DIR)/sw-kind-docker") | cut -d' ' -f1)"; \
 		printf '{"executable": "sw-kind-docker", "executable_sha256": "%s", "trust": "trusted"}\n' "$$sum" >"$(DOCKER_BUNDLE_DIR)/install.json"
 
-# The fake kind is an in-process library. The Fly fixture runs sw-conform and its
-# broker against a loopback HTTPS API, including provider process restarts.
+# The fake kind is an in-process library; minimal_provider exercises sw-conform end-to-end
+# against the native Rust sw-reference-provider (including OS kill/restart persistence) and
+# bundle_conformance_matrix verifies the full matrix without any TypeScript/Bun dependency.
 conform-mock:
 	cargo test --locked -p sw-provider-fake --features faults --test conformance
-	cargo build --locked -p sw-conform -p sw-broker --bins
-	SOMEWHERE_CONFORM="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/sw-conform" \
-		SOMEWHERE_BROKER="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/sw-broker" \
-		bun providers/compute/fly-machines/test/conform.ts
+	cargo test --locked -p sw-conform --test minimal_provider --test bundle_conformance_matrix
 
 RUNS ?= 3
 PROVIDER_EVAL_BIN := target/provider-eval/bin

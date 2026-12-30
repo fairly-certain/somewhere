@@ -35,6 +35,7 @@ pub mod host_wire;
 pub mod ingress_role;
 pub mod ingress_wire;
 pub mod limit;
+mod method;
 pub mod network_role;
 mod refuse;
 pub mod registry_role;
@@ -55,6 +56,7 @@ pub mod role_wire;
 pub mod serve;
 mod serve_clock;
 pub mod serve_role;
+mod serve_run;
 mod serve_transfer;
 #[cfg(feature = "testing")]
 pub mod testing;

@@ -421,23 +421,33 @@ pub(crate) async fn spawn(
     confine: &Confine,
     settings: Option<&Value>,
 ) -> Result<(Arc<Process>, mpsc::UnboundedReceiver<Incoming>), EffectError> {
+    spawn_with_actuator_argv(
+        installed, start, work, kill, broker, confine, settings, None,
+    )
+    .await
+}
+
+/// Like [`spawn`], also authorizing `actuator_argv` against the bundle's
+/// `IngressActuatorProfile` before allocating or spawning any process.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_with_actuator_argv(
+    installed: &Installed,
+    start: OperationId,
+    work: &Path,
+    kill: &crate::KillGroup,
+    broker: Option<(&dyn crate::Brokering, &str)>,
+    confine: &Confine,
+    settings: Option<&Value>,
+    actuator_argv: Option<&[String]>,
+) -> Result<(Arc<Process>, mpsc::UnboundedReceiver<Incoming>), EffectError> {
     let reference = installed.manifest.reference();
-    // Enforce the explicit Linux vs. macOS confinement matrix before allocating anything:
-    // macOS refuses Tier-2 untrusted (and scoped) starts fail-closed with
-    // SW_CONFINEMENT_UNSUPPORTED_HOST.
-    if !cfg!(feature = "planted")
-        && let Err(err) = confine::Confine::check_matrix(
-            Mechanism::here(),
-            installed.tier(),
-            installed.limits.any(),
-        )
-    {
-        return Err(failure(
+    confine::check_launch_actuator(installed, actuator_argv).map_err(|err| {
+        failure(
             Code::Failed,
             err.reason,
             format!("{reference} did not start: {}; nothing ran", err.message),
-        ));
-    }
+        )
+    })?;
     let mut acquired = Acquired::default();
     let dir = private_dir(work, start);
     let made = std::fs::create_dir_all(&dir).and_then(|()| {

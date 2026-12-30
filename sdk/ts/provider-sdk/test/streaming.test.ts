@@ -808,4 +808,178 @@ describe("Phase 2 TS Provider SDK streaming primitives", () => {
     ]);
     expect(brokerObservedClose).toBe(true);
   });
+
+  test("Protocol2Server handles BP2 stream.chunk for deps.http responses and executor.run stdin_stream", async () => {
+    const clientToServer = new PassThrough();
+    const serverToClient = new PassThrough();
+
+    const spec: ComputeProviderSpec<Record<string, unknown>, ComputeInstance> = {
+      kind: "test-bp2-stream",
+      verbs: ["inventory", "run"],
+      configSchema: { type: "object" },
+      describe: {
+        constraints: {
+          architectures: ["amd64"],
+          isolation: "container",
+          persistence: "ephemeral",
+          allocation: "enroll",
+        },
+        destinations: [
+          {
+            kind: "unix",
+            name: "engine",
+            pointer: "/socket",
+            default: "/tmp/engine.sock",
+          },
+        ],
+      },
+      configure(_cfg, ctx): ComputeInstance {
+        return {
+          async list() {
+            return {
+              resources: [],
+              coverage: [{ scope: "inventory", status: "checked", complete: true }],
+            };
+          },
+          async run(_cx, req, out) {
+            const r = await ctx.net.http("engine", {
+              method: "GET",
+              path: "/v1/stream",
+              limit: 64,
+            });
+            const stdinText = req.stdin ? Buffer.from(req.stdin).toString("utf8") : "";
+            await out.stdout(`${r.text()}|${stdinText}`);
+            return Ran.exited(0);
+          },
+        };
+      },
+    };
+
+    const server = new Protocol2Server(spec, clientToServer, serverToClient);
+    const runPromise = server.run();
+
+    const received: Array<Record<string, unknown>> = [];
+    let buf = "";
+    serverToClient.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      while (true) {
+        const idx = buf.indexOf("\n");
+        if (idx === -1) break;
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        received.push(msg);
+
+        if (msg.method === "deps.http" && typeof msg.id === "number") {
+          // Deliver response body exclusively over stream.chunk with payload on EOF.
+          clientToServer.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "stream.chunk",
+              params: { call: msg.id, seq: 0, bytes: Buffer.from("bp2-").toString("base64") },
+            }) + "\n",
+          );
+          clientToServer.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method: "stream.chunk",
+              params: {
+                call: msg.id,
+                seq: 1,
+                bytes: Buffer.from("http").toString("base64"),
+                eof: true,
+              },
+            }) + "\n",
+          );
+          clientToServer.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { answered: { status: 200, headers: [] } },
+            }) + "\n",
+          );
+        }
+      }
+    });
+
+    const waitForReply = async (id: number): Promise<Record<string, unknown>> => {
+      for (let i = 0; i < 200; i++) {
+        const found = received.find((m) => m.id === id && m.method === undefined);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error(`timed out waiting for reply ${id}`);
+    };
+
+    clientToServer.write(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "hello", params: { protocol: { min: 2, max: 2 } } }) + "\n",
+    );
+    await waitForReply(1);
+    clientToServer.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "instance.configure",
+        params: { instance: "i1", configuration: {} },
+      }) + "\n",
+    );
+    await waitForReply(2);
+
+    const runId = 3;
+    clientToServer.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: runId,
+        method: "executor.run",
+        params: {
+          instance: "i1",
+          stdin_stream: "run-1-3/stdin",
+          op: {
+            attempt: { operation: "op_1", restart: 0, fence: 0 },
+            key: createHash("sha256").update("forge-attempt:op_1:0").digest("hex").slice(0, 32),
+            daemon: { id: "d1", host: "h1" },
+            capability: "machine.exec.v1",
+          },
+          request: {
+            machine: "m1",
+            argv: ["cat"],
+            dir: "home",
+            timeout: "PT10S",
+          },
+        },
+      }) + "\n",
+    );
+    clientToServer.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "stream.chunk",
+        params: { stream: "run-1-3/stdin", seq: 0, bytes: Buffer.from("in-").toString("base64") },
+      }) + "\n",
+    );
+    clientToServer.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "stream.chunk",
+        params: {
+          stream: "run-1-3/stdin",
+          seq: 1,
+          bytes: Buffer.from("ok").toString("base64"),
+          eof: true,
+        },
+      }) + "\n",
+    );
+
+    const reply = await waitForReply(runId);
+    expect(reply.result).toEqual({ ran: { exit: 0, truncated: false } });
+    const chunks = received.filter((m) => m.method === "stream.chunk");
+    expect(chunks.length).toBe(1);
+    const outBytes = Buffer.from(
+      ((chunks[0]!.params as Record<string, unknown>).bytes as string),
+      "base64",
+    ).toString("utf8");
+    expect(outBytes).toBe("bp2-http|in-ok");
+
+    clientToServer.end();
+    await runPromise;
+  });
 });

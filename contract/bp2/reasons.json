@@ -1,0 +1,32 @@
+{
+  "_note": "Closed set of SW_* reason codes emitted or accepted across Bundle Protocol 2. Verified bidirectionally by sw-contract-guard rule P4 against core/compute/src/error.rs (reason::ALL), core/compute/src/transfer.rs (transfer::reason::ALL), and daemon/bundle/src/wire.rs (PROTOCOL_REASON and SW_OUTCOME_UNKNOWN).",
+  "reasons": [
+    {"reason":"SW_PROVIDER_ACTION_UNSUPPORTED","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_TARGET_CHANGED","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_TARGET_ABSENT","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_KEY_CONFLICT","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_RESOURCE_EXISTS","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_TIMEOUT","class":"Transient","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_RATE_LIMITED","class":"Transient","retryable":true,"source":"compute"},
+    {"reason":"SW_PROVIDER_CONFIGURATION","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_CREDENTIALS_EXPIRED","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_READ_FAILED","class":"Transient","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_FAILED","class":"Transient","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_OWNER_CONFLICT","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_PROVIDER_OWNER_REVOKED","class":"Permanent","retryable":false,"source":"compute"},
+    {"reason":"SW_BROKER_BODY_LIMIT","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_SOURCE_CHANGED","class":"Transient","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_INTEGRITY","class":"Transient","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_PATH_UNSAFE","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_CONFLICT","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_UNSUPPORTED","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_GENERATION_CHANGED","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_NO_SPACE","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_REVOKED","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_NETWORK_FORBIDDEN","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_RESUME_EXPIRED","class":"Permanent","retryable":false,"source":"transfer"},
+    {"reason":"SW_TRANSFER_IDLE_TIMEOUT","class":"Transient","retryable":false,"source":"transfer"},
+    {"reason":"SW_EXTENSION_PROTOCOL","class":"Permanent","retryable":false,"source":"bundle"},
+    {"reason":"SW_OUTCOME_UNKNOWN","class":"Transient","retryable":false,"source":"bundle"}
+  ]
+}

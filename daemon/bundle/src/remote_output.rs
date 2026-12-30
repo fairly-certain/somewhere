@@ -11,8 +11,8 @@ use sw_compute::{Action, Clock, ExecChunk, ExecStream, MachineState, ProviderErr
 use sw_kernel_types::EffectFuture;
 
 use super::{Class, Written, bounded, decode};
-use crate::frame::{CallError, StreamItem, StreamReceiver};
-use crate::wire::{self, Part, WireRan, method};
+use crate::frame::{CallError, StreamItem, StreamReceiver, StreamTracker};
+use crate::wire::{self, Method, Part, WireRan, method};
 
 /// What a run's first message said.
 pub(crate) enum First {
@@ -32,7 +32,7 @@ pub(crate) struct RunOutput {
     clock: Arc<dyn Clock>,
     attempt: Option<Arc<sw_kernel_types::AttemptBudget>>,
     buffered: VecDeque<ExecChunk>,
-    seq: u64,
+    tracker: StreamTracker,
     truncated: bool,
     done: bool,
     /// Whether its failures pass the text rule: a third party's run (K4).
@@ -58,7 +58,7 @@ impl RunOutput {
             clock,
             attempt,
             buffered: VecDeque::new(),
-            seq: 0,
+            tracker: StreamTracker::default(),
             truncated: false,
             done: false,
             third_party: false,
@@ -108,25 +108,30 @@ impl RunOutput {
         }
     }
 
-    fn chunk(&mut self, part: Value) -> Result<(), ProviderError> {
-        let part: Part = decode(method::OUTPUT, part)?;
-        if part.seq != self.seq {
-            return Err(wire::protocol_error(format!(
-                "output part {} came where part {} was due",
-                part.seq, self.seq
-            )));
+    fn chunk(&mut self, part: Value) -> Result<bool, ProviderError> {
+        let part: Part = decode(Method::StreamChunk.name(), part)?;
+        let is_eof = self
+            .tracker
+            .accept(&part)
+            .map_err(|msg| wire::protocol_error(format!("output stream: {msg}")))?;
+        let had_bytes = !part.bytes.0.is_empty();
+        if had_bytes {
+            self.buffered.push_back(match part.out.as_deref() {
+                Some("stderr") => ExecChunk::Stderr(part.bytes.0),
+                _ => ExecChunk::Stdout(part.bytes.0),
+            });
         }
-        self.seq += 1;
-        self.buffered.push_back(match part.out.as_deref() {
-            Some("stderr") => ExecChunk::Stderr(part.bytes.0),
-            _ => ExecChunk::Stdout(part.bytes.0),
-        });
-        Ok(())
+        // Keep `self.output` open until `answered_as_sent` drains it (or the peer closes it)
+        // so duplicate EOF or late chunks arriving before the RPC answer are rejected.
+        Ok(had_bytes || !is_eof)
     }
 
     fn stream_item(&mut self, item: Option<StreamItem>) -> Result<(), ProviderError> {
         match item {
-            Some(StreamItem::Item(part)) => self.chunk(part),
+            Some(StreamItem::Item(part)) => {
+                self.chunk(part)?;
+                Ok(())
+            }
             Some(StreamItem::Overflowed) => {
                 self.truncated = true;
                 self.output = None;
@@ -162,7 +167,9 @@ impl RunOutput {
         if let Some(mut output) = self.output.take() {
             loop {
                 match output.try_recv() {
-                    Ok(StreamItem::Item(part)) => self.chunk(part)?,
+                    Ok(StreamItem::Item(part)) => {
+                        self.chunk(part)?;
+                    }
                     Ok(StreamItem::Overflowed) => {
                         self.truncated = true;
                         break;
@@ -226,9 +233,11 @@ impl RunOutput {
                     tokio::select! {
                         biased;
                         item = output.recv() => match item {
-                            Some(StreamItem::Item(part)) => {
-                                Some(self.chunk(part).map(|()| First::Output))
-                            }
+                            Some(StreamItem::Item(part)) => match self.chunk(part) {
+                                Ok(true) => Some(Ok(First::Output)),
+                                Ok(false) => None,
+                                Err(err) => Some(Err(err)),
+                            },
                             Some(StreamItem::Overflowed) => {
                                 self.truncated = true;
                                 self.output = None;
@@ -306,5 +315,104 @@ impl RunOutput {
 impl ExecStream for RunOutput {
     fn next(&mut self) -> EffectFuture<'_, Option<Result<ExecChunk, ProviderError>>> {
         Box::pin(self.next_chunk())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Conn;
+    use serde_json::json;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    async fn run_with_frames(frames: &[&str]) -> Result<Vec<ExecChunk>, ProviderError> {
+        let (host_side, peer_side) = tokio::io::duplex(1 << 16);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (conn, _inbox) = Conn::open(BufReader::new(host_read), host_write);
+        let (peer_read, mut peer_write) = tokio::io::split(peer_side);
+        let mut peer_read = BufReader::new(peer_read);
+
+        let id = conn.reserve();
+        let receiver = conn.listen(&crate::frame::Listen::Call(id));
+        let pending = conn
+            .call_as(id, Method::ExecutorRun.name(), json!({}))
+            .expect("call");
+
+        let mut raw = String::new();
+        for f in frames {
+            raw.push_str(f);
+            raw.push('\n');
+        }
+        raw.push_str(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"ran\":{{\"exit\":0,\"truncated\":false}}}}}}\n"
+        ));
+        let _req = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut line = String::new();
+            let _ = peer_read.read_line(&mut line).await;
+            peer_write.write_all(raw.as_bytes()).await.unwrap();
+            peer_write
+        });
+
+        let mut output = RunOutput {
+            output: Some(receiver),
+            pending: Box::pin(pending),
+            written: None,
+            class: Class::Read,
+            bundle: "test".into(),
+            clock: Arc::new(sw_compute::SystemClock),
+            attempt: None,
+            buffered: VecDeque::new(),
+            tracker: StreamTracker::default(),
+            truncated: false,
+            done: false,
+            third_party: false,
+        };
+        let mut chunks = Vec::new();
+        while let Some(item) = output.next_chunk().await {
+            chunks.push(item?);
+        }
+        Ok(chunks)
+    }
+
+    #[tokio::test]
+    async fn output_eof_delivers_payload_and_rejects_gap_or_late_chunk() {
+        let ok = run_with_frames(&[
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":0,"out":"stdout","bytes":"aGk="}}"#,
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":1,"out":"stdout","bytes":"IQ==","eof":true}}"#,
+        ])
+        .await
+        .expect("payload on eof");
+        assert_eq!(
+            ok,
+            vec![
+                ExecChunk::Stdout(b"hi".to_vec()),
+                ExecChunk::Stdout(b"!".to_vec()),
+                ExecChunk::Exit(0),
+            ]
+        );
+
+        let gap = run_with_frames(&[
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":2,"eof":true}}"#,
+        ])
+        .await
+        .expect_err("gap on eof must fail");
+        assert!(gap.to_string().contains("where 0 was due"), "{gap}");
+
+        let dup = run_with_frames(&[
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":0,"out":"stdout","bytes":"YQ==","eof":true}}"#,
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":1,"eof":true}}"#,
+        ])
+        .await
+        .expect_err("duplicate eof must fail");
+        assert!(dup.to_string().contains("after EOF"), "{dup}");
+
+        let late = run_with_frames(&[
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":0,"eof":true}}"#,
+            r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":1,"seq":1,"out":"stdout","bytes":"bGF0ZQ=="}}"#,
+        ])
+        .await
+        .expect_err("late chunk after eof must fail");
+        assert!(late.to_string().contains("after EOF"), "{late}");
     }
 }

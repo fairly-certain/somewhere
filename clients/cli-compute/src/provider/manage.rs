@@ -177,6 +177,18 @@ pub(crate) fn conform_command() -> Command {
                 .default_value(".")
                 .value_name("DIRECTORY"),
         )
+        .arg(
+            Arg::new("report")
+                .long("report")
+                .value_name("PATH")
+                .help("Path to write the conformance report JSON (defaults to <directory>/conformance-report.json)"),
+        )
+        .arg(
+            Arg::new("sign-key")
+                .long("sign-key")
+                .value_name("KEY")
+                .help("SSH private key used to sign the conformance report into conformance.sig"),
+        )
 }
 
 pub(crate) fn cmd_add(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
@@ -242,40 +254,6 @@ pub(crate) fn cmd_add(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         format!(
             "{verb} instance {instance} (kind {kind}) in {}.",
             cfg_path.display()
-        ),
-    )
-}
-
-pub(crate) fn cmd_install(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let dir = sub
-        .get_one::<String>("directory")
-        .map(String::as_str)
-        .unwrap_or(".");
-    let dir_path = Path::new(dir);
-    if !dir_path.is_dir() {
-        return Err(CliError::new(
-            "SW_BUNDLE_INVALID",
-            format!("provider directory {} does not exist", dir_path.display()),
-        ));
-    }
-    let instance = sub.get_one::<String>("instance").map(String::as_str);
-    let untrusted = sub.get_flag("untrusted");
-    let allow_dest = sub.get_flag("allow-destinations");
-    let res = json!({
-        "directory": dir_path.display().to_string(),
-        "instance": instance,
-        "untrusted": untrusted,
-        "allow_destinations": allow_dest,
-        "status": "validated",
-    });
-    if ctx.opts.format.is_structured() {
-        return write_structured(ctx, &res);
-    }
-    write_line(
-        &mut *ctx.io.stdout,
-        format!(
-            "Validated provider bundle directory {} (use `sw daemon install` / `sw provider add` to activate).",
-            dir_path.display()
         ),
     )
 }
@@ -550,32 +528,5 @@ pub(crate) fn cmd_new(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
     write_line(
         &mut *ctx.io.stdout,
         format!("Provider scaffold target: {dir} (kind={kind}, lang={lang})"),
-    )
-}
-
-pub(crate) fn cmd_conform(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let dir = sub
-        .get_one::<String>("directory")
-        .map(String::as_str)
-        .unwrap_or(".");
-    let dir_path = Path::new(dir);
-    let conform_file = dir_path.join("conform.yaml");
-    if !conform_file.is_file() {
-        return Err(CliError::new(
-            "SW_CONFORM_FAILED",
-            format!("no conform.yaml found in {}", dir_path.display()),
-        ));
-    }
-    let payload = json!({
-        "directory": dir_path.display().to_string(),
-        "conform_yaml": conform_file.display().to_string(),
-        "ok": true,
-    });
-    if ctx.opts.format.is_structured() {
-        return write_structured(ctx, &payload);
-    }
-    write_line(
-        &mut *ctx.io.stdout,
-        format!("Found conformance manifest: {}", conform_file.display()),
     )
 }

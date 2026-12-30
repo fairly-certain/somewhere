@@ -271,11 +271,16 @@ impl RoleServeState {
                 if let Ok(part) = serde_json::from_value::<Part>(notice.params)
                     && let Some(stream) = part.stream.clone()
                 {
-                    crate::remote_exchange::stage_stream_part(
-                        &mut lock(&self.streams),
-                        stream,
-                        part,
-                    );
+                    let mut streams = lock(&self.streams);
+                    let len = part.bytes.0.len();
+                    let cur: usize = streams
+                        .values()
+                        .flat_map(|v| v.iter())
+                        .map(|p| p.bytes.0.len())
+                        .sum();
+                    if cur.saturating_add(len) <= (128 << 20) {
+                        streams.entry(stream).or_default().push(part);
+                    }
                 }
             }
             _ => {}
@@ -326,7 +331,7 @@ impl RoleServeState {
             *lock(&self.broker) = Some(path.clone());
             set_broker(path);
         }
-        if !(min..=max).contains(&PROTOCOL) {
+        if !(min..=max).contains(&PROTOCOL) || !frame::SUPPORTED.contains(&PROTOCOL) {
             return Err(RpcError {
                 code: frame::FAILED,
                 message: format!("this role bundle speaks host protocol {PROTOCOL} only"),

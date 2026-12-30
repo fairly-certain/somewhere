@@ -14,6 +14,9 @@ use std::process::Command;
 
 use sw_contract_guard::{BaselineEntry, Options, Report, Severity, canonicalize_openapi_yaml, run};
 
+#[path = "planted_bp2.rs"]
+mod planted_bp2;
+
 const BASE_OPENAPI: &str = r#"openapi: 3.0.3
 info:
   title: Fixture

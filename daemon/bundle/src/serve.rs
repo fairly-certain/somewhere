@@ -4,27 +4,27 @@
 //! `<executable> manifest <dir>`, so the manifest comes from the code.
 //!
 //! [`serve`] reads frames from standard input, builds each configured instance through the
-//! kind's real [`Factory`] with the wire [`Deps`], and calls the trait each method names. The
-//! wire dependencies are a clock that reads the daemon's, as each request carries it, and an
-//! HTTP client for Unix sockets that asks the daemon for every exchange with `deps.http`: the
-//! process opens no socket itself. Each call runs in its own task, which a `cancel` that names
-//! it drops.
+//! kind's real [`Factory`] with the wire [`Deps`], and dispatches exhaustively on
+//! [`Method`]. The wire dependencies are a clock that reads the daemon's, as each request
+//! carries it, and an HTTP client for Unix sockets that asks the daemon for every exchange
+//! with `deps.http`: the process opens no socket itself. Each call runs in its own task,
+//! which a `cancel` that names it drops.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::Digest as _;
 use sw_compute::{
-    AllocationRequest, CaptureRequest, Deps, ExecChunk, Factory, HttpRequest, HttpResponse,
-    Instance, InstanceConfig, InstanceId, InventoryQuery, ProcessError, ProviderError,
-    ProviderRefusal, RunReply, RunRequest, TransitionRequest, UnixHttp, reason,
+    AllocationRequest, CaptureRequest, Deps, Factory, HttpRequest, HttpResponse, Instance,
+    InstanceConfig, InstanceId, InventoryQuery, ProcessError, ProviderError, ProviderRefusal,
+    RunRequest, TransitionRequest, UnixHttp, reason,
 };
 use sw_kernel_types::EffectFuture;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 pub use crate::serve_clock::DaemonClock;
@@ -33,11 +33,11 @@ pub use crate::serve_role::{
     serve_roles, serve_roles_with, serve_ticket, serve_ticket_with,
 };
 
-use crate::frame::{self, CallError, Conn, Incoming, Notice, RpcError};
+use crate::frame::{self, Conn, Incoming, Notice, RpcError};
 use crate::role::{self, Role};
 use crate::wire::{
-    self, Asked, Bytes, PART, PROTOCOL, Part, WireClock, WireDisposition, WireLookup, WireOp,
-    WireRan, WireStdin, WireTrace, method, verb_name,
+    self, Asked, Method, PROTOCOL, Part, WireClock, WireDisposition, WireLookup, WireOp, WireTrace,
+    verb_name,
 };
 
 /// The broker's socket the host named in hello: the process's route to its HTTPS destinations
@@ -101,19 +101,29 @@ impl UnixHttp for Client {
     }
 }
 
+/// Per-stream stdin queue fed by `stream.chunk` notices until `eof: true` or `cancel`.
+#[derive(Default)]
+pub(crate) struct StdinQueue {
+    pub(crate) chunks: VecDeque<Part>,
+    pub(crate) bytes: usize,
+    pub(crate) overflowed: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) notify: Arc<Notify>,
+}
+
 /// Everything one process serves.
 struct State {
     factory: Factory,
     digest: String,
+    host_protocol: (i64, i64),
     conn: Conn,
     clock: Arc<DaemonClock>,
     instances: Mutex<BTreeMap<InstanceId, Instance>>,
     calls: Mutex<HashMap<i64, AbortHandle>>,
-    /// The parts of each streamed standard input, by token, as they came.
-    stdin: Mutex<HashMap<String, Vec<Part>>>,
+    stdin: Mutex<HashMap<String, StdinQueue>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -181,12 +191,20 @@ where
 {
     let (manifest, _) = role::manifest(&factory, role);
     let digest = role::digest(&manifest).map_err(|e| e.to_string())?;
+    let proto_min = manifest
+        .pointer("/host_protocol/min")
+        .and_then(Value::as_i64)
+        .unwrap_or(PROTOCOL);
+    let proto_max = manifest
+        .pointer("/host_protocol/max")
+        .and_then(Value::as_i64)
+        .unwrap_or(PROTOCOL);
     let (conn, mut inbox) = Conn::open(BufReader::new(reader), writer);
-    // A serve that ends, or is dropped, closes its side, as a process that exits does.
     let _closing = Closing(conn.clone());
     let state = Arc::new(State {
         factory,
         digest,
+        host_protocol: (proto_min, proto_max),
         conn: conn.clone(),
         clock: Arc::default(),
         instances: Mutex::default(),
@@ -202,8 +220,6 @@ where
             },
             request = inbox.requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
-                // Every notice the daemon sent before this request is read first: a streamed
-                // input's parts come before its run.
                 while let Ok(notice) = inbox.notices.try_recv() {
                     state.notice(notice);
                 }
@@ -219,7 +235,6 @@ where
     }
 }
 
-/// Closes the connection when the serve ends.
 struct Closing(Conn);
 
 impl Drop for Closing {
@@ -230,22 +245,34 @@ impl Drop for Closing {
 
 impl State {
     fn notice(&self, notice: Notice) {
-        match notice.method.as_str() {
-            method::CANCEL => {
+        match Method::of(&notice.method) {
+            Some(Method::Cancel) => {
                 if let Some(call) = notice.params["call"].as_i64()
                     && let Some(task) = lock(&self.calls).remove(&call)
                 {
                     task.abort();
                 }
                 if let Some(stream) = notice.params["stream"].as_str() {
-                    lock(&self.stdin).remove(stream);
+                    crate::serve_run::cancel_stdin(&self.stdin, stream);
                 }
             }
-            method::STDIN => {
+            Some(Method::StreamChunk) => {
                 if let Ok(part) = serde_json::from_value::<Part>(notice.params)
                     && let Some(stream) = part.stream.clone()
                 {
-                    crate::remote_exchange::stage_stream_part(&mut lock(&self.stdin), stream, part);
+                    let mut stdin = lock(&self.stdin);
+                    let queue = stdin.entry(stream).or_default();
+                    if queue.cancelled || queue.overflowed {
+                        return;
+                    }
+                    let next_bytes = queue.bytes.saturating_add(part.bytes.0.len());
+                    if next_bytes > crate::remote_stdin::MAX_STREAMED_STDIN_BYTES {
+                        queue.overflowed = true;
+                    } else {
+                        queue.bytes = next_bytes;
+                        queue.chunks.push_back(part);
+                    }
+                    queue.notify.notify_waiters();
                 }
             }
             _ => {}
@@ -257,10 +284,10 @@ impl State {
             self.clock.observe(clock);
         }
         let id = request.id;
-        let answer = match request.method.as_str() {
-            frame::HELLO => Some(self.hello(&request.params)),
-            frame::PROBE => Some(Ok(json!({"ready": true}))),
-            method::CONFIGURE => Some(
+        let answer = match Method::of(&request.method) {
+            Some(Method::Hello) => Some(self.hello(&request.params)),
+            Some(Method::Probe) => Some(Ok(json!({"ready": true}))),
+            Some(Method::InstanceConfigure) => Some(
                 self.configure(&request.params)
                     .map_err(|e| wire::failure(&e)),
             ),
@@ -306,15 +333,20 @@ impl State {
             *BROKER.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(std::path::PathBuf::from(socket));
         }
-        if !(min..=max).contains(&PROTOCOL) {
+        let (m_min, m_max) = self.host_protocol;
+        let lo = min.max(*frame::SUPPORTED.start()).max(m_min);
+        let hi = max.min(*frame::SUPPORTED.end()).min(m_max);
+        if lo > hi || !(lo..=hi).contains(&PROTOCOL) {
             return Err(RpcError {
                 code: frame::FAILED,
-                message: format!("this provider speaks host protocol {PROTOCOL} only"),
+                message: format!(
+                    "negotiated host protocol outside manifest bounds {m_min}..={m_max} (host offered {min}..={max})"
+                ),
                 data: None,
             });
         }
         Ok(json!({
-            "protocol": PROTOCOL,
+            "protocol": hi,
             "bundle": self.digest,
             "capabilities": [],
             "provider": {
@@ -389,53 +421,72 @@ impl State {
         let answer = |v: Result<Value, serde_json::Error>| {
             v.map_err(|e| wire::protocol_error(format!("the answer does not encode: {e}")))
         };
-        match request.method.as_str() {
-            method::INVENTORY => {
+        let Some(method) = Method::of(&request.method) else {
+            return Err(wire::protocol_error(format!(
+                "{} is not a method this process serves",
+                request.method
+            )));
+        };
+        match method {
+            Method::InventoryObserve => {
                 let query: InventoryQuery = param(p, "query")?;
                 let inventory = instance.inventory.ok_or_else(|| missing("inventory"))?;
                 answer(serde_json::to_value(inventory.observe(query).await?))
             }
-            method::ALLOCATE => {
-                let op = param::<WireOp>(p, "op")?.context()?;
+            Method::AllocatorApply => {
+                let wire_op: WireOp = param(p, "op")?;
                 let request: AllocationRequest = param(p, "request")?;
+                let req_gen = match &request {
+                    AllocationRequest::Delete { generation, .. } => Some(generation),
+                    AllocationRequest::Create { .. } => None,
+                };
+                wire_op.check_expected_generation(req_gen)?;
+                let op = wire_op.context()?;
                 let allocator = instance.allocator.ok_or_else(|| missing("allocator"))?;
                 let plan = allocator.plan(request)?;
                 answer(serde_json::to_value(allocator.apply(&op, plan).await?))
             }
-            method::TRANSITION => {
-                let op = param::<WireOp>(p, "op")?.context()?;
+            Method::LifecycleTransition => {
+                let wire_op: WireOp = param(p, "op")?;
                 let request: TransitionRequest = param(p, "request")?;
+                wire_op.check_expected_generation(request.generation.as_ref())?;
+                let op = wire_op.context()?;
                 let lifecycle = instance.lifecycle.ok_or_else(|| missing("lifecycle"))?;
                 answer(serde_json::to_value(
                     lifecycle.transition(&op, request).await?,
                 ))
             }
-            method::ADOPT => {
+            Method::LifecycleAdopt => {
                 let op = param::<WireOp>(p, "op")?.context()?;
                 let resource: String = param(p, "resource")?;
                 let lifecycle = instance.lifecycle.ok_or_else(|| missing("lifecycle"))?;
                 lifecycle.adopt(&op, &resource).await?;
                 Ok(json!({}))
             }
-            method::RUN => {
+            Method::ExecutorRun => {
                 let op = param::<WireOp>(p, "op")?.context()?;
                 let mut request: RunRequest = param(p, "request")?;
-                if let Some(stdin) = p.get("stdin").filter(|s| !s.is_null()) {
-                    let stdin: WireStdin = serde_json::from_value(stdin.clone())
-                        .map_err(|e| wire::protocol_error(format!("the request's stdin: {e}")))?;
-                    request.stdin = Some(self.stdin(stdin)?);
+                if let Some(stream) = p.get("stdin_stream").and_then(Value::as_str) {
+                    let collected = self.collect_stdin(stream).await?;
+                    request.stdin = (!collected.is_empty()).then_some(collected);
                 }
                 let executor = instance.executor.ok_or_else(|| missing("executor"))?;
                 self.run(id, &op, executor.as_ref(), request).await
             }
-            method::CAPTURE => {
-                let op = param::<WireOp>(p, "op")?.context()?;
+            Method::CapturesApply => {
+                let wire_op: WireOp = param(p, "op")?;
                 let request: CaptureRequest = param(p, "request")?;
+                let req_gen = match &request {
+                    CaptureRequest::Capture { generation, .. } => generation.as_ref(),
+                    CaptureRequest::Restore { .. } | CaptureRequest::Retire { .. } => None,
+                };
+                wire_op.check_expected_generation(req_gen)?;
+                let op = wire_op.context()?;
                 let captures = instance.captures.ok_or_else(|| missing("captures"))?;
                 captures.plan(&request)?;
                 answer(serde_json::to_value(captures.apply(&op, request).await?))
             }
-            method::EXPORT => {
+            Method::CapturesExport => {
                 let op = param::<WireOp>(p, "op")?.context()?;
                 let capture = p.get("capture").cloned().unwrap_or(Value::Null);
                 let into: String = param(p, "into")?;
@@ -444,7 +495,7 @@ impl State {
                     captures.export(&op, &capture, Path::new(&into)).await?,
                 ))
             }
-            method::IMPORT => {
+            Method::CapturesImport => {
                 let op = param::<WireOp>(p, "op")?.context()?;
                 let from: String = param(p, "from")?;
                 let captures = instance.captures.ok_or_else(|| missing("captures"))?;
@@ -452,7 +503,7 @@ impl State {
                     captures.import(&op, Path::new(&from)).await?,
                 ))
             }
-            method::LOOKUP => {
+            Method::Lookup => {
                 let at = param::<WireLookup>(p, "at")?.context()?;
                 let asked: Asked = serde_json::from_value(p.clone())
                     .map_err(|e| wire::protocol_error(format!("the lookup's request: {e}")))?;
@@ -476,71 +527,73 @@ impl State {
                 };
                 answer(serde_json::to_value(WireDisposition::from(disposition)))
             }
-            method::READY => {
+            Method::ReadyCheck => {
                 let step: String = param(p, "step")?;
                 let ready = instance
                     .ready
                     .ok_or_else(|| missing("readiness checklist"))?;
                 answer(serde_json::to_value(ready.check(&step).await?))
             }
-            method::ECONOMICS => {
+            Method::EconomicsObserve => {
                 let economics = instance.economics.ok_or_else(|| missing("economics"))?;
                 answer(serde_json::to_value(economics.observe().await?))
             }
-            method::PREVIEW => {
+            Method::PreviewResolve => {
                 let machine: String = param(p, "machine")?;
                 let port: u16 = param(p, "port")?;
                 let preview = instance.preview.ok_or_else(|| missing("preview"))?;
                 answer(serde_json::to_value(preview.resolve(&machine, port).await?))
             }
-            method::TRANSFER_STAT
-            | method::TRANSFER_DOWNLOAD_RANGE
-            | method::TRANSFER_STAGE_WRITE
-            | method::TRANSFER_COMMIT_STAGED
-            | method::TRANSFER_ABORT_STAGED => {
-                crate::serve_transfer::dispatch(&instance, request.method.as_str(), p).await
+            Method::TransferStat
+            | Method::TransferDownloadRange
+            | Method::TransferStageWriteRange
+            | Method::TransferCommitStaged
+            | Method::TransferAbortStaged => {
+                crate::serve_transfer::dispatch(&instance, method.name(), p).await
             }
-            other => Err(wire::protocol_error(format!(
-                "{other} is not a method this process serves"
+            Method::Hello
+            | Method::Probe
+            | Method::InstanceConfigure
+            | Method::Cancel
+            | Method::Ask
+            | Method::DepsHttp
+            | Method::StreamChunk
+            | Method::Invoke
+            | Method::TicketResolve
+            | Method::TicketRead
+            | Method::TicketSearch
+            | Method::TicketLink
+            | Method::TicketLookup
+            | Method::CodeResolve
+            | Method::CodeBranch
+            | Method::CodePropose
+            | Method::CodeChanges
+            | Method::CodePipelines
+            | Method::CodeLookup
+            | Method::RegistryResolve
+            | Method::RegistryObserve
+            | Method::RegistryPublish
+            | Method::RegistryPublishPart
+            | Method::RegistryLookup
+            | Method::IngressInspect
+            | Method::IngressExpose
+            | Method::IngressVerify
+            | Method::IngressRevoke
+            | Method::IngressLookup
+            | Method::HostView
+            | Method::HostInvoke
+            | Method::HostCursorRead
+            | Method::HostCursorAck => Err(wire::protocol_error(format!(
+                "{} is not a method this compute process serves",
+                method.name()
             ))),
         }
     }
 
-    /// A streamed input's whole bytes, checked against its size and digest.
-    fn stdin(&self, stdin: WireStdin) -> Result<Vec<u8>, ProviderError> {
-        let (stream, size, sha256) = match stdin {
-            WireStdin::Inline(bytes) => return Ok(bytes.0),
-            WireStdin::Streamed {
-                stream,
-                bytes,
-                sha256,
-            } => (stream, bytes, sha256),
-        };
-        let mut parts = lock(&self.stdin).remove(&stream).unwrap_or_default();
-        parts.sort_by_key(|p| p.seq);
-        let mut whole = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-        for (n, part) in parts.into_iter().enumerate() {
-            if part.seq != n as u64 {
-                return Err(wire::protocol_error(format!(
-                    "the input {stream} is missing its part {n}; nothing ran"
-                )));
-            }
-            whole.extend(part.bytes.0);
-        }
-        let digest: String = sha2::Sha256::digest(&whole)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if whole.len() as u64 != size || digest != sha256 {
-            return Err(wire::protocol_error(format!(
-                "the input {stream} came as {} bytes with the SHA-256 {digest}, not {size} with {sha256}; nothing ran",
-                whole.len()
-            )));
-        }
-        Ok(whole)
+    async fn collect_stdin(&self, stream: &str) -> Result<Vec<u8>, ProviderError> {
+        crate::serve_run::collect_stdin(&self.stdin, stream).await
     }
 
-    /// Runs a command and streams its output as `run.output` parts, then answers its exit.
     async fn run(
         &self,
         id: i64,
@@ -548,54 +601,6 @@ impl State {
         executor: &dyn sw_compute::Executor,
         request: RunRequest,
     ) -> Result<Value, ProviderError> {
-        let encoded = |ran: WireRan| {
-            serde_json::to_value(ran)
-                .map_err(|e| wire::protocol_error(format!("the answer does not encode: {e}")))
-        };
-        let mut session = match executor.run(op, request).await? {
-            RunReply::NotRunning { state } => return encoded(WireRan::NotRunning { state }),
-            RunReply::Ran(session) => session,
-        };
-        if let Some(attach) = session.attach {
-            return encoded(WireRan::Attach(attach));
-        }
-        let mut seq = 0u64;
-        let mut truncated = false;
-        loop {
-            let (out, bytes) = match session.stream.next().await {
-                Some(Ok(ExecChunk::Stdout(bytes))) => ("stdout", bytes),
-                Some(Ok(ExecChunk::Stderr(bytes))) => ("stderr", bytes),
-                Some(Ok(ExecChunk::Truncated)) => {
-                    truncated = true;
-                    continue;
-                }
-                Some(Ok(ExecChunk::Exit(exit))) => {
-                    return encoded(WireRan::Ran { exit, truncated });
-                }
-                Some(Err(error)) => return Err(error),
-                None => {
-                    return Err(ProviderError::Failed {
-                        reason: reason::SW_PROVIDER_READ_FAILED,
-                        message: "the command's output ended with no exit status".into(),
-                    });
-                }
-            };
-            for chunk in bytes.chunks(PART) {
-                let part = Part {
-                    call: Some(id),
-                    stream: None,
-                    seq,
-                    out: Some(out.into()),
-                    bytes: Bytes(chunk.to_vec()),
-                };
-                seq += 1;
-                self.conn
-                    .notify_waiting(method::OUTPUT, json!(part))
-                    .await
-                    .map_err(|e: CallError| {
-                        wire::protocol_error(format!("the output was not sent: {e}"))
-                    })?;
-            }
-        }
+        crate::serve_run::run_command(&self.conn, id, op, executor, request).await
     }
 }

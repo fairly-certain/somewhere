@@ -17,7 +17,7 @@
 //! - **The daemon's answer.** The daemon's instance ID is the provider of every observation
 //!   and receipt, and the bundle's Generation sits in each observation's native answer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,8 +45,8 @@ use crate::frame::{CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError};
 use crate::limit::{Busy, Calls, Limit, READ_WAIT};
 use crate::role::{AllowedSocket, Provider};
 use crate::wire::{
-    self, Asked, Bytes, HTTP_LIMIT, PART, WireDisposition, WireHttp, WireHttpAnswer, WireLookup,
-    WireOp, WirePart, WireProcessError, method,
+    self, Asked, HTTP_LIMIT, Method, WireDisposition, WireHttp, WireHttpAnswer, WireLookup, WireOp,
+    WireProcessError, method,
 };
 
 /// How long a lookup waits, in all, for the process to serve again after it died.
@@ -102,7 +102,6 @@ pub(crate) struct Flight {
     pub(crate) instance: InstanceId,
     pub(crate) deadline: Option<Timestamp>,
     pub(crate) transfers: HashMap<String, (PathBuf, Direction)>,
-    pub(crate) rests: HashMap<String, VecDeque<Vec<u8>>>,
     /// Set when the call ends: every exchange it still waits on answers that it ended.
     pub(crate) ended: watch::Sender<bool>,
 }
@@ -324,21 +323,16 @@ impl Session {
         }
     }
 
-    /// Serves one request the process of `epoch` sent: `deps.http` or `deps.http.part`.
+    /// Serves one request the process of `epoch` sent: `deps.http`.
     /// Answers false for any other method, which the caller answers.
     pub fn serve(&self, epoch: u64, request: &Incoming) -> bool {
         let link = self.shared.link.borrow().clone();
         let Some(link) = link.filter(|l| l.epoch == epoch) else {
-            return matches!(request.method.as_str(), method::HTTP | method::HTTP_PART);
+            return request.method == method::HTTP;
         };
         match request.method.as_str() {
             method::HTTP => {
                 self.shared.http(&link, request.clone());
-                true
-            }
-            method::HTTP_PART => {
-                let answer = self.shared.part(epoch, &request.params);
-                let _ = link.conn.answer(request.id, answer);
                 true
             }
             _ => false,
@@ -491,13 +485,21 @@ impl Drop for Written {
 }
 
 /// What a call sends: its method and parameters, its transfer handles, whether it listens
-/// for output, and the standard input it streams first.
+/// for output, and optional pre-populated stdin to stream on `stream.chunk` right after opening
+/// the call.
 pub(crate) struct Request {
     pub(crate) method: &'static str,
     pub(crate) params: Map<String, Value>,
     pub(crate) transfers: Vec<(String, PathBuf, Direction)>,
     pub(crate) output: bool,
     pub(crate) stdin: Option<Vec<u8>>,
+    pub(crate) stdin_stream: bool,
+}
+
+/// Handle returned alongside `RunOutput` when `executor.run` opens a bidirectional stream.
+pub(crate) struct StdinLink {
+    pub(crate) conn: Conn,
+    pub(crate) token: String,
 }
 
 /// A call's answer, and what it holds while a run's output still comes.
@@ -565,7 +567,7 @@ impl Shared {
         instance: &InstanceId,
         class: Class,
         mut request: Request,
-    ) -> Result<(Answered, Option<RunOutput>), ProviderError> {
+    ) -> Result<(Answered, Option<(RunOutput, Option<StdinLink>)>), ProviderError> {
         if !self.third_party {
             return self.exchange(instance, class, request).await;
         }
@@ -578,9 +580,9 @@ impl Shared {
                 Answered {
                     value: crate::text::answer(&bundle, answered.value)?,
                 },
-                output.map(|mut output| {
+                output.map(|(mut output, stdin)| {
                     output.third_party = true;
-                    output
+                    (output, stdin)
                 }),
             )),
             Err(error) => Err(error),
@@ -593,7 +595,7 @@ impl Shared {
         instance: &InstanceId,
         class: Class,
         request: Request,
-    ) -> Result<(Answered, Option<RunOutput>), ProviderError> {
+    ) -> Result<(Answered, Option<(RunOutput, Option<StdinLink>)>), ProviderError> {
         let action = class.action();
         let clock = self.clock(instance);
         let wait_cap = match class {
@@ -654,13 +656,17 @@ impl Shared {
                         .iter()
                         .map(|(h, p, d)| (h.clone(), (p.clone(), *d)))
                         .collect(),
-                    rests: HashMap::new(),
                     ended,
                 },
             );
             let mut params = request.params.clone();
             params.insert("instance".into(), json!(instance));
             wire::attach_call_meta(&mut params, clock.as_ref(), class.operation());
+            let stdin_token = (request.stdin.is_some() || request.stdin_stream)
+                .then(|| format!("run-{}-{id}/stdin", link.epoch));
+            if let Some(token) = &stdin_token {
+                params.insert("stdin_stream".into(), json!(token));
+            }
             let output = request.output.then(|| link.conn.listen(&Listen::Call(id)));
             let mut written = Written {
                 shared: self.clone(),
@@ -670,18 +676,6 @@ impl Shared {
                 answered: false,
                 _permit: permit,
             };
-            if let Some(stdin) = &request.stdin {
-                let _w = self.wait_stage(request.method, "stream", clock.as_ref());
-                self.send_stdin_parts(
-                    &link,
-                    id,
-                    stdin,
-                    &mut params,
-                    (clock.as_ref(), &budget),
-                    &action,
-                )
-                .await?;
-            }
             let send_left = budget.remaining_wait(clock.as_ref());
             if send_left.is_zero() {
                 drop(written);
@@ -732,17 +726,38 @@ impl Shared {
                     ));
                 }
             };
+            if let (Some(stdin), Some(token)) = (&request.stdin, &stdin_token) {
+                let _w = self.wait_stage(request.method, "stream", clock.as_ref());
+                crate::remote_exchange::send_stream_chunks(
+                    &link.conn,
+                    token,
+                    stdin,
+                    (clock.as_ref(), &budget),
+                    &action,
+                )
+                .await?;
+            }
             if let Some(output) = output {
+                let stdin_link = (request.stdin_stream && request.stdin.is_none())
+                    .then_some(stdin_token)
+                    .flatten()
+                    .map(|token| StdinLink {
+                        conn: link.conn.clone(),
+                        token,
+                    });
                 return Ok((
                     Answered { value: Value::Null },
-                    Some(RunOutput::new(
-                        output,
-                        Box::pin(pending),
-                        written,
-                        class,
-                        self.provider.bundle.clone(),
-                        clock,
-                        budget.attempt(),
+                    Some((
+                        RunOutput::new(
+                            output,
+                            Box::pin(pending),
+                            written,
+                            class,
+                            self.provider.bundle.clone(),
+                            clock,
+                            budget.attempt(),
+                        ),
+                        stdin_link,
                     )),
                 ));
             }
@@ -879,10 +894,9 @@ impl Shared {
                     transfer,
                 },
                 flight.ended.subscribe(),
-                call,
             ))
         })();
-        let (http, clock, exchange, mut ended, call) = match checked {
+        let (http, clock, exchange, mut ended) = match checked {
             Ok(checked) => checked,
             Err(SocketResolutionError::Refused(why)) => {
                 let _ = link.conn.answer(request.id, Err(refused(why)));
@@ -894,9 +908,7 @@ impl Shared {
                 return;
             }
         };
-        let shared = self.clone();
         let conn = link.conn.clone();
-        let epoch = link.epoch;
         let program = exchange.socket.display().to_string();
         #[expect(clippy::disallowed_methods, reason = "debt(spawn): an HTTP exchange's task on the link's runtime")]
         link.runtime.spawn(async move {
@@ -915,55 +927,22 @@ impl Shared {
                 }),
                 Some(Err(error)) => WireHttpAnswer::Unanswered(WireProcessError::from(&error)),
                 Some(Ok(response)) => {
-                    let mut body = response.body;
-                    let rest = (body.len() > PART).then(|| {
-                        let tail = body.split_off(PART);
-                        let handle = format!(
-                            "rest-{}",
-                            shared.handles.fetch_add(1, Ordering::SeqCst) + 1
-                        );
-                        if let Some(flight) = lock(&shared.flights).get_mut(&(epoch, call)) {
-                            flight
-                                .rests
-                                .insert(handle.clone(), tail.chunks(PART).map(<[u8]>::to_vec).collect());
+                    match crate::role_http::stream_http_response(&conn, request.id, response).await {
+                        Ok(answered) => answered,
+                        Err(err) => {
+                            let _ = conn
+                                .answer_waiting(
+                                    request.id,
+                                    Err(refused(format!("deps.http body stream failed: {err}"))),
+                                )
+                                .await;
+                            return;
                         }
-                        handle
-                    });
-                    WireHttpAnswer::Answered {
-                        status: response.status,
-                        headers: response.headers,
-                        body: Bytes(body),
-                        rest,
                     }
                 }
             };
             let _ = conn.answer_waiting(request.id, Ok(json!(answer))).await;
         });
-    }
-
-    /// The next part of a long body.
-    fn part(&self, epoch: u64, params: &Value) -> Result<Value, RpcError> {
-        let rest = params["rest"].as_str().unwrap_or_default();
-        let mut flights = lock(&self.flights);
-        let next = flights
-            .iter_mut()
-            .filter(|((e, _), _)| *e == epoch)
-            .find_map(|(_, f)| {
-                f.rests
-                    .get_mut(rest)
-                    .map(|parts| (parts.pop_front(), parts.is_empty()))
-            });
-        match next {
-            Some((Some(body), last)) => Ok(json!(WirePart {
-                body: Bytes(body),
-                last,
-            })),
-            _ => Err(RpcError {
-                code: FAILED,
-                message: format!("{rest:?} is no body of a call in flight"),
-                data: None,
-            }),
-        }
     }
 }
 
@@ -1007,6 +986,7 @@ impl Remote {
             transfers: Vec::new(),
             output: false,
             stdin: None,
+            stdin_stream: false,
         }
     }
 
@@ -1095,11 +1075,15 @@ impl Allocator for Remote {
         plan: AllocationPlan,
     ) -> EffectFuture<'a, Result<AllocationReceipt, ProviderError>> {
         let action = plan.request.action();
+        let expected_generation = match &plan.request {
+            AllocationRequest::Delete { generation, .. } => Some(*generation),
+            AllocationRequest::Create { .. } => None,
+        };
         Box::pin(self.send(
             Self::write(op, action),
             Self::request(
-                method::ALLOCATE,
-                json!({"op": WireOp::from(op), "request": plan.request}),
+                Method::AllocatorApply.name(),
+                json!({"op": WireOp::fenced(op, expected_generation), "request": plan.request}),
             ),
         ))
     }
@@ -1124,11 +1108,12 @@ impl Lifecycle for Remote {
         request: TransitionRequest,
     ) -> EffectFuture<'a, Result<TransitionReceipt, ProviderError>> {
         let action = Action::named(request.action.to_string());
+        let expected_generation = request.generation;
         Box::pin(self.send(
             Self::write(op, action),
             Self::request(
-                method::TRANSITION,
-                json!({"op": WireOp::from(op), "request": request}),
+                Method::LifecycleTransition.name(),
+                json!({"op": WireOp::fenced(op, expected_generation), "request": request}),
             ),
         ))
     }
@@ -1183,11 +1168,15 @@ impl Captures for Remote {
         request: CaptureRequest,
     ) -> EffectFuture<'a, Result<CaptureReceipt, ProviderError>> {
         let action = request.action();
+        let expected_generation = match &request {
+            CaptureRequest::Capture { generation, .. } => *generation,
+            CaptureRequest::Restore { .. } | CaptureRequest::Retire { .. } => None,
+        };
         Box::pin(self.send(
             Self::write(op, action),
             Self::request(
-                method::CAPTURE,
-                json!({"op": WireOp::from(op), "request": request}),
+                Method::CapturesApply.name(),
+                json!({"op": WireOp::fenced(op, expected_generation), "request": request}),
             ),
         ))
     }

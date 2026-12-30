@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::Digest as _;
 use sw_conformance::{Outcome, Report};
 
 /// What the report says of the run itself.
@@ -24,6 +25,47 @@ pub(crate) struct Summary {
     pub(crate) text: String,
     pub(crate) failed: usize,
     pub(crate) skipped: usize,
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) -> anyhow::Result<()> {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key)?);
+                out.push(':');
+                write_canonical_json(&map[key], out)?;
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(']');
+        }
+        other => out.push_str(&serde_json::to_string(other)?),
+    }
+    Ok(())
+}
+
+fn canonical_report_sha256(document: &Value) -> anyhow::Result<String> {
+    let mut canonical = String::new();
+    write_canonical_json(document, &mut canonical)?;
+    let hex: String = sha2::Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("sha256:{hex}"))
 }
 
 fn host() -> String {
@@ -88,7 +130,7 @@ pub(crate) fn write(path: &Path, run: &Run<'_>, report: &Report) -> anyhow::Resu
         "{:.1} s, the process started {} times again",
         run.seconds, run.restarts
     );
-    let document = json!({
+    let mut document = json!({
         "bundle": run.bundle,
         "version": run.version,
         "generation": run.generation,
@@ -101,6 +143,10 @@ pub(crate) fn write(path: &Path, run: &Run<'_>, report: &Report) -> anyhow::Resu
         "lines": lines,
         "counts": {"lines": report.lines.len(), "parts": total, "passed": passed, "failed": failed, "skipped": skipped, "not_declared": undeclared},
     });
+    let report_sha256 = canonical_report_sha256(&document)?;
+    if let Some(obj) = document.as_object_mut() {
+        obj.insert("report_sha256".into(), Value::String(report_sha256));
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

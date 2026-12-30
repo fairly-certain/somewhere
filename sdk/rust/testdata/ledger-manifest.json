@@ -1,6 +1,10 @@
 {
   "manifest": {
     "bundle": "sw-kind-ledger",
+    "caps": [
+      "stdio",
+      "captures"
+    ],
     "configuration": "sha256:5db761cbb6e32ce9eda95a5985f5ddea117bf3851feb7c394b38f8326cd31c0c",
     "devices": [],
     "host": "subprocess",

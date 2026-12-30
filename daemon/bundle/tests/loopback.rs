@@ -963,7 +963,7 @@ async fn streamed_non_pty_exec_buffers_stdin_until_eof_and_roundtrips_through_bu
     assert_eq!(out.stdout, small_payload);
     assert_eq!(out.stderr, b"done\n");
 
-    // 2. Multi-part streamed stdin (> 1 MiB PART threshold, using run.stdin chunks + SHA-256).
+    // 2. Multi-part streamed stdin (> 1 MiB PART threshold, using stream.chunk frames).
     let large_payload: Vec<u8> = (0..1_200_000usize).map(|i| (i % 251) as u8).collect();
     let req = RunRequest::home("m1", ["cat"], SignedDuration::from_secs(30)).with_stream();
     let RunReply::Ran(mut exec_session) = executor.run(&op(12), req).await.expect("ran") else {

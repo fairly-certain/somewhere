@@ -1,0 +1,14 @@
+{
+  "protocol": 2,
+  "min": 1,
+  "digest": "sha256:e8145f4e5901ca32fd81197ca0ab69926f9d787ad1a835a28c61365a831a629e",
+  "digest_format": "sha256(canonical_json({filename: 'sha256:' + sha256(bytes)}))",
+  "files": [
+    "frames.json",
+    "manifest.json",
+    "metadata.json",
+    "reasons.json",
+    "wire.md"
+  ],
+  "frames": 99
+}

@@ -10,9 +10,9 @@
 //!   (never re-sending writes), and mid-lookup process death to a bounded retry once a newer
 //!   process attaches.
 //! - Passes answers and errors from untrusted third-party bundles through [`crate::text`].
-//! - Serves `deps.http` / `deps.http.part` broker socket forwarding via [`crate::role_http`].
+//! - Serves `deps.http` broker socket forwarding via [`crate::role_http`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,9 +34,7 @@ use crate::frame::{CallError, Conn, Incoming};
 use crate::limit::{Busy, Limit, READ_WAIT};
 use crate::remote::{BUSY, End, Forbidden, LOOKUP_WAIT, NOT_RUNNING, WAKE_EVERY, Wake};
 pub(crate) use crate::role_http::{RoleCallClass, StreamPayload};
-use crate::role_http::{
-    RoleWritten, reply_timeout_error, send_stream_parts, serve_http, serve_http_part,
-};
+use crate::role_http::{RoleWritten, reply_timeout_error, send_stream_parts, serve_http};
 use crate::wire::{self, method};
 
 /// Maximum consecutive process deaths a single lookup will retry across before failing.
@@ -72,7 +70,6 @@ pub(crate) struct RoleLink {
 }
 
 pub(crate) struct RoleFlight {
-    pub(crate) rests: HashMap<String, VecDeque<Vec<u8>>>,
     pub(crate) ended: watch::Sender<bool>,
 }
 
@@ -92,7 +89,6 @@ pub(crate) struct RoleShared {
     pub(crate) flights: Mutex<HashMap<(u64, i64), RoleFlight>>,
     pub(crate) http_tasks: Mutex<JoinSet<()>>,
     epochs: AtomicU64,
-    pub(crate) handles: AtomicU64,
     wake: Mutex<Option<Wake>>,
     woken: Mutex<Option<Duration>>,
 }
@@ -190,7 +186,6 @@ impl RoleSession {
                 flights: Mutex::default(),
                 http_tasks: Mutex::new(JoinSet::new()),
                 epochs: AtomicU64::new(0),
-                handles: AtomicU64::new(0),
                 wake: Mutex::default(),
                 woken: Mutex::default(),
             }),
@@ -312,21 +307,16 @@ impl RoleSession {
         }
     }
 
-    /// Serves one inbound `deps.http` or `deps.http.part` request from the process of `epoch`.
+    /// Serves one inbound `deps.http` request from the process of `epoch`.
     /// Returns `false` for any other method.
     pub fn serve(&self, epoch: u64, request: &Incoming) -> bool {
         let link = self.shared.link.borrow().clone();
         let Some(link) = link.filter(|l| l.epoch == epoch) else {
-            return matches!(request.method.as_str(), method::HTTP | method::HTTP_PART);
+            return request.method == method::HTTP;
         };
         match request.method.as_str() {
             method::HTTP => {
                 serve_http(&self.shared, &link, request.clone());
-                true
-            }
-            method::HTTP_PART => {
-                let answer = serve_http_part(&self.shared.flights, epoch, &request.params);
-                let _ = link.conn.answer(request.id, answer);
                 true
             }
             _ => false,
@@ -507,13 +497,7 @@ impl RoleShared {
             })?;
             let id = link.conn.reserve();
             let (ended, _) = watch::channel(false);
-            lock(&self.flights).insert(
-                (link.epoch, id),
-                RoleFlight {
-                    rests: HashMap::new(),
-                    ended,
-                },
-            );
+            lock(&self.flights).insert((link.epoch, id), RoleFlight { ended });
             let mut params = base_params.clone();
             wire::attach_call_meta(&mut params, self.clock.as_ref(), class.operation());
             let mut written = RoleWritten {

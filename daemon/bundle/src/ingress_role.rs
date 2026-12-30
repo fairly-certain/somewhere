@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,6 +146,51 @@ pub enum IngressLookupResult {
     Exposed { exposure: IngressExposure },
     Revoked,
     Absent,
+}
+
+/// Confinement profile for an `IngressActuator` role bundle: a separate role from Tier-2
+/// compute providers that carries an explicit single-binary argv allowlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressActuatorProfile {
+    /// Absolute path to the single permitted actuator binary (e.g. `/usr/bin/tailscale`).
+    pub binary: PathBuf,
+    /// Exact permitted argv prefixes (excluding `argv[0]`). Each entry must match the start
+    /// of the requested arguments; empty list refuses all executions.
+    pub allowed_argv_prefixes: Vec<Vec<String>>,
+}
+
+impl IngressActuatorProfile {
+    /// Authorises `argv` against this single-binary allowlist, refusing wrong binaries,
+    /// empty argv, or any argument list not matched by an explicit allowlisted prefix.
+    pub fn authorize(&self, argv: &[String]) -> Result<(), RoleError> {
+        let Some((program, rest)) = argv.split_first() else {
+            return Err(RoleError("ingress actuator argv must not be empty".into()));
+        };
+        if !self.binary.is_absolute() {
+            return Err(RoleError(format!(
+                "ingress actuator binary must be an absolute path, got {:?}",
+                self.binary
+            )));
+        }
+        if std::path::Path::new(program) != self.binary.as_path() {
+            return Err(RoleError(format!(
+                "ingress actuator refused binary {program:?}; only {:?} is permitted",
+                self.binary
+            )));
+        }
+        if self.allowed_argv_prefixes.iter().any(|prefix| {
+            !prefix.is_empty()
+                && rest.len() >= prefix.len()
+                && &rest[..prefix.len()] == prefix.as_slice()
+        }) {
+            return Ok(());
+        }
+        Err(RoleError(format!(
+            "ingress actuator refused unallowlisted argv {:?} for {:?}",
+            rest, self.binary
+        )))
+    }
 }
 
 /// Static description of an ingress provider kind.
@@ -399,5 +445,42 @@ mod tests {
             "scopes": []
         });
         assert!(IngressRole::read("bad", &no_scopes).is_err());
+    }
+
+    #[test]
+    fn ingress_actuator_profile_enforces_single_binary_argv_allowlist() {
+        let profile = IngressActuatorProfile {
+            binary: PathBuf::from("/usr/bin/tailscale"),
+            allowed_argv_prefixes: vec![
+                vec!["serve".into(), "status".into()],
+                vec!["serve".into(), "--bg".into()],
+            ],
+        };
+        assert!(
+            profile
+                .authorize(&["/usr/bin/tailscale".into(), "serve".into(), "status".into()])
+                .is_ok()
+        );
+        assert!(
+            profile
+                .authorize(&[
+                    "/usr/bin/tailscale".into(),
+                    "serve".into(),
+                    "--bg".into(),
+                    "8080".into()
+                ])
+                .is_ok()
+        );
+        assert!(profile.authorize(&[]).is_err());
+        assert!(
+            profile
+                .authorize(&["/bin/sh".into(), "-c".into(), "id".into()])
+                .is_err()
+        );
+        assert!(
+            profile
+                .authorize(&["/usr/bin/tailscale".into(), "up".into()])
+                .is_err()
+        );
     }
 }

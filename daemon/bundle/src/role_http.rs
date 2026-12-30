@@ -1,10 +1,10 @@
-//! Shared `deps.http` / `deps.http.part` broker socket forwarding helpers for Protocol 2 role
-//! adapters (both the daemon-side request server used by [`crate::role_session::RoleSession`]
-//! and the process-side [`RoleDeps`] / `UnixHttp` client used by [`crate::serve_role`]).
+//! Shared `deps.http` broker socket forwarding helpers for Protocol 2 role adapters (both
+//! the daemon-side request server used by [`crate::role_session::RoleSession`] and
+//! [`crate::remote::Session`], and the process-side [`RoleDeps`] / `UnixHttp` client used by
+//! [`crate::serve_role`]). Response bodies travel over the single `stream.chunk` primitive on
+//! `Listen::Call(request_id)`.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,12 +13,14 @@ use serde_json::{Value, json};
 use sw_compute::{Clock, HttpRequest, HttpResponse, InstanceId, ProcessError, Transfer, UnixHttp};
 use sw_kernel_types::EffectFuture;
 
-use crate::frame::{Conn, Detail, FAILED, Incoming, RpcError};
+use crate::frame::{
+    CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError, StreamItem, StreamTracker,
+};
 use crate::role_session::{RoleLink, RoleShared};
 use crate::serve::current_call_id;
 use crate::serve_clock::DaemonClock;
 use crate::wire::{
-    self, Bytes, HTTP_LIMIT, PART, WireHttp, WireHttpAnswer, WirePart, WireProcessError,
+    self, Bytes, HTTP_LIMIT, Method, PART, Part, WireHttp, WireHttpAnswer, WireProcessError,
     WireTransfer, method,
 };
 
@@ -69,8 +71,33 @@ impl RoleDeps {
     }
 }
 
-/// Shared process-side `deps.http` / `deps.http.part` paginated exchange used by both
-/// `serve::Client` (provider roles, with `instance`) and `RoleHttpClient` (pack roles).
+/// Streams `response.body` over `stream.chunk` on `Listen::Call(req_id)` before answering
+/// `deps.http` with `{status, headers}`.
+pub(crate) async fn stream_http_response(
+    conn: &Conn,
+    req_id: i64,
+    response: HttpResponse,
+) -> Result<WireHttpAnswer, CallError> {
+    for (seq, chunk) in response.body.chunks(PART).enumerate() {
+        let part = Part {
+            call: Some(req_id),
+            stream: None,
+            seq: seq as u64,
+            out: None,
+            bytes: Bytes(chunk.to_vec()),
+            eof: false,
+        };
+        conn.notify_waiting(Method::StreamChunk.name(), json!(part))
+            .await?;
+    }
+    Ok(WireHttpAnswer::Answered {
+        status: response.status,
+        headers: response.headers,
+    })
+}
+
+/// Shared process-side `deps.http` streaming exchange used by both `serve::Client` (provider
+/// roles, with `instance`) and `RoleHttpClient` (pack roles).
 pub(crate) async fn exchange(
     conn: &Conn,
     call: Option<i64>,
@@ -87,47 +114,81 @@ pub(crate) async fn exchange(
     if let Some(instance) = instance {
         params["instance"] = json!(instance);
     }
-    let answer = conn
-        .call_waiting(method::HTTP, params)
+    let req_id = conn.reserve();
+    let mut body_stream = conn.listen(&Listen::Call(req_id));
+    let pending = conn
+        .call_as_waiting(req_id, Method::DepsHttp.name(), params)
         .await
-        .map_err(|e| forged(format!("deps.http: {e}")))?;
+        .map_err(|e| {
+            conn.unlisten(&Listen::Call(req_id));
+            forged(format!("deps.http: {e}"))
+        })?;
+    tokio::pin!(pending);
+
+    let mut body = Vec::new();
+    let mut tracker = StreamTracker::default();
+    let mut push_chunk = |value: Value| -> Result<bool, ProcessError> {
+        let part: Part = serde_json::from_value(value)
+            .map_err(|e| forged(format!("deps.http stream chunk does not decode: {e}")))?;
+        let is_eof = tracker
+            .accept(&part)
+            .map_err(|msg| forged(format!("deps.http stream: {msg}")))?;
+        if !part.bytes.0.is_empty() {
+            body.extend_from_slice(&part.bytes.0);
+            if in_memory && body.len() > limit {
+                return Err(forged(format!(
+                    "the answer is longer than its limit of {limit} bytes"
+                )));
+            }
+        }
+        Ok(is_eof)
+    };
+
+    let answer = loop {
+        tokio::select! {
+            biased;
+            item = body_stream.recv() => match item {
+                Some(StreamItem::Item(value)) => {
+                    if let Err(err) = push_chunk(value) {
+                        conn.forget(req_id);
+                        return Err(err);
+                    }
+                }
+                Some(StreamItem::Overflowed) => {
+                    conn.forget(req_id);
+                    return Err(forged("deps.http body stream overflowed its buffer"));
+                }
+                None => break (&mut pending).await,
+            },
+            reply = &mut pending => break reply,
+        }
+    };
+    while let Ok(item) = body_stream.try_recv() {
+        match item {
+            StreamItem::Item(value) => {
+                if let Err(err) = push_chunk(value) {
+                    conn.unlisten(&Listen::Call(req_id));
+                    return Err(err);
+                }
+            }
+            StreamItem::Overflowed => {
+                conn.unlisten(&Listen::Call(req_id));
+                return Err(forged("deps.http body stream overflowed its buffer"));
+            }
+        }
+    }
+    conn.unlisten(&Listen::Call(req_id));
+
+    let answer = answer.map_err(|e| forged(format!("deps.http: {e}")))?;
     let answer: WireHttpAnswer = serde_json::from_value(answer)
         .map_err(|e| forged(format!("deps.http's answer does not decode: {e}")))?;
     match answer {
         WireHttpAnswer::Unanswered(error) => Err(error.into()),
-        WireHttpAnswer::Answered {
+        WireHttpAnswer::Answered { status, headers } => Ok(HttpResponse {
             status,
             headers,
             body,
-            rest,
-        } => {
-            let mut body = body.0;
-            if let Some(rest) = rest {
-                for part in 1.. {
-                    let next = conn
-                        .call_waiting(method::HTTP_PART, json!({"rest": rest, "part": part}))
-                        .await
-                        .map_err(|e| forged(format!("deps.http.part: {e}")))?;
-                    let next: WirePart = serde_json::from_value(next).map_err(|e| {
-                        forged(format!("deps.http.part's answer does not decode: {e}"))
-                    })?;
-                    body.extend(next.body.0);
-                    if in_memory && body.len() > limit {
-                        return Err(forged(format!(
-                            "the answer is longer than its limit of {limit} bytes"
-                        )));
-                    }
-                    if next.last {
-                        break;
-                    }
-                }
-            }
-            Ok(HttpResponse {
-                status,
-                headers,
-                body,
-            })
-        }
+        }),
     }
 }
 
@@ -216,19 +277,16 @@ pub(crate) fn serve_http(shared: &Arc<RoleShared>, link: &RoleLink, request: Inc
                 transfer: Transfer::InMemory,
             },
             flight.ended.subscribe(),
-            call,
         ))
     })();
-    let (http, clock, exchange, mut ended, call) = match checked {
+    let (http, clock, exchange, mut ended) = match checked {
         Ok(checked) => checked,
         Err(why) => {
             let _ = link.conn.answer(request.id, Err(refused(why)));
             return;
         }
     };
-    let shared_task = shared.clone();
     let conn = link.conn.clone();
-    let epoch = link.epoch;
     let program = exchange.socket.display().to_string();
     let mut tasks = lock(&shared.http_tasks);
     while tasks.try_join_next().is_some() {}
@@ -250,62 +308,24 @@ pub(crate) fn serve_http(shared: &Arc<RoleShared>, link: &RoleLink, request: Inc
                     timeout_ms: i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX),
                 }),
                 Some(Err(error)) => WireHttpAnswer::Unanswered(WireProcessError::from(&error)),
-                Some(Ok(response)) => {
-                    let mut body = response.body;
-                    let rest = (body.len() > PART).then(|| {
-                        let tail = body.split_off(PART);
-                        let handle = format!(
-                            "rest-{}",
-                            shared_task.handles.fetch_add(1, Ordering::SeqCst) + 1
-                        );
-                        if let Some(flight) = lock(&shared_task.flights).get_mut(&(epoch, call)) {
-                            flight.rests.insert(
-                                handle.clone(),
-                                tail.chunks(PART).map(<[u8]>::to_vec).collect(),
-                            );
-                        }
-                        handle
-                    });
-                    WireHttpAnswer::Answered {
-                        status: response.status,
-                        headers: response.headers,
-                        body: Bytes(body),
-                        rest,
+                Some(Ok(response)) => match stream_http_response(&conn, request.id, response).await
+                {
+                    Ok(answered) => answered,
+                    Err(err) => {
+                        let _ = conn
+                            .answer_waiting(
+                                request.id,
+                                Err(refused(format!("deps.http body stream failed: {err}"))),
+                            )
+                            .await;
+                        return;
                     }
-                }
+                },
             };
             let _ = conn.answer_waiting(request.id, Ok(json!(answer))).await;
         },
         &link.runtime,
     );
-}
-
-pub(crate) fn serve_http_part(
-    flights: &Mutex<HashMap<(u64, i64), crate::role_session::RoleFlight>>,
-    epoch: u64,
-    params: &Value,
-) -> Result<Value, RpcError> {
-    let rest = params["rest"].as_str().unwrap_or_default();
-    let mut flights = lock(flights);
-    let next = flights
-        .iter_mut()
-        .filter(|((e, _), _)| *e == epoch)
-        .find_map(|(_, f)| {
-            f.rests
-                .get_mut(rest)
-                .map(|parts| (parts.pop_front(), parts.is_empty()))
-        });
-    match next {
-        Some((Some(body), last)) => Ok(json!(WirePart {
-            body: Bytes(body),
-            last,
-        })),
-        _ => Err(RpcError {
-            code: FAILED,
-            message: format!("{rest:?} is no body of a call in flight"),
-            data: None,
-        }),
-    }
 }
 
 async fn bounded<T>(
@@ -388,19 +408,18 @@ pub(crate) async fn send_stream_parts(
         .collect();
     let mut sent_any = false;
     for (seq, chunk) in stream.bytes.chunks(PART).enumerate() {
-        let part = crate::wire::Part {
+        let part = Part {
             call: None,
             stream: Some(token.clone()),
             seq: seq as u64,
             out: None,
             bytes: Bytes(chunk.to_vec()),
+            eof: false,
         };
         let remaining = budget.remaining_reply(clock, reply_started);
         if remaining.is_zero() {
             if sent_any {
-                let _ = link
-                    .conn
-                    .notify(crate::wire::method::CANCEL, json!({"stream": token}));
+                let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
             }
             return Err(crate::role_session::not_running(
                 action,
@@ -421,9 +440,7 @@ pub(crate) async fn send_stream_parts(
             }
             Ok(Err(error)) => {
                 if sent_any {
-                    let _ = link
-                        .conn
-                        .notify(crate::wire::method::CANCEL, json!({"stream": token}));
+                    let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
                 }
                 return Err(crate::role_session::not_running(
                     action,
@@ -432,9 +449,7 @@ pub(crate) async fn send_stream_parts(
             }
             Err(_) => {
                 if sent_any {
-                    let _ = link
-                        .conn
-                        .notify(crate::wire::method::CANCEL, json!({"stream": token}));
+                    let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
                 }
                 return Err(crate::role_session::not_running(
                     action,
@@ -519,5 +534,110 @@ impl Drop for RoleWritten {
         }
         self.link.conn.forget(self.id);
         self.shared.close(self.link.epoch, self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn exchange_with_frames(
+        limit: usize,
+        frames: Vec<String>,
+    ) -> Result<HttpResponse, ProcessError> {
+        let (proc_side, host_side) = tokio::io::duplex(1 << 16);
+        let (proc_read, proc_write) = tokio::io::split(proc_side);
+        let (conn, _inbox) = Conn::open(BufReader::new(proc_read), proc_write);
+        let (host_read, mut host_write) = tokio::io::split(host_side);
+        let mut host_read = BufReader::new(host_read);
+
+        let responder = tokio::spawn(async move {
+            let mut line = String::new();
+            host_read.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let req_id = req["id"].as_i64().unwrap();
+            let mut raw = String::new();
+            for f in frames {
+                raw.push_str(&f.replace("__ID__", &req_id.to_string()));
+                raw.push('\n');
+            }
+            raw.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"result\":{{\"answered\":{{\"status\":200,\"headers\":[]}}}}}}\n"
+            ));
+            host_write.write_all(raw.as_bytes()).await.unwrap();
+            host_write
+        });
+
+        let req = HttpRequest {
+            socket: PathBuf::from("/tmp/test.sock"),
+            method: "GET".into(),
+            path: "/".into(),
+            headers: Vec::new(),
+            body: None,
+            timeout: SignedDuration::from_secs(5),
+            limit,
+            transfer: Transfer::InMemory,
+        };
+        let res = exchange(&conn, Some(99), None, req).await;
+        let _ = responder.await;
+        res
+    }
+
+    #[tokio::test]
+    async fn deps_http_eof_delivers_payload_and_rejects_gap_or_late_chunk() {
+        let ok = exchange_with_frames(
+            16,
+            vec![
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":0,"bytes":"aGk="}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":1,"bytes":"IQ==","eof":true}}"#.into(),
+            ],
+        )
+        .await
+        .expect("payload on eof");
+        assert_eq!(ok.body, b"hi!");
+
+        let over = exchange_with_frames(
+            2,
+            vec![
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":0,"bytes":"aGk="}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":1,"bytes":"IQ==","eof":true}}"#.into(),
+            ],
+        )
+        .await
+        .expect_err("payload on eof must respect limit");
+        assert!(over.to_string().contains("limit of 2"), "{over}");
+
+        let gap = exchange_with_frames(
+            16,
+            vec![
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":1,"eof":true}}"#.into(),
+            ],
+        )
+        .await
+        .expect_err("gap on eof must fail");
+        assert!(gap.to_string().contains("where 0 was due"), "{gap}");
+
+        let dup = exchange_with_frames(
+            16,
+            vec![
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":0,"bytes":"YQ==","eof":true}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":1,"eof":true}}"#.into(),
+            ],
+        )
+        .await
+        .expect_err("duplicate eof must fail");
+        assert!(dup.to_string().contains("after EOF"), "{dup}");
+
+        let late = exchange_with_frames(
+            16,
+            vec![
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":0,"eof":true}}"#.into(),
+                r#"{"jsonrpc":"2.0","method":"stream.chunk","params":{"call":__ID__,"seq":1,"bytes":"bGF0ZQ=="}}"#.into(),
+            ],
+        )
+        .await
+        .expect_err("late chunk after eof must fail");
+        assert!(late.to_string().contains("after EOF"), "{late}");
     }
 }

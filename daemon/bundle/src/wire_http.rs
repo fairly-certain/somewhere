@@ -89,17 +89,14 @@ impl WireHttp {
     }
 }
 
-/// How the daemon answered an exchange: the engine's answer, its first part inline and a
-/// handle for the rest of a longer body, or why no answer came.
+/// How the daemon answered an exchange: the engine's status and headers (body bytes arrive
+/// on the call's `stream.chunk` stream), or why no answer came.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireHttpAnswer {
     Answered {
         status: u16,
         headers: Vec<(String, String)>,
-        body: Bytes,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rest: Option<String>,
     },
     Unanswered(WireProcessError),
 }

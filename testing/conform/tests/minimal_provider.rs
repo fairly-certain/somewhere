@@ -1,12 +1,11 @@
-//! Runs the full 23-line provider conformance suite against the ~100-line minimal 3rd-party
-//! TypeScript provider (`sdk/ts/provider-sdk/examples/minimal-provider/index.ts`) over real
-//! Protocol 2 stdio via `bun run`.
+//! Runs the full 24-line provider conformance suite against the native Rust reference bundle
+//! (`sw-reference-provider`) over real Protocol 2 stdio without any TypeScript/Bun dependency.
 #![allow(
     clippy::disallowed_methods,
-    reason = "integration test spawns bun and uses wall-clock timeout for RPC settling"
+    reason = "integration test spawns sw-reference-provider and uses wall-clock timeout for RPC settling"
 )]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -202,34 +201,31 @@ fn unseed_machine(factory: &Factory, config: &InstanceConfig, deps: &Deps) {
     block(allocator.apply(&op, plan)).expect("delete seed");
 }
 
-fn minimal_provider_entry() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../sdk/ts/provider-sdk/examples/minimal-provider/index.ts")
+fn reference_provider_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_sw-reference-provider"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn minimal_ts_provider_passes_full_23_line_conformance_suite() {
-    let entry = minimal_provider_entry();
+async fn native_reference_provider_passes_full_conformance_suite() {
+    let bin = reference_provider_bin();
     assert!(
-        entry.is_file(),
-        "minimal provider entrypoint missing at {}",
-        entry.display()
+        bin.is_file(),
+        "reference provider binary missing at {}",
+        bin.display()
     );
 
     let tmp = std::env::temp_dir().join(format!("forge-minimal-conform-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("create temp manifest dir");
 
-    let manifest_status = std::process::Command::new("bun")
-        .arg("run")
-        .arg(&entry)
+    let manifest_status = std::process::Command::new(&bin)
         .arg("manifest")
         .arg(&tmp)
         .status()
-        .expect("run bun manifest generation");
+        .expect("run sw-reference-provider manifest generation");
     assert!(
         manifest_status.success(),
-        "bun run minimal-provider manifest failed: {manifest_status}"
+        "sw-reference-provider manifest failed: {manifest_status}"
     );
 
     let manifest: Value = serde_json::from_slice(
@@ -252,15 +248,13 @@ async fn minimal_ts_provider_passes_full_23_line_conformance_suite() {
 
     let session = Session::new(provider, Forbidden::default());
 
-    let mut child = tokio::process::Command::new("bun")
-        .arg("run")
-        .arg(&entry)
+    let mut child = tokio::process::Command::new(&bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .expect("spawn minimal TS provider via bun run");
+        .expect("spawn native sw-reference-provider");
     let stdin = child.stdin.take().expect("child stdin");
     let stdout = child.stdout.take().expect("child stdout");
     let (conn, _inbox) = Conn::open(BufReader::new(stdout), stdin);
@@ -374,4 +368,168 @@ async fn minimal_ts_provider_passes_full_23_line_conformance_suite() {
             "{expected_pass} did not pass:\n{report}"
         );
     }
+}
+
+#[test]
+fn sw_conform_binary_runs_reference_provider_with_persistent_restart_state() {
+    let conform_bin = PathBuf::from(env!("CARGO_BIN_EXE_sw-conform"));
+    let provider_bin = reference_provider_bin();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle_dir = dir.path().join("bundle");
+    let state_dir = dir.path().join("ref-state");
+    let report_path = dir.path().join("conformance-report.json");
+    std::fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let status = std::process::Command::new(&provider_bin)
+        .arg("manifest")
+        .arg(&bundle_dir)
+        .status()
+        .expect("generate reference manifest");
+    assert!(status.success(), "manifest failed: {status}");
+
+    let plan = json!({
+        "bundle": bundle_dir,
+        "executable": provider_bin,
+        "configuration": {
+            "account_id": "e2e-sw-conform",
+            "state_dir": state_dir,
+        },
+        "no_partial": "reference provider lists all machines in one read",
+        "report": report_path,
+    });
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan).unwrap()).expect("write plan");
+
+    let mut child = std::process::Command::new(&conform_bin)
+        .arg(&plan_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sw-conform");
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin.write_all(b"{}").expect("write empty creds");
+    }
+    let output = child.wait_with_output().expect("wait sw-conform");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "sw-conform failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(&report_path).expect("read report.json"))
+            .expect("parse report.json");
+    assert_eq!(report["counts"]["lines"], 24);
+    assert_eq!(report["counts"]["failed"], 0);
+    assert_eq!(report["counts"]["skipped"], 0);
+    assert!(
+        report["restarts"].as_u64().unwrap_or(0) >= 1,
+        "expected at least one real OS process restart: {report}"
+    );
+    let digest = report["report_sha256"].as_str().expect("report_sha256");
+    assert!(
+        digest
+            .strip_prefix("sha256:")
+            .is_some_and(sw_extensions::installed::valid_sha256),
+        "invalid report_sha256: {digest}"
+    );
+    let lookup_line = report["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .find(|l| l["line"].as_str() == Some("lookup_after_restart"))
+        .expect("lookup_after_restart line");
+    let lookup_parts = lookup_line["parts"].as_array().expect("parts");
+    for required_part in ["create", "delete", "start", "stop"] {
+        let part = lookup_parts
+            .iter()
+            .find(|p| p["part"].as_str() == Some(required_part))
+            .unwrap_or_else(|| panic!("missing lookup_after_restart/{required_part}"));
+        assert_eq!(
+            part["outcome"].as_str(),
+            Some("pass"),
+            "lookup_after_restart/{required_part}: {part}"
+        );
+    }
+}
+
+#[test]
+fn cli_install_layout_loads_cleanly_via_sw_extensions_installed_load() {
+    use sha2::Digest as _;
+
+    let provider_bin = reference_provider_bin();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source");
+    let bundles_root = dir.path().join("state/bundles");
+    std::fs::create_dir_all(&source).expect("mkdir source");
+
+    let status = std::process::Command::new(&provider_bin)
+        .arg("manifest")
+        .arg(&source)
+        .status()
+        .expect("generate manifest");
+    assert!(status.success(), "manifest failed: {status}");
+
+    let manifest_text = std::fs::read_to_string(source.join("manifest.json")).unwrap();
+    let schemas_text = std::fs::read_to_string(source.join("schemas.json")).unwrap();
+    let exe_bytes = std::fs::read(&provider_bin).unwrap();
+    let exe_sha: String = sha2::Sha256::digest(&exe_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let manifest_val: Value = serde_json::from_str(&manifest_text).unwrap();
+    let bundle_id = manifest_val["bundle"].as_str().unwrap();
+    let manifest_digest = sw_extensions::manifest::Manifest::read(
+        &manifest_text,
+        &serde_json::from_str(&schemas_text).unwrap(),
+    )
+    .expect("parse manifest")
+    .digest;
+    let generation =
+        sw_extensions::installed::generation(&manifest_digest, &exe_sha).expect("generation");
+    let slot = sw_extensions::installed::digest_dir_name(&generation);
+    assert_eq!(slot.len(), 64);
+
+    let bundle_dir = bundles_root.join(bundle_id);
+    let slot_dir = bundle_dir.join(&slot);
+    std::fs::create_dir_all(&slot_dir).expect("mkdir slot");
+    std::fs::write(slot_dir.join("manifest.json"), &manifest_text).unwrap();
+    std::fs::write(slot_dir.join("schemas.json"), &schemas_text).unwrap();
+    let dst_exe = slot_dir.join("sw-reference-provider");
+    std::fs::write(&dst_exe, &exe_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dst_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let install_json = json!({
+        "executable": "sw-reference-provider",
+        "executable_sha256": exe_sha,
+        "trust": "trusted",
+    });
+    std::fs::write(
+        slot_dir.join("install.json"),
+        serde_json::to_vec_pretty(&install_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(bundle_dir.join(".current"), format!("{slot}\n")).unwrap();
+
+    let (loaded, problems) = sw_extensions::installed::load(&bundles_root);
+    assert!(
+        problems.is_empty(),
+        "sw_extensions::installed::load problems: {problems:?}"
+    );
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].manifest.id(), bundle_id);
+    assert_eq!(loaded[0].generation, generation);
+    let current = sw_extensions::installed::current_dir(&bundle_dir).expect(".current");
+    assert_eq!(
+        current.file_name().and_then(|n| n.to_str()),
+        Some(slot.as_str())
+    );
 }

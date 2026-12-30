@@ -20,8 +20,10 @@
 //! A notification that names a call (`call`) or a stream (`stream`) someone listens for goes
 //! to that listener, in order; any other goes to the inbox.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,14 +33,19 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[path = "frame_stream.rs"]
 mod stream;
 
+pub(crate) use stream::StreamTracker;
 pub use stream::{Listen, MAX_STREAM_BYTES, MAX_STREAM_FRAMES, StreamItem, StreamReceiver};
 use stream::{StreamInner, Streams};
 
-/// The newest host protocol this build speaks: 2, with the provider methods.
-pub const VERSION: i64 = 2;
+/// The single authority for host protocol versions this build speaks: 1 (capability bundles)
+/// through 2 (provider bundles).
+pub const SUPPORTED: std::ops::RangeInclusive<i64> = 1..=2;
 
-/// The oldest host protocol this build speaks: 1, a capability bundle's.
-pub const MIN_VERSION: i64 = 1;
+/// The newest host protocol this build speaks: derived from [`SUPPORTED`].
+pub const VERSION: i64 = *SUPPORTED.end();
+
+/// The oldest host protocol this build speaks: derived from [`SUPPORTED`].
+pub const MIN_VERSION: i64 = *SUPPORTED.start();
 
 /// The longest frame, its LF included.
 pub const MAX_FRAME: usize = 4 << 20;
@@ -54,12 +61,12 @@ pub const QUEUE: usize = 64;
 /// one slow or unread listener never stalls sibling calls (F186).
 pub const MAX_WAITING: usize = 256;
 
-/// The methods.
-pub const HELLO: &str = "hello";
-pub const PROBE: &str = "probe";
-pub const INVOKE: &str = "invoke";
-pub const CANCEL: &str = "cancel";
-pub const ASK: &str = "ask";
+/// The methods, derived from [`crate::wire::Method`].
+pub const HELLO: &str = crate::wire::Method::Hello.name();
+pub const PROBE: &str = crate::wire::Method::Probe.name();
+pub const INVOKE: &str = crate::wire::Method::Invoke.name();
+pub const CANCEL: &str = crate::wire::Method::Cancel.name();
+pub const ASK: &str = crate::wire::Method::Ask.name();
 pub use crate::host_wire::method::{HOST_CURSOR_ACK, HOST_CURSOR_READ, HOST_INVOKE, HOST_VIEW};
 
 /// JSON-RPC's own error codes, and the one for a typed failure.
@@ -92,16 +99,9 @@ pub struct RpcError {
     pub data: Option<Box<Detail>>,
 }
 
-/// A failure as a process reports it: the contract's code, the reason apart from the
-/// message, and a hint. A provider's failure also names the action, the resource and the
-/// constraint, as a refusal does.
+/// Provider-scoped refusal fields matching `contract/openapi.yaml`'s `ErrorDetail.provider`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Detail {
-    pub code: String,
-    pub reason: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
+pub struct ProviderDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,58 +110,30 @@ pub struct Detail {
     pub constraint: Option<String>,
 }
 
-/// Why a call has no answer.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CallError {
-    /// The process answered with an error.
-    #[error("{}", .0.message)]
-    Answered(Box<RpcError>),
-    /// The connection ended; the reason says why.
-    #[error("the connection ended: {0}")]
-    Ended(Ended),
-    /// The process is not reading what the host writes.
-    #[error("the process is not reading its input: {QUEUE} frames are waiting")]
-    Full,
-    /// The answer is not the shape the method answers.
-    #[error("the answer does not decode: {0}")]
-    Shape(String),
-}
-
-/// Why a connection ended.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Ended {
-    /// The process closed its output, which it does as it exits.
-    #[error("the process closed its output")]
-    Closed,
-    /// A frame broke the protocol; the host can no longer trust what the process says.
-    #[error("{0}")]
-    Violation(String),
-    /// The host closed it.
-    #[error("the host closed the connection")]
-    Stopped,
-}
-
-impl Ended {
-    /// Whether the process broke the protocol, rather than ended.
-    pub fn violated(&self) -> bool {
-        matches!(self, Ended::Violation(_))
+impl ProviderDetail {
+    pub fn is_empty(&self) -> bool {
+        self.action.is_none() && self.resource.is_none() && self.constraint.is_none()
     }
 }
 
-/// A request the process sent, which the host answers through [`Conn::answer`].
-#[derive(Debug, Clone)]
-pub struct Incoming {
-    pub id: i64,
-    pub method: String,
-    pub params: Value,
+/// A failure as a process reports it: aligned with `contract/openapi.yaml`'s `ErrorDetail`
+/// (`code`, `reason`, `message`, `hint`, `retryable`, `next_action`, and nested `provider`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detail {
+    pub code: String,
+    pub reason: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderDetail>,
 }
 
-/// A notification the process sent.
-#[derive(Debug, Clone)]
-pub struct Notice {
-    pub method: String,
-    pub params: Value,
-}
+pub use stream::{CallError, Ended, Incoming, Notice};
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, CallError>>>>>;
 
@@ -366,7 +338,7 @@ impl Conn {
                     }
                     (Some(method), None) => {
                         let params = message.params.unwrap_or(Value::Null);
-                        let listener = Listen::of(&params).and_then(|l| {
+                        let listener = Listen::of(&method, &params).and_then(|l| {
                             reader_streams
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
@@ -797,7 +769,7 @@ mod tests {
         let writer = tokio::spawn(async move {
             for seq in 0..total {
                 let part = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"method\":\"run.output\",\"params\":{{\"call\":9,\"seq\":{seq}}}}}\n"
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"stream.chunk\",\"params\":{{\"call\":9,\"seq\":{seq}}}}}\n"
                 );
                 process_write.write_all(part.as_bytes()).await.unwrap();
             }
@@ -836,7 +808,7 @@ mod tests {
         let mut wire = String::new();
         for seq in 0..flood_count {
             wire.push_str(&format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"run.output\",\"params\":{{\"call\":1,\"seq\":{seq}}}}}\n"
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"stream.chunk\",\"params\":{{\"call\":1,\"seq\":{seq}}}}}\n"
             ));
         }
         wire.push_str(&format!(
@@ -884,7 +856,7 @@ mod tests {
         let mut wire = String::new();
         for seq in 0..10 {
             wire.push_str(&format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"run.output\",\"params\":{{\"call\":2,\"seq\":{seq},\"data\":\"{payload}\"}}}}\n"
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"stream.chunk\",\"params\":{{\"call\":2,\"seq\":{seq},\"data\":\"{payload}\"}}}}\n"
             ));
         }
         wire.push_str(&format!(
@@ -947,5 +919,36 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(conn.ended().is_some_and(|e| e.violated()));
+    }
+
+    #[tokio::test]
+    async fn overlapping_call_ids_route_cancel_to_inbox_and_stream_chunk_to_listener() {
+        let (host_side, process_side) = tokio::io::duplex(1 << 16);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (conn, mut inbox) = Conn::open(BufReader::new(host_read), host_write);
+        let (_process_read, mut process_write) = tokio::io::split(process_side);
+
+        // Listener registered for outbound call ID 1 (e.g. deps.http).
+        let mut listener = conn.listen(&Listen::Call(1));
+
+        // Peer sends cancel for its own overlapping call ID 1, followed by a stream.chunk
+        // for outbound call ID 1.
+        let frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"cancel\",\"params\":{\"call\":1}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"stream.chunk\",\"params\":{\"call\":1,\"seq\":0,\"bytes\":\"aGk=\"}}\n",
+        );
+        process_write.write_all(frames.as_bytes()).await.unwrap();
+
+        let notice = inbox.notices.recv().await.expect("cancel notice in inbox");
+        assert_eq!(notice.method, CANCEL);
+        assert_eq!(notice.params["call"], 1);
+
+        let StreamItem::Item(chunk) = listener.recv().await.expect("chunk on listener") else {
+            panic!("expected stream item");
+        };
+        assert_eq!(chunk["call"], 1);
+        assert_eq!(chunk["seq"], 0);
+        assert_eq!(chunk["bytes"], "aGk=");
+        assert!(listener.try_recv().is_err());
     }
 }

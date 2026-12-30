@@ -1,0 +1,27 @@
+{
+  "_note": "Closed set of sw.* resource metadata keys spoken across BP2 hosts, SDKs, and families. Bare sw.ttl is forbidden; use sw.ttl_seconds. Verified by sw-contract-guard rule P5.",
+  "keys": [
+    {"key":"sw.managed","type":"string","values":["true","false"],"owner":"daemon+sdk","description":"Marks resources owned and managed by somewhere."},
+    {"key":"sw.attempt","type":"string","format":"attempt_key","owner":"daemon+sdk","description":"Idempotent attempt key recorded at creation for crash-safe lookup."},
+    {"key":"sw.attempt-key","type":"string","format":"attempt_key","owner":"sdk-legacy","description":"Legacy read-only alias for sw.attempt kept in TS SDK for backwards compatibility."},
+    {"key":"sw.instance","type":"string","format":"instance_id","owner":"sdk","description":"Provider instance identifier that created the resource."},
+    {"key":"sw.owner_daemon","type":"string","format":"daemon_id","owner":"daemon+sdk","description":"Daemon identity that owns the resource (F58 fencing)."},
+    {"key":"sw.account_scope","type":"string","format":"sha256_prefix","owner":"daemon+sdk","description":"Opaque hashed provider account scope preventing cross-account leaks."},
+    {"key":"sw.context","type":"string","format":"context_name","owner":"daemon","description":"Workspace context owning the resource."},
+    {"key":"sw.lease_until","type":"string","format":"rfc3339","owner":"daemon+sdk","description":"Lease expiry timestamp after which the reaper may act."},
+    {"key":"sw.ttl_seconds","type":"string","format":"positive_uint64","owner":"daemon+wire","description":"Canonical lease TTL in seconds. Bare sw.ttl is prohibited."},
+    {"key":"sw.ttl_mode","type":"string","values":["fixed","sliding"],"owner":"daemon","description":"Whether sw.ttl_seconds measures a fixed lifetime or sliding exec-activity extension."},
+    {"key":"sw.reap_action","type":"string","values":["stop","delete"],"owner":"daemon+sdk","description":"Action the reaper takes once sw.lease_until passes."},
+    {"key":"sw.guest_version","type":"string","format":"semver_or_sha","owner":"daemon","description":"Version of the guest agent observed inside the machine."},
+    {"key":"sw.seed.source","type":"string","format":"identifier","owner":"daemon","description":"Source identifier of the seed image applied to the machine."},
+    {"key":"sw.seed.version","type":"string","format":"version_or_digest","owner":"daemon","description":"Version or digest of the seed image applied to the machine."}
+  ],
+  "forbidden": [
+    {"key":"sw.ttl","replacement":"sw.ttl_seconds","reason":"Ambiguous bare TTL key; use sw.ttl_seconds everywhere."}
+  ],
+  "legacy_write_only": [
+    {"key":"forge.owner","status":"legacy","description":"Provider-written legacy owner label; never read by the daemon."},
+    {"key":"forge.ttl","status":"legacy","description":"Provider-written legacy TTL label; never read by the daemon."},
+    {"key":"forge.ttl_seconds","status":"legacy","description":"Provider-written legacy TTL seconds label; compatibility test only."}
+  ]
+}

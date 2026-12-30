@@ -81,7 +81,27 @@ interface RpcMessage {
 interface StdinPart {
   seq: number;
   bytes: Uint8Array;
+  eof: boolean;
 }
+
+interface StdinQueueState {
+  chunks: StdinPart[];
+  bytes: number;
+  cancelled: boolean;
+  waiters: Array<() => void>;
+}
+
+interface CallStreamState {
+  nextSeq: number;
+  eofSeen: boolean;
+  chunks: Buffer[];
+  total: number;
+  limit: number;
+  inMemory: boolean;
+  error?: Error;
+}
+
+const MAX_STREAMED_STDIN_BYTES = 64 * 1024 * 1024;
 
 interface ConfiguredInstance {
   id: string;
@@ -305,7 +325,8 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
   private readonly clock = new HostClock();
   private readonly instances = new Map<string, ConfiguredInstance>();
   private readonly calls = new Map<number, AbortController>();
-  private readonly stdinStreams = new Map<string, StdinPart[]>();
+  private readonly stdinStreams = new Map<string, StdinQueueState>();
+  private readonly callStreams = new Map<number, CallStreamState>();
   private readonly pendingOutbound = new Map<
     number,
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
@@ -339,6 +360,14 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
           ctrl.abort();
         }
         this.calls.clear();
+        for (const q of this.stdinStreams.values()) {
+          q.cancelled = true;
+          q.chunks = [];
+          q.bytes = 0;
+          const waiters = q.waiters.splice(0, q.waiters.length);
+          for (const wake of waiters) wake();
+        }
+        this.callStreams.clear();
         for (const configured of this.instances.values()) {
           configured.watchController?.abort();
         }
@@ -427,7 +456,14 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
   }
 
   private async callHost(method: string, params: Record<string, unknown>): Promise<unknown> {
-    const id = this.nextOutboundId++;
+    return await this.callHostWithId(this.nextOutboundId++, method, params);
+  }
+
+  private async callHostWithId(
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
     return await new Promise<unknown>((resolve, reject) => {
       this.pendingOutbound.set(id, { resolve, reject });
       void this.sendFrame({ id, method, params }).catch((err) => {
@@ -519,6 +555,20 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
       });
   }
 
+  private getOrCreateStdinQueue(stream: string): StdinQueueState {
+    let q = this.stdinStreams.get(stream);
+    if (!q) {
+      q = { chunks: [], bytes: 0, cancelled: false, waiters: [] };
+      this.stdinStreams.set(stream, q);
+    }
+    return q;
+  }
+
+  private wakeStdinQueue(q: StdinQueueState): void {
+    const waiters = q.waiters.splice(0, q.waiters.length);
+    for (const wake of waiters) wake();
+  }
+
   private handleNotice(method: string, params: Record<string, unknown>): void {
     if (method === "cancel") {
       const callId = typeof params.call === "number" ? params.call : undefined;
@@ -529,6 +579,69 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
           ctrl.abort();
         }
       }
+      const stream = typeof params.stream === "string" ? params.stream : undefined;
+      if (stream !== undefined) {
+        const q = this.getOrCreateStdinQueue(stream);
+        q.cancelled = true;
+        q.chunks = [];
+        q.bytes = 0;
+        this.wakeStdinQueue(q);
+      }
+      return;
+    }
+    if (method === "stream.chunk") {
+      const seq = typeof params.seq === "number" ? params.seq : undefined;
+      if (seq === undefined) return;
+      const bytesB64 = typeof params.bytes === "string" ? params.bytes : "";
+      const eof = params.eof === true;
+      const stream = typeof params.stream === "string" ? params.stream : undefined;
+      if (stream !== undefined) {
+        const q = this.getOrCreateStdinQueue(stream);
+        if (q.cancelled) return;
+        const buf = bytesB64.length > 0 ? Buffer.from(bytesB64, "base64") : Buffer.alloc(0);
+        q.bytes += buf.byteLength;
+        q.chunks.push({ seq, bytes: new Uint8Array(buf), eof });
+        this.wakeStdinQueue(q);
+        return;
+      }
+      const callId = typeof params.call === "number" ? params.call : undefined;
+      if (callId !== undefined) {
+        const state = this.callStreams.get(callId);
+        if (!state || state.error) return;
+        if (state.eofSeen) {
+          state.error = new NetError("io", "forged", `deps.http stream chunk ${seq} arrived after EOF`);
+          return;
+        }
+        if (seq !== state.nextSeq) {
+          state.error = new NetError(
+            "io",
+            "forged",
+            `deps.http stream chunk ${seq} came where ${state.nextSeq} was due`,
+          );
+          return;
+        }
+        state.nextSeq++;
+        if (bytesB64.length > 0) {
+          const buf = Buffer.from(bytesB64, "base64");
+          state.total += buf.byteLength;
+          if (state.inMemory && state.total > state.limit) {
+            state.error = new NetError(
+              "io",
+              "forged",
+              `the answer's body exceeded the ${state.limit}-byte limit`,
+              undefined,
+              true,
+              "body_limit",
+              state.limit,
+            );
+            return;
+          }
+          state.chunks.push(buf);
+        }
+        if (eof) {
+          state.eofSeen = true;
+        }
+      }
       return;
     }
     if (method === "run.stdin") {
@@ -536,12 +649,12 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
       const seq = typeof params.seq === "number" ? params.seq : undefined;
       const bytesB64 = typeof params.bytes === "string" ? params.bytes : undefined;
       if (stream !== undefined && seq !== undefined && bytesB64 !== undefined) {
-        let list = this.stdinStreams.get(stream);
-        if (!list) {
-          list = [];
-          this.stdinStreams.set(stream, list);
-        }
-        list.push({ seq, bytes: new Uint8Array(Buffer.from(bytesB64, "base64")) });
+        const q = this.getOrCreateStdinQueue(stream);
+        if (q.cancelled) return;
+        const buf = Buffer.from(bytesB64, "base64");
+        q.bytes += buf.byteLength;
+        q.chunks.push({ seq, bytes: new Uint8Array(buf), eof: false });
+        this.wakeStdinQueue(q);
       }
     }
   }
@@ -713,11 +826,27 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
       wireReq.body = Buffer.from(req.body).toString("base64");
     }
     const callId = this.activeCallId.getStore();
-    const raw = (await this.callHost("deps.http", {
-      instance: instanceId,
-      ...(callId !== undefined ? { call: callId } : {}),
-      request: wireReq,
-    })) as Record<string, unknown>;
+    const inMemory = req.transfer === "in_memory";
+    const reqId = this.nextOutboundId++;
+    const streamState: CallStreamState = {
+      nextSeq: 0,
+      eofSeen: false,
+      chunks: [],
+      total: 0,
+      limit: req.limit,
+      inMemory,
+    };
+    this.callStreams.set(reqId, streamState);
+    let raw: Record<string, unknown>;
+    try {
+      raw = (await this.callHostWithId(reqId, "deps.http", {
+        instance: instanceId,
+        ...(callId !== undefined ? { call: callId } : {}),
+        request: wireReq,
+      })) as Record<string, unknown>;
+    } finally {
+      this.callStreams.delete(reqId);
+    }
 
     if ("unanswered" in raw && raw.unanswered && typeof raw.unanswered === "object") {
       const u = raw.unanswered as Record<string, unknown>;
@@ -735,52 +864,60 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
     const ans = asObject(raw.answered, "deps.http answer");
     const status = typeof ans.status === "number" ? ans.status : 0;
     const headers = Array.isArray(ans.headers) ? (ans.headers as Array<[string, string]>) : [];
-    const inMemory = req.transfer === "in_memory";
+    if (streamState.error) {
+      throw streamState.error;
+    }
     const chunks: Buffer[] = [];
     let total = 0;
-    if (typeof ans.body === "string" && ans.body.length > 0) {
-      const first = Buffer.from(ans.body, "base64");
-      total += first.byteLength;
-      if (inMemory && total > req.limit) {
-        throw new NetError(
-          "io",
-          "forged",
-          `the answer's body exceeded the ${req.limit}-byte limit`,
-          undefined,
-          true,
-          "body_limit",
-          req.limit,
-        );
-      }
-      chunks.push(first);
-    }
-    if (typeof ans.rest === "string" && ans.rest.length > 0) {
-      const rest = ans.rest;
-      let partIndex = 1;
-      while (true) {
-        const part = asObject(
-          await this.callHost("deps.http.part", { rest, part: partIndex }),
-          "deps.http.part",
-        );
-        partIndex++;
-        if (typeof part.body === "string" && part.body.length > 0) {
-          const buf = Buffer.from(part.body, "base64");
-          total += buf.byteLength;
-          if (inMemory && total > req.limit) {
-            throw new NetError(
-              "io",
-              "forged",
-              `the answer's body exceeded the ${req.limit}-byte limit`,
-              undefined,
-              true,
-              "body_limit",
-              req.limit,
-            );
-          }
-          chunks.push(buf);
+    const hasInlineBody = typeof ans.body === "string" && ans.body.length > 0;
+    const hasRestParts = typeof ans.rest === "string" && ans.rest.length > 0;
+    if (hasInlineBody || hasRestParts) {
+      if (hasInlineBody) {
+        const first = Buffer.from(ans.body as string, "base64");
+        total += first.byteLength;
+        if (inMemory && total > req.limit) {
+          throw new NetError(
+            "io",
+            "forged",
+            `the answer's body exceeded the ${req.limit}-byte limit`,
+            undefined,
+            true,
+            "body_limit",
+            req.limit,
+          );
         }
-        if (part.last === true) break;
+        chunks.push(first);
       }
+      if (hasRestParts) {
+        const rest = ans.rest as string;
+        let partIndex = 1;
+        while (true) {
+          const part = asObject(
+            await this.callHost("deps.http.part", { rest, part: partIndex }),
+            "deps.http.part",
+          );
+          partIndex++;
+          if (typeof part.body === "string" && part.body.length > 0) {
+            const buf = Buffer.from(part.body, "base64");
+            total += buf.byteLength;
+            if (inMemory && total > req.limit) {
+              throw new NetError(
+                "io",
+                "forged",
+                `the answer's body exceeded the ${req.limit}-byte limit`,
+                undefined,
+                true,
+                "body_limit",
+                req.limit,
+              );
+            }
+            chunks.push(buf);
+          }
+          if (part.last === true) break;
+        }
+      }
+    } else {
+      chunks.push(...streamState.chunks);
     }
     const body = new Uint8Array(Buffer.concat(chunks));
     return {
@@ -811,6 +948,71 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
     return found;
   }
 
+  private async collectStdin(stream: string, signal: AbortSignal): Promise<Uint8Array> {
+    const q = this.getOrCreateStdinQueue(stream);
+    const chunks: Buffer[] = [];
+    let expectedSeq = 0;
+    let totalBytes = 0;
+    let eofSeen = false;
+    try {
+      while (true) {
+        if (q.cancelled || signal.aborted) {
+          throw protocolError(`the input stream ${stream} was cancelled`);
+        }
+        if (q.bytes > MAX_STREAMED_STDIN_BYTES) {
+          throw protocolError(
+            `the input stream ${stream} exceeded the ${MAX_STREAMED_STDIN_BYTES >> 20} MiB limit`,
+          );
+        }
+        const part = q.chunks.shift();
+        if (part !== undefined) {
+          if (eofSeen) {
+            throw protocolError(`the input stream ${stream}: chunk ${part.seq} arrived after EOF`);
+          }
+          if (part.seq !== expectedSeq) {
+            throw protocolError(
+              `the input stream ${stream}: chunk ${part.seq} came where ${expectedSeq} was due`,
+            );
+          }
+          expectedSeq++;
+          if (part.bytes.byteLength > 0) {
+            totalBytes += part.bytes.byteLength;
+            if (totalBytes > MAX_STREAMED_STDIN_BYTES) {
+              throw protocolError(
+                `the input stream ${stream} exceeded the ${MAX_STREAMED_STDIN_BYTES >> 20} MiB limit`,
+              );
+            }
+            chunks.push(Buffer.from(part.bytes));
+          }
+          if (part.eof) {
+            eofSeen = true;
+            if (q.chunks.length > 0) {
+              const extra = q.chunks.shift()!;
+              throw protocolError(`the input stream ${stream}: chunk ${extra.seq} arrived after EOF`);
+            }
+            return new Uint8Array(Buffer.concat(chunks));
+          }
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          const onAbort = () => {
+            const idx = q.waiters.indexOf(wake);
+            if (idx !== -1) q.waiters.splice(idx, 1);
+            resolve();
+          };
+          const wake = () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          };
+          q.waiters.push(wake);
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    } finally {
+      this.stdinStreams.delete(stream);
+    }
+  }
+
   private assembleStdin(raw: unknown): Uint8Array {
     const obj = asObject(raw, "stdin");
     if (typeof obj.inline === "string") {
@@ -821,7 +1023,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
       const stream = requireString(s, "stream");
       const size = typeof s.bytes === "number" ? s.bytes : -1;
       const sha256 = requireString(s, "sha256");
-      const parts = this.stdinStreams.get(stream) ?? [];
+      const parts = this.stdinStreams.get(stream)?.chunks ?? [];
       this.stdinStreams.delete(stream);
       parts.sort((a, b) => a.seq - b.seq);
       const chunks: Buffer[] = [];
@@ -978,7 +1180,10 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
         if (!verbs.has("run") || !instance.run) throw missing("executor");
         const op = parseOp(params.op, signal);
         let stdinBytes: Uint8Array | undefined;
-        if (params.stdin !== undefined && params.stdin !== null) {
+        if (typeof params.stdin_stream === "string" && params.stdin_stream.length > 0) {
+          const collected = await this.collectStdin(params.stdin_stream, signal);
+          stdinBytes = collected.byteLength > 0 ? collected : undefined;
+        } else if (params.stdin !== undefined && params.stdin !== null) {
           stdinBytes = this.assembleStdin(params.stdin);
         }
         const request = parseRunRequest(params.request, stdinBytes);
@@ -998,7 +1203,7 @@ export class Protocol2Server<TConfig, TInstance extends ComputeInstance> {
               out,
               bytes: slice.toString("base64"),
             };
-            await this.notify("run.output", part);
+            await this.notify("stream.chunk", part);
           }
         };
         const writer: RunOutputWriter = {

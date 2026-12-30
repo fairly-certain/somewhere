@@ -1,0 +1,205 @@
+{
+  "_note": "Canonical Bundle Protocol 2 manifests for every bundle role. Verified by sw-contract-guard rule P6 and daemon/extensions/tests/compat/manifest_compat.rs using serde_ignored with zero ignored fields.",
+  "schemas": {
+    "sha256:739a99a6413aa72fcdaf094b4de995839ffca2c4d9ff2e73dba817f233c499c3": {
+      "additionalProperties": false,
+      "description": "An instance's configuration. Its JSON Schema is the manifest's.",
+      "properties": {
+        "arch": {"default": null, "description": "The guests' architecture, when the instance narrows the kind's.", "type": ["string", "null"]},
+        "command": {"default": null, "description": "The command a machine runs, the image's own when unset.", "items": {"type": "string"}, "type": ["array", "null"]},
+        "image": {"description": "The image every machine is created from, pinned by digest: name@sha256:<digest>.", "type": "string"},
+        "max_memory_mib": {"default": null, "description": "The most memory one machine may have.", "format": "uint32", "minimum": 1.0, "type": ["integer", "null"]},
+        "prefix": {"default": null, "description": "The prefix of every container name, forge-<instance>- when unset.", "type": ["string", "null"]},
+        "socket": {"default": null, "description": "The engine's socket.", "type": ["string", "null"]},
+        "stop_grace_seconds": {"default": null, "description": "Seconds a stop waits before the engine kills the container.", "format": "uint32", "minimum": 0.0, "type": ["integer", "null"]}
+      },
+      "required": ["image"],
+      "title": "Configuration",
+      "type": "object"
+    },
+    "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    }
+  },
+  "manifests": {
+    "compute": {
+      "bundle": "sw-kind-example-compute",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:739a99a6413aa72fcdaf094b4de995839ffca2c4d9ff2e73dba817f233c499c3",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 16},
+      "caps": ["stdio", "http_broker", "docker_socket", "captures", "file_transfer"],
+      "provider": {
+        "kind": "docker",
+        "verbs": ["inventory", "allocate", "start", "stop", "run", "capture", "restore", "delete"],
+        "constraints": {"allocation": "allocate", "architectures": ["amd64", "arm64"], "hosts": ["linux/amd64", "linux/arm64"], "isolation": "container", "persistence": "persistent"},
+        "class": "evidence_only",
+        "narrowing": {"architectures": "/arch", "max_memory_mib": "/max_memory_mib"},
+        "sockets": [{"pointer": "/socket", "default": "/var/run/docker.sock"}],
+        "ready": ["docker-engine", "docker-image"],
+        "file_transfer": true,
+        "sealed": {"pattern": "^sha256:[0-9a-f]{64}$", "pointers": ["/capture/image", "/image"]}
+      }
+    },
+    "network": {
+      "bundle": "sw-kind-example-network",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 4},
+      "caps": ["stdio"],
+      "network_role": {
+        "kind": "routed",
+        "verbs": ["inspect", "establish", "verify", "release", "lookup"],
+        "class": "evidence_only",
+        "uses": [],
+        "carries": {"protocols": ["tcp"], "dns": ["internal.example.test"]},
+        "owns": ["route"],
+        "offers": []
+      }
+    },
+    "ingress": {
+      "bundle": "sw-kind-example-ingress",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 4},
+      "caps": ["stdio", "http_broker"],
+      "ingress_role": {
+        "kind": "tailscale-serve",
+        "verbs": ["inspect", "expose", "verify", "revoke", "lookup"],
+        "class": "evidence_only",
+        "scopes": ["tailnet"],
+        "owns": ["route"]
+      }
+    },
+    "ingress_actuator": {
+      "bundle": "sw-kind-example-ingress-actuator",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 4},
+      "caps": ["stdio", "ingress_actuator"],
+      "ingress_role": {
+        "kind": "gateway-actuator",
+        "verbs": ["inspect", "expose", "verify", "revoke", "lookup"],
+        "class": "evidence_only",
+        "scopes": ["public"],
+        "owns": ["listener"]
+      }
+    },
+    "ticket": {
+      "bundle": "sw-kind-example-ticket",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 4},
+      "caps": ["stdio", "http_broker"],
+      "ticket_role": {
+        "kind": "linear",
+        "verbs": ["resolve", "read", "search", "link", "lookup"],
+        "class": "evidence_only"
+      }
+    },
+    "code": {
+      "bundle": "sw-kind-example-code",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 4},
+      "caps": ["stdio", "http_broker"],
+      "code_role": {
+        "kind": "github",
+        "verbs": ["resolve", "branch", "propose", "changes", "pipelines", "lookup"],
+        "class": "evidence_only"
+      }
+    },
+    "registry": {
+      "bundle": "sw-kind-example-registry",
+      "version": "1.0.0",
+      "publisher": "somewhere",
+      "host_protocol": {"min": 1, "max": 2},
+      "platforms": ["any"],
+      "host": "subprocess",
+      "provides": [],
+      "requires": [],
+      "optional": [],
+      "configuration": "sha256:7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5",
+      "permissions": [],
+      "network": [],
+      "secrets": [],
+      "devices": [],
+      "limits": {"in_flight": 4},
+      "caps": ["stdio", "http_broker"],
+      "registry_role": {
+        "kind": "oci",
+        "verbs": ["resolve", "observe", "publish", "lookup"],
+        "class": "evidence_only"
+      }
+    }
+  }
+}

@@ -432,7 +432,7 @@ describe("Protocol 2 stdio RPC transport", () => {
     });
     const runRes = await waitForId(5);
     expect(runRes.result).toEqual({ ran: { exit: 0, truncated: false } });
-    const outputs = received.filter((m) => m.method === "run.output");
+    const outputs = received.filter((m) => m.method === "stream.chunk");
     expect(outputs.length).toBe(2);
     expect(
       Buffer.from(((outputs[0]!.params as Record<string, unknown>).bytes as string), "base64").toString("utf8"),

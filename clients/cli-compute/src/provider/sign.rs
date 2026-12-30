@@ -17,6 +17,8 @@ pub(crate) use crate::provider::hash::{
 
 pub(crate) const BUNDLE_SIGNATURE: &str = "bundle.sig";
 pub(crate) const BUNDLE_NAMESPACE: &str = "sw-bundle";
+pub(crate) const CONFORMANCE_NAMESPACE: &str = "sw-conformance";
+pub(crate) const CONFORMANCE_SIGNATURE: &str = "conformance.sig";
 pub(crate) const BUNDLE_SIGNERS: &str = "bundle-signers";
 pub(crate) const CONFORMANCE_FILE: &str = "conformance.json";
 
@@ -89,6 +91,75 @@ pub(crate) fn signer_principals(line: &str) -> Vec<&str> {
         return Vec::new();
     }
     first.split(',').collect()
+}
+
+/// Parses candidate principals allowed to sign in `sw-bundle` from OpenSSH `allowed_signers`
+/// lines, matching `sw_extensions::signature::signer_for` (skipping `cert-authority` lines and
+/// lines whose `namespaces=` option excludes `sw-bundle`).
+pub(crate) fn bundle_signer_principals(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((principals, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let mut allowed = true;
+        if !rest.starts_with("ssh-") && !rest.starts_with("ecdsa-") && !rest.starts_with("sk-") {
+            let mut opts = Vec::new();
+            let mut cur = String::new();
+            let mut quoted = false;
+            let mut found_end = false;
+            for c in rest.chars() {
+                match c {
+                    '"' => {
+                        quoted = !quoted;
+                        cur.push(c);
+                    }
+                    ',' if !quoted => opts.push(std::mem::take(&mut cur)),
+                    c if c.is_whitespace() && !quoted => {
+                        opts.push(cur);
+                        found_end = true;
+                        break;
+                    }
+                    c => cur.push(c),
+                }
+            }
+            if !found_end {
+                continue;
+            }
+            for opt in opts {
+                let (name, val) = opt.split_once('=').unwrap_or((opt.as_str(), ""));
+                match name.to_ascii_lowercase().as_str() {
+                    "cert-authority" => {
+                        allowed = false;
+                        break;
+                    }
+                    "namespaces" => {
+                        let v = val.trim_matches('"');
+                        if !v.split(',').any(|n| n.trim() == BUNDLE_NAMESPACE) {
+                            allowed = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !allowed {
+            continue;
+        }
+        for p in principals.split(',') {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn read_signers(path: &Path) -> CliResult<Vec<String>> {

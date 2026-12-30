@@ -260,3 +260,33 @@ fn duplicate_and_nested_unknown_fields_are_sorted_deduped_and_required_fields_st
         other => panic!("unexpected error variant {other:?}"),
     }
 }
+
+#[test]
+fn bp2_corpus_manifests_decode_with_zero_ignored_fields() {
+    let text = std::fs::read_to_string(root().join("contract/bp2/manifest.json"))
+        .expect("read contract/bp2/manifest.json");
+    let corpus: Value = serde_json::from_str(&text).expect("parse contract/bp2/manifest.json");
+    let schemas: BTreeMap<String, Value> =
+        serde_json::from_value(corpus["schemas"].clone()).expect("corpus schemas");
+    let manifests = corpus["manifests"].as_object().expect("manifests map");
+    for role in [
+        "compute",
+        "network",
+        "ingress",
+        "ingress_actuator",
+        "ticket",
+        "code",
+        "registry",
+    ] {
+        let doc = manifests
+            .get(role)
+            .unwrap_or_else(|| panic!("missing role {role} in contract/bp2/manifest.json"));
+        let loaded = Manifest::read(&doc.to_string(), &schemas)
+            .unwrap_or_else(|e| panic!("BP2 manifest {role} failed to load: {e}"));
+        assert!(
+            loaded.warnings.is_empty(),
+            "BP2 manifest {role} had ignored fields: {:?}",
+            loaded.warnings
+        );
+    }
+}

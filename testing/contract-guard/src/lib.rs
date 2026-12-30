@@ -21,6 +21,9 @@
 )]
 
 pub mod boundary_closure;
+pub mod bp2;
+mod bp2_ast;
+mod bp2_manifest;
 pub mod intent_types;
 mod intent_types_ast;
 pub mod json_args;
@@ -68,6 +71,7 @@ pub fn run(options: &Options) -> Result<Report, GuardError> {
     checked_rules.extend(schemas::RULES.iter().map(|s| (*s).to_owned()));
     checked_rules.extend(boundary_closure::RULES.iter().map(|s| (*s).to_owned()));
     checked_rules.extend(json_args::RULES.iter().map(|s| (*s).to_owned()));
+    checked_rules.extend(bp2::RULES.iter().map(|s| (*s).to_owned()));
 
     let mut findings = Vec::new();
     findings.extend(openapi::check(
@@ -79,6 +83,7 @@ pub fn run(options: &Options) -> Result<Report, GuardError> {
     findings.extend(schemas::check(&options.root)?);
     findings.extend(boundary_closure::check(&options.root)?);
     findings.extend(json_args::check(&options.root)?);
+    findings.extend(bp2::check(&options.root)?);
 
     let report = Report {
         checked_rules,

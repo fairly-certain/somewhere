@@ -13,18 +13,23 @@ use serde_json::Value;
 use sha2::Digest as _;
 use sw_compute::{
     Action, AllocationRequest, AttemptKey, CaptureRequest, LookupContext, OperationContext,
-    ProviderError, ProviderRefusal, RunRequest, TransitionRequest, Verb, reason,
+    ProviderError, ProviderRefusal, ResourceGeneration, RunRequest, TransitionRequest, Verb,
+    reason,
 };
 use sw_kernel_types::{
     AbsenceBasis, Attempt, CapabilityName, DaemonIdentity, Disposition, Observation, OperationId,
     Reason, Receipt,
 };
 
-use crate::frame::{Detail, FAILED, RpcError};
+use crate::frame::{Detail, FAILED, ProviderDetail, RpcError};
+pub use crate::method::{Method, method};
 pub use crate::wire_http::{WireHttp, WireHttpAnswer, WireProcessError, WireTransfer};
 
-/// The protocol a provider bundle speaks.
-pub const PROTOCOL: i64 = 2;
+/// The protocol a provider bundle speaks: derived from [`crate::frame::SUPPORTED`].
+pub const PROTOCOL: i64 = *crate::frame::SUPPORTED.end();
+
+/// Canonical resource metadata key for lease TTL seconds (never bare `sw.ttl`).
+pub const META_TTL_SECONDS: &str = "sw.ttl_seconds";
 
 /// The most raw bytes one part of a stream or a body carries: 1 MiB, 1,398,104 characters of
 /// base64.
@@ -51,64 +56,6 @@ pub use crate::role_wire::{
     TicketResolveResponse, TicketSearchRequest, TicketSearchResponse, WireArtifactBytes,
     role_operation_id,
 };
-
-/// Protocol 2's methods: the daemon's requests, its two notifications, and the process's
-/// notification and two requests.
-pub mod method {
-    pub use crate::host_wire::method::*;
-    pub use crate::role_wire::method::*;
-
-    pub const CONFIGURE: &str = "instance.configure";
-    pub const INVENTORY: &str = "inventory.observe";
-    pub const ALLOCATE: &str = "allocator.apply";
-    pub const TRANSITION: &str = "lifecycle.transition";
-    pub const ADOPT: &str = "lifecycle.adopt";
-    pub const RUN: &str = "executor.run";
-    pub const CAPTURE: &str = "captures.apply";
-    pub const EXPORT: &str = "captures.export";
-    pub const IMPORT: &str = "captures.import";
-    pub const LOOKUP: &str = "lookup";
-    pub const READY: &str = "ready.check";
-    pub const ECONOMICS: &str = "economics.observe";
-    pub const PREVIEW: &str = "preview.resolve";
-    pub const TRANSFER_STAT: &str = "transfer.stat";
-    pub const TRANSFER_DOWNLOAD_RANGE: &str = "transfer.download_range";
-    pub const TRANSFER_STAGE_WRITE: &str = "transfer.stage_write_range";
-    pub const TRANSFER_COMMIT_STAGED: &str = "transfer.commit_staged";
-    pub const TRANSFER_ABORT_STAGED: &str = "transfer.abort_staged";
-    pub const STDIN: &str = "run.stdin";
-    pub const CANCEL: &str = "cancel";
-    pub const OUTPUT: &str = "run.output";
-    pub const HTTP: &str = "deps.http";
-    pub const HTTP_PART: &str = "deps.http.part";
-
-    /// The twenty-two methods protocol 2 adds to protocol 1's seven. `cancel` is protocol 1's,
-    /// and names a call in protocol 2.
-    pub const ADDED: [&str; 22] = [
-        CONFIGURE,
-        INVENTORY,
-        ALLOCATE,
-        TRANSITION,
-        ADOPT,
-        RUN,
-        CAPTURE,
-        EXPORT,
-        IMPORT,
-        LOOKUP,
-        READY,
-        ECONOMICS,
-        PREVIEW,
-        TRANSFER_STAT,
-        TRANSFER_DOWNLOAD_RANGE,
-        TRANSFER_STAGE_WRITE,
-        TRANSFER_COMMIT_STAGED,
-        TRANSFER_ABORT_STAGED,
-        STDIN,
-        OUTPUT,
-        HTTP,
-        HTTP_PART,
-    ];
-}
 
 /// Bytes as base64 on the wire.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -252,7 +199,8 @@ pub(crate) fn attach_call_meta(
     }
 }
 
-/// A write's context on the wire.
+/// A write's context on the wire, with uniform `(key, expected_generation)` fencing on effect
+/// verbs (`allocator.apply`, `lifecycle.transition`, `captures.apply`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireOp {
@@ -262,6 +210,8 @@ pub struct WireOp {
     pub capability: CapabilityName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<ResourceGeneration>,
 }
 
 impl From<&OperationContext> for WireOp {
@@ -272,11 +222,41 @@ impl From<&OperationContext> for WireOp {
             daemon: op.daemon.clone(),
             capability: op.capability.clone(),
             deadline: op.deadline,
+            expected_generation: None,
         }
     }
 }
 
 impl WireOp {
+    /// Builds a [`WireOp`] carrying an explicit `expected_generation` fence.
+    pub fn fenced(op: &OperationContext, expected_generation: Option<ResourceGeneration>) -> Self {
+        let mut wire = Self::from(op);
+        wire.expected_generation = expected_generation;
+        wire
+    }
+
+    /// The uniform idempotent attempt key for this effect write.
+    pub fn attempt_key(&self) -> &AttemptKey {
+        &self.key
+    }
+
+    /// Verifies `self.expected_generation` matches a request's generation, failing closed when
+    /// an expected generation fence is set without a corresponding request generation.
+    pub fn check_expected_generation(
+        &self,
+        request_generation: Option<&ResourceGeneration>,
+    ) -> Result<(), ProviderError> {
+        match (self.expected_generation.as_ref(), request_generation) {
+            (Some(expected), Some(actual)) if expected != actual => Err(protocol_error(format!(
+                "op.expected_generation {expected} does not match request generation {actual}"
+            ))),
+            (Some(expected), None) => Err(protocol_error(format!(
+                "op.expected_generation {expected} requires a request generation fence"
+            ))),
+            (Some(_), Some(_)) | (None, _) => Ok(()),
+        }
+    }
+
     /// The context, refused when its key is not its attempt's: the process derives the key
     /// again and never takes the daemon's word for it.
     pub fn context(self) -> Result<OperationContext, ProviderError> {
@@ -465,20 +445,14 @@ impl WireDisposition {
     }
 }
 
-/// A command's standard input on the wire: inline up to [`PART`] bytes, or streamed before
-/// the request in `run.stdin` parts under a token, with its size and digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum WireStdin {
-    Inline(Bytes),
-    Streamed {
-        stream: String,
-        bytes: u64,
-        sha256: String,
-    },
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
-/// One part of a command's output (`call` and `out`) or of its input (`stream`).
+/// One chunk on Bundle Protocol 2's single stream primitive (`stream.chunk`).
+///
+/// Used for `executor.run` stdout/stderr (`call` + `out`), `executor.run` stdin (`stream`),
+/// and `deps.http` response bodies (`call`). `eof: true` marks stream termination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
@@ -487,10 +461,13 @@ pub struct Part {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
     pub seq: u64,
-    /// For output, `stdout` or `stderr`.
+    /// For command output, `stdout` or `stderr`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<String>,
+    #[serde(default)]
     pub bytes: Bytes,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eof: bool,
 }
 
 /// How a command answered on the wire, after its output.
@@ -500,14 +477,6 @@ pub enum WireRan {
     Ran { exit: i32, truncated: bool },
     NotRunning { state: sw_compute::MachineState },
     Attach(sw_compute::TtyAttach),
-}
-
-/// One more part of a long body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WirePart {
-    pub body: Bytes,
-    pub last: bool,
 }
 
 /// The text a process sent, cut to [`MESSAGE_LIMIT`] bytes on a character boundary.
@@ -535,27 +504,39 @@ pub fn protocol_error(message: impl Into<String>) -> ProviderError {
 
 /// A provider's failure as the process answers it.
 pub fn failure(error: &ProviderError) -> RpcError {
+    let retryable = Some(error.retryable());
     let detail = match error {
-        ProviderError::Refused(refusal) => Detail {
-            code: "refused".into(),
-            reason: refusal.reason.to_string(),
-            message: refusal.message.clone(),
-            action: refusal.action.as_ref().map(|a| a.as_str().to_owned()),
-            resource: refusal.resource.clone(),
-            constraint: refusal.constraint.clone(),
-            hint: None,
-        },
+        ProviderError::Refused(refusal) => {
+            let provider = ProviderDetail {
+                action: refusal.action.as_ref().map(|a| a.as_str().to_owned()),
+                resource: refusal.resource.clone(),
+                constraint: refusal.constraint.clone(),
+            };
+            Detail {
+                code: "refused".into(),
+                reason: refusal.reason.to_string(),
+                message: refusal.message.clone(),
+                retryable,
+                provider: (!provider.is_empty()).then_some(provider),
+                ..Detail::default()
+            }
+        }
         ProviderError::OutcomeUnknown { action, cause, .. } => Detail {
-            code: "outcome_unknown".into(),
+            code: "outcome-unknown".into(),
             reason: sw_kernel_types::reason::SW_OUTCOME_UNKNOWN.to_string(),
             message: cause.clone(),
-            action: Some(action.as_str().to_owned()),
+            retryable,
+            provider: Some(ProviderDetail {
+                action: Some(action.as_str().to_owned()),
+                ..ProviderDetail::default()
+            }),
             ..Detail::default()
         },
         ProviderError::Failed { reason, message } => Detail {
             code: "failed".into(),
             reason: reason.to_string(),
             message: message.clone(),
+            retryable,
             ..Detail::default()
         },
     };
@@ -593,20 +574,20 @@ pub fn read_failure(
             message: bounded(&error.message),
         };
     };
-    let named = detail
-        .action
-        .as_deref()
+    let provider = detail.provider.as_ref();
+    let named = provider
+        .and_then(|p| p.action.as_deref())
         .map_or_else(|| action.clone(), |a| Action::named(a.to_owned()));
     match (detail.code.as_str(), operation) {
         ("refused", _) => {
             let mut refusal =
                 ProviderRefusal::new(provider_reason(&detail.reason), bounded(&detail.message))
                     .action(named);
-            refusal.resource = detail.resource.as_deref().map(bounded);
-            refusal.constraint = detail.constraint.as_deref().map(bounded);
+            refusal.resource = provider.and_then(|p| p.resource.as_deref()).map(bounded);
+            refusal.constraint = provider.and_then(|p| p.constraint.as_deref()).map(bounded);
             refusal.into()
         }
-        ("outcome_unknown", Some(operation)) => ProviderError::OutcomeUnknown {
+        ("outcome-unknown" | "outcome_unknown", Some(operation)) => ProviderError::OutcomeUnknown {
             action: named,
             operation,
             cause: bounded(&detail.message),
@@ -638,7 +619,25 @@ mod tests {
             assert_eq!(verb_name(verb), name);
         }
         assert_eq!(verb_of("retire"), None);
-        assert_eq!(method::ADDED.len(), 22);
+        assert_eq!(Method::MANDATORY_COMPUTE.len(), 14);
+        assert_eq!(Method::OPTIONAL_COMPUTE_FAMILIES.len(), 3);
+        assert_eq!(
+            Method::ALL
+                .iter()
+                .filter(|m| m.is_mandatory_compute())
+                .count(),
+            14
+        );
+        assert_eq!(Method::ALL.iter().filter(|m| m.is_stream()).count(), 1);
+        assert!(Method::ALL.iter().all(|m| Method::of(m.name()) == Some(*m)));
+        assert_eq!(Method::of("deps.http.part"), None);
+        assert_eq!(Method::of("run.stdin"), None);
+        assert_eq!(Method::of("run.output"), None);
+        assert_eq!(META_TTL_SECONDS, "sw.ttl_seconds");
+        assert_ne!(META_TTL_SECONDS, "sw.ttl");
+        assert_eq!(PROTOCOL, *crate::frame::SUPPORTED.end());
+        assert_eq!(crate::frame::MIN_VERSION, *crate::frame::SUPPORTED.start());
+        assert_eq!(crate::frame::VERSION, *crate::frame::SUPPORTED.end());
     }
 
     #[test]
@@ -698,8 +697,11 @@ mod tests {
                 code: "refused".into(),
                 reason: "SW_PROVIDER_RATE_LIMITED".into(),
                 message: "boat is at its limit of 8 commands in flight".into(),
-                action: Some("exec".into()),
-                resource: Some("boat/int-9".into()),
+                provider: Some(ProviderDetail {
+                    action: Some("exec".into()),
+                    resource: Some("boat/int-9".into()),
+                    constraint: None,
+                }),
                 ..Detail::default()
             })),
         };
@@ -767,5 +769,72 @@ mod tests {
         let text = serde_json::to_string(&download_bounded).expect("serialize");
         let back: WireTransfer = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, download_bounded);
+    }
+
+    #[test]
+    fn detail_nests_provider_fields_to_match_openapi_error_detail() {
+        let error = ProviderError::Refused(Box::new(
+            ProviderRefusal::new(reason::SW_PROVIDER_RATE_LIMITED, "limit hit")
+                .action(Action::EXEC)
+                .resource("boat/m1")
+                .constraint("in_flight<=8"),
+        ));
+        let rpc = failure(&error);
+        let encoded = serde_json::to_value(rpc.data.as_ref().expect("detail")).expect("json");
+        assert_eq!(encoded["code"], "refused");
+        assert_eq!(encoded["reason"], "SW_PROVIDER_RATE_LIMITED");
+        assert_eq!(encoded["retryable"], true);
+        assert_eq!(encoded["provider"]["action"], "exec");
+        assert_eq!(encoded["provider"]["resource"], "boat/m1");
+        assert_eq!(encoded["provider"]["constraint"], "in_flight<=8");
+        assert!(encoded.get("action").is_none());
+        assert!(encoded.get("resource").is_none());
+        assert!(encoded.get("constraint").is_none());
+    }
+
+    #[test]
+    fn wire_op_fences_attempt_key_and_expected_generation() {
+        use sw_compute::ResourceGeneration;
+        use sw_kernel_types::DaemonId;
+        let attempt: Attempt = serde_json::from_value(serde_json::json!({
+            "operation": "op_01M7CAZ0HT000000000000000B",
+            "restart": 0,
+            "fence": 1
+        }))
+        .expect("attempt");
+        let op = OperationContext::new(
+            attempt,
+            DaemonIdentity {
+                id: "dmn_01M7CAZ0HT0000000000000001"
+                    .parse::<DaemonId>()
+                    .expect("daemon"),
+                earlier: vec![],
+            },
+            CapabilityName::new("machine.stop.v1").expect("cap"),
+            None,
+        );
+        let fenced = WireOp::fenced(&op, Some(ResourceGeneration(7)));
+        assert_eq!(fenced.attempt_key(), &op.key);
+        assert!(
+            fenced
+                .check_expected_generation(Some(&ResourceGeneration(7)))
+                .is_ok()
+        );
+        assert!(
+            fenced.check_expected_generation(None).is_err(),
+            "expected_generation without request generation must fail closed"
+        );
+        assert!(
+            fenced
+                .check_expected_generation(Some(&ResourceGeneration(8)))
+                .is_err()
+        );
+        let unfenced = WireOp::from(&op);
+        assert!(unfenced.check_expected_generation(None).is_ok());
+        assert!(
+            unfenced
+                .check_expected_generation(Some(&ResourceGeneration(7)))
+                .is_ok()
+        );
     }
 }

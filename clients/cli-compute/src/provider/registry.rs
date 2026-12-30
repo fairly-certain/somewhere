@@ -42,6 +42,12 @@ pub(crate) fn update_command() -> Command {
         .arg(Arg::new("ref").long("ref"))
         .arg(Arg::new("version").long("version"))
         .arg(
+            Arg::new("digest")
+                .long("digest")
+                .value_name("DIGEST")
+                .help("Expected bundle generation digest sha256:<64 lowercase hex>"),
+        )
+        .arg(
             Arg::new("promote")
                 .long("promote")
                 .action(ArgAction::SetTrue),
@@ -162,17 +168,6 @@ pub(crate) fn cmd_outdated(ctx: &mut CliCtx<'_>) -> CliResult<()> {
         )?;
     }
     Ok(())
-}
-
-pub(crate) fn cmd_update(_ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let bundle = sub
-        .get_one::<String>("bundle")
-        .map(String::as_str)
-        .unwrap_or("all");
-    Err(CliError::new(
-        "SW_BUNDLE_REGISTRY_UNKNOWN",
-        format!("bundle update for {bundle:?} requires a configured bundle registry or --ref"),
-    ))
 }
 
 pub(crate) fn cmd_rollback(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {

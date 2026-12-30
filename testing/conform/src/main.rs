@@ -25,6 +25,7 @@
 )]
 
 mod broker;
+mod fault_read;
 mod home;
 
 use home::make_home;
@@ -289,7 +290,8 @@ impl Host {
 fn context(n: u128, at: jiff::Timestamp) -> anyhow::Result<OperationContext> {
     Ok(OperationContext::new(
         sw_kernel_types::faults::attempt(
-            OperationId::from_parts(at, (1 << 100) + n),
+            // Keep the random component inside ULID's 80-bit space and disjoint from Suite's 1..N.
+            OperationId::from_parts(at, (1u128 << 70) + n),
             RestartCount::ZERO,
             1,
         ),
@@ -522,9 +524,14 @@ async fn run(plan_path: &Path) -> anyhow::Result<ExitCode> {
     let inner = remote.build.clone();
     let piping = pipe.clone();
     let settling = runtime.clone();
+    let has_sockets = manifest["provider"]["sockets"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty());
+    let has_http = broker.is_some() || has_sockets;
     let factory = Factory {
         build: Arc::new(move |f, c, d| {
             let instance = piping.instance(inner(f, c, d)?);
+            let instance = fault_read::wrap_if_no_http(instance, has_http);
             let held = held_pipe.clone();
             let instance = settled(instance, settling.clone(), Arc::new(move || held.held()));
             Ok(preview::settle(instance, settling.clone()))

@@ -372,3 +372,262 @@ fn bwrap_masks_host_docker_socket_while_host_side_proxy_reaches_it() {
     );
     drop(listener);
 }
+
+#[test]
+fn tier2_compute_cannot_use_ingress_actuator_and_unallowlisted_argv_is_refused() {
+    use super::{RoleProfile, authorize_actuator_exec};
+    let actuator = RoleProfile::IngressActuator(sw_bundle::ingress_role::IngressActuatorProfile {
+        binary: PathBuf::from("/usr/bin/tailscale"),
+        allowed_argv_prefixes: vec![vec!["serve".into(), "status".into()]],
+    });
+    // Tier-2 compute bundles cannot invoke IngressActuator exec even with allowlisted argv.
+    let err = authorize_actuator_exec(
+        Tier::Second,
+        &actuator,
+        &["/usr/bin/tailscale".into(), "serve".into(), "status".into()],
+    )
+    .expect_err("tier-2 compute refused");
+    assert_eq!(err.reason, crate::host::ISOLATION);
+
+    // Tier-1 compute bundles without the IngressActuator role are also refused.
+    assert!(
+        authorize_actuator_exec(
+            Tier::First,
+            &RoleProfile::Compute,
+            &["/usr/bin/tailscale".into(), "serve".into(), "status".into()],
+        )
+        .is_err()
+    );
+
+    // Separate IngressActuator profile allows only the allowlisted single-binary argv.
+    assert!(
+        authorize_actuator_exec(
+            Tier::First,
+            &actuator,
+            &["/usr/bin/tailscale".into(), "serve".into(), "status".into()],
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_actuator_exec(
+            Tier::First,
+            &actuator,
+            &["/usr/bin/tailscale".into(), "up".into()],
+        )
+        .is_err()
+    );
+    assert!(
+        authorize_actuator_exec(
+            Tier::First,
+            &actuator,
+            &["/bin/sh".into(), "-c".into(), "id".into()],
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn manifest_validation_and_host_launch_enforce_ingress_actuator_profile() {
+    use sha2::Digest as _;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let schema_doc = serde_json::json!({"type": "object"});
+    let schema_digest = sw_digest::digest::<sw_digest::Schema>(&schema_doc.to_string())
+        .expect("schema digest")
+        .to_string();
+    let schemas = BTreeMap::from([(schema_digest.clone(), schema_doc)]);
+
+    let base = |extra: serde_json::Value| {
+        let mut obj = serde_json::json!({
+            "bundle": "test-actuator",
+            "version": "1.0.0",
+            "publisher": "somewhere",
+            "host_protocol": {"min": 1, "max": 2},
+            "platforms": ["any"],
+            "host": "subprocess",
+            "provides": [],
+            "requires": [],
+            "optional": [],
+            "configuration": schema_digest,
+            "permissions": [],
+            "network": [],
+            "secrets": [],
+            "devices": [],
+            "limits": {"in_flight": 2},
+        });
+        for (k, v) in extra.as_object().expect("extra object") {
+            obj[k] = v.clone();
+        }
+        obj
+    };
+
+    // Plain non-ingress bundle declaring ingress_actuator cap must be refused.
+    let non_ingress = base(serde_json::json!({
+        "caps": ["stdio", "ingress_actuator"],
+    }));
+    assert!(crate::manifest::Manifest::read(&non_ingress.to_string(), &schemas).is_err());
+
+    // Compute provider bundle declaring ingress_actuator cap must be refused.
+    let compute_provider = base(serde_json::json!({
+        "caps": ["stdio", "ingress_actuator"],
+        "provider": {
+            "kind": "fake",
+            "verbs": ["inventory"],
+            "constraints": {
+                "architectures": ["amd64"],
+                "isolation": "container",
+                "persistence": "ephemeral",
+                "allocation": "enroll"
+            }
+        }
+    }));
+    assert!(crate::manifest::Manifest::read(&compute_provider.to_string(), &schemas).is_err());
+
+    // Valid ingress_role bundle with relative binary must be refused.
+    let rel_binary = base(serde_json::json!({
+        "caps": ["stdio", "ingress_actuator"],
+        "ingress_role": {
+            "kind": "tailscale-serve",
+            "verbs": ["inspect", "expose", "verify", "revoke", "lookup"],
+            "class": "evidence_only",
+            "scopes": ["tailnet"]
+        },
+        "ingress_actuator": {
+            "binary": "tailscale",
+            "allowed_argv_prefixes": [["serve", "status"]]
+        }
+    }));
+    assert!(crate::manifest::Manifest::read(&rel_binary.to_string(), &schemas).is_err());
+
+    // Valid ingress_role bundle with absolute single-binary allowlist loads cleanly.
+    let valid_manifest_json = base(serde_json::json!({
+        "caps": ["stdio", "ingress_actuator"],
+        "ingress_role": {
+            "kind": "tailscale-serve",
+            "verbs": ["inspect", "expose", "verify", "revoke", "lookup"],
+            "class": "evidence_only",
+            "scopes": ["tailnet"]
+        },
+        "ingress_actuator": {
+            "binary": "/usr/bin/tailscale",
+            "allowed_argv_prefixes": [["serve", "status"]]
+        }
+    }));
+    let manifest = crate::manifest::Manifest::read(&valid_manifest_json.to_string(), &schemas)
+        .expect("valid ingress_actuator manifest");
+    assert!(manifest.ingress_actuator().is_some());
+
+    // Create a minimal executable that answers hello/probe and exits on stdin EOF.
+    let exe = tmp.path().join("actuator-stub");
+    let script = format!(
+        "#!/bin/sh\nread line\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocol\":2,\"bundle\":\"{}\",\"capabilities\":[]}}}}\\n'\nread line\nprintf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"ready\":true}}}}\\n'\ncat >/dev/null\n",
+        manifest.digest
+    );
+    std::fs::write(&exe, script.as_bytes()).expect("write stub");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let exe_sha: String = sha2::Sha256::digest(script.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let generation = sw_digest::digest::<sw_digest::Bundle>(
+        &serde_json::json!({"manifest": manifest.digest.to_string(), "executable_sha256": exe_sha})
+            .to_string(),
+    )
+    .expect("generation");
+
+    let installed = crate::installed::Installed {
+        manifest,
+        executable: exe,
+        executable_sha256: exe_sha,
+        trust: crate::installed::Trust::Trusted,
+        generation,
+        limits: crate::scope::Limits::default(),
+        dir: tmp.path().to_path_buf(),
+        signer: None,
+        conformance: None,
+    };
+
+    let work = tmp.path().join("work");
+    let state = tmp.path().join("state");
+    let config = tmp.path().join("config");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let confine = Confine {
+        state: state.clone(),
+        socket: state.join("sw.sock"),
+        config,
+        runtime: None,
+        sockets: Vec::new(),
+    };
+    let kill: crate::KillGroup = std::sync::Arc::new(|_| {});
+    let start = sw_kernel::OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1);
+
+    // Unallowlisted argv must be refused at real host.rs launch time before spawning anything.
+    let bad_argv = vec!["/bin/sh".into(), "-c".into(), "id".into()];
+    let err = crate::host::spawn_with_actuator_argv(
+        &installed,
+        start,
+        &work,
+        &kill,
+        None,
+        &confine,
+        None,
+        Some(&bad_argv),
+    )
+    .await
+    .expect_err("unallowlisted binary must be refused");
+    assert_eq!(err.reason, crate::host::ISOLATION);
+
+    // Wrong subcommand on the right binary must also be refused.
+    let bad_subcmd = vec!["/usr/bin/tailscale".into(), "up".into()];
+    let err = crate::host::spawn_with_actuator_argv(
+        &installed,
+        start,
+        &work,
+        &kill,
+        None,
+        &confine,
+        None,
+        Some(&bad_subcmd),
+    )
+    .await
+    .expect_err("unallowlisted subcommand must be refused");
+    assert_eq!(err.reason, crate::host::ISOLATION);
+
+    // Tier-2 untrusted bundle with ingress_actuator cap must be refused.
+    let mut untrusted = installed.clone();
+    untrusted.trust = crate::installed::Trust::Untrusted;
+    let good_argv = vec!["/usr/bin/tailscale".into(), "serve".into(), "status".into()];
+    let err = crate::host::spawn_with_actuator_argv(
+        &untrusted,
+        start,
+        &work,
+        &kill,
+        None,
+        &confine,
+        None,
+        Some(&good_argv),
+    )
+    .await
+    .expect_err("tier-2 ingress_actuator must be refused");
+    assert_eq!(err.reason, crate::host::ISOLATION);
+
+    // Allowlisted single-binary argv passes host.rs launch authorization and starts the process.
+    let (proc_handle, _reqs) = crate::host::spawn_with_actuator_argv(
+        &installed,
+        start,
+        &work,
+        &kill,
+        None,
+        &confine,
+        None,
+        Some(&good_argv),
+    )
+    .await
+    .expect("allowlisted argv should launch");
+    assert_eq!(proc_handle.supervision(), crate::host::Supervision::Serving);
+    proc_handle.stop(&kill).await;
+}

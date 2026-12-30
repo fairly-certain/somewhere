@@ -1,5 +1,6 @@
 //! Helper steps for compute [`crate::remote::Session`] RPC exchanges: bounded instance
-//! configuration, bounded stdin streaming, and bounded reply awaiting under [`CallBudget`].
+//! configuration, streaming chunks over `stream.chunk`, and bounded reply awaiting under
+//! [`CallBudget`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -7,16 +8,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
-use sha2::Digest as _;
+use serde_json::{Value, json};
 use sw_compute::{Action, Clock, InstanceId, ProviderError, ProviderRefusal, reason};
 
 use crate::availability::CallBudget;
-use crate::frame::CallError;
+use crate::frame::{CallError, Conn};
 use crate::remote::{
     CONFIGURE_TIMEOUT, Class, Direction, Link, Shared, Written, lock, not_running,
 };
-use crate::wire::{self, Bytes, PART, Part, WireStdin, WireTransfer, method};
+use crate::wire::{self, Bytes, Method, PART, Part, WireTransfer, method};
 
 /// Resolves a bundle's [`WireTransfer`] against the call's scoped transfer-handle map,
 /// refusing unknown handles, wrong directions, and malformed SHA-256 digests.
@@ -67,43 +67,100 @@ pub(crate) fn resolve_wire_transfer(
     }
 }
 
-/// Maximum concurrent partial upload streams retained by a subprocess before oldest-key
-/// eviction prevents abandoned uploads from accumulating unboundedly.
-const MAX_STAGED_STREAMS: usize = 16;
-
-/// Maximum aggregate bytes retained across all staged partial upload streams (128 MiB).
-const MAX_STAGED_STREAM_BYTES: usize = 128 << 20;
-
-/// Inserts a streamed upload chunk into `staged`, enforcing both stream-count and total-byte
-/// ceilings by evicting other streams when full so timed-out uploads never leak memory.
-pub(crate) fn stage_stream_part(
-    staged: &mut HashMap<String, Vec<Part>>,
-    stream: String,
-    part: Part,
-) {
-    let incoming_len = part.bytes.0.len();
-    if !staged.contains_key(&stream) {
-        while staged.len() >= MAX_STAGED_STREAMS {
-            let Some(victim) = staged.keys().min().cloned() else {
-                break;
-            };
-            staged.remove(&victim);
+/// Streams `bytes` on `stream.chunk` under `token`, ending with an `eof: true` frame.
+pub(crate) async fn send_stream_chunks(
+    conn: &Conn,
+    token: &str,
+    bytes: &[u8],
+    timing: (&dyn Clock, &CallBudget),
+    action: &Action,
+) -> Result<(), ProviderError> {
+    let (clock, budget) = timing;
+    let mut seq = 0u64;
+    for chunk in bytes.chunks(PART) {
+        let part = Part {
+            call: None,
+            stream: Some(token.to_owned()),
+            seq,
+            out: None,
+            bytes: Bytes(chunk.to_vec()),
+            eof: false,
+        };
+        seq += 1;
+        let send_left = budget.remaining_wait(clock);
+        if send_left.is_zero() {
+            let _ = conn.notify(method::CANCEL, json!({"stream": token}));
+            return Err(not_running(
+                action,
+                format!("its input was not sent within {} ms", budget.reported_ms()),
+            ));
+        }
+        match tokio::time::timeout(
+            send_left,
+            conn.notify_waiting(Method::StreamChunk.name(), json!(part)),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = conn.notify(method::CANCEL, json!({"stream": token}));
+                return Err(not_running(
+                    action,
+                    format!("its input was not sent: {error}"),
+                ));
+            }
+            Err(_) => {
+                let _ = conn.notify(method::CANCEL, json!({"stream": token}));
+                return Err(not_running(
+                    action,
+                    format!("its input was not sent within {} ms", budget.reported_ms()),
+                ));
+            }
         }
     }
-    let total_bytes = |map: &HashMap<String, Vec<Part>>| -> usize {
-        map.values()
-            .flat_map(|parts| parts.iter())
-            .map(|p| p.bytes.0.len())
-            .sum()
+    let eof = Part {
+        call: None,
+        stream: Some(token.to_owned()),
+        seq,
+        out: None,
+        bytes: Bytes::default(),
+        eof: true,
     };
-    while total_bytes(staged).saturating_add(incoming_len) > MAX_STAGED_STREAM_BYTES {
-        let Some(victim) = staged.keys().filter(|k| **k != stream).min().cloned() else {
-            break;
-        };
-        staged.remove(&victim);
+    let send_left = budget.remaining_wait(clock);
+    if send_left.is_zero() {
+        let _ = conn.notify(method::CANCEL, json!({"stream": token}));
+        return Err(not_running(
+            action,
+            format!(
+                "its input EOF was not sent within {} ms",
+                budget.reported_ms()
+            ),
+        ));
     }
-    if total_bytes(staged).saturating_add(incoming_len) <= MAX_STAGED_STREAM_BYTES {
-        staged.entry(stream).or_default().push(part);
+    match tokio::time::timeout(
+        send_left,
+        conn.notify_waiting(Method::StreamChunk.name(), json!(eof)),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            let _ = conn.notify(method::CANCEL, json!({"stream": token}));
+            Err(not_running(
+                action,
+                format!("its input EOF was not sent: {error}"),
+            ))
+        }
+        Err(_) => {
+            let _ = conn.notify(method::CANCEL, json!({"stream": token}));
+            Err(not_running(
+                action,
+                format!(
+                    "its input EOF was not sent within {} ms",
+                    budget.reported_ms()
+                ),
+            ))
+        }
     }
 }
 
@@ -222,80 +279,6 @@ impl Shared {
         )
     }
 
-    pub(crate) async fn send_stdin_parts(
-        &self,
-        link: &Link,
-        id: i64,
-        stdin: &[u8],
-        params: &mut Map<String, Value>,
-        timing: (&dyn Clock, &CallBudget),
-        action: &Action,
-    ) -> Result<(), ProviderError> {
-        let (clock, budget) = timing;
-        let token = format!("stdin-{}-{id}", link.epoch);
-        let digest: String = sha2::Sha256::digest(stdin)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let mut sent_any = false;
-        for (seq, part) in stdin.chunks(PART).enumerate() {
-            let part = Part {
-                call: None,
-                stream: Some(token.clone()),
-                seq: seq as u64,
-                out: None,
-                bytes: Bytes(part.to_vec()),
-            };
-            let send_left = budget.remaining_wait(clock);
-            if send_left.is_zero() {
-                if sent_any {
-                    let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
-                }
-                return Err(not_running(
-                    action,
-                    format!("its input was not sent within {} ms", budget.reported_ms()),
-                ));
-            }
-            match tokio::time::timeout(
-                send_left,
-                link.conn.notify_waiting(method::STDIN, json!(part)),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    sent_any = true;
-                }
-                Ok(Err(error)) => {
-                    if sent_any {
-                        let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
-                    }
-                    return Err(not_running(
-                        action,
-                        format!("its input was not sent: {error}"),
-                    ));
-                }
-                Err(_) => {
-                    if sent_any {
-                        let _ = link.conn.notify(method::CANCEL, json!({"stream": token}));
-                    }
-                    return Err(not_running(
-                        action,
-                        format!("its input was not sent within {} ms", budget.reported_ms()),
-                    ));
-                }
-            }
-        }
-        params.insert(
-            "stdin".into(),
-            json!(WireStdin::Streamed {
-                stream: token,
-                bytes: stdin.len() as u64,
-                sha256: digest,
-            }),
-        );
-        Ok(())
-    }
-
     pub(crate) async fn await_reply<F: Future<Output = Result<Value, CallError>>>(
         self: &Arc<Self>,
         pending: F,
@@ -344,28 +327,6 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stage_stream_part_evicts_oldest_streams_when_over_cap() {
-        let mut staged = HashMap::new();
-        for i in 0..(MAX_STAGED_STREAMS + 4) {
-            let key = format!("stream-{i:04}");
-            stage_stream_part(
-                &mut staged,
-                key.clone(),
-                Part {
-                    call: None,
-                    stream: Some(key),
-                    seq: 0,
-                    out: None,
-                    bytes: Bytes(vec![1, 2, 3]),
-                },
-            );
-        }
-        assert_eq!(staged.len(), MAX_STAGED_STREAMS);
-        assert!(!staged.contains_key("stream-0000"));
-        assert!(staged.contains_key(&format!("stream-{:04}", MAX_STAGED_STREAMS + 3)));
-    }
 
     #[test]
     fn resolve_wire_transfer_enforces_scoped_handles_direction_and_digest() {

@@ -198,8 +198,13 @@ impl Listen {
         }
     }
 
-    /// What `params` names, when it names a call or a stream.
-    pub(super) fn of(params: &Value) -> Option<Listen> {
+    /// What `params` names when `method` is `stream.chunk`. Other notifications (such as
+    /// `cancel`) must never be consumed by stream listeners even when peer-allocated numeric
+    /// call IDs overlap.
+    pub(super) fn of(method: &str, params: &Value) -> Option<Listen> {
+        if method != crate::wire::Method::StreamChunk.name() {
+            return None;
+        }
         if let Some(id) = params.get("call").and_then(Value::as_i64) {
             return Some(Listen::Call(id));
         }
@@ -208,4 +213,92 @@ impl Listen {
             .and_then(Value::as_str)
             .map(|s| Listen::Stream(s.to_owned()))
     }
+}
+
+/// Uniform `stream.chunk` sequence and EOF validator shared across `remote_output`,
+/// `role_http`, and `serve_run`.
+#[derive(Debug, Default)]
+pub(crate) struct StreamTracker {
+    next_seq: u64,
+    eof_seen: bool,
+}
+
+impl StreamTracker {
+    /// Validates `part`'s sequence number and EOF state.
+    ///
+    /// Returns `Ok(true)` when `part` is the terminal `eof: true` frame (after validating
+    /// `seq == next_seq`), `Ok(false)` for non-terminal chunks, or an error message on
+    /// sequence gap, duplicate EOF, or late chunk after EOF.
+    pub(crate) fn accept(&mut self, part: &crate::wire::Part) -> Result<bool, String> {
+        if self.eof_seen {
+            return Err(format!("chunk {} arrived after EOF", part.seq));
+        }
+        if part.seq != self.next_seq {
+            return Err(format!(
+                "chunk {} came where {} was due",
+                part.seq, self.next_seq
+            ));
+        }
+        self.next_seq += 1;
+        if part.eof {
+            self.eof_seen = true;
+        }
+        Ok(part.eof)
+    }
+}
+
+/// Why a call has no answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CallError {
+    /// The process answered with an error.
+    #[error("{}", .0.message)]
+    Answered(Box<crate::frame::RpcError>),
+    /// The connection ended; the reason says why.
+    #[error("the connection ended: {0}")]
+    Ended(Ended),
+    /// The process is not reading what the host writes.
+    #[error(
+        "the process is not reading its input: {} frames are waiting",
+        crate::frame::QUEUE
+    )]
+    Full,
+    /// The answer is not the shape the method answers.
+    #[error("the answer does not decode: {0}")]
+    Shape(String),
+}
+
+/// Why a connection ended.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Ended {
+    /// The process closed its output, which it does as it exits.
+    #[error("the process closed its output")]
+    Closed,
+    /// A frame broke the protocol; the host can no longer trust what the process says.
+    #[error("{0}")]
+    Violation(String),
+    /// The host closed it.
+    #[error("the host closed the connection")]
+    Stopped,
+}
+
+impl Ended {
+    /// Whether the process broke the protocol, rather than ended.
+    pub fn violated(&self) -> bool {
+        matches!(self, Ended::Violation(_))
+    }
+}
+
+/// A request the process sent, which the host answers through [`crate::frame::Conn::answer`].
+#[derive(Debug, Clone)]
+pub struct Incoming {
+    pub id: i64,
+    pub method: String,
+    pub params: serde_json::Value,
+}
+
+/// A notification the process sent.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub method: String,
+    pub params: serde_json::Value,
 }

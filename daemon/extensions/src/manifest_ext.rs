@@ -98,7 +98,9 @@ pub struct ManifestExtensions {
     pub code_role: Option<CodeRole>,
     pub registry_role: Option<RegistryRole>,
     pub ingress_role: Option<IngressRole>,
+    pub ingress_actuator: Option<sw_bundle::ingress_role::IngressActuatorProfile>,
     pub vpn_pack_role: Option<VpnPackRole>,
+    pub caps: Vec<sw_bundle::role::BundleCap>,
     pub host_permissions: Option<HostPermissions>,
     pub config_schema: Option<Value>,
     pub cli_hints: BTreeMap<String, CliHint>,
@@ -240,6 +242,52 @@ pub(crate) fn parse(
                 format!("{reference}: vpn_pack_role: {e}"),
             )
         })?);
+    }
+    if let Some(val) = raw.get("ingress_actuator").filter(|v| !v.is_null()) {
+        let profile: sw_bundle::ingress_role::IngressActuatorProfile =
+            serde_json::from_value(val.clone()).map_err(|e| {
+                refuse(
+                    "SW_MANIFEST_INCOMPLETE",
+                    format!("{reference}: ingress_actuator: {e}"),
+                )
+            })?;
+        if !profile.binary.is_absolute() {
+            return Err(refuse(
+                "SW_MANIFEST_INCOMPLETE",
+                format!(
+                    "{reference}: ingress_actuator.binary must be an absolute path, got {:?}",
+                    profile.binary
+                ),
+            ));
+        }
+        ext.ingress_actuator = Some(profile);
+    }
+    if let Some(val) = raw.get("caps").filter(|v| !v.is_null()) {
+        let mut caps: Vec<sw_bundle::role::BundleCap> = serde_json::from_value(val.clone())
+            .map_err(|e| refuse("SW_MANIFEST_INCOMPLETE", format!("{reference}: caps: {e}")))?;
+        caps.sort();
+        caps.dedup();
+        ext.caps = caps;
+    }
+    let has_provider = raw.get("provider").is_some_and(|v| !v.is_null());
+    let declares_actuator_cap = ext
+        .caps
+        .contains(&sw_bundle::role::BundleCap::IngressActuator);
+    if declares_actuator_cap || ext.ingress_actuator.is_some() {
+        if has_provider {
+            return Err(refuse(
+                "SW_MANIFEST_INCOMPLETE",
+                format!(
+                    "{reference}: compute provider bundles cannot declare the ingress_actuator cap"
+                ),
+            ));
+        }
+        if ext.ingress_role.is_none() {
+            return Err(refuse(
+                "SW_MANIFEST_INCOMPLETE",
+                format!("{reference}: ingress_actuator requires an ingress_role declaration"),
+            ));
+        }
     }
     if let Some(val) = raw.get("host_permissions").filter(|v| !v.is_null()) {
         ext.host_permissions = Some(serde_json::from_value(val.clone()).map_err(|e| {
@@ -450,6 +498,8 @@ pub(crate) fn is_recognized_extension_path(path: &str) -> bool {
         "code_role",
         "registry_role",
         "ingress_role",
+        "ingress_actuator",
+        "caps",
         "host_permissions",
         "config_schema",
     ];
@@ -509,6 +559,11 @@ impl crate::manifest::Manifest {
         self.extensions.ingress_role.as_ref()
     }
 
+    /// Optional single-binary argv allowlist profile for an `ingress_actuator` bundle.
+    pub fn ingress_actuator(&self) -> Option<&sw_bundle::ingress_role::IngressActuatorProfile> {
+        self.extensions.ingress_actuator.as_ref()
+    }
+
     /// The declarative VPN pack role the manifest declares, when it declares one.
     pub fn vpn_pack_role(&self) -> Option<&VpnPackRole> {
         self.extensions.vpn_pack_role.as_ref()
@@ -531,6 +586,11 @@ impl crate::manifest::Manifest {
     /// Declarative kernel [`NotificationRule`] entries declared by this bundle.
     pub fn notification_rules(&self) -> &[NotificationRule] {
         &self.extensions.notifications
+    }
+
+    /// Declarative closed typed capabilities declared on `caps: [...]`.
+    pub fn caps(&self) -> &[sw_bundle::role::BundleCap] {
+        &self.extensions.caps
     }
 
     /// Host callback permissions (`views`, `capabilities`) declared by this bundle, if any.

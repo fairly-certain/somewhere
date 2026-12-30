@@ -26,6 +26,46 @@ fn bad(message: impl Into<String>) -> RoleError {
     RoleError(message.into())
 }
 
+/// Closed typed capability set declared on a Bundle Protocol 2 manifest (`caps: [...]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleCap {
+    HttpBroker,
+    Stdio,
+    DockerSocket,
+    IngressActuator,
+    HostCallbacks,
+    FileTransfer,
+    Captures,
+    Preview,
+}
+
+impl BundleCap {
+    pub const ALL: &'static [BundleCap] = &[
+        BundleCap::HttpBroker,
+        BundleCap::Stdio,
+        BundleCap::DockerSocket,
+        BundleCap::IngressActuator,
+        BundleCap::HostCallbacks,
+        BundleCap::FileTransfer,
+        BundleCap::Captures,
+        BundleCap::Preview,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BundleCap::HttpBroker => "http_broker",
+            BundleCap::Stdio => "stdio",
+            BundleCap::DockerSocket => "docker_socket",
+            BundleCap::IngressActuator => "ingress_actuator",
+            BundleCap::HostCallbacks => "host_callbacks",
+            BundleCap::FileTransfer => "file_transfer",
+            BundleCap::Captures => "captures",
+            BundleCap::Preview => "preview",
+        }
+    }
+}
+
 /// How an instance's configuration narrows the kind's constraints: the JSON Pointer of each
 /// member that narrows one. An instance narrows and never widens.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +404,32 @@ fn member(factory: &Factory, role: &Role) -> Value {
     out
 }
 
+impl Role {
+    /// Derives the closed typed [`BundleCap`] list for a compute provider role.
+    pub fn caps(&self, factory: &Factory) -> Vec<BundleCap> {
+        let mut caps = vec![BundleCap::Stdio];
+        if !self.destinations.is_empty() || !self.sockets.is_empty() {
+            caps.push(BundleCap::HttpBroker);
+        }
+        if self
+            .sockets
+            .iter()
+            .any(|s| s.default.as_deref() == Some(Path::new(DEFAULT_DOCKER_SOCKET)))
+        {
+            caps.push(BundleCap::DockerSocket);
+        }
+        if self.file_transfer {
+            caps.push(BundleCap::FileTransfer);
+        }
+        if factory.verbs.contains(&Verb::Capture) {
+            caps.push(BundleCap::Captures);
+        }
+        caps.sort();
+        caps.dedup();
+        caps
+    }
+}
+
 /// The manifest and the schema documents its digests name, as `manifest.json` and
 /// `schemas.json` hold them, written from the kind's factory and role.
 pub fn manifest(factory: &Factory, role: &Role) -> (Value, BTreeMap<String, Value>) {
@@ -384,6 +450,7 @@ pub fn manifest(factory: &Factory, role: &Role) -> (Value, BTreeMap<String, Valu
         "secrets": [],
         "devices": [],
         "limits": {"in_flight": role.in_flight},
+        "caps": role.caps(factory),
         "provider": member(factory, role),
     });
     for (name, value) in [
