@@ -4,11 +4,9 @@
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sw_compute::{AllocationRequest, InstanceId, OperationContext, ProviderError};
 use sw_kernel_types::{EffectCall, EffectError, Observation, ProviderClass, Receipt};
-use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, Plain, Ran, ReconcilableWrite, Reconcile, Reconciled, Verb};
 
 use super::delete_stop::{StopBeforeDelete, stop_before_delete};
@@ -68,30 +66,7 @@ where
     }
 }
 
-/// `machine.delete.v1`'s arguments.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DeleteArguments {
-    machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    instance: Option<String>,
-    #[serde(default)]
-    force: bool,
-    /// Stop a running machine cleanly before deleting it without setting `force`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "bool")]
-    stop_first: Option<bool>,
-    /// The create this delete reverses, when an undo made it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    compensates: Option<String>,
-    /// The machine's Generation precondition checked by the kernel at Pin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    resource_generation: Option<u64>,
-}
+type DeleteArguments = sw_intent_types::machines::MachineDelete;
 
 /// `machine.delete.v1`.
 pub(super) struct Delete {
@@ -517,7 +492,7 @@ impl Delete {
 
 impl Verb for Delete {
     const NAME: &'static str = "machine.delete.v1";
-    type Input = DeleteArguments;
+    type Input = sw_intent_types::machines::MachineDelete;
     type Output = Out<Written>;
     type Class = ReconcilableWrite;
     type Failure = Failure;

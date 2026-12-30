@@ -33,6 +33,10 @@ ignores:
   - "**/src/**/*_tests.rs"
   - "fuzz/**"
   - "core/names/src/generated.rs"
+  # Shared typed Intent argument definitions own each capability's const CAPABILITY literal.
+  - "core/intent-types/src/**/*.rs"
+  # Static-analysis guard crate cannot depend on sw-names; lists non-family capabilities for C5 parity.
+  - "testing/contract-guard/src/schemas.rs"
   # A test module whose name does not say so: serve.rs declares it #[cfg(test)] mod offered.
   # Its lists are the golden record of what each instance offered, kept as written.
   - "daemon/swd/src/serve/offered.rs"

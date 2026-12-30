@@ -54,7 +54,7 @@ pub(super) struct ServiceStop {
 
 impl Verb for ServiceStop {
     const NAME: &'static str = "machine.service.stop.v1";
-    type Input = ServiceStopInput;
+    type Input = sw_intent_types::machines::MachineServiceStop;
     type Output = ServiceStopOutput;
     type Class = ReconcilableWrite;
     type Failure = Failure;

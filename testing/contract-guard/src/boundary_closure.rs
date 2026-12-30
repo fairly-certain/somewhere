@@ -40,6 +40,7 @@ pub fn check(root: &Path) -> Result<Vec<Finding>, GuardError> {
         toml::from_str(&text).map_err(|e| GuardError::TomlParse(e.to_string()))?;
 
     let mut findings = Vec::new();
+    check_intent_types_manifest(root, &mut findings)?;
     let clients: Vec<&str> = parsed
         .allowed
         .keys()
@@ -73,6 +74,36 @@ pub fn check(root: &Path) -> Result<Vec<Finding>, GuardError> {
     }
 
     Ok(findings)
+}
+
+fn check_intent_types_manifest(root: &Path, findings: &mut Vec<Finding>) -> Result<(), GuardError> {
+    let manifest_path = root.join("core/intent-types/Cargo.toml");
+    if !manifest_path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&manifest_path).map_err(|source| GuardError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let table: toml::Table = toml::from_str(&text)
+        .map_err(|e| GuardError::TomlParse(format!("core/intent-types/Cargo.toml: {e}")))?;
+    if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
+        for (name, spec) in deps {
+            let is_path_dep = spec.as_table().is_some_and(|t| t.contains_key("path"));
+            if (is_path_dep || name.starts_with("sw-")) && name != "sw-ident" {
+                findings.push(Finding::new(
+                    "C6",
+                    "client-transitive-closure",
+                    Severity::Error,
+                    "core/intent-types/Cargo.toml",
+                    format!(
+                        "sw-intent-types must only depend on sw-ident in workspace edges, found `{name}`"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_forbidden(name: &str) -> bool {

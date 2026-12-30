@@ -39,6 +39,27 @@ impl DaemonClient {
             .map_err(core_err_to_cli)
     }
 
+    /// Submits a statically typed root Intent via `sw-client-core`, taking the capability name
+    /// from [`sw_intent_types::TypedIntent::CAPABILITY`].
+    pub fn submit_typed<T: sw_intent_types::TypedIntent>(
+        &self,
+        args: &T,
+        key: Option<&str>,
+        context: Option<&str>,
+    ) -> CliResult<Submission> {
+        if let Some(k) = key
+            && !is_valid_intent_key(k)
+        {
+            return Err(CliError::new(
+                "SW_INTENT_KEY",
+                "--key takes 1 to 128 letters, digits, dots, dashes and underscores, starting with a letter or digit",
+            ));
+        }
+        self.core()?
+            .submit_typed_in_context(args, key.map(str::to_owned), context.map(str::to_owned))
+            .map_err(core_err_to_cli)
+    }
+
     /// Reads an Operation using `sw-client-core`'s conservative F205 hydrator
     /// (`core.operation(id)`): bounded 4 MiB server-side hydration plus evidence fallback
     /// that checks coverage, omissions, chunk contiguity, and envelope collisions, leaving

@@ -16,8 +16,10 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 sw-digest = { path = "../../core/digest" }
+syn.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

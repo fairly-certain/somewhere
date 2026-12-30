@@ -275,6 +275,19 @@ pub(crate) fn submit_intent_cmd(
     )
 }
 
+/// Submits a statically typed root Intent using [`sw_intent_types::TypedIntent::CAPABILITY`].
+pub(crate) fn submit_typed_cmd<T: sw_intent_types::TypedIntent>(
+    ctx: &mut CliCtx<'_>,
+    args: &T,
+    key: Option<&str>,
+    no_wait: bool,
+    timeout: Option<Duration>,
+) -> CliResult<OperationRecord> {
+    let value = serde_json::to_value(args)
+        .map_err(|e| CliError::new("SW_ARGUMENTS_INVALID", e.to_string()))?;
+    submit_intent_cmd(ctx, T::CAPABILITY, &value, key, no_wait, timeout)
+}
+
 /// Renders an [`OperationRecord`] in structured mode or calls `human` for table/text mode.
 pub(crate) fn render_operation_outcome<F>(
     ctx: &mut CliCtx<'_>,

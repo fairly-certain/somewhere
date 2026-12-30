@@ -86,7 +86,7 @@ pub(super) struct ServiceEnsure {
 
 impl Verb for ServiceEnsure {
     const NAME: &'static str = "machine.service.ensure.v1";
-    type Input = ServiceEnsureInput;
+    type Input = sw_intent_types::machines::MachineServiceEnsure;
     type Output = ServiceEnsureOutput;
     type Class = ReconcilableWrite;
     type Failure = Failure;

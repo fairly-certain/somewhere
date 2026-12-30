@@ -185,27 +185,7 @@ pub struct TransferPlanOutput {
     pub rejected_routes: Vec<RejectedRouteView>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct TransferArguments {
-    pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub instance: Option<String>,
-    pub direction: String,
-    pub local_path: String,
-    pub remote_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub mode: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub network_scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub publish_mode: Option<String>,
-}
+pub use sw_intent_types::machines::MachineTransfer as TransferArguments;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]

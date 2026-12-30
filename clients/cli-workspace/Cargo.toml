@@ -19,6 +19,7 @@ shlex.workspace = true
 similar.workspace = true
 sw-client-cli-core = { path = "../cli-core" }
 sw-client-core = { path = "../core" }
+sw-intent-types = { path = "../../core/intent-types" }
 sw-names = { path = "../../core/names" }
 tar.workspace = true
 walkdir.workspace = true

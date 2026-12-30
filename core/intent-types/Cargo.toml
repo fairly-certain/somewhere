@@ -1,0 +1,19 @@
+[package]
+name = "sw-intent-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runtime-free shared typed Intent argument structs shared between families and clients."
+license.workspace = true
+publish.workspace = true
+
+[features]
+schema = ["dep:schemars1"]
+
+[dependencies]
+schemars1 = { workspace = true, optional = true }
+serde.workspace = true
+sw-ident = { path = "../ident" }
+
+[lints]
+workspace = true

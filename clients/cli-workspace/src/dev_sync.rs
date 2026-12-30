@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::error::{CliError, CliResult};
@@ -17,7 +17,7 @@ use sw_client_core::PersistedArguments;
 use crate::dev_state::{
     DEV_DELETE_BATCH_MAX_ARGS, is_path_missing_err, normalize_fs_sync_guest_dir,
 };
-use crate::helpers::{extract_op_result, is_safe_rel_path, submit_and_follow_json};
+use crate::helpers::{extract_op_result, is_safe_rel_path, submit_typed_and_follow_json};
 
 const MAX_EXEC_ARGS_JSON_BYTES: usize = PersistedArguments::MAX - 1024;
 
@@ -146,16 +146,14 @@ fn run_guest_sh(
     argv: Vec<String>,
     stdin: Option<String>,
 ) -> CliResult<(i32, String, String)> {
-    let mut args = json!({
-        "machine": target,
-        "argv": argv,
-        "timeout_seconds": DEFAULT_SYNC_TIMEOUT_SECS,
-    });
-    if let Some(s) = stdin {
-        args["stdin"] = json!(s);
-    }
-    let (op, _) =
-        submit_and_follow_json(ctx, client, sw_names::MACHINE_EXEC_V1, &args, None, false)?;
+    let args = sw_intent_types::machines::MachineExec {
+        machine: target.to_owned(),
+        argv,
+        stdin,
+        timeout_seconds: Some(DEFAULT_SYNC_TIMEOUT_SECS),
+        ..sw_intent_types::machines::MachineExec::default()
+    };
+    let (op, _) = submit_typed_and_follow_json(ctx, client, &args, None, false)?;
     let res = extract_op_result(&op);
     let status = res
         .get("status")
@@ -190,11 +188,12 @@ fn build_batched_exec_argvs(
         arg0.to_owned(),
         guest_dir.to_owned(),
     ];
-    let base_args = json!({
-        "machine": target,
-        "argv": base_argv,
-        "timeout_seconds": DEFAULT_SYNC_TIMEOUT_SECS,
-    });
+    let base_args = sw_intent_types::machines::MachineExec {
+        machine: target.to_owned(),
+        argv: base_argv.clone(),
+        timeout_seconds: Some(DEFAULT_SYNC_TIMEOUT_SECS),
+        ..sw_intent_types::machines::MachineExec::default()
+    };
     let base_len = serde_json::to_vec(&base_args)
         .map_err(|e| CliError::new("SW_DEV_SYNC_FAILED", format!("encode exec args: {e}")))?
         .len();
@@ -397,21 +396,15 @@ pub fn sync_files_over_daemon(
     let local_archive = LocalTempArchive::write(nonce, &archive)?;
     let seq = TEMP_ARCHIVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let remote_archive = format!("/tmp/.sw-sync-{}-{seq}-{nonce}.tar.gz", std::process::id());
-    let transfer_args = json!({
-        "machine": target,
-        "direction": "upload",
-        "local_path": local_archive.path().to_string_lossy(),
-        "remote_path": remote_archive,
-        "mode": 0o600,
-    });
-    submit_and_follow_json(
-        ctx,
-        client,
-        sw_names::MACHINE_TRANSFER_V1,
-        &transfer_args,
-        None,
-        false,
-    )?;
+    let transfer_args = sw_intent_types::machines::MachineTransfer {
+        machine: target.to_owned(),
+        direction: "upload".to_owned(),
+        local_path: local_archive.path().to_string_lossy().into_owned(),
+        remote_path: remote_archive.clone(),
+        mode: Some(0o600),
+        ..sw_intent_types::machines::MachineTransfer::default()
+    };
+    submit_typed_and_follow_json(ctx, client, &transfer_args, None, false)?;
 
     let extract_script = format!(
         "set -e\n{GUEST_TARGET_PREFIX}\nnonce=\"$2\"\ncase \"$target\" in -*) target=\"./$target\" ;; esac\n\
@@ -467,6 +460,8 @@ if [ \"$merge\" = 0 ]; then mv \"$stage\" \"$target\"; stage=\"\"; else cp -RPp 
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    use serde_json::json;
 
     use sw_client_cli_core::context::{CliCtx, CliIo};
     use sw_client_cli_core::output::Format;

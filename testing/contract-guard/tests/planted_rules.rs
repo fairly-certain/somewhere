@@ -697,3 +697,384 @@ sw-kernel-types = []
         "expected full witness path, got {msg:?}"
     );
 }
+
+#[test]
+fn c1_unexempt_local_verb_input_fails() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let verb_file = dir.path().join("families/sample/src/verbs.rs");
+    std::fs::create_dir_all(verb_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &verb_file,
+        r#"
+struct LocalArgs { machine: String }
+struct SampleVerb;
+impl Verb for SampleVerb {
+    const NAME: &'static str = "sample.get.v1";
+    type Input = LocalArgs;
+}
+"#,
+    )
+    .expect("write verb");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C1"]));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule == "C1" && f.message.contains("LocalArgs"))
+    );
+}
+
+#[test]
+fn c1_verb_keyed_exemption_rejects_new_verb_reusing_exempt_input() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let exempt = dir.path().join("core/intent-types/exempt.toml");
+    std::fs::create_dir_all(exempt.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &exempt,
+        r#"[inputs]
+"families/machines/src/handlers.rs::Checkpoint::WriteArguments" = "pre-existing"
+"#,
+    )
+    .expect("write exempt.toml");
+    let handlers = dir.path().join("families/machines/src/handlers.rs");
+    std::fs::create_dir_all(handlers.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &handlers,
+        r#"
+struct WriteArguments { machine: String }
+struct Checkpoint;
+impl Verb for Checkpoint {
+    const NAME: &'static str = "machine.checkpoint.v1";
+    type Input = WriteArguments;
+}
+struct PlantedNewVerb;
+impl Verb for PlantedNewVerb {
+    const NAME: &'static str = "machine.planted.v1";
+    type Input = WriteArguments;
+}
+"#,
+    )
+    .expect("write handlers.rs");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C1"]));
+    let c1: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "C1" && f.severity == Severity::Error)
+        .collect();
+    assert_eq!(c1.len(), 1, "expected exactly 1 C1 finding, got {c1:?}");
+    assert!(
+        c1[0]
+            .message
+            .contains("families/machines/src/handlers.rs::PlantedNewVerb::WriteArguments"),
+        "expected verb-keyed C1 message, got {:?}",
+        c1[0].message
+    );
+}
+
+#[test]
+fn c2_mismatched_capability_name_fails() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let leaf = dir.path().join("core/intent-types/src/sample.rs");
+    std::fs::create_dir_all(leaf.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &leaf,
+        r#"
+#[serde(deny_unknown_fields)]
+pub struct SampleGet {
+    pub machine: String,
+}
+impl TypedIntent for SampleGet {
+    const CAPABILITY: &'static str = "sample.get.v1";
+}
+"#,
+    )
+    .expect("write leaf");
+    let verb_file = dir.path().join("families/sample/src/verbs.rs");
+    std::fs::create_dir_all(verb_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &verb_file,
+        r#"
+struct SampleVerb;
+impl Verb for SampleVerb {
+    const NAME: &'static str = "sample.wrong.v1";
+    type Input = sw_intent_types::sample::SampleGet;
+}
+"#,
+    )
+    .expect("write verb");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C2"]));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule == "C2" && f.message.contains("sample.wrong.v1"))
+    );
+}
+
+#[test]
+fn c3_missing_deny_unknown_fields_and_schema_additional_properties_fail() {
+    // Source half: struct in sw-intent-types without #[serde(deny_unknown_fields)].
+    let dir = setup_fixture(BASE_OPENAPI);
+    let leaf = dir.path().join("core/intent-types/src/sample.rs");
+    std::fs::create_dir_all(leaf.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &leaf,
+        r#"
+pub struct MissingDeny {
+    pub machine: String,
+}
+"#,
+    )
+    .expect("write leaf");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C3"]));
+
+    // Data half: schemas.json input without "additionalProperties": false.
+    let dir2 = setup_fixture(BASE_OPENAPI);
+    std::fs::write(
+        dir2.path().join("families/sample/tests/schemas.json"),
+        serde_json::json!([
+            {
+                "name": "sample.get.v1",
+                "input_digest": VALID_DIGEST,
+                "output_digest": VALID_DIGEST,
+                "input": r#"{"type":"object","properties":{"machine":{"type":"string"}}}"#,
+            }
+        ])
+        .to_string(),
+    )
+    .expect("write schemas.json");
+    let report2 = run(&Options::new(dir2.path())).expect("run");
+    assert_eq!(error_rules(&report2), set(&["C3"]));
+}
+
+#[test]
+fn c4_option_field_without_skip_serializing_if_fails() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let leaf = dir.path().join("core/intent-types/src/sample.rs");
+    std::fs::create_dir_all(leaf.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &leaf,
+        r#"
+#[serde(deny_unknown_fields)]
+pub struct MissingSkip {
+    pub machine: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+"#,
+    )
+    .expect("write leaf");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C4"]));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule == "C4" && f.message.contains("MissingSkip.note"))
+    );
+}
+
+#[test]
+fn c5_three_way_capability_parity_mismatch_fails() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    // declarations.json disagrees with schemas.json.
+    std::fs::write(
+        dir.path().join("families/sample/tests/declarations.json"),
+        serde_json::json!([{ "name": "sample.other.v1" }]).to_string(),
+    )
+    .expect("write declarations.json");
+    // core/names/src/generated.rs lacks sample.get.v1.
+    let names_path = dir.path().join("core/names/src/generated.rs");
+    std::fs::create_dir_all(names_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &names_path,
+        "pub const UNRELATED_V1: &str = \"unrelated.v1\";\n",
+    )
+    .expect("write names");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C5"]));
+    let c5_count = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "C5" && f.severity == Severity::Error)
+        .count();
+    assert_eq!(
+        c5_count, 4,
+        "expected schemas-only, decls-only, missing-in-names, and missing-in-schemas findings, got {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule == "C5" && f.message.contains("`unrelated.v1`"))
+    );
+}
+
+#[test]
+fn c5_reverse_parity_catches_deleted_schema_and_declaration() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let fam_tests = dir.path().join("families/machines/tests");
+    std::fs::create_dir_all(&fam_tests).expect("mkdir machines tests");
+    // Keep another capability present while removing machine.start.v1 from BOTH files.
+    std::fs::write(
+        fam_tests.join("schemas.json"),
+        serde_json::json!([
+            {
+                "name": "machine.stop.v1",
+                "input_digest": VALID_DIGEST,
+                "output_digest": VALID_DIGEST,
+            }
+        ])
+        .to_string(),
+    )
+    .expect("write schemas.json");
+    std::fs::write(
+        fam_tests.join("declarations.json"),
+        serde_json::json!([{ "name": "machine.stop.v1" }]).to_string(),
+    )
+    .expect("write declarations.json");
+    let names_path = dir.path().join("core/names/src/generated.rs");
+    std::fs::create_dir_all(names_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &names_path,
+        concat!(
+            "pub const MACHINE_START_V1: &str = \"machine.start.v1\";\n",
+            "pub const MACHINE_STOP_V1: &str = \"machine.stop.v1\";\n",
+            "pub const SAMPLE_GET_V1: &str = \"sample.get.v1\";\n",
+        ),
+    )
+    .expect("write names");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C5"]));
+    let c5: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "C5" && f.severity == Severity::Error)
+        .collect();
+    assert_eq!(c5.len(), 1, "expected exactly 1 C5 finding, got {c5:?}");
+    assert!(
+        c5[0].message.contains("`machine.start.v1`"),
+        "expected missing machine.start.v1 finding, got {:?}",
+        c5[0].message
+    );
+}
+
+#[test]
+fn c6_intent_types_workspace_dependency_leak_fails() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let manifest = dir.path().join("core/intent-types/Cargo.toml");
+    std::fs::create_dir_all(manifest.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &manifest,
+        r#"[package]
+name = "sw-intent-types"
+[dependencies]
+sw-ident = { path = "../ident" }
+sw-kernel-types = { path = "../kernel-types" }
+"#,
+    )
+    .expect("write manifest");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C6"]));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule == "C6" && f.message.contains("sw-kernel-types"))
+    );
+}
+
+#[test]
+fn c7_json_args_ratchet_catches_growth_and_unlisted_files_while_ignoring_tests_and_comments() {
+    let dir = setup_fixture(BASE_OPENAPI);
+    let baseline = dir.path().join("clients/json-args-baseline.json");
+    std::fs::create_dir_all(baseline.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &baseline,
+        serde_json::json!({
+            "total": 1,
+            "files": {
+                "clients/cli-compute/src/ok.rs": 1
+            }
+        })
+        .to_string(),
+    )
+    .expect("write baseline");
+    let ok_file = dir.path().join("clients/cli-compute/src/ok.rs");
+    std::fs::create_dir_all(ok_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &ok_file,
+        r#"
+// json!({"comment": true})
+fn prod() {
+    let s = "json!({\"string\": true})";
+    let _ = s;
+    let _ = json!({"real": 1});
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        let _ = json!({"in_test": true});
+    }
+}
+"#,
+    )
+    .expect("write ok.rs");
+    let fake_file = dir.path().join("clients/core/src/fake.rs");
+    std::fs::create_dir_all(fake_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&fake_file, "fn f() { let _ = json!({}); }\n").expect("write fake.rs");
+    assert!(
+        run(&Options::new(dir.path())).expect("run").passed(),
+        "comments, strings, #[cfg(test)], and fake.rs must be ignored"
+    );
+
+    // Growing an existing file fails C7.
+    let grew = std::fs::read_to_string(&ok_file)
+        .expect("read ok.rs")
+        .replace(
+            "let _ = json!({\"real\": 1});",
+            "let _ = json!({\"real\": 1}); let _ = json!({\"real\": 2});",
+        );
+    std::fs::write(&ok_file, grew).expect("overwrite ok.rs");
+    let report = run(&Options::new(dir.path())).expect("run");
+    assert_eq!(error_rules(&report), set(&["C7"]));
+
+    // Adding an unlisted file with json! fails C7.
+    let new_file = dir.path().join("clients/cli-admin/src/new_cmd.rs");
+    std::fs::create_dir_all(new_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&new_file, "fn g() { let _ = json!({}); }\n").expect("write new_cmd.rs");
+    let report2 = run(&Options::new(dir.path())).expect("run");
+    assert!(
+        report2
+            .findings
+            .iter()
+            .any(|f| f.rule == "C7" && f.location == "clients/cli-admin/src/new_cmd.rs")
+    );
+
+    // Unlisted json! in cli-core and cli-updater also fail C7.
+    let cli_core_file = dir.path().join("clients/cli-core/src/extra.rs");
+    std::fs::create_dir_all(cli_core_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&cli_core_file, "fn a() { let _ = json!({}); }\n").expect("write cli-core");
+    let cli_updater_file = dir.path().join("clients/cli-updater/src/extra.rs");
+    std::fs::create_dir_all(cli_updater_file.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&cli_updater_file, "fn b() { let _ = json!({}); }\n")
+        .expect("write cli-updater");
+    let report3 = run(&Options::new(dir.path())).expect("run");
+    assert!(
+        report3
+            .findings
+            .iter()
+            .any(|f| f.rule == "C7" && f.location == "clients/cli-core/src/extra.rs")
+    );
+    assert!(
+        report3
+            .findings
+            .iter()
+            .any(|f| f.rule == "C7" && f.location == "clients/cli-updater/src/extra.rs")
+    );
+}

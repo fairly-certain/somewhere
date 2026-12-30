@@ -29,6 +29,13 @@ sw_client_core::CancelStatus.operation: Option<OperationRecord>
 sw_client_core::CancelStatus.outcome: Outcome
 sw_client_core::CancelStatus.refusal: Option<Refusal>
 sw_client_core::CancelStatus: struct CancelStatus {}  #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+sw_client_core::CapabilityName: impl AsRef<str> for CapabilityName
+sw_client_core::CapabilityName: impl CapabilityName :: const MAX_LEN: usize = 128
+sw_client_core::CapabilityName: impl CapabilityName :: const fn from_static(name: &'static str) -> Self
+sw_client_core::CapabilityName: impl CapabilityName :: fn as_str(&self) -> &str
+sw_client_core::CapabilityName: impl CapabilityName :: fn parse(raw: impl Into<String>) -> Result<Self>
+sw_client_core::CapabilityName: impl fmt::Display for CapabilityName
+sw_client_core::CapabilityName: struct CapabilityName(..)  #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 sw_client_core::ClientDownload.sha256: String
 sw_client_core::ClientDownload.signature_sha256: Option<String>
 sw_client_core::ClientDownload.signature_url: Option<String>
@@ -141,6 +148,8 @@ sw_client_core::Core: impl Core :: fn submit(&self, capability: String, argument
 sw_client_core::Core: impl Core :: fn submit_fleet_converge(&self, request: &FleetConvergeRequest, key: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn submit_host_upgrade(&self, request: &HostUpgradeRequest, key: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn submit_in_context(&self, capability: String, arguments: String, key: Option<String>, context: Option<String>) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn submit_typed<T: TypedIntent>(&self, args: &T, key: Option<String>) -> Result<Submission>
+sw_client_core::Core: impl Core :: fn submit_typed_in_context<T: TypedIntent>(&self, args: &T, key: Option<String>, context: Option<String>) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn subscribe(&self, view: String, from_cursor: Option<String>, listener: Arc<dyn StreamListener>) -> Arc<Subscription>
 sw_client_core::Core: impl Core :: fn trigger(&self, operation: String) -> Result<Submission>
 sw_client_core::Core: impl Core :: fn undo(&self, operation: String) -> Result<Submission>
@@ -874,6 +883,8 @@ sw_client_core::core::Inner: impl Inner :: fn set_context(&self, context: Option
 sw_client_core::core::Inner: impl Inner :: fn store(&self) -> MutexGuard<'_, Store>
 sw_client_core::core::Inner: impl Inner :: fn submit(&self, capability: &str, arguments: &str, key: Option<String>) -> Result<Submission>
 sw_client_core::core::Inner: impl Inner :: fn submit_in_context(&self, capability: &str, arguments: &str, key: Option<String>, context: Option<&str>) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn submit_typed<T: TypedIntent>(&self, args: &T, key: Option<String>) -> Result<Submission>
+sw_client_core::core::Inner: impl Inner :: fn submit_typed_in_context<T: TypedIntent>(&self, args: &T, key: Option<String>, context: Option<&str>) -> Result<Submission>
 sw_client_core::core::Inner: impl Inner :: fn trigger(&self, operation: &str) -> Result<Submission>
 sw_client_core::core::Inner: impl Inner :: fn undo(&self, operation: &str) -> Result<Submission>
 sw_client_core::core::Inner: impl Inner :: fn view(&self, name: &str, cursor: Option<&str>, rows: Option<u32>, bytes: Option<u32>) -> Result<ViewPage>
@@ -1256,6 +1267,8 @@ sw_client_core::transport::Interrupter: pub use sw_client_core::Interrupter
 sw_client_core::transport::StreamConnector: pub use sw_client_core::StreamConnector
 sw_client_core::transport::StreamError: pub use sw_client_core::StreamError
 sw_client_core::transport::UnixStreamConnector: pub use sw_client_core::UnixStreamConnector
+sw_client_core::typed_intents: mod
+sw_client_core::typed_intents::CapabilityName: pub use sw_client_core::CapabilityName
 sw_client_core::update_requests: mod
 sw_client_core::update_requests::FleetConvergeRequest: pub use sw_client_core::FleetConvergeRequest
 sw_client_core::update_requests::HostUpgradeRequest: pub use sw_client_core::HostUpgradeRequest

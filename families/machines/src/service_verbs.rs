@@ -449,7 +449,7 @@ struct ServiceInspect {
 
 impl Verb for ServiceInspect {
     const NAME: &'static str = "machine.service.inspect.v1";
-    type Input = ServiceInspectInput;
+    type Input = sw_intent_types::machines::MachineServiceInspect;
     type Output = ServiceInspectOutput;
     type Class = RepeatableRead;
     type Failure = Failure;

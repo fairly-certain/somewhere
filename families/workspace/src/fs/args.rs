@@ -10,6 +10,10 @@ use jiff::SignedDuration;
 use serde::Deserialize;
 use sw_compute::GuestPath;
 use sw_compute::workspace_fs::{EditOp, ExecStep, PatchEdit, ReadItem};
+pub(crate) use sw_intent_types::workspace::{
+    WorkspaceList as ListArguments, WorkspaceRead as ReadArguments,
+    WorkspaceReadItem as ReadItemArgument, WorkspaceSearch as SearchArguments,
+};
 use sw_verb::schemars::JsonSchema;
 
 use super::Scope;
@@ -50,64 +54,6 @@ macro_rules! scoped {
             }
         }
     };
-}
-
-scoped! {
-    /// `workspace.read.v1`'s arguments.
-    ReadArguments {
-        items: Vec<ReadItemArgument>,
-        #[serde(default)]
-        #[schemars(schema_with = "sw_verb::schema::integer")]
-        max_total_bytes: Option<u64>,
-        #[serde(default)]
-        include_line_numbers: bool,
-    }
-}
-
-scoped! {
-    /// `workspace.search.v1`'s arguments.
-    SearchArguments {
-        pattern: String,
-        #[serde(default)]
-        #[schemars(with = "String")]
-        path: Option<String>,
-        #[serde(default)]
-        literal: bool,
-        #[serde(default)]
-        #[schemars(with = "bool")]
-        case_sensitive: Option<bool>,
-        #[serde(default)]
-        globs: Vec<String>,
-        #[serde(default)]
-        #[schemars(schema_with = "sw_verb::schema::integer")]
-        max_matches: Option<u64>,
-        #[serde(default)]
-        #[schemars(schema_with = "sw_verb::schema::integer")]
-        context_lines: Option<u64>,
-        #[serde(default)]
-        #[schemars(schema_with = "sw_verb::schema::integer")]
-        max_bytes: Option<u64>,
-    }
-}
-
-scoped! {
-    /// `workspace.list.v1`'s arguments.
-    ListArguments {
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        #[schemars(schema_with = "sw_verb::schema::integer")]
-        depth: Option<u64>,
-        #[serde(default)]
-        #[schemars(schema_with = "sw_verb::schema::integer")]
-        max_entries: Option<u64>,
-        #[serde(default)]
-        #[schemars(with = "bool")]
-        include_hidden: Option<bool>,
-        #[serde(default)]
-        #[schemars(with = "Vec<String>")]
-        skip: Option<Vec<String>>,
-    }
 }
 
 fn default_true() -> bool {
@@ -253,21 +199,44 @@ scoped! {
     }
 }
 
-impl ReadArguments {
-    fn repositories(&self) -> Vec<String> {
-        Vec::new()
+/// Helper for converting migrated `sw_intent_types::workspace::*` structs into a local [`Scope`].
+pub(crate) trait ScopedArgs {
+    fn scope(&self) -> Scope;
+}
+
+impl ScopedArgs for ReadArguments {
+    fn scope(&self) -> Scope {
+        Scope {
+            machine: self.machine.clone(),
+            instance: self.instance.clone(),
+            repository: self.repository.clone(),
+            repositories: Vec::new(),
+            root: self.root.clone(),
+        }
     }
 }
 
-impl SearchArguments {
-    fn repositories(&self) -> Vec<String> {
-        Vec::new()
+impl ScopedArgs for SearchArguments {
+    fn scope(&self) -> Scope {
+        Scope {
+            machine: self.machine.clone(),
+            instance: self.instance.clone(),
+            repository: self.repository.clone(),
+            repositories: Vec::new(),
+            root: self.root.clone(),
+        }
     }
 }
 
-impl ListArguments {
-    fn repositories(&self) -> Vec<String> {
-        Vec::new()
+impl ScopedArgs for ListArguments {
+    fn scope(&self) -> Scope {
+        Scope {
+            machine: self.machine.clone(),
+            instance: self.instance.clone(),
+            repository: self.repository.clone(),
+            repositories: Vec::new(),
+            root: self.root.clone(),
+        }
     }
 }
 
@@ -301,36 +270,13 @@ impl RunArguments {
     }
 }
 
-/// One file to read: lines `start_line..=end_line` (the whole file by default), or bytes from
-/// `byte_offset`, the `next_byte_offset` a truncated read answered.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ReadItemArgument {
-    pub(crate) path: String,
-    #[serde(default)]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub(crate) start_line: Option<u64>,
-    #[serde(default)]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub(crate) end_line: Option<u64>,
-    #[serde(default)]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub(crate) byte_offset: Option<u64>,
-    #[serde(default)]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub(crate) max_bytes: Option<u64>,
-}
-
-impl From<ReadItemArgument> for ReadItem {
-    fn from(a: ReadItemArgument) -> Self {
-        ReadItem {
-            path: a.path,
-            start_line: a.start_line,
-            end_line: a.end_line,
-            byte_offset: a.byte_offset,
-            max_bytes: a.max_bytes,
-        }
+pub(crate) fn into_read_item(a: ReadItemArgument) -> ReadItem {
+    ReadItem {
+        path: a.path,
+        start_line: a.start_line,
+        end_line: a.end_line,
+        byte_offset: a.byte_offset,
+        max_bytes: a.max_bytes,
     }
 }
 

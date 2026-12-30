@@ -7,7 +7,7 @@ use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
     emit_structured_or, extract_op_result, open_daemon, opt_str, parse_timeout_arg,
-    submit_and_follow_json, writeln_out,
+    submit_and_follow_json, submit_typed_and_follow_json, writeln_out,
 };
 
 pub(crate) fn scope_args(cmd: Command) -> Command {
@@ -210,39 +210,27 @@ pub(crate) fn run_search(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResul
         .get_one::<String>("pattern")
         .map(String::as_str)
         .unwrap_or("");
-    let mut args = json!({
-        "machine": machine,
-        "pattern": pattern,
-        "literal": matches.get_flag("literal"),
-        "ignore_case": matches.get_flag("ignore-case"),
-    });
-    if let Some(r) = repo {
-        args["repo"] = json!(r);
-    }
-    if let Some(r) = root {
-        args["root"] = json!(r);
-    }
-    if let Some(p) = opt_str(matches, "path") {
-        args["path"] = json!(p);
-    }
-    if let Some(m) = matches.get_one::<u32>("max-matches") {
-        args["max_matches"] = json!(m);
-    }
-    if let Some(c) = matches.get_one::<u32>("context-lines") {
-        args["context_lines"] = json!(c);
-    }
-    if let Some(globs) = matches.get_many::<String>("glob") {
-        args["globs"] = json!(globs.collect::<Vec<_>>());
-    }
+    let ignore_case = matches.get_flag("ignore-case");
+    let args = sw_intent_types::workspace::WorkspaceSearch {
+        machine: machine.to_owned(),
+        repository: repo.map(str::to_owned),
+        root: root.map(str::to_owned),
+        pattern: pattern.to_owned(),
+        path: opt_str(matches, "path").map(str::to_owned),
+        literal: matches.get_flag("literal"),
+        case_sensitive: ignore_case.then_some(false),
+        globs: matches
+            .get_many::<String>("glob")
+            .map(|vals| vals.cloned().collect())
+            .unwrap_or_default(),
+        max_matches: matches.get_one::<u32>("max-matches").map(|&n| u64::from(n)),
+        context_lines: matches
+            .get_one::<u32>("context-lines")
+            .map(|&n| u64::from(n)),
+        ..sw_intent_types::workspace::WorkspaceSearch::default()
+    };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json(
-        ctx,
-        &client,
-        sw_names::WORKSPACE_SEARCH_V1,
-        &args,
-        None,
-        false,
-    )?;
+    let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
         if let Some(arr) = result.get("matches").and_then(Value::as_array) {

@@ -92,6 +92,31 @@ pub(crate) fn submit_and_follow_json_timeout(
     Ok((op, doc))
 }
 
+/// Submits a statically typed root Intent and follows it to settlement.
+pub(crate) fn submit_typed_and_follow_json<T: sw_intent_types::TypedIntent>(
+    ctx: &mut CliCtx<'_>,
+    client: &DaemonClient,
+    args: &T,
+    key: Option<&str>,
+    no_wait: bool,
+) -> CliResult<(OperationRecord, Value)> {
+    submit_typed_and_follow_json_timeout(ctx, client, args, key, no_wait, None)
+}
+
+/// As [`submit_typed_and_follow_json`], applying an optional follow timeout on the client side.
+pub(crate) fn submit_typed_and_follow_json_timeout<T: sw_intent_types::TypedIntent>(
+    ctx: &mut CliCtx<'_>,
+    client: &DaemonClient,
+    args: &T,
+    key: Option<&str>,
+    no_wait: bool,
+    timeout: Option<Duration>,
+) -> CliResult<(OperationRecord, Value)> {
+    let value = serde_json::to_value(args)
+        .map_err(|e| CliError::new("SW_ARGUMENTS_INVALID", format!("encode arguments: {e}")))?;
+    submit_and_follow_json_timeout(ctx, client, T::CAPABILITY, &value, key, no_wait, timeout)
+}
+
 /// Extracts the `result` object from a parsed [`OperationRecord`] body.
 pub(crate) fn extract_op_result(op: &OperationRecord) -> Value {
     let doc: Value = serde_json::from_str(&op.body).unwrap_or(Value::Null);

@@ -9,7 +9,8 @@ use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
     emit_structured_or, extract_op_result, open_daemon, opt_str, parse_timeout_arg,
-    submit_and_follow_json, submit_and_follow_json_timeout, writeln_err, writeln_out,
+    submit_and_follow_json, submit_typed_and_follow_json, submit_typed_and_follow_json_timeout,
+    writeln_err, writeln_out,
 };
 
 const DEFAULT_FANOUT_MACHINES: usize = 4;
@@ -135,27 +136,38 @@ pub fn parse_jobs(spec: &str) -> CliResult<Vec<String>> {
 ///
 /// Passes `SW_JOB` through `env` inside `argv` because `machine.exec.v1` enforces
 /// `additionalProperties: false` and has no top-level `env` or `timeout_secs` fields.
-fn build_exec_payload(target: &str, command: &[String], job: &str, timeout: Duration) -> Value {
+fn build_exec_payload(
+    target: &str,
+    command: &[String],
+    job: &str,
+    timeout: Duration,
+) -> sw_intent_types::machines::MachineExec {
     let mut argv = Vec::with_capacity(command.len() + 2);
     argv.push("env".to_owned());
     argv.push(format!("SW_JOB={job}"));
     for arg in command {
         argv.push(arg.replace("{n}", job));
     }
-    json!({
-        "machine": target,
-        "argv": argv,
-        "timeout_seconds": timeout.as_secs().max(1),
-    })
+    sw_intent_types::machines::MachineExec {
+        machine: target.to_owned(),
+        argv,
+        timeout_seconds: Some(timeout.as_secs().max(1)),
+        ..sw_intent_types::machines::MachineExec::default()
+    }
 }
 
 /// Builds a schema-valid `machine.exec.v1` payload for a fanout `--setup` command.
-fn build_setup_payload(target: &str, setup_cmd: &str, setup_timeout: Duration) -> Value {
-    json!({
-        "machine": target,
-        "argv": ["sh", "-c", setup_cmd],
-        "timeout_seconds": setup_timeout.as_secs().max(1),
-    })
+fn build_setup_payload(
+    target: &str,
+    setup_cmd: &str,
+    setup_timeout: Duration,
+) -> sw_intent_types::machines::MachineExec {
+    sw_intent_types::machines::MachineExec {
+        machine: target.to_owned(),
+        argv: vec!["sh".to_owned(), "-c".to_owned(), setup_cmd.to_owned()],
+        timeout_seconds: Some(setup_timeout.as_secs().max(1)),
+        ..sw_intent_types::machines::MachineExec::default()
+    }
 }
 
 /// Executes `sw fanout`.
@@ -255,10 +267,9 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             machines.push(m_ref.clone());
             if let Some(ref cmd) = setup_cmd {
                 let setup_args = build_setup_payload(&m_ref, cmd, setup_timeout);
-                let (setup_op, _) = submit_and_follow_json_timeout(
+                let (setup_op, _) = submit_typed_and_follow_json_timeout(
                     ctx,
                     &client,
-                    sw_names::MACHINE_EXEC_V1,
                     &setup_args,
                     None,
                     false,
@@ -286,10 +297,9 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         for (idx, job) in jobs.iter().enumerate() {
             let target = &machines[idx % machines.len()];
             let exec_args = build_exec_payload(target, &command, job, timeout);
-            let (op, _) = submit_and_follow_json_timeout(
+            let (op, _) = submit_typed_and_follow_json_timeout(
                 ctx,
                 &client,
-                sw_names::MACHINE_EXEC_V1,
                 &exec_args,
                 None,
                 false,
@@ -310,15 +320,12 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let mut cleanup_errors: Vec<Value> = Vec::new();
     if !keep {
         for m in &machines {
-            let del_args = json!({ "machine": m, "force": true });
-            if let Err(err) = submit_and_follow_json(
-                ctx,
-                &client,
-                sw_names::MACHINE_DELETE_V1,
-                &del_args,
-                None,
-                no_wait,
-            ) {
+            let del_args = sw_intent_types::machines::MachineDelete {
+                machine: m.clone(),
+                force: true,
+                ..sw_intent_types::machines::MachineDelete::default()
+            };
+            if let Err(err) = submit_typed_and_follow_json(ctx, &client, &del_args, None, no_wait) {
                 let _ = writeln_err(ctx, &format!("fanout cleanup failed for {m}: {err}"));
                 cleanup_errors.push(json!({ "machine": m, "error": err.to_string() }));
             }
@@ -405,12 +412,13 @@ mod tests {
     #[test]
     fn build_exec_and_setup_payloads_match_machine_exec_schema() {
         let allowed = machine_exec_allowed_keys();
-        let exec = build_exec_payload(
+        let exec = serde_json::to_value(build_exec_payload(
             "docker/fan-0",
             &["echo".to_owned(), "{n}".to_owned()],
             "7",
             Duration::from_secs(42),
-        );
+        ))
+        .expect("encode exec");
         let exec_keys: BTreeSet<String> =
             exec.as_object().expect("object").keys().cloned().collect();
         for key in &exec_keys {
@@ -434,7 +442,12 @@ mod tests {
             assert!(!exec_keys.contains(forbidden));
         }
 
-        let setup = build_setup_payload("docker/fan-0", "apt-get update", Duration::from_secs(90));
+        let setup = serde_json::to_value(build_setup_payload(
+            "docker/fan-0",
+            "apt-get update",
+            Duration::from_secs(90),
+        ))
+        .expect("encode setup");
         let setup_keys: BTreeSet<String> =
             setup.as_object().expect("object").keys().cloned().collect();
         for key in &setup_keys {

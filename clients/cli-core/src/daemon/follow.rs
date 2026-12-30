@@ -179,6 +179,21 @@ impl DaemonClient {
         ensure_succeeded(settled)
     }
 
+    /// Submits a statically typed root Intent and follows it to settlement.
+    pub fn submit_typed_and_follow<T: sw_intent_types::TypedIntent>(
+        &self,
+        args: &T,
+        key: Option<&str>,
+        context: Option<&str>,
+        opts: FollowOptions,
+        io: &mut CliIo<'_>,
+        cancel: &AtomicBool,
+    ) -> CliResult<OperationRecord> {
+        let args_json = serde_json::to_string(args)
+            .map_err(|e| CliError::new("SW_ARGUMENTS_INVALID", format!("encode arguments: {e}")))?;
+        self.submit_and_follow(T::CAPABILITY, &args_json, key, context, opts, io, cancel)
+    }
+
     /// Follows an Operation over SSE until it settles, handling waiting interactions and
     /// two-stage cancellation, and ALWAYS returns a hydrated settled [`OperationRecord`].
     pub fn follow_operation(

@@ -16,7 +16,8 @@ use walkdir::WalkDir;
 
 use crate::helpers::{
     emit_structured_or, extract_op_result, is_safe_rel_path, open_daemon, opt_str,
-    parse_timeout_arg, submit_and_follow_json, submit_and_follow_json_timeout, writeln_out,
+    parse_timeout_arg, submit_and_follow_json_timeout, submit_typed_and_follow_json,
+    submit_typed_and_follow_json_timeout, writeln_out,
 };
 
 /// Default raw byte cap for in-memory tar/gzip workspace sync (256 MiB).
@@ -236,13 +237,14 @@ fn build_transfer_payload(
     direction: &str,
     local_path: &str,
     remote_path: &str,
-) -> serde_json::Value {
-    json!({
-        "machine": machine,
-        "direction": direction,
-        "local_path": local_path,
-        "remote_path": remote_path,
-    })
+) -> sw_intent_types::machines::MachineTransfer {
+    sw_intent_types::machines::MachineTransfer {
+        machine: machine.to_owned(),
+        direction: direction.to_owned(),
+        local_path: local_path.to_owned(),
+        remote_path: remote_path.to_owned(),
+        ..sw_intent_types::machines::MachineTransfer::default()
+    }
 }
 
 /// Executes `sw fs push`.
@@ -266,15 +268,7 @@ pub fn run_push(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         None => None,
     };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json_timeout(
-        ctx,
-        &client,
-        sw_names::MACHINE_TRANSFER_V1,
-        &args,
-        None,
-        false,
-        timeout,
-    )?;
+    let (op, _) = submit_typed_and_follow_json_timeout(ctx, &client, &args, None, false, timeout)?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
         writeln_out(
@@ -305,15 +299,7 @@ pub fn run_pull(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         None => None,
     };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json_timeout(
-        ctx,
-        &client,
-        sw_names::MACHINE_TRANSFER_V1,
-        &args,
-        None,
-        false,
-        timeout,
-    )?;
+    let (op, _) = submit_typed_and_follow_json_timeout(ctx, &client, &args, None, false, timeout)?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
         writeln_out(
@@ -490,16 +476,22 @@ mv -f -- "$tmp" "$target"
 trap - EXIT
 "#
     );
-    let mut args = json!({
-        "machine": machine,
-        "argv": ["sh", "-c", script, "sw-fs-write", path, expected_len.to_string(), expected_sha],
-        "stream": true,
-    });
-    if let Some(d) = dir {
-        args["dir"] = json!(d);
-    }
-    let (op, _) =
-        submit_and_follow_json(ctx, client, sw_names::MACHINE_EXEC_V1, &args, None, true)?;
+    let args = sw_intent_types::machines::MachineExec {
+        machine: machine.to_owned(),
+        argv: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            script,
+            "sw-fs-write".to_owned(),
+            path.to_owned(),
+            expected_len.to_string(),
+            expected_sha.clone(),
+        ],
+        dir: dir.map(str::to_owned),
+        stream: true,
+        ..sw_intent_types::machines::MachineExec::default()
+    };
+    let (op, _) = submit_typed_and_follow_json(ctx, client, &args, None, true)?;
     let b64 = base64::engine::general_purpose::STANDARD;
     for chunk in bytes.chunks(64 * 1024) {
         let frame = json!({ "kind": "stdin", "data_base64": b64.encode(chunk) });

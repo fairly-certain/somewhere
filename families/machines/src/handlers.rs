@@ -19,19 +19,20 @@ use sw_kernel_types::schedule::UNCHANGED_KEY;
 use sw_kernel_types::{Disposition, EffectCall, EffectError, ProviderClass, Receipt};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{
-    Described, IdempotentWrite, Plain, Ran, ReconcilableWrite, Reconcile, Reconciled,
-    RepeatableRead, Variant, Verb,
+    Described, Plain, Ran, ReconcilableWrite, Reconcile, Reconciled, RepeatableRead, Variant, Verb,
 };
 
 use crate::reason;
 use crate::row::MachineRow;
 use crate::verb::{Failure, Out, described, of_receipt, passed, ran};
 
+mod adopt;
 mod context_visibility;
 mod contexts;
 mod instances;
 mod instances_observe;
 
+pub(crate) use adopt::Adopt;
 pub(crate) use instances::{
     Idleness, Instances, Served, machine_lease, machine_lease_on, machine_resource, refused,
 };
@@ -41,13 +42,13 @@ pub(crate) use instances::{
 #[schemars(crate = "sw_verb::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteArguments {
-    machine: String,
+    pub(crate) machine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
-    instance: Option<String>,
+    pub(crate) instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "sw_verb::schema::integer")]
-    resource_generation: Option<u64>,
+    pub(crate) resource_generation: Option<u64>,
 }
 
 /// A machine write's output: the machine, its row and whether the write changed it.
@@ -247,6 +248,26 @@ pub(crate) struct Transition<S> {
     pub(crate) instances: Arc<Instances>,
     pub(crate) action: LifecycleAction,
     pub(crate) variant: PhantomData<fn() -> S>,
+}
+
+impl From<sw_intent_types::machines::MachineStart> for WriteArguments {
+    fn from(value: sw_intent_types::machines::MachineStart) -> Self {
+        Self {
+            machine: value.machine,
+            instance: value.instance,
+            resource_generation: value.resource_generation,
+        }
+    }
+}
+
+impl From<sw_intent_types::machines::MachineStop> for WriteArguments {
+    fn from(value: sw_intent_types::machines::MachineStop) -> Self {
+        Self {
+            machine: value.machine,
+            instance: value.instance,
+            resource_generation: value.resource_generation,
+        }
+    }
 }
 
 sw_verb::variants! {
@@ -483,19 +504,50 @@ impl Reconcile for Checkpoint {
     }
 }
 
-impl<S: Variant> Verb for Transition<S> {
-    const NAME: &'static str = S::NAME;
-    type Input = WriteArguments;
+impl Verb for Transition<Start> {
+    const NAME: &'static str = <Start as Variant>::NAME;
+    type Input = sw_intent_types::machines::MachineStart;
     type Output = Out<Written>;
-    type Class = S::Class;
+    type Class = <Start as Variant>::Class;
     type Failure = Failure;
     type Mode = Plain;
 
     fn describe() -> Described {
-        S::describe()
+        <Start as Variant>::describe()
     }
 
     async fn run(
+        &self,
+        write: sw_intent_types::machines::MachineStart,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<Out<Written>>, Failure> {
+        self.run_inner(write.into(), call).await
+    }
+}
+
+impl Verb for Transition<Stop> {
+    const NAME: &'static str = <Stop as Variant>::NAME;
+    type Input = sw_intent_types::machines::MachineStop;
+    type Output = Out<Written>;
+    type Class = <Stop as Variant>::Class;
+    type Failure = Failure;
+    type Mode = Plain;
+
+    fn describe() -> Described {
+        <Stop as Variant>::describe()
+    }
+
+    async fn run(
+        &self,
+        write: sw_intent_types::machines::MachineStop,
+        call: EffectCall<'_>,
+    ) -> Result<Ran<Out<Written>>, Failure> {
+        self.run_inner(write.into(), call).await
+    }
+}
+
+impl<S: Variant> Transition<S> {
+    async fn run_inner(
         &self,
         write: WriteArguments,
         call: EffectCall<'_>,
@@ -522,92 +574,36 @@ impl<S: Variant> Verb for Transition<S> {
     }
 }
 
-/// `machine.adopt.v1`: the person's resolution of unaccounted work (durability design,
-/// "Recover the actual execution"). It finds the machine its instance lists now, by the name
-/// and Generation the person read, and answers its row unchanged: the machine is not started,
-/// stopped or touched, and the receipt's Generation enters the kernel's resource fold as
-/// this daemon's own, so the row is no longer unaccounted. The kernel's Pin has already
-/// refused a Generation that moved since the person read it, which is the identity check:
-/// a machine replaced under the same name since is not adopted.
-pub(crate) struct Adopt {
-    pub(crate) instances: Arc<Instances>,
-}
-
-impl Adopt {
-    async fn effect(
+impl Reconcile for Transition<Start> {
+    async fn reconcile(
         &self,
-        write: WriteArguments,
+        write: sw_intent_types::machines::MachineStart,
         call: EffectCall<'_>,
-    ) -> Result<Receipt, EffectError> {
-        let (id, served, name) = self
-            .instances
-            .target(&write.machine, write.instance.as_deref())?;
-        let op = sw_compute::OperationContext::of(&call, None);
-        let (rows, _) = self.instances.listing(&op, &id).await?;
-        let qualified = format!("{}/{}", served.kind, name.name);
-        let Some(mut row) = rows.into_iter().find(|row| row.machine == qualified) else {
-            return Err(refused(
-                crate::target::SW_MACHINE_NOT_FOUND,
-                format!(
-                    "{id} lists no machine {}, so there is nothing to adopt",
-                    name.name
-                ),
-            ));
-        };
-        // The instance records this daemon as the machine's owner, so the daemon that
-        // owned it before is refused from now on where the kind fences by owner (F58).
-        // Record context ownership ONLY after adoption succeeds so failed adoption never mutates state.
-        if let Some(lifecycle) = &served.lifecycle {
-            lifecycle.adopt(&op, &name.name).await?;
-        }
-        if !call.context.is_default() {
-            let ctx = call.context.as_str();
-            self.instances
-                .record_machine_context_for_instance(&id, &name.name, &qualified, ctx)?;
-            row.context = Some(ctx.to_owned());
-            row.metadata.insert("sw.context".to_owned(), ctx.to_owned());
-        }
-        let generation = row.resource.generation;
-        let state = row.observed.clone();
-        let mut output = Map::new();
-        output.insert(
-            "machine".into(),
-            json!({
-                "name": row.machine,
-                "instance": id,
-                "changed": false,
-                "state": state,
-                "row": row,
-            }),
-        );
-        if !call.context.is_default() {
-            output.insert(
-                "claims".into(),
-                json!([{
-                    "subject": qualified,
-                    "resource": qualified,
-                    "type": "machine-context",
-                    "cardinality": "one",
-                    "object": {
-                        "kind": "value",
-                        "value": { "context": call.context.as_str() }
-                    },
-                    "observed_at": call.accepted,
-                }]),
-            );
-        }
-        Ok(Receipt {
-            provider: id.to_string(),
-            native: json!({"adopted": qualified, "generation": generation}),
-            output,
-            summary: format!("Adopted {qualified} as it is: {state}."),
-            resource_generation: Some(generation),
-        })
+    ) -> Result<Reconciled<Out<Written>>, Failure> {
+        self.reconcile_inner(write.into(), call).await
+    }
+
+    fn provider_class(&self, arguments: &Value) -> ProviderClass {
+        self.instances.class_of(arguments)
     }
 }
 
-impl<S: Variant<Class = ReconcilableWrite>> Reconcile for Transition<S> {
+impl Reconcile for Transition<Stop> {
     async fn reconcile(
+        &self,
+        write: sw_intent_types::machines::MachineStop,
+        call: EffectCall<'_>,
+    ) -> Result<Reconciled<Out<Written>>, Failure> {
+        self.reconcile_inner(write.into(), call).await
+    }
+
+    fn provider_class(&self, arguments: &Value) -> ProviderClass {
+        self.instances.class_of(arguments)
+    }
+}
+
+impl<S: Variant<Class = ReconcilableWrite>> Transition<S> {
+    async fn reconcile_inner(
         &self,
         write: WriteArguments,
         call: EffectCall<'_>,
@@ -642,31 +638,6 @@ impl<S: Variant<Class = ReconcilableWrite>> Reconcile for Transition<S> {
             },
             other => passed(other)?,
         })
-    }
-
-    fn provider_class(&self, arguments: &Value) -> ProviderClass {
-        self.instances.class_of(arguments)
-    }
-}
-
-impl Verb for Adopt {
-    const NAME: &'static str = "machine.adopt.v1";
-    type Input = WriteArguments;
-    type Output = Out<Written>;
-    type Class = IdempotentWrite;
-    type Failure = Failure;
-    type Mode = Plain;
-
-    fn describe() -> Described {
-        described(crate::describe::of(Self::NAME))
-    }
-
-    async fn run(
-        &self,
-        write: WriteArguments,
-        call: EffectCall<'_>,
-    ) -> Result<Ran<Out<Written>>, Failure> {
-        of_receipt(self.effect(write, call).await?, Out::new)
     }
 }
 

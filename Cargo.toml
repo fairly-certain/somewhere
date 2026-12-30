@@ -38,6 +38,7 @@ members = [
     "core/driver",
     "core/digest",
     "core/ident",
+    "core/intent-types",
     "daemon/extensions",
     "families/access",
     "families/accounts",

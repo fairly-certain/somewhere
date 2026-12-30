@@ -16,6 +16,8 @@ sw-boundary = []
 sw-contract-guard = ["sw-digest"]
 # Runtime-free closed identifier grammars shared across kernel, config, families, and clients.
 sw-ident = []
+# Runtime-free shared typed Intent argument structs shared between families and clients.
+sw-intent-types = ["sw-ident"]
 # sw-broker parses what a guest sends, so it reaches no workspace crate: no kernel, no
 # store and no family (checkpoints-grants-pools.md, "One broker for D2 and K3"). forged reads
 # its protocol module.
@@ -49,23 +51,23 @@ sw-contract-gen = []
 # sw-provider-fake is a development edge only: core's tests drive the fake kind through the
 # real loop. Rule 3 forbids it, and every provider and family, as a normal edge.
 sw-core = ["sw-compose", "sw-compute", "sw-kernel", "sw-provider-fake"]
-sw-client-core = ["sw-contract", "sw-digest", "sw-ident", "sw-names", "sw-store"]
+sw-client-core = ["sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names", "sw-store"]
 # Async sovereign iroh WAN bridge for mobile and non-Tailscale clients (Track F / W4-04):
 # sits outside [runtime_free] and feeds sw-client-core's synchronous StreamConnector seam.
 sw-client-remote = ["sw-client-core", "sw-ident"]
 # Rust multicall CLI (`somewhere` / `sw`) built directly on sw-client-core with zero forge-core edges (Rule 5b).
-sw-client-cli-core = ["sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-names"]
-sw-client-cli-workspace = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-names"]
-sw-client-cli-compute = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-names"]
-sw-client-cli-admin = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-names"]
-sw-client-cli-updater = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-names"]
-sw-client-cli = ["sw-client-cli-admin", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-updater", "sw-client-cli-workspace", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-names"]
+sw-client-cli-core = ["sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
+sw-client-cli-workspace = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
+sw-client-cli-compute = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
+sw-client-cli-admin = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
+sw-client-cli-updater = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
+sw-client-cli = ["sw-client-cli-admin", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-updater", "sw-client-cli-workspace", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
 sw-digest = []
 # sw-core: module lifecycle is capabilities, which register through the compose seam;
 # sw-contract: the BundleManifest a bundle's manifest decodes as; sw-digest: a manifest's
 # and a schema document's digests. sw-compute is a development edge only: the security
 # tests' daemon clock (K2 phase 1).
-sw-extensions = ["sw-bundle", "sw-claims", "sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-kernel", "sw-names"]
+sw-extensions = ["sw-bundle", "sw-claims", "sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-intent-types", "sw-kernel", "sw-names"]
 # sw-compute: the SecretReader the composition root gives it, which reads a destination's
 # secret where the person keeps it.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
@@ -83,7 +85,7 @@ sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-ker
 # sw-store: a checkpoint export writes its files through sw_store::durable, so each sync and
 # rename is the store's own and the power-loss model hears of it (F156).
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-machines = ["sw-compose", "sw-compute", "sw-conditions", "sw-core", "sw-digest", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store", "sw-verb"]
+sw-family-machines = ["sw-compose", "sw-compute", "sw-conditions", "sw-core", "sw-digest", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store", "sw-verb"]
 # The network family (Track F3): serves the five network path kinds and the conditions View.
 # sw-conformance, sw-core and sw-kernel are development edges only.
 sw-family-network = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-conformance", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
@@ -98,7 +100,7 @@ sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel"
 # The work family (Track F3): work.plan.v1, plan.apply.v1, project manifest compilation & trust gate, zero kind names (Rule 14).
 # sw-compute, sw-core and sw-kernel are development edges only.
 sw-family-work = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-config", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
-sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # sw-federation registers its capabilities through the compose seam, implements the peer
 # routes sw-transport generates, and decodes the contract's PeerClaim (rust-r2.md, the changed
 # edges). sw-store: the replicas' own store, forged.replicas.db, which the sync task alone
@@ -171,7 +173,7 @@ sw-register = ["sw-tools-core"]
 sw-scorecard = ["sw-tools-core"]
 sw-worktree = ["sw-lane", "sw-tools-core"]
 sw-land = ["sw-lane", "sw-scorecard", "sw-tools-core", "sw-worktree"]
-sw-checks = ["sw-land", "sw-lane", "sw-scorecard", "sw-tools-core"]
+sw-checks = ["sw-scorecard", "sw-tools-core"]
 sw-dev-loop = ["sw-scorecard", "sw-tools-core"]
 sw-eval = ["sw-client-core", "sw-contract", "sw-names", "sw-tools-core"]
 sw-testcloud = ["sw-tools-core"]
@@ -211,7 +213,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own
@@ -246,6 +248,10 @@ reason = "macOS awake clock reads CLOCK_UPTIME_RAW via libc::clock_gettime becau
 [extra_lints.sw-ident]
 lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
 reason = "sw-ident owns the closed identifier grammars shared across kernel, config, families, and clients"
+
+[extra_lints.sw-intent-types]
+lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]
+reason = "sw-intent-types owns the runtime-free shared typed capability argument structs"
 
 [extra_lints.sw-kernel]
 lints = ["clippy::wildcard_enum_match_arm", "clippy::expect_used", "clippy::indexing_slicing"]

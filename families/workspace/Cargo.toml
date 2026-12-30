@@ -13,6 +13,7 @@ base64.workspace = true
 sw-claims = { path = "../../core/claims" }
 sw-compose = { path = "../../core/compose" }
 sw-compute = { path = "../../core/compute" }
+sw-intent-types = { path = "../../core/intent-types", features = ["schema"] }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-names = { path = "../../core/names" }
 # The verb standard: the capabilities' schemas from their types.

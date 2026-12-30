@@ -12,7 +12,7 @@ use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::fs::write_atomic;
 
 use crate::helpers::{
-    emit_json_default, emit_view, observe_view, opt_str, submit_and_emit, user_home,
+    emit_json_default, emit_view, observe_view, opt_str, submit_typed_and_emit, user_home,
 };
 
 const BUNDLE_NAMESPACE: &str = "sw-bundle";
@@ -133,7 +133,7 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         Some(("install", sub)) => {
             let src = opt_str(sub, "source").unwrap_or_default();
             let payload = build_bundle_sync_payload(src)?;
-            submit_and_emit(ctx, sw_names::BUNDLE_SYNC_V1, &payload, None, false)?;
+            submit_typed_and_emit(ctx, &payload, None, false)?;
             Ok(())
         }
         Some(("remove", sub)) => {
@@ -188,13 +188,11 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
                 }
             };
             for bundle in bundles {
-                submit_and_emit(
-                    ctx,
-                    sw_names::KERNEL_MODULE_UPGRADE_V1,
-                    &json!({ "bundle": bundle }),
-                    None,
-                    false,
-                )?;
+                let req = sw_intent_types::bundles::ModuleUpgrade {
+                    bundle,
+                    ..sw_intent_types::bundles::ModuleUpgrade::default()
+                };
+                submit_typed_and_emit(ctx, &req, None, false)?;
             }
             Ok(())
         }
@@ -382,7 +380,7 @@ fn cmd_inspect(ctx: &mut CliCtx<'_>, target: &str) -> CliResult<()> {
     emit_json_default(ctx, &val)
 }
 
-fn build_bundle_sync_payload(source: &str) -> CliResult<Value> {
+fn build_bundle_sync_payload(source: &str) -> CliResult<sw_intent_types::bundles::BundleSync> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return Err(CliError::new(
@@ -412,9 +410,16 @@ fn build_bundle_sync_payload(source: &str) -> CliResult<Value> {
                 ),
             ));
         }
-        return Ok(json!({ "bundle": bundle, "version": version }));
+        return Ok(sw_intent_types::bundles::BundleSync {
+            bundle: bundle.to_owned(),
+            version: Some(version.to_owned()),
+            ..sw_intent_types::bundles::BundleSync::default()
+        });
     }
-    Ok(json!({ "bundle": trimmed }))
+    Ok(sw_intent_types::bundles::BundleSync {
+        bundle: trimmed.to_owned(),
+        ..sw_intent_types::bundles::BundleSync::default()
+    })
 }
 
 fn extract_bundle_names(rows: &[Value]) -> Vec<String> {
@@ -451,11 +456,16 @@ mod tests {
 
     #[test]
     fn build_bundle_sync_payload_emits_bundle_not_source() {
-        let plain = build_bundle_sync_payload("sw-doctor").expect("plain bundle");
+        let plain =
+            serde_json::to_value(build_bundle_sync_payload("sw-doctor").expect("plain bundle"))
+                .expect("encode plain");
         assert_eq!(plain, json!({ "bundle": "sw-doctor" }));
         assert!(plain.get("source").is_none());
 
-        let pinned = build_bundle_sync_payload("sw-doctor@1.2.3").expect("pinned bundle");
+        let pinned = serde_json::to_value(
+            build_bundle_sync_payload("sw-doctor@1.2.3").expect("pinned bundle"),
+        )
+        .expect("encode pinned");
         assert_eq!(pinned, json!({ "bundle": "sw-doctor", "version": "1.2.3" }));
         assert!(pinned.get("source").is_none());
 

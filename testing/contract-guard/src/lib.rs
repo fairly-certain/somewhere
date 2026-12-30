@@ -3,9 +3,12 @@
 //! Runs with zero `swd` or family builds against committed repository artifacts:
 //! - OpenAPI structural breaking-change rules (`O1`–`O13`) under the locked two-tier pre-1.0 policy
 //!   (additive enum values permitted under `O5b`, enum removals hard-fail under `O5a`).
-//! - Schema golden digest format and bless-mode guard (`C5`).
-//! - Transitive `boundary.toml` closure check ensuring `sw-client-*` crates cannot reach kernel,
-//!   core, compose, policy, extensions, federation, transport, family, or provider crates (`C6`).
+//! - Shared intent-type checks (`C1`–`C4`) binding `core/intent-types` and `families/*/src`.
+//! - Schema golden digest format, `additionalProperties: false`, three-way parity, and bless-mode guard (`C5`).
+//! - Transitive `boundary.toml` closure check ensuring `sw-intent-types` only depends on `sw-ident`
+//!   and `sw-client-*` crates cannot reach kernel, core, compose, policy, extensions, federation,
+//!   transport, family, or provider crates (`C6`).
+//! - Per-file non-test `json!` macro ratchet across client crates (`C7`).
 //!
 //! Structural comparison cannot prove semantic equivalence (e.g. a field keeping its name and type
 //! while changing meaning). Keep semantic reviews alongside this guard.
@@ -18,6 +21,9 @@
 )]
 
 pub mod boundary_closure;
+pub mod intent_types;
+mod intent_types_ast;
+pub mod json_args;
 pub mod model;
 pub mod openapi;
 mod openapi_diff;
@@ -58,8 +64,10 @@ pub enum GuardError {
 pub fn run(options: &Options) -> Result<Report, GuardError> {
     let mut checked_rules: Vec<String> = Vec::new();
     checked_rules.extend(openapi::RULES.iter().map(|s| (*s).to_owned()));
+    checked_rules.extend(intent_types::RULES.iter().map(|s| (*s).to_owned()));
     checked_rules.extend(schemas::RULES.iter().map(|s| (*s).to_owned()));
     checked_rules.extend(boundary_closure::RULES.iter().map(|s| (*s).to_owned()));
+    checked_rules.extend(json_args::RULES.iter().map(|s| (*s).to_owned()));
 
     let mut findings = Vec::new();
     findings.extend(openapi::check(
@@ -67,8 +75,10 @@ pub fn run(options: &Options) -> Result<Report, GuardError> {
         options.strict_tags,
         options.strict_git,
     )?);
+    findings.extend(intent_types::check(&options.root)?);
     findings.extend(schemas::check(&options.root)?);
     findings.extend(boundary_closure::check(&options.root)?);
+    findings.extend(json_args::check(&options.root)?);
 
     let report = Report {
         checked_rules,

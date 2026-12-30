@@ -12,13 +12,14 @@
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sw_compose::FamilyRegistrar as Composer;
 use sw_compute::{
     ExecSession, GuestPath, OperationContext, ProviderError, RunOutput, RunReply, RunRequest,
     Terminal, TerminalSize,
 };
+pub use sw_intent_types::machines::{ExecTerminal, MachineExec as ExecArguments};
 use sw_kernel_types::describe::CliHint;
 use sw_kernel_types::{EffectCall, EffectFuture, OperationId};
 use sw_verb::schemars::JsonSchema;
@@ -54,52 +55,6 @@ pub trait TerminalSink: Send + Sync + std::fmt::Debug {
     ) -> EffectFuture<'a, Result<RunOutput, ProviderError>>;
 }
 
-/// Interactive terminal settings for `machine.exec.v1`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct ExecTerminal {
-    pub cols: u16,
-    pub rows: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub term: Option<String>,
-}
-
-/// `machine.exec.v1`'s input arguments.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct ExecArguments {
-    /// Machine name (`provider/name` or bare name on the host's instance).
-    pub machine: String,
-    /// Exact argument vector to execute (no host shell expansion).
-    pub argv: Vec<String>,
-    /// Optional working directory relative to the guest user's home.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub dir: Option<String>,
-    /// Optional UTF-8 standard input passed to non-interactive commands.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub stdin: Option<String>,
-    /// Optional timeout in seconds (1..=86400; default 300 batch, 28800 interactive).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "u64")]
-    pub timeout_seconds: Option<u64>,
-    /// Optional interactive terminal window; attaches live I/O on `/v1/terminal/{operation}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "ExecTerminal")]
-    pub terminal: Option<ExecTerminal>,
-    /// Stream stdout/stderr and stdin live on `/v1/terminal/{operation}` without a PTY.
-    #[serde(default)]
-    pub stream: bool,
-    /// Optional explicit provider instance ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub instance: Option<String>,
-}
-
 /// `machine.exec.v1`'s settled output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars")]
@@ -121,7 +76,7 @@ pub(crate) struct Exec {
 
 impl Verb for Exec {
     const NAME: &'static str = "machine.exec.v1";
-    type Input = ExecArguments;
+    type Input = sw_intent_types::machines::MachineExec;
     type Output = ExecResult;
     type Class = NonReplayable;
     type Failure = Failure;

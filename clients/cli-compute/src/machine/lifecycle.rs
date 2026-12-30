@@ -10,8 +10,8 @@ use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
     host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value, parse_optional_duration,
-    read_view, render_operation_outcome, resolve_machine, submit_intent_cmd, write_line,
-    write_structured,
+    read_view, render_operation_outcome, resolve_machine, submit_intent_cmd, submit_typed_cmd,
+    write_line, write_structured,
 };
 use crate::stream::{
     StreamOptions, emit_lifecycle_frame, render_lifecycle_outcome, submit_and_stream_cmd,
@@ -349,12 +349,32 @@ pub(crate) fn cmd_state_action(
     let no_wait = sub.get_flag("no-wait");
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, host)?;
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
-    if let Some(g) = m.generation {
-        args.insert("resource_generation".to_owned(), json!(g));
-    }
-    let op = submit_intent_cmd(ctx, capability, &Value::Object(args), key, no_wait, None)?;
+    let op = match capability {
+        sw_names::MACHINE_START_V1 => {
+            let args = sw_intent_types::machines::MachineStart {
+                machine: m.machine.clone(),
+                instance: None,
+                resource_generation: m.generation.and_then(|g| u64::try_from(g).ok()),
+            };
+            submit_typed_cmd(ctx, &args, key, no_wait, None)?
+        }
+        sw_names::MACHINE_STOP_V1 => {
+            let args = sw_intent_types::machines::MachineStop {
+                machine: m.machine.clone(),
+                instance: None,
+                resource_generation: m.generation.and_then(|g| u64::try_from(g).ok()),
+            };
+            submit_typed_cmd(ctx, &args, key, no_wait, None)?
+        }
+        _ => {
+            let mut args = serde_json::Map::new();
+            args.insert("machine".to_owned(), Value::String(m.machine.clone()));
+            if let Some(g) = m.generation {
+                args.insert("resource_generation".to_owned(), Value::from(g));
+            }
+            submit_intent_cmd(ctx, capability, &Value::Object(args), key, no_wait, None)?
+        }
+    };
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,

@@ -11,7 +11,7 @@ use sw_client_cli_core::table::HumanTable;
 use crate::fs_ops::{scope_args, validate_scope};
 use crate::helpers::{
     emit_structured_or, extract_op_result, open_daemon, opt_str, submit_and_follow_json,
-    writeln_out,
+    submit_typed_and_follow_json, writeln_out,
 };
 
 /// Builds the `sw fs` clap command with all subcommands including `sync`, `push`, `pull`,
@@ -241,29 +241,21 @@ fn run_read(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         .unwrap_or("");
     let line_spec = opt_str(matches, "lines").unwrap_or("");
     let (start_line, end_line) = parse_line_range(line_spec)?;
-    let mut item = json!({ "path": path });
-    if start_line > 0 {
-        item["start_line"] = json!(start_line);
-    }
-    if end_line > 0 {
-        item["end_line"] = json!(end_line);
-    }
-    let mut args = json!({ "machine": machine, "items": [item] });
-    if let Some(r) = repo {
-        args["repository"] = json!(r);
-    }
-    if let Some(r) = root {
-        args["root"] = json!(r);
-    }
+    let item = sw_intent_types::workspace::WorkspaceReadItem {
+        path: path.to_owned(),
+        start_line: (start_line > 0).then_some(start_line as u64),
+        end_line: (end_line > 0).then_some(end_line as u64),
+        ..sw_intent_types::workspace::WorkspaceReadItem::default()
+    };
+    let args = sw_intent_types::workspace::WorkspaceRead {
+        machine: machine.to_owned(),
+        repository: repo.map(str::to_owned),
+        root: root.map(str::to_owned),
+        items: vec![item],
+        ..sw_intent_types::workspace::WorkspaceRead::default()
+    };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json(
-        ctx,
-        &client,
-        sw_names::WORKSPACE_READ_V1,
-        &args,
-        None,
-        false,
-    )?;
+    let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
     let result = extract_op_result(&op);
     let content = result
         .get("files")
@@ -403,19 +395,22 @@ fn run_patch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
                 .map_err(|e| CliError::new("SW_FS_DIFF_UNREADABLE", format!("read {df}: {e}")))?
         };
         let script = r#"target="$1"; case "$target" in "~") target="$HOME" ;; "~/"*) target="$HOME/${target#"~/"}" ;; esac; patch --batch --forward -u -- "$target""#;
-        let mut args = json!({
-            "machine": machine,
-            "argv": ["sh", "-c", script, "sw-fs-patch", path],
-            "stdin": diff_text,
-        });
-        if let Some(d) = repo
-            .map(|r| format!("stack/{r}"))
-            .or_else(|| root.map(str::to_owned))
-        {
-            args["dir"] = json!(d);
-        }
-        let (op, _) =
-            submit_and_follow_json(ctx, &client, sw_names::MACHINE_EXEC_V1, &args, None, false)?;
+        let args = sw_intent_types::machines::MachineExec {
+            machine: machine.to_owned(),
+            argv: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                script.to_owned(),
+                "sw-fs-patch".to_owned(),
+                path.to_owned(),
+            ],
+            stdin: Some(diff_text),
+            dir: repo
+                .map(|r| format!("stack/{r}"))
+                .or_else(|| root.map(str::to_owned)),
+            ..sw_intent_types::machines::MachineExec::default()
+        };
+        let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
         let result = extract_op_result(&op);
         return emit_structured_or(ctx, &result, |ctx| {
             writeln_out(ctx, &format!("Patched {machine}:{path} (op={})", op.id))
@@ -473,13 +468,19 @@ fn run_rm(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     } else {
         "-f"
     };
-    let mut args = json!({ "machine": machine, "argv": ["rm", flag, "--", path] });
-    if let Some(r) = repo.or(root) {
-        args["dir"] = json!(r);
-    }
+    let args = sw_intent_types::machines::MachineExec {
+        machine: machine.to_owned(),
+        argv: vec![
+            "rm".to_owned(),
+            flag.to_owned(),
+            "--".to_owned(),
+            path.to_owned(),
+        ],
+        dir: repo.or(root).map(str::to_owned),
+        ..sw_intent_types::machines::MachineExec::default()
+    };
     let client = open_daemon(ctx)?;
-    let (op, _) =
-        submit_and_follow_json(ctx, &client, sw_names::MACHINE_EXEC_V1, &args, None, false)?;
+    let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
     let payload = json!({ "machine": machine, "path": path, "removed": true, "operation": op.id });
     emit_structured_or(ctx, &payload, |ctx| {
         writeln_out(ctx, &format!("Removed {machine}:{path}"))
@@ -493,26 +494,16 @@ fn run_ls(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         .map(String::as_str)
         .unwrap_or("");
     let path = opt_str(matches, "path").unwrap_or(".");
-    let mut args = json!({
-        "machine": machine,
-        "path": path,
-        "include_hidden": matches.get_flag("all"),
-    });
-    if let Some(r) = repo {
-        args["repository"] = json!(r);
-    }
-    if let Some(r) = root {
-        args["root"] = json!(r);
-    }
+    let args = sw_intent_types::workspace::WorkspaceList {
+        machine: machine.to_owned(),
+        repository: repo.map(str::to_owned),
+        root: root.map(str::to_owned),
+        path: path.to_owned(),
+        include_hidden: Some(matches.get_flag("all")),
+        ..sw_intent_types::workspace::WorkspaceList::default()
+    };
     let client = open_daemon(ctx)?;
-    let (op, _) = submit_and_follow_json(
-        ctx,
-        &client,
-        sw_names::WORKSPACE_LIST_V1,
-        &args,
-        None,
-        false,
-    )?;
+    let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
     let result = extract_op_result(&op);
     emit_structured_or(ctx, &result, |ctx| {
         let mut table = HumanTable::new(ctx.opts.no_color, ["KIND", "SIZE", "NAME"]);

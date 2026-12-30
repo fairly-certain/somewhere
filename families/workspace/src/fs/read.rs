@@ -10,7 +10,7 @@ use sw_compute::{GuestPath, OperationContext, RunDir};
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
 
-use super::args::{ListArguments, ReadArguments, SearchArguments};
+use super::args::{ListArguments, ReadArguments, ScopedArgs as _, SearchArguments, into_read_item};
 use super::out::{ListOut, ReadOut, SearchOut};
 use super::prefetch::Wanted;
 use super::{READ_TIMEOUT, running};
@@ -71,7 +71,7 @@ pub(crate) async fn read(
     let request = ReadRequest {
         machine: reached.name.clone(),
         root,
-        items: arguments.items.into_iter().map(Into::into).collect(),
+        items: arguments.items.into_iter().map(into_read_item).collect(),
         max_total_bytes: Some(
             arguments
                 .max_total_bytes
@@ -294,7 +294,7 @@ fn arguments(own: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'stati
 
 impl Verb for Read {
     const NAME: &'static str = "workspace.read.v1";
-    type Input = ReadArguments;
+    type Input = sw_intent_types::workspace::WorkspaceRead;
     type Output = ReadOut;
     type Class = RepeatableRead;
     type Failure = WorkspaceFailure;
@@ -336,7 +336,7 @@ impl Verb for Read {
 
 impl Verb for Search {
     const NAME: &'static str = "workspace.search.v1";
-    type Input = SearchArguments;
+    type Input = sw_intent_types::workspace::WorkspaceSearch;
     type Output = SearchOut;
     type Class = RepeatableRead;
     type Failure = WorkspaceFailure;
@@ -373,7 +373,7 @@ impl Verb for Search {
 
 impl Verb for List {
     const NAME: &'static str = "workspace.list.v1";
-    type Input = ListArguments;
+    type Input = sw_intent_types::workspace::WorkspaceList;
     type Output = ListOut;
     type Class = RepeatableRead;
     type Failure = WorkspaceFailure;

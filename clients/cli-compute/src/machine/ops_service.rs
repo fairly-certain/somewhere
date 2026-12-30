@@ -1,12 +1,14 @@
 //! `machine service` and `machine component` command handlers.
 
 use clap::ArgMatches;
-use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
+use sw_intent_types::machines::{
+    MachineServiceEnsure, MachineServiceInspect, MachineServiceReady, MachineServiceStop,
+};
 
 use crate::helpers::{
-    open_daemon, render_operation_outcome, resolve_machine, submit_intent_cmd, write_line,
+    open_daemon, render_operation_outcome, resolve_machine, submit_typed_cmd, write_line,
 };
 
 pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
@@ -29,11 +31,9 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
             "service slot must not be empty",
         ));
     }
-    let (cap, needs_argv) = match action {
-        "stop" => (sw_names::MACHINE_SERVICE_STOP_V1, false),
-        "start" | "restart" => (sw_names::MACHINE_SERVICE_ENSURE_V1, true),
-        "inspect" | "status" => (sw_names::MACHINE_SERVICE_INSPECT_V1, false),
-        "ready" => (sw_names::MACHINE_SERVICE_READY_V1, false),
+    let needs_argv = match action {
+        "stop" | "inspect" | "status" | "ready" => false,
+        "start" | "restart" => true,
         other => {
             return Err(CliError::new(
                 "SW_SERVICE_ACTION_INVALID",
@@ -58,26 +58,61 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         resolve_machine(&client, target, None)?
     };
     if action == "restart" {
-        let stop_args = json!({
-            "machine": m.machine,
-            "slot": slot,
-        });
-        let _ = submit_intent_cmd(
+        let stop_args = MachineServiceStop {
+            machine: m.machine.clone(),
+            slot: slot.to_owned(),
+            ..MachineServiceStop::default()
+        };
+        let _ = submit_typed_cmd(ctx, &stop_args, None, false, None)?;
+    }
+    let op = match action {
+        "stop" => submit_typed_cmd(
             ctx,
-            sw_names::MACHINE_SERVICE_STOP_V1,
-            &stop_args,
+            &MachineServiceStop {
+                machine: m.machine.clone(),
+                slot: slot.to_owned(),
+                ..MachineServiceStop::default()
+            },
             None,
             false,
             None,
-        )?;
-    }
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
-    args.insert("slot".to_owned(), json!(slot));
-    if needs_argv {
-        args.insert("argv".to_owned(), json!(argv));
-    }
-    let op = submit_intent_cmd(ctx, cap, &Value::Object(args), None, false, None)?;
+        )?,
+        "start" | "restart" => submit_typed_cmd(
+            ctx,
+            &MachineServiceEnsure {
+                machine: m.machine.clone(),
+                slot: slot.to_owned(),
+                argv,
+                ..MachineServiceEnsure::default()
+            },
+            None,
+            false,
+            None,
+        )?,
+        "inspect" | "status" => submit_typed_cmd(
+            ctx,
+            &MachineServiceInspect {
+                machine: m.machine.clone(),
+                slot: slot.to_owned(),
+                ..MachineServiceInspect::default()
+            },
+            None,
+            false,
+            None,
+        )?,
+        "ready" => submit_typed_cmd(
+            ctx,
+            &MachineServiceReady {
+                machine: m.machine.clone(),
+                slot: slot.to_owned(),
+                ..MachineServiceReady::default()
+            },
+            None,
+            false,
+            None,
+        )?,
+        _ => unreachable!("action validated above"),
+    };
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,

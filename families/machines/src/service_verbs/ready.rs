@@ -29,7 +29,7 @@ pub(super) struct ServiceReady {
 
 impl Verb for ServiceReady {
     const NAME: &'static str = "machine.service.ready.v1";
-    type Input = ServiceReadyInput;
+    type Input = sw_intent_types::machines::MachineServiceReady;
     type Output = ServiceReadyOutput;
     type Class = RepeatableRead;
     type Failure = Failure;

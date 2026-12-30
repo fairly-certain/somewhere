@@ -188,6 +188,18 @@ pub(crate) fn submit_and_emit(
     Ok(op)
 }
 
+/// Submits a statically typed root Intent and emits the resulting Operation.
+pub(crate) fn submit_typed_and_emit<T: sw_intent_types::TypedIntent>(
+    ctx: &mut CliCtx<'_>,
+    args: &T,
+    key: Option<&str>,
+    no_wait: bool,
+) -> CliResult<OperationRecord> {
+    let payload = serde_json::to_value(args)
+        .map_err(|e| CliError::new("SW_INTENT_ARGUMENTS", e.to_string()))?;
+    submit_and_emit(ctx, T::CAPABILITY, &payload, key, no_wait)
+}
+
 /// Renders an [`OperationRecord`] to stdout.
 pub(crate) fn emit_operation(ctx: &mut CliCtx<'_>, op: &OperationRecord) -> CliResult<()> {
     let body: Value = serde_json::from_str(&op.body).unwrap_or_else(|_| {

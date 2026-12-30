@@ -9,8 +9,8 @@ use sw_client_cli_core::process::CommandSpec;
 
 use crate::helpers::{
     host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value, parse_optional_duration,
-    parse_remote_path, render_operation_outcome, resolve_machine, submit_intent_cmd, write_line,
-    write_structured,
+    parse_remote_path, render_operation_outcome, resolve_machine, submit_intent_cmd,
+    submit_typed_cmd, write_line, write_structured,
 };
 use crate::machine::default_machine_username;
 
@@ -230,23 +230,22 @@ pub(crate) fn cmd_exec(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
         let client = open_daemon(ctx)?;
         resolve_machine(&client, target, None)?
     };
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
-    args.insert("argv".to_owned(), json!(argv));
-    if let Some(cwd) = sub.get_one::<String>("cwd") {
-        let dir = cwd.trim();
-        if !dir.is_empty() {
-            args.insert("dir".to_owned(), json!(dir));
-        }
-    }
-    if let Some(dur) = timeout {
-        let secs = dur.as_secs().clamp(1, 86_400);
-        args.insert("timeout_seconds".to_owned(), json!(secs));
-    }
-    let op = submit_intent_cmd(
+    let dir = sub
+        .get_one::<String>("cwd")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let timeout_seconds = timeout.map(|dur| dur.as_secs().clamp(1, 86_400));
+    let args = sw_intent_types::machines::MachineExec {
+        machine: m.machine,
+        argv,
+        dir,
+        timeout_seconds,
+        ..sw_intent_types::machines::MachineExec::default()
+    };
+    let op = submit_typed_cmd(
         ctx,
-        sw_names::MACHINE_EXEC_V1,
-        &Value::Object(args),
+        &args,
         sub.get_one::<String>("key").map(String::as_str),
         sub.get_flag("no-wait"),
         timeout,
@@ -320,12 +319,7 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         let client = open_daemon(ctx)?;
         resolve_machine(&client, machine_ref, None)?
     };
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
-    args.insert("direction".to_owned(), json!(direction));
-    args.insert("local_path".to_owned(), json!(local_path));
-    args.insert("remote_path".to_owned(), json!(remote_path));
-    if let Some(mode_raw) = sub.get_one::<String>("mode") {
+    let mode = if let Some(mode_raw) = sub.get_one::<String>("mode") {
         let parsed = u32::from_str_radix(mode_raw.trim(), 8).map_err(|_| {
             CliError::new(
                 "SW_CP_MODE_INVALID",
@@ -338,20 +332,27 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
                 format!("--mode {mode_raw:?} must be <= 0777"),
             ));
         }
-        args.insert("mode".to_owned(), json!(parsed));
-    }
-    let scope = if sub.get_flag("no-network") {
-        Some("local_only")
+        Some(parsed)
     } else {
-        sub.get_one::<String>("network-scope").map(String::as_str)
+        None
     };
-    if let Some(s) = scope {
-        args.insert("network_scope".to_owned(), json!(s));
-    }
-    let op = submit_intent_cmd(
+    let network_scope = if sub.get_flag("no-network") {
+        Some("local_only".to_owned())
+    } else {
+        sub.get_one::<String>("network-scope").cloned()
+    };
+    let args = sw_intent_types::machines::MachineTransfer {
+        machine: m.machine,
+        direction: direction.to_owned(),
+        local_path: local_path.to_owned(),
+        remote_path: remote_path.to_owned(),
+        mode,
+        network_scope,
+        ..sw_intent_types::machines::MachineTransfer::default()
+    };
+    let op = submit_typed_cmd(
         ctx,
-        sw_names::MACHINE_TRANSFER_V1,
-        &Value::Object(args),
+        &args,
         sub.get_one::<String>("key").map(String::as_str),
         sub.get_flag("no-wait"),
         timeout,
@@ -465,12 +466,13 @@ done
         interval_secs.to_string(),
     ];
     argv.extend(paths);
-    let args = json!({
-        "machine": m.machine,
-        "argv": argv,
-        "timeout_seconds": timeout_secs,
-    });
-    let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, timeout)?;
+    let args = sw_intent_types::machines::MachineExec {
+        machine: m.machine.clone(),
+        argv,
+        timeout_seconds: Some(timeout_secs),
+        ..sw_intent_types::machines::MachineExec::default()
+    };
+    let op = submit_typed_cmd(ctx, &args, None, false, timeout)?;
     let res = operation_result_value(&op);
     let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
     if status != 0 {
@@ -516,11 +518,17 @@ pub(crate) fn cmd_top(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         let client = open_daemon(ctx)?;
         resolve_machine(&client, target, None)?
     };
-    let args = json!({
-        "machine": m.machine,
-        "argv": ["ps", "-eo", "pid,rss,comm", "--sort=-rss"],
-    });
-    let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, None)?;
+    let args = sw_intent_types::machines::MachineExec {
+        machine: m.machine,
+        argv: vec![
+            "ps".to_owned(),
+            "-eo".to_owned(),
+            "pid,rss,comm".to_owned(),
+            "--sort=-rss".to_owned(),
+        ],
+        ..sw_intent_types::machines::MachineExec::default()
+    };
+    let op = submit_typed_cmd(ctx, &args, None, false, None)?;
     render_operation_outcome(ctx, &op, |ctx, op| {
         let res = operation_result_value(op);
         let stdout = res.get("stdout").and_then(Value::as_str).unwrap_or("");
@@ -546,11 +554,12 @@ pub(crate) fn cmd_kill(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
         let client = open_daemon(ctx)?;
         resolve_machine(&client, target, None)?
     };
-    let args = json!({
-        "machine": m.machine,
-        "argv": ["kill", sig, pid.to_string()],
-    });
-    let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, None)?;
+    let args = sw_intent_types::machines::MachineExec {
+        machine: m.machine.clone(),
+        argv: vec!["kill".to_owned(), sig.to_owned(), pid.to_string()],
+        ..sw_intent_types::machines::MachineExec::default()
+    };
+    let op = submit_typed_cmd(ctx, &args, None, false, None)?;
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,

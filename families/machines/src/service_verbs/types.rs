@@ -2,11 +2,13 @@
 //!
 //! Every `Option<T>` on wire outputs carries `#[serde(skip_serializing_if = "Option::is_none")]`.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sw_conditions::ConditionRow;
+pub use sw_intent_types::machines::{
+    MachineServiceEnsure as ServiceEnsureInput, MachineServiceInspect as ServiceInspectInput,
+    MachineServiceReady as ServiceReadyInput, MachineServiceStop as ServiceStopInput,
+};
 use sw_verb::schemars::JsonSchema;
 
 /// Capabilities advertised by the guest's demonstrated supervision backend.
@@ -43,49 +45,6 @@ pub struct ExitReceipt {
     pub detail: Option<String>,
 }
 
-/// Input arguments for `machine.service.ensure.v1`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceEnsureInput {
-    pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub instance: Option<String>,
-    pub slot: String,
-    pub argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub launch_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub fence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub memory_max_bytes: Option<u64>,
-    #[serde(default)]
-    pub memory_max_mandatory: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub state_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub force_backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ready_argv: Option<Vec<String>>,
-}
-
 /// Settled output of `machine.service.ensure.v1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::open)]
@@ -112,24 +71,6 @@ pub struct ServiceEnsureOutput {
     #[serde(default)]
     #[schemars(schema_with = "sw_verb::schema::array")]
     pub claims: Vec<Value>,
-}
-
-/// Input arguments for `machine.service.inspect.v1`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceInspectInput {
-    pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub instance: Option<String>,
-    pub slot: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub state_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub force_backend: Option<String>,
 }
 
 /// Settled output of `machine.service.inspect.v1`.
@@ -164,36 +105,6 @@ pub struct ServiceInspectOutput {
     pub exit_receipt: Option<ExitReceipt>,
 }
 
-/// Input arguments for `machine.service.stop.v1`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceStopInput {
-    pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub instance: Option<String>,
-    pub slot: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub expected_invocation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub fence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub grace_seconds: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub state_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub force_backend: Option<String>,
-}
-
 /// Settled output of `machine.service.stop.v1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::open)]
@@ -213,26 +124,6 @@ pub struct ServiceStopOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "sw_verb::schema::array")]
     pub claims: Vec<Value>,
-}
-
-/// Input arguments for `machine.service.ready.v1`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "sw_verb::schemars", transform = sw_verb::schema::undefaulted)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceReadyInput {
-    pub machine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub instance: Option<String>,
-    pub slot: String,
-    #[serde(default)]
-    pub argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "sw_verb::schema::integer")]
-    pub timeout_seconds: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub scope: Option<String>,
 }
 
 /// Settled output of `machine.service.ready.v1`.

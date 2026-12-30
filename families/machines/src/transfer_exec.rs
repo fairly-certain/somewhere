@@ -89,7 +89,7 @@ pub(crate) struct TransferRun {
 
 impl Verb for TransferRun {
     const NAME: &'static str = "machine.transfer.v1";
-    type Input = TransferArguments;
+    type Input = sw_intent_types::machines::MachineTransfer;
     type Output = TransferOutput;
     type Class = IdempotentWrite;
     type Failure = Failure;

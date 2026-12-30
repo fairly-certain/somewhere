@@ -4583,8 +4583,6 @@ dependencies = [
  "jiff",
  "serde",
  "serde_json",
- "sw-land",
- "sw-lane",
  "sw-scorecard",
  "sw-tools-core",
  "tempfile",
@@ -4639,6 +4637,7 @@ dependencies = [
  "sw-config",
  "sw-contract",
  "sw-digest",
+ "sw-intent-types",
  "sw-names",
  "tempfile",
  "thiserror 2.0.21",
@@ -4662,6 +4661,7 @@ dependencies = [
  "sw-config",
  "sw-contract",
  "sw-digest",
+ "sw-intent-types",
  "sw-names",
  "tempfile",
  "thiserror 2.0.21",
@@ -4691,6 +4691,7 @@ dependencies = [
  "sw-contract",
  "sw-digest",
  "sw-ident",
+ "sw-intent-types",
  "sw-names",
  "tempfile",
  "thiserror 2.0.21",
@@ -4739,6 +4740,7 @@ dependencies = [
  "similar",
  "sw-client-cli-core",
  "sw-client-core",
+ "sw-intent-types",
  "sw-names",
  "tar",
  "tempfile",
@@ -4760,6 +4762,7 @@ dependencies = [
  "sw-contract",
  "sw-digest",
  "sw-ident",
+ "sw-intent-types",
  "sw-names",
  "sw-store",
  "tempfile",
@@ -4808,6 +4811,7 @@ dependencies = [
  "icu_normalizer",
  "jiff",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4920,9 +4924,11 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sw-digest",
+ "syn 3.0.10",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "walkdir",
 ]
 
 [[package]]
@@ -5111,6 +5117,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sw-compose",
+ "sw-compute",
  "sw-kernel-types",
  "sw-names",
  "sw-verb",
@@ -5136,6 +5143,7 @@ dependencies = [
  "sw-core",
  "sw-digest",
  "sw-ident",
+ "sw-intent-types",
  "sw-kernel",
  "sw-kernel-types",
  "sw-names",
@@ -5265,6 +5273,7 @@ dependencies = [
  "sw-compute",
  "sw-core",
  "sw-digest",
+ "sw-intent-types",
  "sw-kernel",
  "sw-kernel-types",
  "sw-names",
@@ -5393,6 +5402,15 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sw-intent-types"
+version = "0.2.0"
+dependencies = [
+ "schemars 1.2.3",
+ "serde",
+ "sw-ident",
 ]
 
 [[package]]
