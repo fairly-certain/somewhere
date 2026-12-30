@@ -4,11 +4,6 @@
 //! - `registry_effect_class` fails closed (`SW_WORK_PLAN_INVALID`) when a capability is missing
 //!   from the live registry in BOTH `PlanApply::run` and `WorkCleanup::run`.
 
-#![allow(
-    clippy::disallowed_methods,
-    reason = "tests: the ast-grep rule no-real-time-in-tests holds them to the time rule"
-)]
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

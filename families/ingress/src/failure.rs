@@ -1,6 +1,6 @@
 //! Typed refusal reasons and failure mapping for the ingress family.
 
-use sw_kernel_types::{Code, EffectError};
+use sw_kernel_types::EffectError;
 use sw_verb::Unreadable;
 
 /// Ingress family reason codes, persistence classes, and operator hints.
@@ -164,12 +164,6 @@ impl From<IngressError> for EffectError {
             IngressError::BindingInvalid(_) => (reason::SW_BINDING_INVALID, false),
             IngressError::Failed(_) => (reason::SW_INGRESS_FAILED, true),
         };
-        Self {
-            code: Code::Failed,
-            reason,
-            message,
-            chain: Vec::new(),
-            retryable,
-        }
+        Self::failed(reason, message, retryable)
     }
 }

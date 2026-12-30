@@ -11,7 +11,7 @@ use sw_conditions::{
     Condition, ConditionRow, DEFAULT_SCOPE, PlanInput, PlanRequest, PlanResult, plan,
 };
 use sw_kernel_types::describe::CliHint;
-use sw_kernel_types::{Code, EffectCall, EffectError};
+use sw_kernel_types::{EffectCall, EffectError};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Unreadable, Verb};
 
@@ -87,13 +87,7 @@ impl From<WorkFailure> for EffectError {
             WorkFailure::PlanBinding(_) => (reason::SW_WORK_PLAN_BINDING_FAILED, false),
             WorkFailure::PlanStepFailed(_) => (sw_kernel_types::reason::SW_CHILD_FAILED, false),
         };
-        EffectError {
-            code: Code::Failed,
-            reason: reason_code,
-            message: err.to_string(),
-            chain: Vec::new(),
-            retryable,
-        }
+        EffectError::failed(reason_code, err.to_string(), retryable)
     }
 }
 

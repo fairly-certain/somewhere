@@ -3,7 +3,7 @@
 //! names (sw_kernel_types::next), and one enum gives each failure its reason, message and retry
 //! flag.
 
-use sw_kernel_types::{Code, EffectError};
+use sw_kernel_types::EffectError;
 use sw_verb::Unreadable;
 
 /// The family's own reasons.
@@ -112,12 +112,6 @@ impl From<PoolFailure> for EffectError {
             PoolFailure::NotBorrowed { .. } => (reason::SW_POOL_NOT_BORROWED, false),
             PoolFailure::NotBorrower { .. } => (reason::SW_POOL_NOT_BORROWER, false),
         };
-        EffectError {
-            code: Code::Failed,
-            reason,
-            message: failure.to_string(),
-            chain: Vec::new(),
-            retryable,
-        }
+        EffectError::failed(reason, failure.to_string(), retryable)
     }
 }

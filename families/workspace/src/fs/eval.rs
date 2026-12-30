@@ -240,11 +240,7 @@ impl Verb for Eval {
             let limit = keep.min(inline);
             if stream.len() > limit {
                 let total = stream.len();
-                let mut end = limit;
-                while end > 0 && !stream.is_char_boundary(end) {
-                    end -= 1;
-                }
-                stream.truncate(end);
+                *stream = sw_verb::text::clip_utf8(stream, limit);
                 stream.push_str(&format!(
                     "\n... ({name} truncated: {total} bytes > {limit} byte inline limit)"
                 ));
@@ -253,27 +249,20 @@ impl Verb for Eval {
         if let Some(ref mut err_text) = error
             && err_text.len() > 4 << 10
         {
-            let mut end = 4 << 10;
-            while end > 0 && !err_text.is_char_boundary(end) {
-                end -= 1;
-            }
-            err_text.truncate(end);
+            *err_text = sw_verb::text::clip_utf8(err_text, 4 << 10);
         }
         if let Some(val) = result.take() {
             let serialized = serde_json::to_string(&val).unwrap_or_default();
             let budget = INLINE_PAYLOAD_BUDGET.saturating_sub(stdout.len() + stderr.len() + 2048);
             if serialized.len() > budget {
                 let preview_len = budget.min(6 << 10);
-                let mut end = preview_len.min(serialized.len());
-                while end > 0 && !serialized.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let preview = sw_verb::text::clip_utf8(&serialized, preview_len);
                 result = Some(json!({
                     "__truncated__": true,
                     "byte_length": serialized.len(),
                     "inline_budget_bytes": budget,
                     "hint": "Filter or project fields inside your script so the returned JSON stays under 20 KB.",
-                    "preview": &serialized[..end],
+                    "preview": preview,
                 }));
             } else {
                 result = Some(val);

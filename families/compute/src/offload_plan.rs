@@ -28,9 +28,7 @@ pub(crate) fn cap(raw: &str) -> Option<CapabilityName> {
     CapabilityName::new(raw).ok()
 }
 
-pub(crate) fn find_dispatched<'a>(dispatched: &'a [Dispatched], k: &str) -> Option<&'a Dispatched> {
-    dispatched.iter().find(|d| d.key.as_str() == k)
-}
+pub(crate) use sw_kernel_types::find_dispatched;
 
 fn settled_ok<'a>(dispatched: &'a [Dispatched], k: &str) -> Option<&'a Dispatched> {
     find_dispatched(dispatched, k).filter(|d| d.settled == Some(TerminalKind::Succeeded))

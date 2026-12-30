@@ -23,6 +23,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 sw-compute = { path = "../../core/compute" }
 sw-core = { path = "../../core/driver" }
 sw-extensions = { path = "../../daemon/extensions" }

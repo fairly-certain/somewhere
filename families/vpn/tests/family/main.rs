@@ -12,6 +12,8 @@ mod cases;
 mod classes;
 mod declarations;
 mod failures;
+mod netd_contract;
+mod profile_bindings;
 mod reasons;
 mod recovery;
 mod schemas;

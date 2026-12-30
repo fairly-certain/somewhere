@@ -71,36 +71,36 @@ sw-extensions = ["sw-bundle", "sw-claims", "sw-compute", "sw-contract", "sw-core
 # sw-compute: the SecretReader the composition root gives it, which reads a destination's
 # secret where the person keeps it.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-access = ["sw-compose", "sw-compute", "sw-core", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-verb"]
-sw-family-accounts = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
+sw-family-access = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-verb"]
+sw-family-accounts = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-verb"]
 # sw-core, sw-kernel, sw-extensions and sw-federation are development edges only: integration tests drive real claims and replication.
-sw-family-claims = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-extensions", "sw-federation", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-claims = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-extensions", "sw-federation", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # sw-digest: a placement plan's digest, and an instance's configuration Generation when the composition root set none.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-compute = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-compute = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # The ingress family: abstract ServiceEndpoint observation (endpoints View) and Generation-bound localhost port pins.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # sw-digest: the facts and diagnosis packets' fold Generations and a build's or test's input digest.
 # sw-store: a checkpoint export writes its files through sw_store::durable, so each sync and
 # rename is the store's own and the power-loss model hears of it (F156).
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-machines = ["sw-compose", "sw-compute", "sw-conditions", "sw-core", "sw-digest", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store", "sw-verb"]
+sw-family-machines = ["sw-compose", "sw-compute", "sw-conditions", "sw-core", "sw-digest", "sw-golden", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store", "sw-verb"]
 # The network family (Track F3): serves the five network path kinds and the conditions View.
 # sw-conformance, sw-core and sw-kernel are development edges only.
-sw-family-network = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-conformance", "sw-core", "sw-kernel", "sw-kernel-types", "sw-verb"]
+sw-family-network = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-conformance", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-verb"]
 # sw-compute, sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-pools = ["sw-compose", "sw-compute", "sw-core", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-pools = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # The secrets family: pluggable password-manager providers, named bindings, safe secret test/run, and SecretReader resolution.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
 # sw-store: env-file secret provider writes 0600 .env files durably through sw_store::durable.
-sw-family-secrets = ["sw-compose", "sw-compute", "sw-config", "sw-core", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
+sw-family-secrets = ["sw-compose", "sw-compute", "sw-config", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
 # sw-store: native VPN setup writes settings, profile files, LaunchAgent plists and forge.yaml through sw_store::durable.
-sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
+sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
 # The work family (Track F3): work.plan.v1, plan.apply.v1, project manifest compilation & trust gate, zero kind names (Rule 14).
 # sw-compute, sw-core and sw-kernel are development edges only.
-sw-family-work = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-config", "sw-core", "sw-digest", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
-sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-work = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-config", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-golden", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # sw-federation registers its capabilities through the compose seam, implements the peer
 # routes sw-transport generates, and decodes the contract's PeerClaim (rust-r2.md, the changed
 # edges). sw-store: the replicas' own store, forged.replicas.db, which the sync task alone
@@ -160,6 +160,8 @@ sw-verb = ["sw-kernel", "sw-kernel-types"]
 sw-guest-protocol = []
 sw-guestd = ["sw-guest-protocol"]
 sw-emu-bridge = []
+# Test only: golden snapshot blessing and comparison helpers with CI-bless guard.
+sw-golden = []
 # Test only: the daemon-wiring harness, a development edge of forged alone (phase 7, item G).
 # It drives the daemon through the client core, as decision 5 asks.
 sw-harness = ["sw-client-core"]
@@ -213,7 +215,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-guest-protocol", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-golden", "sw-guest-protocol", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own

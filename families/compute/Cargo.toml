@@ -23,6 +23,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 # Core's rest read for the class laws (Daemon::restless), a test seam of the kernel's.
 sw-core = { path = "../../core/driver", features = ["faults"] }
 sw-kernel = { path = "../../core/kernel" }

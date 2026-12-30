@@ -1,7 +1,3 @@
-#![allow(
-    clippy::disallowed_methods,
-    reason = "integration test creates a real Git repository and runs git"
-)]
 //! Track E1 gate test (docs/proposals/forge/core-platform/edges.md, "Phases: E1").
 //!
 //! Creates a real Git repository on disk, runs `git worktree add` outside Forge, runs the
@@ -14,7 +10,7 @@
 //! - `workspace.git.poll.v1` declares its 30 s recurrence, `triggered_by` including
 //!   `workspace.edit.v1`, and `StartRead` follow registration when `follow_git: true`
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::Path;

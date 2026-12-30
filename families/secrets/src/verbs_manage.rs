@@ -52,11 +52,7 @@ fn truncate_output(text: String) -> (String, bool) {
     if text.len() <= MAX_OUTPUT_CHARS {
         return (text, false);
     }
-    let mut end = MAX_OUTPUT_CHARS;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text[..end].to_owned(), true)
+    (sw_verb::text::clip_utf8(&text, MAX_OUTPUT_CHARS), true)
 }
 
 // ---------------------------------------------------------------------------

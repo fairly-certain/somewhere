@@ -300,6 +300,17 @@ impl EffectError {
         }
     }
 
+    /// A [`Code::Failed`] error with no chain and explicit `retryable`.
+    pub fn failed(reason: Reason, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code: Code::Failed,
+            reason,
+            message: message.into(),
+            chain: Vec::new(),
+            retryable,
+        }
+    }
+
     /// An error from `source`, with its whole chain.
     pub fn from_source(
         code: Code,
@@ -357,5 +368,15 @@ mod tests {
             &source,
         );
         assert_eq!(error.chain, ["container failed", "socket closed"]);
+    }
+
+    #[test]
+    fn failed_sets_code_chain_and_retryable() {
+        let error = EffectError::failed(crate::reason::SW_EFFECT_FAILED, "boom", true);
+        assert_eq!(error.code, Code::Failed);
+        assert_eq!(error.reason, crate::reason::SW_EFFECT_FAILED);
+        assert_eq!(error.message, "boom");
+        assert!(error.chain.is_empty());
+        assert!(error.retryable);
     }
 }

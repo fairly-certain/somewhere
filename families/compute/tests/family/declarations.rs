@@ -3,8 +3,6 @@
 //! Lease, flag, compensation, resource or schedule is a reviewed diff. `SOMEWHERE_SCHEMA_BLESS=1
 //! cargo test -p forge-family-compute --test declarations` rewrites it; a conversion never
 //! does.
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
 use sw_compute::{
     Allocation, Constraints, Factory, Instance, InstanceId, Isolation, Persistence, ProviderKind,
@@ -12,8 +10,6 @@ use sw_compute::{
 use sw_core::Composer;
 use sw_family_compute::{Settings, register};
 use sw_kernel::SchemaDoc;
-
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 
 fn instance(id: &str) -> Instance {
     let factory = Factory {
@@ -119,16 +115,10 @@ fn every_declaration_is_the_snapshot_committed() {
     assert_eq!(rows.len(), 11, "the family's eleven capabilities");
     let mut text = serde_json::to_string_pretty(&rows).expect("the snapshot");
     text.push('\n');
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/declarations.json");
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("the snapshot is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the compute family's declarations differ from tests/declarations.json. Keep them as \
-         they were; a meant change is the owner's, after which `{BLESS}=1 cargo test -p \
-         forge-family-compute --test declarations` rewrites the snapshot.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/declarations.json",
+        &text,
+        "the compute family's declarations",
     );
 }

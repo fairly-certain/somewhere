@@ -4,13 +4,10 @@
 //! `SOMEWHERE_SCHEMA_BLESS=1 cargo test -p sw-family-vpn` rewrites `tests/recovery.json`.
 use crate::world;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sw_kernel::Effect;
-
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_recovery_revision_history_and_lookup_is_the_snapshot_committed() {
@@ -30,15 +27,10 @@ async fn every_recovery_revision_history_and_lookup_is_the_snapshot_committed() 
     }
     let mut text = serde_json::to_string_pretty(&rows).expect("the snapshot");
     text.push('\n');
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/recovery.json");
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("the snapshot is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the VPN family's recovery differs from tests/recovery.json. Re-bless with \
-         `{BLESS}=1 cargo test -p sw-family-vpn`.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/recovery.json",
+        &text,
+        "the VPN family's recovery",
     );
 }

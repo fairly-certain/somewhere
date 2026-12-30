@@ -40,11 +40,7 @@ fn quoted(value: &str) -> String {
     if value.len() <= QUOTED_BYTES {
         return format!("{value:?}");
     }
-    let mut end = QUOTED_BYTES;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{:?}...", &value[..end])
+    format!("{:?}...", sw_verb::text::clip_utf8(value, QUOTED_BYTES))
 }
 
 /// The arguments of a cleanup that may be admitted, or why they may not.

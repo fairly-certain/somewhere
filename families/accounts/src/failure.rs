@@ -7,7 +7,7 @@
 //! arguments names an account or a field by name only, a store's refusal is the store's own
 //! first line, and a sync's failure is the guest merge's own words.
 
-use sw_kernel_types::{Code, EffectError};
+use sw_kernel_types::EffectError;
 use sw_verb::Unreadable;
 
 use crate::store::StoreError;
@@ -145,12 +145,6 @@ impl From<AccountsFailure> for EffectError {
             AccountsFailure::SecretsConflict { .. } => reason::SW_SECRETS_CONFLICT,
             AccountsFailure::SecretsSyncFailed(_) => reason::SW_SECRETS_SYNC_FAILED,
         };
-        EffectError {
-            code: Code::Failed,
-            reason,
-            message: failure.to_string(),
-            chain: Vec::new(),
-            retryable: false,
-        }
+        EffectError::failed(reason, failure.to_string(), false)
     }
 }

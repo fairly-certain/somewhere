@@ -1,9 +1,5 @@
 //! Unit and wire-contract tests for `sw-family-vpn`'s runtime-free `sw.net.v1` client and
 //! zero-disk secret separation helpers (`netd`, `netd_secrets`).
-#![allow(
-    clippy::disallowed_methods,
-    reason = "tests: fixture writes in tempdir; ast-grep enforces no-real-time-in-tests"
-)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;

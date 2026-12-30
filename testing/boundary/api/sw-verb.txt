@@ -126,6 +126,7 @@ sw_verb::Ran.output: O
 sw_verb::Ran.provider: Option<Provider>
 sw_verb::Ran.resource_generation: Option<u64>
 sw_verb::Ran.summary: String
+sw_verb::Ran: impl<O: Serialize> Ran<O> :: fn from_output(output: O, summary: impl Into<String>) -> Result<Self, serde_json::Error>
 sw_verb::Ran: impl<O: Serialize> Ran<O> :: fn receipt(self, provider: &str, verb: &str) -> Result<Receipt, EffectError>
 sw_verb::Ran: impl<O> Ran<O> :: fn new(output: O, native: Value, summary: impl Into<String>) -> Self
 sw_verb::Ran: impl<O> Ran<O> :: fn provider(mut self, provider: Provider) -> Self
@@ -251,6 +252,8 @@ sw_verb::laws::reconcilable_write: async fn reconcilable_write(world: &impl Worl
 sw_verb::laws::repeatable_read: async fn repeatable_read(world: &impl World, decl: &CapabilityDecl, case: &Case) -> Result<Verdict, Breach>
 sw_verb::laws::step: async fn step(decl: &CapabilityDecl, case: &Case, latest: Option<&InteractionReply>) -> Result<Interacted, EffectError>
 sw_verb::laws::until: async fn until<F, Fut>(world: &impl Driven, what: &str, mut check: F) where F: FnMut() -> Fut, Fut: Future<Output = bool>
+sw_verb::reasons: mod
+sw_verb::reasons::snapshot: fn snapshot(classes: &[sw_kernel_types::reason::Class], hints: &[sw_kernel_types::next::Hint]) -> String
 sw_verb::schema: mod
 sw_verb::schema::array: fn array(_: &mut SchemaGenerator) -> Schema
 sw_verb::schema::doc_of: fn doc_of<T: JsonSchema>() -> Result<SchemaDoc, RegistryError>
@@ -271,3 +274,6 @@ sw_verb::snapshot::declaration: fn declaration(decl: &CapabilityDecl) -> Value
 sw_verb::snapshot::derivations: fn derivations(decl: &CapabilityDecl, cases: &[(&str, Value)], machines: &dyn MachineNames) -> Option<Value>
 sw_verb::snapshot::reasons: fn reasons(classes: &[Class], hints: &[Hint]) -> Result<Value, String>
 sw_verb::snapshot::schema: fn schema(decl: &CapabilityDecl) -> Result<Value, serde_json::Error>
+sw_verb::text: mod
+sw_verb::text::clip_utf8: fn clip_utf8(s: &str, max_bytes: usize) -> String
+sw_verb::text::truncate_utf8: fn truncate_utf8(s: &str, max_bytes: usize) -> String

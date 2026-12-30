@@ -3,7 +3,7 @@
 //! No error message ever includes resolved secret bytes: refusals name only provider IDs,
 //! binding names, kinds, or the first sanitized stderr line of a provider CLI.
 
-use sw_kernel_types::{Code, EffectError};
+use sw_kernel_types::EffectError;
 use sw_verb::Unreadable;
 
 /// Wire reason codes and actionable hints for the secrets family.
@@ -125,12 +125,6 @@ impl From<SecretsFailure> for EffectError {
             SecretsFailure::Run(_) => (reason::SW_SECRET_RUN_FAILED, true),
             SecretsFailure::InteractiveOnly => (reason::SW_INTERACTIVE_ONLY, false),
         };
-        EffectError {
-            code: Code::Failed,
-            reason,
-            message: failure.to_string(),
-            retryable,
-            chain: Vec::new(),
-        }
+        EffectError::failed(reason, failure.to_string(), retryable)
     }
 }

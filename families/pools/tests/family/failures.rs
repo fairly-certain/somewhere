@@ -24,12 +24,6 @@ use sw_kernel::{
 use sw_verb::snapshot::DirectCall;
 use world::{Calls, person, policy, pools, stand_in};
 
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
-
-fn snapshot_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/failures.json")
-}
-
 fn composition() -> Composition {
     let mut composer = Composer::new();
     composer.adapter("stub");
@@ -499,15 +493,10 @@ async fn every_failure_and_receipt_is_the_table() {
     for (id, name) in names {
         text = text.replace(&id, &name);
     }
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(snapshot_path(), &text).expect("the table is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(snapshot_path()).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the pools family's failures or receipts differ from tests/failures.json: a refusal's \
-         code, reason, message and retry flag, and an output's value, are what clients read. \
-         Keep them as they were.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/failures.json",
+        &text,
+        "the pools family's failures or receipts",
     );
 }

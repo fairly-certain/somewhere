@@ -7,7 +7,7 @@
 //! A message names what the call named, a machine, a principal, a destination, a method or a
 //! path, and never a secret: the secret's failures name its account, where it is kept.
 
-use sw_kernel_types::{Code, EffectError};
+use sw_kernel_types::EffectError;
 use sw_verb::Unreadable;
 
 use crate::destination::Invalid;
@@ -129,12 +129,6 @@ impl From<AccessFailure> for EffectError {
             AccessFailure::Secret(_) => (reason::SW_ACCESS_SECRET, true),
             AccessFailure::ContextBoundary(_) => (reason::SW_CONTEXT_BOUNDARY_VIOLATION, false),
         };
-        EffectError {
-            code: Code::Failed,
-            reason,
-            message: failure.to_string(),
-            chain: Vec::new(),
-            retryable,
-        }
+        EffectError::failed(reason, failure.to_string(), retryable)
     }
 }

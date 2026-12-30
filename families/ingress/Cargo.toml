@@ -19,6 +19,7 @@ sw-verb = { path = "../../core/verb" }
 thiserror.workspace = true
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros", "time"] }
 

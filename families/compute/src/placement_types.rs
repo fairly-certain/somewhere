@@ -256,6 +256,7 @@ pub struct Candidate {
     pub kind: String,
     pub accepted: bool,
     pub reasons: Vec<Rejection>,
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(openapi): nullable: true, null when unknown
     pub cost: Option<sw_compute::Cost>,
     pub cost_known: bool,
     pub available_mib: u64,
@@ -351,11 +352,13 @@ pub struct Plan {
     pub contract_version: u32,
     pub requirements: Requirements,
     pub candidates: Vec<Candidate>,
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(openapi): nullable: true when nothing fits
     pub selected: Option<Target>,
     pub read: Vec<Read>,
     pub read_at: Timestamp,
     pub expires: Timestamp,
     pub plan_digest: String,
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(openapi): nullable: true when nothing fits
     pub apply: Option<Apply>,
     /// A free pool member on an instance that fits, preferred over a new machine: with one,
     /// `selected` is its instance and `apply` is none.

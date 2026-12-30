@@ -136,3 +136,16 @@ macro_rules! reasons {
         $crate::reasons! { @rows [] [] [] $($rows)+ }
     };
 }
+
+/// Formats a family's `CLASSES` and `HINTS` as the canonical pretty JSON snapshot string
+/// with a trailing newline, panicking if any reason is listed twice.
+pub fn snapshot(
+    classes: &[sw_kernel_types::reason::Class],
+    hints: &[sw_kernel_types::next::Hint],
+) -> String {
+    let by_reason = crate::snapshot::reasons(classes, hints).unwrap_or_else(|e| panic!("{e}"));
+    let mut text = serde_json::to_string_pretty(&by_reason)
+        .unwrap_or_else(|e| panic!("serialize reasons snapshot: {e}"));
+    text.push('\n');
+    text
+}

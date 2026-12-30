@@ -24,6 +24,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 sw-core = { path = "../../core/driver" }
 sw-digest = { path = "../../core/digest" }
 # The tests' attempt identities, which only the faults feature builds.

@@ -22,15 +22,10 @@ use sw_kernel::{
 };
 use sw_verb::snapshot::DirectCall;
 
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 const EDIT: &str = "workspace.edit.v1";
 const REVERT: &str = "workspace.revert.v1";
 const COMBINE: &str = "workspace.combine.v1";
 const WS: &str = "ws:local/int-9313#app";
-
-fn snapshot_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/failures.json")
-}
 
 fn op(n: u64) -> OperationId {
     OperationId::from_parts(Timestamp::UNIX_EPOCH, n.into())
@@ -671,17 +666,10 @@ async fn every_failure_is_the_table_committed() {
     let table = json!({"cases": seen.0, "leases": derived()});
     let mut text = serde_json::to_string_pretty(&table).expect("the table");
     text.push('\n');
-    let path = snapshot_path();
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("the table is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the workspace family's failures differ from tests/failures.json: a refusal's code, \
-         reason, message, chain and retry flag are what a client reads. Keep them as they were; \
-         a meant change is the owner's, after which `{BLESS}=1 cargo test -p \
-         forge-family-workspace --test failures` rewrites the table.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/failures.json",
+        &text,
+        "the workspace family's failures",
     );
 }

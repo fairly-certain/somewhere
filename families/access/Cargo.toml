@@ -28,6 +28,7 @@ tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 sw-core = { path = "../../core/driver" }
 sw-kernel = { path = "../../core/kernel" }
 tempfile.workspace = true

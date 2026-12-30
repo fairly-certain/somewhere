@@ -7,7 +7,6 @@
     reason = "tests: blessing the checked-in schema snapshot writes a test fixture file"
 )]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -17,8 +16,6 @@ use sw_family_ingress::{
     register_with_personas,
 };
 use sw_kernel_types::EffectFuture;
-
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 
 struct NoRuntime;
 
@@ -64,16 +61,10 @@ fn listed() -> Value {
 fn every_schema_digest_is_the_snapshot_committed() {
     let mut text = serde_json::to_string_pretty(&listed()).expect("snapshot json");
     text.push('\n');
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/schemas.json");
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("write snapshot");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the ingress family's schemas differ from tests/schemas.json: a digest that changes \
-         refuses every Operation in flight that pinned the old one. Keep the schema as it was; \
-         an intentional change requires `{BLESS}=1 cargo test -p sw-family-ingress --test schemas`.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/schemas.json",
+        &text,
+        "the ingress family's schemas",
     );
 }

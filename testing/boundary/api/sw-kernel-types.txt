@@ -195,6 +195,14 @@ sw_kernel_types::ChildOutcome.state: TerminalKind
 sw_kernel_types::ChildOutcome.summary: String
 sw_kernel_types::ChildOutcome: struct ChildOutcome {}  #[derive(Clone, Debug, PartialEq)]
 sw_kernel_types::ChildPlan: type ChildPlan = Arc<dyn Fn(&Value, &[Dispatched]) -> Planned + Send + Sync>
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn build(self) -> Planned
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn child(mut self, key: &str, capability: &str, arguments: Value) -> Self
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn cleanup_child(mut self, key: &str, capability: &str, arguments: Value) -> Self
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn new() -> Self
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn spec(mut self, spec: ChildSpec) -> Self
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn stages(mut self, stages: u32) -> Self
+sw_kernel_types::ChildPlanBuilder: impl ChildPlanBuilder :: fn wait_for(mut self, key: &str) -> Self
+sw_kernel_types::ChildPlanBuilder: struct ChildPlanBuilder {..}  #[derive(Clone, Debug, Default, PartialEq)]
 sw_kernel_types::ChildSpec.after: Vec<IntentKey>
 sw_kernel_types::ChildSpec.arguments: Value
 sw_kernel_types::ChildSpec.authority: Option<crate::id::DaemonId>
@@ -413,6 +421,7 @@ sw_kernel_types::EffectError.code: Code
 sw_kernel_types::EffectError.message: String
 sw_kernel_types::EffectError.reason: Reason
 sw_kernel_types::EffectError.retryable: bool
+sw_kernel_types::EffectError: impl EffectError :: fn failed(reason: Reason, message: impl Into<String>, retryable: bool) -> Self
 sw_kernel_types::EffectError: impl EffectError :: fn from_source(code: Code, reason: Reason, message: impl Into<String>, source: &dyn std::error::Error) -> Self
 sw_kernel_types::EffectError: impl EffectError :: fn new(code: Code, reason: Reason, message: impl Into<String>) -> Self
 sw_kernel_types::EffectError: struct EffectError {}  #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
@@ -1517,6 +1526,7 @@ sw_kernel_types::evidence::rows: fn rows(artifact: &Artifact, selector: &str, by
 sw_kernel_types::fault_signature: fn fault_signature(capability: &CapabilityName, reason: &Reason, stage: &str, resource_generation: Option<u64>) -> String
 sw_kernel_types::faults: mod  #[cfg(feature = "faults")]
 sw_kernel_types::faults::attempt: fn attempt(operation: OperationId, restart: RestartCount, fence: u64) -> Attempt  #[cfg(feature = "faults")]
+sw_kernel_types::find_dispatched: fn find_dispatched<'a>(dispatched: &'a [Dispatched], key: &str) -> Option<&'a Dispatched>
 sw_kernel_types::flight: mod
 sw_kernel_types::flight::CausalLineage: pub use sw_kernel_types::CausalLineage
 sw_kernel_types::flight::DEFAULT_RING_BYTES: pub use sw_kernel_types::DEFAULT_RING_BYTES

@@ -21,12 +21,6 @@ use sw_kernel::{OperationIntent, Reverse, TerminalKind, Undone};
 use sw_verb::snapshot::DirectCall;
 use world::{accepted, composition, intent, policy, rows, settled, until, whole};
 
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
-
-fn snapshot_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/failures.json")
-}
-
 /// What a handler of the registry answers when the kernel's driver calls it.
 async fn call(
     composition: &Composition,
@@ -576,15 +570,10 @@ async fn every_failure_and_receipt_is_the_table() {
     for (id, name) in names {
         text = text.replace(&id, &name);
     }
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(snapshot_path(), &text).expect("the table is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(snapshot_path()).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the compute family's failures or receipts differ from tests/failures.json: a \
-         refusal's code, reason, message and retry flag, and an output's value, are what \
-         clients read. Keep them as they were.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/failures.json",
+        &text,
+        "the compute family's failures or receipts",
     );
 }

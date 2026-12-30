@@ -1,5 +1,4 @@
 //! Unit tests for `forge-family-work` without naming any network or compute kind.
-#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

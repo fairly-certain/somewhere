@@ -22,8 +22,6 @@ use sw_kernel::{
 use sw_verb::snapshot::DirectCall;
 use world::{Gcloud, Merge, World, composition, locked, reply};
 
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
-
 /// What the world holds that must never reach the table.
 const SECRETS: &[&str] = &[
     "ASIAFAILURES",
@@ -848,17 +846,11 @@ async fn every_failure_receipt_check_and_request_is_the_table() {
     for echoed in KNOWN_ECHOES {
         assert!(text.contains(echoed), "{echoed} is no longer echoed");
     }
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(snapshot_path(), &text).expect("the table is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(snapshot_path()).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the accounts family's failures, receipts, checks or requests differ from \
-         tests/failures.json: a refusal's code, reason, message and retry flag, an output's \
-         value and a request's words are what clients and people read. Keep them as they \
-         were.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/failures.json",
+        &text,
+        "the accounts family's failures, receipts, checks or requests",
     );
 }
 

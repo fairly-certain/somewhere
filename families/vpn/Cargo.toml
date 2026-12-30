@@ -18,6 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 sw-core = { path = "../../core/driver" }
 sw-kernel = { path = "../../core/kernel" }
 tempfile.workspace = true

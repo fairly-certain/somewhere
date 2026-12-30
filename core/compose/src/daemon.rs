@@ -200,6 +200,42 @@ impl FamilyDaemon {
     }
 }
 
+/// Reads a single page using `request`, mapping `SW_VIEW_UNKNOWN` to `Ok(None)`.
+pub async fn read_view_page(
+    daemon: &FamilyDaemon,
+    request: ViewRequest,
+) -> Result<Option<ViewPage>, CoreError> {
+    match daemon.view(request).await {
+        Ok(page) => Ok(Some(page)),
+        Err(CoreError::Refused(refusal))
+            if refusal.reason == sw_kernel_types::reason::SW_VIEW_UNKNOWN =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads the raw rows of View `name` with a default [`ViewRequest`], returning `Ok(None)` when
+/// the composition serves no such View (`SW_VIEW_UNKNOWN`).
+pub async fn read_view(daemon: &FamilyDaemon, name: &str) -> Result<Option<Vec<Value>>, CoreError> {
+    let request = ViewRequest {
+        view: name.into(),
+        ..ViewRequest::default()
+    };
+    Ok(read_view_page(daemon, request).await?.map(|page| page.rows))
+}
+
+/// Reads each row's `"current"` payload from View `name` with a default [`ViewRequest`],
+/// returning `Ok(None)` when the composition serves no such View (`SW_VIEW_UNKNOWN`).
+pub async fn view_rows(daemon: &FamilyDaemon, name: &str) -> Result<Option<Vec<Value>>, CoreError> {
+    Ok(read_view(daemon, name).await?.map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| row.get("current").cloned())
+            .collect()
+    }))
+}
+
 /// The family-facing daemon handle slot: empty until the driver starts.
 #[derive(Debug, Clone, Default)]
 pub struct FamilyDaemonSlot(Arc<OnceLock<FamilyDaemon>>);

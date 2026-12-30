@@ -409,6 +409,85 @@ impl From<Vec<ChildSpec>> for Planned {
     }
 }
 
+/// Finds a recorded child in `dispatched` by its intent key.
+pub fn find_dispatched<'a>(dispatched: &'a [Dispatched], key: &str) -> Option<&'a Dispatched> {
+    dispatched.iter().find(|d| d.key.as_str() == key)
+}
+
+/// Builder for [`Planned`] composite child plans.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChildPlanBuilder {
+    children: Vec<ChildSpec>,
+    stages: Option<u32>,
+    wait_for: Vec<IntentKey>,
+}
+
+impl ChildPlanBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a foreground child spec if both `key` and `capability` are valid names.
+    pub fn child(mut self, key: &str, capability: &str, arguments: Value) -> Self {
+        if let (Ok(key), Ok(capability)) = (IntentKey::new(key), CapabilityName::new(capability)) {
+            self.children.push(ChildSpec {
+                key: Some(key),
+                capability,
+                arguments,
+                background: false,
+                after: Vec::new(),
+                authority: None,
+            });
+        }
+        self
+    }
+
+    /// Appends a foreground cleanup child and adds its key to `wait_for`.
+    pub fn cleanup_child(mut self, key: &str, capability: &str, arguments: Value) -> Self {
+        if let (Ok(key), Ok(capability)) = (IntentKey::new(key), CapabilityName::new(capability)) {
+            self.wait_for.push(key.clone());
+            self.children.push(ChildSpec {
+                key: Some(key),
+                capability,
+                arguments,
+                background: false,
+                after: Vec::new(),
+                authority: None,
+            });
+        }
+        self
+    }
+
+    /// Appends a pre-built [`ChildSpec`].
+    pub fn spec(mut self, spec: ChildSpec) -> Self {
+        self.children.push(spec);
+        self
+    }
+
+    /// Adds `key` to `wait_for` if it is a valid [`IntentKey`].
+    pub fn wait_for(mut self, key: &str) -> Self {
+        if let Ok(key) = IntentKey::new(key) {
+            self.wait_for.push(key);
+        }
+        self
+    }
+
+    /// Sets the total stage count reported by the composite plan.
+    pub fn stages(mut self, stages: u32) -> Self {
+        self.stages = Some(stages);
+        self
+    }
+
+    /// Consumes the builder and returns the [`Planned`] value.
+    pub fn build(self) -> Planned {
+        Planned {
+            children: self.children,
+            stages: self.stages,
+            wait_for: self.wait_for,
+        }
+    }
+}
+
 /// What a composite's children are, from its arguments and the children it has recorded so
 /// far. The kernel asks again each time the composite is woken and dispatches, by key, the
 /// children the plan names that it has not dispatched yet, so a later stage can depend on
@@ -845,5 +924,24 @@ mod tests {
             "local"
         );
         assert_eq!(decl.bulkhead_in(&json!({})), "local");
+    }
+
+    #[test]
+    fn child_plan_builder_and_find_dispatched_work_together() {
+        let planned = ChildPlanBuilder::new()
+            .child("advise", "compute.advise.v1", json!({"x": 1}))
+            .cleanup_child(CLEANUP_KEY, "placement.release.v1", json!({}))
+            .stages(2)
+            .build();
+        assert_eq!(planned.children.len(), 2);
+        assert_eq!(planned.stages, Some(2));
+        assert_eq!(planned.wait_for, vec![IntentKey::new(CLEANUP_KEY).unwrap()]);
+
+        let dispatched = vec![Dispatched::new(
+            IntentKey::new("advise").unwrap(),
+            Some(TerminalKind::Succeeded),
+        )];
+        assert!(find_dispatched(&dispatched, "advise").is_some());
+        assert!(find_dispatched(&dispatched, "missing").is_none());
     }
 }

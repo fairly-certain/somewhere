@@ -111,6 +111,7 @@ pub(crate) struct Reset {
     pub(crate) pool: String,
     pub(crate) member: String,
     pub(crate) borrow: String,
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(pools): unnamed run serializes as null
     pub(crate) run: Option<String>,
     pub(crate) checkpoint: String,
     pub(crate) revoked: Vec<String>,

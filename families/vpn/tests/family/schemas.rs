@@ -4,12 +4,9 @@
 use crate::world;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
-
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 
 fn listed() -> Value {
     let mut rows: BTreeMap<String, Value> = BTreeMap::new();
@@ -30,15 +27,10 @@ fn listed() -> Value {
 fn every_schema_digest_is_the_snapshot_committed() {
     let mut text = serde_json::to_string_pretty(&listed()).expect("the snapshot");
     text.push('\n');
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/schemas.json");
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("the snapshot is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the VPN family's schemas differ from tests/schemas.json. Re-bless with \
-         `{BLESS}=1 cargo test -p sw-family-vpn`.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/schemas.json",
+        &text,
+        "the VPN family's schemas",
     );
 }

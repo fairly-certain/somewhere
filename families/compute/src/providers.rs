@@ -111,6 +111,7 @@ pub struct ProviderRow {
     pub detail: Option<String>,
     pub resources: u64,
     pub capacity: ProviderCapacity,
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(openapi): nullable: true, null when unknown
     pub cost: Option<Cost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub economics: Option<ProviderEconomics>,

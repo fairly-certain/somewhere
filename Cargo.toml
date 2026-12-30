@@ -59,6 +59,7 @@ members = [
     "core/kernel-types",
     "core/names",
     "core/policy",
+    "testing/golden",
     "testing/power-loss",
     "providers/compute/apple",
     "providers/compute/docker",

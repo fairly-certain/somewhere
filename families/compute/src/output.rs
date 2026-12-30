@@ -29,10 +29,12 @@ pub(crate) struct PlanMade {
     #[schemars(schema_with = "object")]
     pub(crate) read: PlanNote,
     #[schemars(schema_with = "crate::schema::object_or_null")]
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(openapi): nullable: true when nothing fits
     pub(crate) selected: Option<Target>,
     #[schemars(schema_with = "array")]
     pub(crate) judged: Vec<Judged>,
     #[schemars(schema_with = "crate::schema::object_or_null")]
+    // ast-grep-ignore: no-null-optional-on-wire-output -- contract(openapi): nullable: true when nothing fits
     pub(crate) apply: Option<Apply>,
     #[schemars(schema_with = "object")]
     pub(crate) plan: Plan,

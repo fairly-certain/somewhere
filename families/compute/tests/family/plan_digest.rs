@@ -5,7 +5,6 @@
 //! change it. The table is tests/plan_digest.json; `SOMEWHERE_SCHEMA_BLESS=1 cargo test -p
 //! forge-family-compute --test plan_digest` rewrites it, and a conversion never does.
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -16,7 +15,6 @@ use sw_family_compute::placement::{
 use sw_family_compute::providers::{Health, ProviderCapacity, ProviderRow};
 use sw_family_compute::requirements::Requirements;
 
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
 const HERE: &str = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9";
 
 fn row(instance: &str, total: Option<u64>) -> ProviderRow {
@@ -188,15 +186,10 @@ fn every_plan_digest_is_the_snapshot_committed() {
     }
     let mut text = serde_json::to_string_pretty(&table).expect("the table");
     text.push('\n');
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/plan_digest.json");
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("the table is written");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "a placement plan's digest or text differs from tests/plan_digest.json: an apply of a \
-         plan read under the last build names the old digest. Keep the plan as it was.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/plan_digest.json",
+        &text,
+        "a placement plan's digest or text",
     );
 }

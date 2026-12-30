@@ -50,8 +50,8 @@ use sw_compose::{
     FamilyDaemon as Daemon, FamilyDaemonSlot as DaemonSlot, FamilyRegistrar as Composer, StartRead,
 };
 use sw_kernel_types::{
-    Budget, CapabilityName, Composite, FoldSpec, FollowUpDecl, InvalidCapability, LeaseDecl, Mode,
-    Rate, Recurrence, RegistryError, SourceBudget, ViewDecl, ViewRequest, WaitPolicy,
+    CapabilityName, Composite, FoldSpec, FollowUpDecl, InvalidCapability, LeaseDecl, Mode, Rate,
+    Recurrence, RegistryError, SourceBudget, ViewDecl, WaitPolicy,
 };
 use sw_verb::{Invalid, Verb, complete, declare};
 
@@ -167,36 +167,12 @@ pub(crate) async fn rows_of(
     daemon: &Daemon,
     name: &str,
 ) -> Result<Option<Vec<Value>>, PoolFailure> {
-    let request = ViewRequest {
-        view: name.into(),
-        operation: None,
-        budget: Budget {
-            rows: None,
-            bytes: None,
-        },
-        offset: 0,
-        principal: None,
-        delegation: None,
-        arguments: BTreeMap::default(),
-        context: Default::default(),
-    };
-    match daemon.view(request).await {
-        Ok(page) => Ok(Some(
-            page.rows
-                .into_iter()
-                .filter_map(|row| row.get("current").cloned())
-                .collect(),
-        )),
-        Err(sw_compose::CoreError::Refused(refusal))
-            if refusal.reason == sw_kernel_types::reason::SW_VIEW_UNKNOWN =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(PoolFailure::View {
+    sw_compose::view_rows(daemon, name)
+        .await
+        .map_err(|e| PoolFailure::View {
             view: name.to_owned(),
             error: e.to_string(),
-        }),
-    }
+        })
 }
 
 /// One child of a composite of the family, keyed `key`.

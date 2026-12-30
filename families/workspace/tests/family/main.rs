@@ -15,6 +15,7 @@ mod durability;
 mod failures;
 mod fs;
 mod fs_properties;
+mod git_observer;
 mod reasons;
 mod schemas;
 mod targets;

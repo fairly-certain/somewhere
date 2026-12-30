@@ -4,7 +4,6 @@
 use crate::world;
 
 use std::num::NonZeroU32;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,17 +17,11 @@ use sw_kernel::{
 use sw_verb::snapshot::DirectCall;
 use world::World;
 
-const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
-
 const SECRETS: &[&str] = &[
     "planted-code-accepted",
     "planted-password-secret",
     "planted-passphrase-secret",
 ];
-
-fn snapshot_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/failures.json")
-}
 
 #[derive(Debug, Clone, Copy)]
 enum Path {
@@ -299,15 +292,10 @@ async fn every_failure_is_the_snapshot_committed_and_carries_no_secret() {
             "secret {secret:?} leaked into failures snapshot"
         );
     }
-    let path = snapshot_path();
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("write failures.json");
-        return;
-    }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    assert!(
-        committed == text,
-        "the VPN family's failures differ from tests/failures.json. Re-bless with \
-         `{BLESS}=1 cargo test -p sw-family-vpn`.\nnow:\n{text}"
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/failures.json",
+        &text,
+        "the VPN family's failures",
     );
 }

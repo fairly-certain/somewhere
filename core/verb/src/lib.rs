@@ -136,10 +136,11 @@ mod class;
 mod describe;
 mod draft;
 pub mod laws;
-mod reasons;
+pub mod reasons;
 mod redact;
 pub mod schema;
 pub mod snapshot;
+pub mod text;
 mod variants;
 
 use std::future::Future;
@@ -391,6 +392,12 @@ impl Provider {
 pub struct EmptyProvider;
 
 impl<O: Serialize> Ran<O> {
+    /// A run whose `native` evidence mirrors its serialised typed `output`.
+    pub fn from_output(output: O, summary: impl Into<String>) -> Result<Self, serde_json::Error> {
+        let native = serde_json::to_value(&output)?;
+        Ok(Self::new(output, native, summary))
+    }
+
     /// The receipt the kernel takes, naming the provider the run named, or else `provider`,
     /// which the adapter passes as the call's. An output that does not serialise to a JSON
     /// object fails the effect.
@@ -428,4 +435,29 @@ pub mod __private {
     pub use sw_kernel_types::Reason;
     pub use sw_kernel_types::next::{Hint, hint};
     pub use sw_kernel_types::reason::{Class, permanent, transient};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct SampleOutput {
+        count: u32,
+        label: &'static str,
+    }
+
+    #[test]
+    fn ran_from_output_mirrors_serialized_output_into_native() {
+        let ran = Ran::from_output(
+            SampleOutput {
+                count: 2,
+                label: "ok",
+            },
+            "two ok",
+        )
+        .expect("serialize sample output");
+        assert_eq!(ran.native, serde_json::json!({"count": 2, "label": "ok"}));
+        assert_eq!(ran.summary, "two ok");
+    }
 }

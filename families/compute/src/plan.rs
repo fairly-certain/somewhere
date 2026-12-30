@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sw_compose::{CoreError, FamilyDaemon as Daemon, PlanFuture, Planner};
+use sw_compose::{FamilyDaemon as Daemon, PlanFuture, Planner};
 use sw_kernel_types::{EffectCall, Refusal};
 use sw_verb::schemars::{JsonSchema, Schema, SchemaGenerator};
 use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb};
@@ -61,15 +61,9 @@ pub(crate) async fn ledgers(daemon: &Daemon) -> Result<BTreeMap<String, Ledger>,
 
 /// A page of `view` on `daemon`, or none when the composition serves no such View.
 async fn rows_of(daemon: &Daemon, name: &str) -> Result<Option<Vec<Value>>, ComputeFailure> {
-    match daemon.view(view(name)).await {
-        Ok(page) => Ok(Some(page.rows)),
-        Err(CoreError::Refused(refusal))
-            if refusal.reason == sw_kernel_types::reason::SW_VIEW_UNKNOWN =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(ComputeFailure::Effect(format!("the {name} View: {e}"))),
-    }
+    sw_compose::read_view(daemon, name)
+        .await
+        .map_err(|e| ComputeFailure::Effect(format!("the {name} View: {e}")))
 }
 
 /// What owned machines hold on each instance (F43): every resource the `ownership` View
