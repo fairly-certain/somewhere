@@ -89,7 +89,6 @@ paths = [
 paths = [
     "providers/",
     "sdk/rust/",
-    "sdk/ts/provider-sdk/",
     # The guest agent and the guest image recipes run inside the machines providers make.
     "guest/",
 ]

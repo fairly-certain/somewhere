@@ -8,7 +8,7 @@ severity: error
 message: "Bun.spawn([shell, \"-c\", ...]) with inline ...process.env spread leaks SSH_CLIENT/BASH_ENV when shell resolves to bash"
 note: "Pass \"--norc\" and \"--noprofile\" when the shell is bash, and build a sanitized env object (deleting BASH_ENV, ENV, SSH_CLIENT, SSH_CONNECTION, SSH_TTY) before passing `env: childEnv` instead of spreading `...process.env` inline."
 files:
-  - "**/*.test.ts"
+  - "clients/ts/**/*.ts"
 rule:
   kind: call_expression
   all:

@@ -223,10 +223,9 @@ jobs:
           fi
           test -x "${shim_dir}/cargo"
           echo "${shim_dir}" >> "${GITHUB_PATH}"
-      - name: TypeScript provider tests on macOS
-        # The SDK exercises four process-group timeout paths in a single test.
+      - name: TypeScript client tests on macOS
         if: runner.os == 'macOS'
-        run: bun test --parallel --timeout 15000 sdk/ts/provider-sdk/test providers/compute providers/ingress providers/network
+        run: bun test --parallel --timeout 15000 clients/ts/test
       - name: Apple provider and client core tests
         if: runner.os == 'macOS'
         run: cargo test --locked -p sw-provider-apple -p sw-client-core

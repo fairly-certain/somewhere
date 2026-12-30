@@ -1,0 +1,10 @@
+{
+  "protocol": "sw.net.v1",
+  "source_repo": "github.com/fairly-certain/somewhere-net",
+  "source_commit": "482b0e8",
+  "source_tag": "v0.1.19",
+  "files": {
+    "sw-net-v1.schema.json": "sha256:a4813247642b34d8de48846fd741cbcf0fb91b6480948170dd96ae65a3f29fdf",
+    "golden-transcripts.json": "sha256:fa67bb23537557d159b272460de5ef87ad27161e4060aebcca7bf2ead451b7c2"
+  }
+}

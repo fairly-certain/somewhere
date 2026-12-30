@@ -9,7 +9,7 @@ severity: error
 message: discarding Bun socket.write() return value before socket.end() truncates writes exceeding AF_UNIX SO_SNDBUF on macOS
 note: Capture the return value (`const written = socket.write(payload)`) and only call `socket.end()` once `written >= payload.length` or after draining the unwritten tail in `drain(socket)`.
 files:
-  - "**/*.ts"
+  - "clients/ts/**/*.ts"
 rule:
   kind: expression_statement
   has:

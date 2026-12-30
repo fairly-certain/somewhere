@@ -2,7 +2,7 @@
 //! directory rotation, and daemon upgrade submission for `sw provider install` and `sw provider update`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,13 @@ use sw_client_cli_core::fs::write_atomic;
 use crate::helpers::{
     render_operation_outcome, resolve_config_path, submit_intent_cmd, write_line, write_structured,
 };
+use crate::provider::feed::{
+    BLOOD_PROVIDER_FEED_ENV, blood_bundle_release_urls, blood_provider_feed, first_party_bundle_id,
+    is_first_party_blood_provider, is_local_feed, stage_from_blood_feed,
+};
 use crate::provider::install_fs::{
-    BUNDLE_CURRENT_FILE, read_current_target, rotate_previous_dir, verify_bundle_signature,
+    BUNDLE_CURRENT_FILE, bundles_root, read_current_target, rotate_previous_dir,
+    verify_bundle_signature,
 };
 use crate::provider::sign::{
     BUNDLE_SIGNATURE, CONFORMANCE_FILE, CONFORMANCE_SIGNATURE, bundle_executable,
@@ -94,15 +99,6 @@ struct ValidatedBundle {
     signer: Option<String>,
     conformance_digest: Option<String>,
     optional_files: Vec<(&'static str, Vec<u8>)>,
-}
-
-fn bundles_root(ctx: &CliCtx<'_>) -> PathBuf {
-    ctx.daemon
-        .store
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("bundles"))
-        .unwrap_or_else(|| ctx.daemon.state_dir.join("bundles"))
 }
 
 /// Canonical content-addressed generation directory name: full 64 lowercase hex chars.
@@ -234,7 +230,44 @@ pub(crate) fn stage_bundle(
     untrusted: bool,
     swap_current: bool,
 ) -> CliResult<StagedBundle> {
-    let valid = validate_source_bundle(ctx, source_dir, expected_bundle, untrusted)?;
+    stage_bundle_with_options(
+        ctx,
+        source_dir,
+        expected_bundle,
+        untrusted,
+        None,
+        None,
+        swap_current,
+    )
+}
+
+pub(crate) fn stage_bundle_with_options(
+    ctx: &CliCtx<'_>,
+    source_dir: &Path,
+    expected_bundle: Option<&str>,
+    untrusted: bool,
+    expected_digest: Option<&str>,
+    feed_signer: Option<String>,
+    swap_current: bool,
+) -> CliResult<StagedBundle> {
+    let valid = validate_source_bundle(
+        ctx,
+        source_dir,
+        expected_bundle,
+        untrusted && feed_signer.is_none(),
+    )?;
+    if let Some(want) = expected_digest
+        && valid.generation != want
+    {
+        return Err(CliError::new(
+            "SW_MODULE_UPGRADE_DIGEST_MISMATCH",
+            format!(
+                "staged generation {} does not match expected digest {want}",
+                valid.generation
+            ),
+        ));
+    }
+    let signer = valid.signer.or(feed_signer);
     let slot = generation_slot(&valid.generation)?;
     let bundle_dir = bundles_root(ctx).join(&valid.bundle_id);
     let previous = read_current_target(&bundle_dir).filter(|(name, _)| name != &slot);
@@ -273,7 +306,7 @@ pub(crate) fn stage_bundle(
         executable: valid.exe_name.clone(),
         executable_sha256: valid.exe_sha.clone(),
         trust: trust.clone(),
-        signer: valid.signer.clone(),
+        signer: signer.clone(),
         conformance: valid.conformance_digest.clone(),
     };
     let record_bytes = serde_json::to_vec_pretty(&record)
@@ -307,7 +340,7 @@ pub(crate) fn stage_bundle(
         manifest_digest: valid.manifest_digest,
         schemas_digest: valid.schemas_digest,
         trust,
-        signer: valid.signer,
+        signer,
         conformance: valid.conformance_digest,
         staged_dir: staged_dir.display().to_string(),
         previous_slot,
@@ -316,6 +349,15 @@ pub(crate) fn stage_bundle(
 }
 
 pub(crate) fn cmd_install(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let feed = blood_provider_feed();
+    cmd_install_with_feed(ctx, sub, &feed)
+}
+
+pub(crate) fn cmd_install_with_feed(
+    ctx: &mut CliCtx<'_>,
+    sub: &ArgMatches,
+    feed: &str,
+) -> CliResult<()> {
     let dir = sub
         .get_one::<String>("directory")
         .map(String::as_str)
@@ -329,7 +371,13 @@ pub(crate) fn cmd_install(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
     }
     let instance = sub.get_one::<String>("instance").cloned();
 
-    let staged = stage_bundle(ctx, Path::new(dir), None, untrusted, true)?;
+    let source_path = Path::new(dir);
+    let staged = if !source_path.is_dir() && is_first_party_blood_provider(dir) {
+        let bundle_id = first_party_bundle_id(dir);
+        stage_from_blood_feed(ctx, feed, &bundle_id, untrusted, None)?
+    } else {
+        stage_bundle(ctx, source_path, None, untrusted, true)?
+    };
     if let Some(inst) = &instance {
         let cfg_path = resolve_config_path(ctx);
         let manifest_val: Value = serde_json::from_slice(
@@ -367,6 +415,15 @@ pub(crate) fn cmd_install(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
 }
 
 pub(crate) fn cmd_update(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let feed = blood_provider_feed();
+    cmd_update_with_feed(ctx, sub, &feed)
+}
+
+pub(crate) fn cmd_update_with_feed(
+    ctx: &mut CliCtx<'_>,
+    sub: &ArgMatches,
+    feed: &str,
+) -> CliResult<()> {
     let bundle = sub
         .get_one::<String>("bundle")
         .map(String::as_str)
@@ -392,40 +449,67 @@ pub(crate) fn cmd_update(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
     let promote = sub.get_flag("promote");
 
     if offline {
-        let Some(ref_path) = reference.as_deref() else {
-            return Err(CliError::new(
-                "SW_BUNDLE_REGISTRY_UNKNOWN",
-                format!("offline bundle update for {bundle:?} requires --ref <local-bundle-dir>"),
-            ));
-        };
-        let src_dir = Path::new(ref_path);
-        if !src_dir.is_dir() {
-            return Err(CliError::new(
-                "SW_BUNDLE_INVALID",
+        if let Some(ref_path) = reference.as_deref() {
+            let src_dir = Path::new(ref_path);
+            if !src_dir.is_dir() {
+                return Err(CliError::new(
+                    "SW_BUNDLE_INVALID",
+                    format!(
+                        "update --ref {} is not a local bundle directory",
+                        src_dir.display()
+                    ),
+                ));
+            }
+            let expected = (bundle != "all").then_some(bundle);
+            if let Some(id) = expected {
+                validate_bundle_id(id)?;
+            }
+            let staged = stage_bundle_with_options(
+                ctx,
+                src_dir,
+                expected,
+                false,
+                digest.as_deref(),
+                None,
+                true,
+            )?;
+            if ctx.opts.format.is_structured() {
+                return write_structured(ctx, &staged);
+            }
+            return write_line(
+                &mut *ctx.io.stdout,
                 format!(
-                    "update --ref {} is not a local bundle directory",
-                    src_dir.display()
+                    "Updated {} offline to {} ({}, previous={}).",
+                    staged.bundle,
+                    staged.version,
+                    staged.generation,
+                    staged.previous_slot.as_deref().unwrap_or("-")
                 ),
-            ));
+            );
         }
-        let expected = (bundle != "all").then_some(bundle);
-        if let Some(id) = expected {
-            validate_bundle_id(id)?;
+        if bundle != "all" && is_first_party_blood_provider(bundle) && is_local_feed(feed) {
+            let bundle_id = first_party_bundle_id(bundle);
+            let staged = stage_from_blood_feed(ctx, feed, &bundle_id, false, digest.as_deref())?;
+            if ctx.opts.format.is_structured() {
+                return write_structured(ctx, &staged);
+            }
+            return write_line(
+                &mut *ctx.io.stdout,
+                format!(
+                    "Updated {} offline from local feed to {} ({}, previous={}).",
+                    staged.bundle,
+                    staged.version,
+                    staged.generation,
+                    staged.previous_slot.as_deref().unwrap_or("-")
+                ),
+            );
         }
-        let staged = stage_bundle(ctx, src_dir, expected, false, true)?;
-        if ctx.opts.format.is_structured() {
-            return write_structured(ctx, &staged);
-        }
-        return write_line(
-            &mut *ctx.io.stdout,
+        return Err(CliError::new(
+            "SW_BUNDLE_REGISTRY_UNKNOWN",
             format!(
-                "Updated {} offline to {} ({}, previous={}).",
-                staged.bundle,
-                staged.version,
-                staged.generation,
-                staged.previous_slot.as_deref().unwrap_or("-")
+                "offline bundle update for {bundle:?} requires --ref <local-bundle-dir> or {BLOOD_PROVIDER_FEED_ENV} pointing to a local signed feed"
             ),
-        );
+        ));
     }
 
     if bundle == "all" {
@@ -443,17 +527,29 @@ pub(crate) fn cmd_update(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
             format!("--digest {d:?} must be sha256:<64 lowercase hex>"),
         ));
     }
-    if reference.is_none() && registry.is_none() {
-        return Err(CliError::new(
-            "SW_BUNDLE_REGISTRY_UNKNOWN",
-            format!("bundle update for {bundle:?} requires --registry or --ref"),
-        ));
-    }
+    let (resolved_bundle, resolved_registry, resolved_reference) =
+        if reference.is_none() && registry.is_none() && is_first_party_blood_provider(bundle) {
+            let id = first_party_bundle_id(bundle);
+            let urls = blood_bundle_release_urls(
+                feed,
+                &id,
+                sw_client_cli_core::version::go_os(),
+                sw_client_cli_core::version::go_arch(),
+            );
+            (id, Some(feed.to_owned()), Some(urls.archive_url))
+        } else if reference.is_none() && registry.is_none() {
+            return Err(CliError::new(
+                "SW_BUNDLE_REGISTRY_UNKNOWN",
+                format!("bundle update for {bundle:?} requires --registry or --ref"),
+            ));
+        } else {
+            (bundle.to_owned(), registry, reference)
+        };
     let args = serde_json::to_value(UpgradeArgs {
         action: "upgrade".to_owned(),
-        bundle: bundle.to_owned(),
-        registry,
-        reference,
+        bundle: resolved_bundle.clone(),
+        registry: resolved_registry,
+        reference: resolved_reference,
         version,
         digest,
         promote_authoritative: promote.then_some(true),
@@ -478,10 +574,13 @@ pub(crate) fn cmd_update(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
         if let Some(to_gen) = to_gen {
             write_line(
                 &mut *ctx.io.stdout,
-                format!("updated {bundle} to {to_gen} ({})", op.id),
+                format!("updated {resolved_bundle} to {to_gen} ({})", op.id),
             )
         } else {
-            write_line(&mut *ctx.io.stdout, format!("updated {bundle} ({})", op.id))
+            write_line(
+                &mut *ctx.io.stdout,
+                format!("updated {resolved_bundle} ({})", op.id),
+            )
         }
     })
 }

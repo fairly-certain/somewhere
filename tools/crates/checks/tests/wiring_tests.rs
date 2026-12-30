@@ -23,59 +23,6 @@ fn read_rel(root: &Path, rel: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-fn strip_c_style_comments(src: &str, keep_templates: bool) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'"' || ch == b'\'' || (keep_templates && ch == b'`') {
-            let quote = ch;
-            out.push(ch as char);
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                out.push(c as char);
-                i += 1;
-                if c == b'\\' && i < bytes.len() {
-                    out.push(bytes[i] as char);
-                    i += 1;
-                    continue;
-                }
-                if c == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-        if ch == b'/' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-                if i + 1 < bytes.len() {
-                    i += 2;
-                }
-                continue;
-            }
-        }
-        out.push(ch as char);
-        i += 1;
-    }
-    out
-}
-
 fn strip_rust_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -241,90 +188,6 @@ fn extract_docker_fallback_sockets(path: &Path, signature: &str) -> Vec<String> 
         .into_iter()
         .filter(|s| s.ends_with("docker.sock"))
         .collect()
-}
-
-fn check_non_empty_file(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.is_dir() {
-        return Err(format!("{} is a directory, want file", path.display()));
-    }
-    if meta.len() == 0 {
-        return Err(format!("{} is empty", path.display()));
-    }
-    Ok(())
-}
-
-fn provider_imports_sdk(src: &str) -> bool {
-    let code = strip_c_style_comments(src, true);
-    code.contains("from \"@somewhere/provider-sdk")
-        || code.contains("from '@somewhere/provider-sdk")
-        || code.contains("sdk/ts/provider-sdk")
-            && (code.contains("import") || code.contains("export"))
-}
-
-fn check_mock_sh_portability(src: &str) -> (bool, bool) {
-    let code = strip_c_style_comments(src, true);
-    let spawns_sh = [
-        "spawn([\"sh\"",
-        "spawn(['sh'",
-        "spawn(\"sh\"",
-        "spawn('sh'",
-        "spawnSync([\"sh\"",
-        "spawnSync(['sh'",
-        "spawnSync(\"sh\"",
-        "spawnSync('sh'",
-        "spawn([\"/bin/sh\"",
-        "spawn([\"/usr/bin/sh\"",
-        "spawnSync(\"/bin/sh\"",
-        "spawnSync(\"/usr/bin/sh\"",
-    ]
-    .iter()
-    .any(|needle| code.contains(needle))
-        || (["[\"sh\",", "['sh',", "[\"/bin/sh\",", "[\"/usr/bin/sh\","]
-            .iter()
-            .any(|needle| code.contains(needle))
-            && (code.contains("spawn(argv") || code.contains("spawnSync(argv")));
-    let handles_bin_true = code.contains("\"/bin/true\"") || code.contains("'/bin/true'");
-    (spawns_sh, handles_bin_true)
-}
-
-fn check_allocatable_provider_lifecycle_verbs(src: &str) -> Result<(), String> {
-    let code = strip_c_style_comments(src, true);
-    if !code.contains("allocation: \"allocate\"") && !code.contains("allocation: 'allocate'") {
-        return Ok(());
-    }
-    let mut verbs = BTreeSet::new();
-    let mut rest = code.as_str();
-    while let Some(pos) = rest.find("verbs:") {
-        let after = rest[pos + "verbs:".len()..].trim_start();
-        if after.starts_with('[')
-            && let Some(end) = after.find(']')
-        {
-            for s in quoted_strings(&after[1..end]) {
-                verbs.insert(s);
-            }
-        }
-        rest = &rest[pos + "verbs:".len()..];
-    }
-    if verbs.is_empty() {
-        return Err(
-            "declares allocation: \"allocate\" but has no verbs: [...] array advertising \"start\" and \"stop\""
-                .to_owned(),
-        );
-    }
-    let mut missing = Vec::new();
-    for required in ["start", "stop"] {
-        if !verbs.contains(required) {
-            missing.push(format!("\"{required}\""));
-        }
-    }
-    if !missing.is_empty() {
-        return Err(format!(
-            "declares allocation: \"allocate\" but verbs: [...] is missing {}",
-            missing.join(" and ")
-        ));
-    }
-    Ok(())
 }
 
 fn validate_package_json_scripts(pkg_path: &Path) -> Result<(), String> {
@@ -733,136 +596,6 @@ fn compute_provider_package_scripts() {
 }
 
 #[test]
-fn compute_provider_sdk_and_mock_portability() {
-    let root = repo_root();
-    let base = root.join("providers/compute");
-    let mut saw_ts = false;
-    let mut saw_portable_mock = false;
-
-    for entry in fs::read_dir(&base).expect("read providers/compute") {
-        let dir = entry.expect("entry").path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let has_pkg = dir.join("package.json").is_file();
-        let has_cargo = dir.join("Cargo.toml").is_file();
-        let provider_ts = dir.join("src/provider.ts");
-        if provider_ts.is_file() {
-            saw_ts = true;
-            let src = fs::read_to_string(&provider_ts).expect("read provider.ts");
-            assert!(
-                provider_imports_sdk(&src),
-                "{} must import from @somewhere/provider-sdk",
-                provider_ts.display()
-            );
-        } else if has_pkg && !has_cargo {
-            panic!("{} is missing src/provider.ts", dir.display());
-        }
-        if has_pkg {
-            check_non_empty_file(&dir.join("conform.yaml")).unwrap_or_else(|e| panic!("{e}"));
-        }
-        let test_dir = dir.join("test");
-        if test_dir.is_dir() {
-            for mock in fs::read_dir(&test_dir).expect("read test dir") {
-                let path = mock.expect("mock entry").path();
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !name.starts_with("mock") || !name.ends_with(".ts") {
-                    continue;
-                }
-                let src = fs::read_to_string(&path).expect("read mock");
-                let (spawns_sh, handles_bin_true) = check_mock_sh_portability(&src);
-                if spawns_sh {
-                    assert!(
-                        handles_bin_true,
-                        "{} spawns host \"sh\" without handling \"/bin/true\" portably",
-                        path.display()
-                    );
-                    saw_portable_mock = true;
-                }
-            }
-        }
-    }
-    assert!(saw_ts, "expected TypeScript compute providers");
-    assert!(
-        saw_portable_mock,
-        "expected at least one portable sh-spawning compute mock"
-    );
-}
-
-#[test]
-fn compute_provider_sdk_and_mock_portability_helpers() {
-    assert!(provider_imports_sdk(
-        r#"import { defineComputeProvider } from "@somewhere/provider-sdk";"#
-    ));
-    assert!(!provider_imports_sdk(
-        "// import { defineComputeProvider } from \"@somewhere/provider-sdk\";\nexport const x = 1;"
-    ));
-    let (spawns, portable) = check_mock_sh_portability(
-        r#"// Probe uses "/bin/true"
-const proc = Bun.spawn(["sh", "-c", rawCmd], { stdout: "pipe" });"#,
-    );
-    assert!(spawns && !portable);
-    let (spawns, portable) = check_mock_sh_portability(
-        r#"if (cmd === "/bin/true") return;
-const proc = spawnSync("sh", ["-c", cmd]);"#,
-    );
-    assert!(spawns && portable);
-}
-
-#[test]
-fn compute_provider_allocatable_lifecycle_verb_coupling() {
-    let root = repo_root();
-    let base = root.join("providers/compute");
-    for entry in fs::read_dir(&base).expect("read providers/compute") {
-        let dir = entry.expect("entry").path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let provider_ts = dir.join("src/provider.ts");
-        if provider_ts.is_file() {
-            let src = fs::read_to_string(&provider_ts).expect("read provider.ts");
-            check_allocatable_provider_lifecycle_verbs(&src)
-                .unwrap_or_else(|e| panic!("{}: {e}", provider_ts.display()));
-        }
-    }
-    assert!(
-        check_allocatable_provider_lifecycle_verbs(
-            r#"export const p = { verbs: ["inventory", "allocate", "start", "stop"], constraints: { allocation: "allocate" } };"#
-        )
-        .is_ok()
-    );
-    assert!(
-        check_allocatable_provider_lifecycle_verbs(
-            r#"export const p = { verbs: ["inventory", "allocate", /* "stop" */ "start"], constraints: { allocation: "allocate" } };"#
-        )
-        .is_err()
-    );
-    assert!(
-        check_allocatable_provider_lifecycle_verbs(
-            r#"export const p = { verbs: ["inventory", "run"], constraints: { allocation: "enroll" } };"#
-        )
-        .is_ok()
-    );
-}
-
-#[test]
-fn ingress_and_network_provider_package_scripts() {
-    let root = repo_root();
-    for family in ["ingress", "network"] {
-        let base = root.join("providers").join(family);
-        if !base.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&base).expect("read provider family") {
-            let pkg = entry.expect("entry").path().join("package.json");
-            if pkg.is_file() {
-                validate_package_json_scripts(&pkg).unwrap_or_else(|e| panic!("{e}"));
-            }
-        }
-    }
-}
-
-#[test]
 fn typescript_packages_have_tsconfig_coverage() {
     let root = repo_root();
     let mut pkg_roots = Vec::new();
@@ -870,12 +603,7 @@ fn typescript_packages_have_tsconfig_coverage() {
     if clients_ts.is_dir() {
         pkg_roots.push(clients_ts);
     }
-    for parent in [
-        root.join("sdk/ts"),
-        root.join("providers/compute"),
-        root.join("providers/ingress"),
-        root.join("providers/network"),
-    ] {
+    for parent in [root.join("providers/compute")] {
         if !parent.is_dir() {
             continue;
         }
@@ -1148,10 +876,7 @@ fn wiring_check_scheduled_in_smoke_for_cross_lane_files() {
         "clients/assets/provision/guest/sw-android-emu.sh",
         "clients/cli-core/src/lib.rs",
         "providers/compute/docker/src/socket.rs",
-        "providers/ingress/dns01-wildcard/package.json",
-        "providers/network/vpn/package.json",
         "clients/ts/src/client.ts",
-        "sdk/ts/provider-sdk/src/index.ts",
         "families/ingress/src/lib.rs",
         "daemon/swd/src/web_proxy/mod.rs",
         ROLE_KINDS_FILE,

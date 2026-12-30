@@ -1,6 +1,6 @@
 # Remote compute providers
 
-Somewhere runs machines across both local providers (`firecracker`, `apple`, `docker`) and remote compute providers (such as `boat` and `@somewhere/provider-sdk` plugins) through the same `swd` Views and Intents.
+Somewhere runs machines across both native Rust providers (`firecracker`, `apple`, `docker`, `hostdir`) and remote compute providers shipped as signed Blood bundles from `somewhere-providers` (such as `boat`, `daytona`, and `modal`) through the same `swd` Views and Intents.
 
 ## 1. Check providers, prices, quotas and benchmarks first
 
@@ -197,36 +197,41 @@ Before capturing a reusable golden snapshot on any remote VM, run your workload'
 
 ## 8. Supported remote compute and network providers
 
-Somewhere ships twelve `@somewhere/provider-sdk` compute bundles under `providers/compute/` (the eight full-lifecycle remote cloud providers below, `fly-machines` for existing Fly apps, and local bundles `podman`, `boxlite`, and `browser-unkernel`), plus two network/VPN gateway bundles under `providers/network/` (`vpn-boat`, `vpn-gcp`) and three ingress bundles under `providers/ingress/`. To author a new provider kind, follow the [TypeScript provider SDK guide](../../sdk/ts/provider-sdk/GUIDE.md) or the [Rust `sw-sdk` guide](../../sdk/rust/GUIDE.md).
+Somewhere's four built-in native Rust compute providers (`apple`, `docker`, `firecracker`, `hostdir`) live under `providers/compute/`. All non-native compute, network/VPN gateway (`vpn-boat`, `vpn-gcp`), and ingress (`cloudflare-tunnel`, `dns01-wildcard`, `tailscale-serve`) bundles ship as signed Blood bundles from the `somewhere-providers` repository. To author a new provider kind, follow the [Rust `sw-sdk` guide](../../sdk/rust/GUIDE.md) (or the Blood bundle authoring flow in `somewhere-providers`).
 
 | Provider | Bundle | Isolation | Stop / start persistence | Preview URL | Billing model | Reference rate |
 | --- | --- | --- | --- | --- | --- | --- |
-| Boat.dev | `providers/compute/boat` | MicroVM | Disk persists; RAM cleared | Edge HTTPS (`H2` + gzip, `_token`) | `included_pool` (`box_20`) / `payg` | `small` `$0.018/h`, `default` `$0.036/h`, `large` `$0.072/h` |
-| Google Compute Engine | `providers/compute/gcp` | KVM VM | Persistent boot disk retained | Tailscale / forwarded port | `payg` | Zone/machine-type dependent (e.g. `e2-standard-4`) |
-| exe.dev | `providers/compute/exe` | Persistent Linux VM | **RAM + disk hibernation** (`pause` / `resume`, `$0` paused CPU/RAM) | Shared HTTPS (`https://<vm>.exe.xyz`) | `included_pool` / `payg` | Plan-included persistent VMs |
-| Daytona | `providers/compute/daytona` | Container (`overlay`) | Disk persists; RAM cleared | Proxy HTTPS (`H2`, `X-Daytona-Preview-Token`) | `payg` (`$200` signup credit) | `small` (1 vCPU / 1 GiB) `$0.067/h`, `medium` (2 / 4) `$0.166/h` |
-| Vercel Sandbox | `providers/compute/vercel` | Firecracker microVM | Auto-snapshot disk on stop; RAM cleared | Edge HTTPS (`H2` + gzip, public route) | `payg` (active CPU + RAM) | `2vcpu-4gb` `$0.341/h` active (`$0.085/h` idle RAM) |
-| E2B | `providers/compute/e2b` | Firecracker microVM | **True RAM + disk hibernation** (`$0/h` paused) | Edge HTTPS (`e2b-traffic-access-token` or public) | `payg` (`$100` Hobby credit) | `base` (2 vCPU / 512 MiB) `$0.109/h` |
-| InstaBox | `providers/compute/instabox` | Linux VM | **RAM + disk pause** (`suspend` / `resume`; idle machines pause after 30 minutes) | Edge HTTPS (`Authorization: Bearer` port token, or public) | `included_pool` on Free (one machine in any state, 4 vCPU / 8 GiB, `$0`) / `payg` | `4vcpu-8gb` `$0.034/h` on paid plans |
-| Modal | `providers/compute/modal` | gVisor container | Snapshot-on-stop via bridge; RAM cleared | Encrypted tunnel (`*.w.modal.host`, `H1.1`) | `payg` (`$30/mo` Starter credit) | `small` (1 core / 1 GiB) `$0.166/h` |
+| Boat.dev | `somewhere-providers` (`sw-kind-boat`) | MicroVM | Disk persists; RAM cleared | Edge HTTPS (`H2` + gzip, `_token`) | `included_pool` (`box_20`) / `payg` | `small` `$0.018/h`, `default` `$0.036/h`, `large` `$0.072/h` |
+| Google Compute Engine | `somewhere-providers` (`sw-kind-gcp`) | KVM VM | Persistent boot disk retained | Tailscale / forwarded port | `payg` | Zone/machine-type dependent (e.g. `e2-standard-4`) |
+| exe.dev | `somewhere-providers` (`sw-kind-exe`) | Persistent Linux VM | **RAM + disk hibernation** (`pause` / `resume`, `$0` paused CPU/RAM) | Shared HTTPS (`https://<vm>.exe.xyz`) | `included_pool` / `payg` | Plan-included persistent VMs |
+| Daytona | `somewhere-providers` (`sw-kind-daytona`) | Container (`overlay`) | Disk persists; RAM cleared | Proxy HTTPS (`H2`, `X-Daytona-Preview-Token`) | `payg` (`$200` signup credit) | `small` (1 vCPU / 1 GiB) `$0.067/h`, `medium` (2 / 4) `$0.166/h` |
+| Vercel Sandbox | `somewhere-providers` (`sw-kind-vercel`) | Firecracker microVM | Auto-snapshot disk on stop; RAM cleared | Edge HTTPS (`H2` + gzip, public route) | `payg` (active CPU + RAM) | `2vcpu-4gb` `$0.341/h` active (`$0.085/h` idle RAM) |
+| E2B | `somewhere-providers` (`sw-kind-e2b`) | Firecracker microVM | **True RAM + disk hibernation** (`$0/h` paused) | Edge HTTPS (`e2b-traffic-access-token` or public) | `payg` (`$100` Hobby credit) | `base` (2 vCPU / 512 MiB) `$0.109/h` |
+| InstaBox | `somewhere-providers` (`sw-kind-instabox`) | Linux VM | **RAM + disk pause** (`suspend` / `resume`; idle machines pause after 30 minutes) | Edge HTTPS (`Authorization: Bearer` port token, or public) | `included_pool` on Free (one machine in any state, 4 vCPU / 8 GiB, `$0`) / `payg` | `4vcpu-8gb` `$0.034/h` on paid plans |
+| Modal | `somewhere-providers` (`sw-kind-modal`) | gVisor container | Snapshot-on-stop via bridge; RAM cleared | Encrypted tunnel (`*.w.modal.host`, `H1.1`) | `payg` (`$30/mo` Starter credit) | `small` (1 core / 1 GiB) `$0.166/h` |
 
 > **Code-Mode vs POSIX compute:** `Logfire` / `pydantic-monty` executes sandboxed Python with host callbacks (`~34ms` warm round-trip) rather than a POSIX shell, filesystem, or network stack. It belongs in Somewhere's quasi-codemode programme runtime rather than `providers/compute/`.
 
 ### Existing Fly Machines
 
-The [Fly Machines bundle](../../providers/compute/fly-machines/README.md) enrols explicit Machine IDs in one Fly app and supports inventory, wake and stop. Use the bundle guide to configure the app-scoped credential and pin machine versions. Live Fly verification is pending.
+The Fly Machines bundle in `somewhere-providers` enrols explicit Machine IDs in one Fly app and supports inventory, wake and stop. Use its bundle guide to configure the app-scoped credential and pin machine versions. Live Fly verification is pending.
 
 ### Building and installing a provider bundle
 
-Each bundle compiles to a standalone native binary and installs into the bundle store, `~/.local/state/somewhere/bundles/`:
+First-party non-native providers ship as signed Blood `0.0.28` bundles from `https://github.com/fairly-certain/somewhere-providers/releases/latest/download` (override with `SOMEWHERE_PROVIDERS_FEED`):
 
 ```bash
-# Install workspace dependencies once at the repository root
-bun install --frozen-lockfile
-# Example: build, test, and install Daytona (repeat for boat, gcp, exe, vercel, e2b, instabox, modal)
-(cd providers/compute/daytona && bun test && bun run build)
-sw provider install providers/compute/daytona
+# Install or update directly from the signed Blood provider release feed
+sw provider install daytona
+sw provider update daytona
+
+# Or build from source inside the somewhere-providers checkout with Blood 0.0.28
+(cd ../somewhere-providers/providers/daytona && blood build --release)
+sw provider conform ../somewhere-providers/providers/daytona
+sw provider install ../somewhere-providers/providers/daytona
 ```
+
+Blood provider bundles declare `caps: [.Stdio]` so they communicate strictly over Bundle Protocol 2 stdio pipes inside the daemon's sandbox, with all outbound HTTP and credentials mediated by `sw-broker`. `sw provider install` verifies `SHA256SUMS` and the OpenSSH `sw-bundle` signature before extracting and staging into `~/.local/state/somewhere/bundles/<bundle>/<64-hex>/`.
 
 `swd` keeps running the generation it has until it restarts, and `install` restarts nothing. It prints the generation installed, the one running now and the command that switches:
 
@@ -247,7 +252,7 @@ Store credentials in `~/.config/somewhere/secrets.env` (`0600`, never committed 
 - **Vercel Sandbox:** `VERCEL_TOKEN` (set `team_id` and `project_id` in the instance config in `~/.config/somewhere/config.toml`; non-secret identifiers).
 - **E2B:** `E2B_API_KEY` (used by `sw-broker` for both `api.e2b.app` and `sandbox.e2b.app`; per-sandbox `envd` access tokens remain strictly in provider memory and are never written to receipts).
 - **InstaBox:** `INSTABOX_API_KEY` (an `ibk_` key, sent as `X-API-Key` by `sw-broker` to `https://api.instabox.sh`). Give the key `machines:write`, `machines:delete` and `images:write`. A Free workspace holds one machine in any state, so `allocate` refuses while one exists; delete it first. Free also allows 3 starts a minute, and a resume counts as a start. Private preview port tokens stay in provider memory.
-- **Modal:** Deploy the thin HTTPS REST bridge in `providers/compute/modal/bridge/app.py` once (`modal secret create forge-modal-bridge MODAL_BRIDGE_TOKEN=... && modal deploy providers/compute/modal/bridge/app.py`), configure `[destinations.modal]` with `base = "https://<your-workspace>--forge-modal-bridge-api.modal.run"` in `~/.config/somewhere/config.toml`, and store `MODAL_BRIDGE_TOKEN` in `~/.config/somewhere/secrets.env`. The bridge scales to zero (`$0` idle cost) and lets `sw-broker` mediate all traffic with a single bearer secret while keeping `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` off the bundle process.
+- **Modal:** Deploy the thin HTTPS REST bridge in `somewhere-providers` (`providers/modal/bridge/app.py`) once (`modal secret create forge-modal-bridge MODAL_BRIDGE_TOKEN=... && modal deploy providers/modal/bridge/app.py`), configure `[destinations.modal]` with `base = "https://<your-workspace>--forge-modal-bridge-api.modal.run"` in `~/.config/somewhere/config.toml`, and store `MODAL_BRIDGE_TOKEN` in `~/.config/somewhere/secrets.env`. The bridge scales to zero (`$0` idle cost) and lets `sw-broker` mediate all traffic with a single bearer secret while keeping `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` off the bundle process.
 
 ### Example `config.toml` instance profiles
 
@@ -314,28 +319,20 @@ sw provider bench history daytona
 
 Use this end-to-end checklist when building an external Bundle Protocol 2 compute provider or adding a new bundle under `providers/compute/<kind>/`:
 
-1. **Scaffold the package** with `sw provider new`:
+1. **Scaffold the package** with `sw provider new` (or start a Blood `0.0.28` bundle in `somewhere-providers`):
    ```bash
-   # Out of tree, in a directory of its own:
-   sw provider new /path/to/sw-kind-acme --kind acme --lang ts
-   # In tree, inside a Somewhere checkout:
-   sw provider new providers/compute/acme --kind acme --lang ts --in-tree
+   # Out of tree on the native Rust SDK (sw-sdk):
+   sw provider new /path/to/sw-kind-acme --kind acme --lang rust
    ```
-   Pass `--lang ts` for TypeScript/Bun on [`@somewhere/provider-sdk`](../../sdk/ts/provider-sdk/GUIDE.md) (compiled to a standalone binary with `bun build --compile`) or `--lang rust` (the default) on [`sw-sdk`](../../sdk/rust/GUIDE.md).
-   A TypeScript scaffold has the in-tree layout either way: the kind in `src/provider.ts`, its entrypoint in `src/index.ts`, a passing `bun test` in `test/provider.test.ts`, a `package.json` with `bin`, `scripts.build` and `scripts.test`, and a `tsconfig.json` covering `src` and `test`.
-   Out of tree, it depends on `@somewhere/provider-sdk` by absolute `file:` path and brings its own `@types/bun`.
-   `sw provider new` refuses a directory inside a Somewhere checkout unless you pass `--in-tree`.
-   `--in-tree` takes TypeScript only and a directory at `providers/<family>/<kind>`.
-   The kind then imports the checkout's SDK source by relative path and extends its `tsconfig.json`, as the other in-tree kinds do.
-   It uses the checkout's root `bun install --frozen-lockfile` rather than a `node_modules` of its own.
-2. **Implement `@somewhere/provider-sdk` verbs, economics, and exec hardening**:
-   - Define the provider via `defineComputeProvider` (`verbs`, inline draft 2019-09 `configSchema` without `$ref`, `describe.constraints`, every outbound HTTPS or Unix target in `describe.destinations`, and `economics(cx)` reporting `billing_model`, `hourly_rate_usd`, and live quotas).
-   - Send all outbound traffic through `setup.net.http(...)` or `setup.net.createBrokerFetch(...)` (bundles run in a network-isolated sandbox without ambient environment secrets), forward `cx.key` as the upstream idempotency key on every write, and resolve `lookup(cx, attempted)` from upstream state rather than in-process memory.
-   - Reuse `@somewhere/provider-sdk`'s exec-hardening primitives (`ExecConcurrencyGuard`, `waitForExecReady`, `stageStdinVerified`, `buildStagedScriptRunCommand`, `runDetachedWithDrain`, and `EventualConsistencyCache`) so `allocate`/`start`/`restore` verify `/bin/true` readiness before reporting `running` and large or long-running `run` commands do not truncate or stall.
-   - When the provider serves `"run"`, declare `describe.fileTransfer: true` and wire a `FileTransfer` adapter on the instance (`createBrokerStreamFileTransfer` over `setup.net` streaming when the upstream API exposes binary file endpoints, or `createExecFallbackFileTransfer` for exec-only providers). Never advertise `binary_stream: true` unless bytes actually stream through `sw-broker` (`requestStream` / `downloadInto` / `uploadFrom`), and never call raw `fetch(...)` inside provider source files. Pass the same file endpoint to `wrapCommandWithStdin` as `upload` (`uploadToEndpoint` sends it), so a large stdin, which every `sw machine cp` and `sw fs sync` chunk is, goes in one request and not in 32 KiB execs. An exec call that takes stdin should set `chunksOnStdin`.
+   Non-native provider bundles ship from `somewhere-providers` as signed Blood `0.0.28` bundles built with `blood build --release` and declaring `caps: [.Stdio]`. Native in-tree providers (`apple`, `docker`, `firecracker`, `hostdir`) use [`sw-sdk`](../../sdk/rust/GUIDE.md).
+2. **Implement Bundle Protocol 2 verbs, economics, and brokered egress**:
+   - Declare `verbs`, inline draft 2019-09 `configSchema` without `$ref`, `describe.constraints`, every outbound HTTPS or Unix target in `describe.destinations`, and `economics(cx)` reporting `billing_model`, `hourly_rate_usd`, and live quotas.
+   - Keep Blood bundles restricted to `caps: [.Stdio]` and route all outbound traffic through `sw-broker` (bundles run in a network-isolated sandbox without ambient environment secrets), forward `cx.key` as the upstream idempotency key on every write, and resolve `lookup(cx, attempted)` from upstream state rather than in-process memory.
+   - Verify `/bin/true` readiness before reporting `running` on `allocate`/`start`/`restore`, and avoid buffering large `run` output or stdin into fixed-size exec calls.
+   - When the provider serves `"run"`, declare `describe.fileTransfer: true` and stream bytes through `sw-broker` before advertising `binary_stream: true`.
 3. **Configure `conform.yaml` and pass `sw provider conform`**:
    - Declare `configuration` (plus optional `spec`, `seeded`, `no_partial`, brokered `credentials` environment-variable mappings, and test `roots`) in `conform.yaml`.
-   - Run `sw provider conform <dir>`: builds the bundle executable, writes `manifest.json` and `schemas.json`, and runs `sw-conform` (including `Line::FileTransfer` capability truthfulness, unsafe-path refusal, stopped-machine `NotRunning`, and round-trip integrity) with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
+   - Run `sw provider conform <dir>`: builds the bundle executable (e.g. `blood build --release` in `somewhere-providers` or `cargo build` for `sw-sdk`), writes `manifest.json` and `schemas.json`, and runs `sw-conform` (including `Line::FileTransfer` capability truthfulness, unsafe-path refusal, stopped-machine `NotRunning`, and round-trip integrity) with pipe/broker fault injection and process restarts, recording `target/sw-conform/report.json`.
 4. **Wire cross-lane CLI registration** (required for in-tree providers under `providers/compute/<kind>/` and enforced in `make smoke` by [`checktier_tests.rs`](../../tools/crates/checks/tests/checktier_tests.rs)):
    - Add `<kind>` to `default_machine_username` in [`clients/cli-compute/src/machine/mod.rs`](../../clients/cli-compute/src/machine/mod.rs) (and to `is_local_compute_provider` when `residency: "local"` and allocatable).
    - An out-of-tree kind needs no CLI change: `sw machine inspect` shows its user as `-`, and `sw` builds no SSH target for it, rather than guess a user.

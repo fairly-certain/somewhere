@@ -24,9 +24,9 @@ use crate::provider::sign::{
 use crate::test_mock::SchemaMockDaemon;
 
 #[derive(Debug, Default)]
-struct FakeSshKeygenRunner {
-    calls: Mutex<Vec<CommandSpec>>,
-    verify_ok: bool,
+pub(super) struct FakeSshKeygenRunner {
+    pub(super) calls: Mutex<Vec<CommandSpec>>,
+    pub(super) verify_ok: bool,
 }
 
 impl CommandRunner for FakeSshKeygenRunner {
@@ -73,7 +73,7 @@ impl CommandRunner for FakeSshKeygenRunner {
     }
 }
 
-fn test_ctx<'a>(
+pub(super) fn test_ctx<'a>(
     dir: &std::path::Path,
     runner: Arc<dyn CommandRunner>,
     stdin: &'a mut dyn std::io::Read,
@@ -102,7 +102,7 @@ fn test_ctx<'a>(
     }
 }
 
-fn write_bundle(dir: &std::path::Path, bundle_id: &str, version: &str) -> String {
+pub(super) fn write_bundle(dir: &std::path::Path, bundle_id: &str, version: &str) -> String {
     std::fs::create_dir_all(dir).expect("mkdir bundle");
     let exe = dir.join(format!("{bundle_id}-kind"));
     let bytes = format!("#!/bin/sh\necho {bundle_id}:{version}\n").into_bytes();

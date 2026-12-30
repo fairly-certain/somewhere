@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::netd_wire::{NetdReasonCode, NetdSessionStats, NetdSyntheticPlan};
 use crate::profiles::LiveProfileStatus;
 
 /// Canonical `sw-netd` wire protocol identifier returned by `GET /v1/hello`.
@@ -25,6 +26,8 @@ pub struct NetdHello {
     pub protocol: String,
     #[serde(default)]
     pub daemon_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic_plan: Option<NetdSyntheticPlan>,
     #[serde(default)]
     pub seq: u64,
     #[serde(default)]
@@ -36,6 +39,7 @@ pub struct NetdHello {
 /// Strictly secret-free, persistable profile metadata on `sw.net.v1`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetdProfileMeta {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     pub driver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +113,17 @@ pub struct NetdErrorBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
+}
+
+impl NetdErrorBody {
+    /// Parses `self.code` into the closed `sw.net.v1` [`NetdReasonCode`] enum when known.
+    #[must_use]
+    pub fn parsed_code(&self) -> Option<NetdReasonCode> {
+        NetdReasonCode::parse(&self.code)
+    }
 }
 
 /// Live session status paired with persistable [`NetdProfileMeta`].
@@ -134,8 +148,8 @@ pub struct NetdProfileStatus {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub pushed_dns: Vec<String>,
-    #[serde(default)]
-    pub stats: Value,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub stats: NetdSessionStats,
 }
 
 /// Single-use, attempt-bound interactive authentication challenge.
@@ -156,6 +170,10 @@ pub struct NetdChallenge {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expires_at: String,
 }
 
 /// Immutable per-sandbox data-plane uplink grant returned by `sw-netd`.
@@ -186,6 +204,10 @@ pub struct NetdUplinkGrant {
     pub allow_diagnostic_addrs: Vec<String>,
     #[serde(default)]
     pub reject_quic: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 /// Request payload for `POST /v1/uplinks`.
@@ -223,6 +245,8 @@ pub struct NetdCreateUplinkRequest {
 pub struct NetdDnsRule {
     #[serde(rename = "pattern", alias = "suffix")]
     pub suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical: Option<String>,
     #[serde(
         rename = "kind",
         alias = "mode",
@@ -254,6 +278,8 @@ pub struct NetdGatewayStatus {
     pub verification: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 /// Full control-plane snapshot returned by `GET /v1/status`.
@@ -269,6 +295,8 @@ pub struct NetdStatus {
     pub dns_revision: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub profiles: Vec<NetdProfileStatus>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub dns_rules: Vec<NetdDnsRule>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub challenges: Vec<NetdChallenge>,
     #[serde(default, deserialize_with = "null_as_default")]

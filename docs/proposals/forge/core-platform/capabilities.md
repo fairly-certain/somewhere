@@ -6,7 +6,7 @@ The daemon registry supplies capability descriptors, including input and output 
 
 ## Module lifecycle
 
-Bundle Protocol 2 defines registration and invocation at the daemon boundary. See the [provider SDK](../../../../sdk/ts/provider-sdk/GUIDE.md) and the [wire contract](../../../../contract/README.md).
+Bundle Protocol 2 defines registration and invocation at the daemon boundary. See the [Rust provider SDK](../../../../sdk/rust/GUIDE.md) and the [wire contract](../../../../contract/README.md).
 
 ## The protocol edge
 

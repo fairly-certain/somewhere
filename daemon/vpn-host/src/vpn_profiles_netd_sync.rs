@@ -623,7 +623,7 @@ mod tests {
                         },
                         state: "connected".into(),
                         session_id: Some("sess-1".into()),
-                        stats: json!({}),
+                        stats: Default::default(),
                         ..NetdProfileStatus::default()
                     };
                     let snap = NetdStatus {
@@ -632,6 +632,7 @@ mod tests {
                         policy_rev: 1,
                         dns_revision: 1,
                         profiles: vec![prof],
+                        dns_rules: Vec::new(),
                         challenges: Vec::new(),
                         uplinks: Vec::new(),
                         gateway: Default::default(),
@@ -652,7 +653,7 @@ mod tests {
                             ..NetdProfileMeta::default()
                         },
                         state: "connected".into(),
-                        stats: json!({}),
+                        stats: Default::default(),
                         ..NetdProfileStatus::default()
                     };
                     return Ok(HttpResponse {
@@ -671,7 +672,7 @@ mod tests {
                             ..NetdProfileMeta::default()
                         },
                         state: "connected".into(),
-                        stats: json!({}),
+                        stats: Default::default(),
                         ..NetdProfileStatus::default()
                     };
                     return Ok(HttpResponse {

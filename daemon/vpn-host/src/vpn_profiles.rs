@@ -1002,6 +1002,7 @@ mod tests {
                             policy_rev: 1,
                             dns_revision: 1,
                             profiles,
+                            dns_rules: Vec::new(),
                             challenges: Vec::new(),
                             uplinks: Vec::new(),
                             gateway: Default::default(),
@@ -1030,7 +1031,7 @@ mod tests {
                         let status = sw_vpn_types::NetdProfileStatus {
                             meta,
                             state: "disconnected".into(),
-                            stats: json!({}),
+                            stats: Default::default(),
                             ..sw_vpn_types::NetdProfileStatus::default()
                         };
                         profiles.insert(id.to_owned(), status.clone());
@@ -1171,6 +1172,7 @@ mod tests {
                             policy_rev: 1,
                             dns_revision: 1,
                             profiles: Vec::new(),
+                            dns_rules: Vec::new(),
                             challenges: Vec::new(),
                             uplinks: Vec::new(),
                             gateway: Default::default(),
@@ -1205,7 +1207,7 @@ mod tests {
                             body: serde_json::to_vec(&sw_vpn_types::NetdProfileStatus {
                                 meta: upsert.meta,
                                 state: "disconnected".into(),
-                                stats: json!({}),
+                                stats: Default::default(),
                                 ..sw_vpn_types::NetdProfileStatus::default()
                             })
                             .expect("status json"),

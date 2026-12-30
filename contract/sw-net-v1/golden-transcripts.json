@@ -1,0 +1,648 @@
+{
+  "version": "sw.net.v1",
+  "description": "Shared declarative golden wire transcripts for sw.net.v1 parity across Go (sw-netd), Rust (somewhere-net), and TypeScript (@somewhere/net-client).",
+  "transcripts": [
+    {
+      "id": "hello_and_status",
+      "description": "GET /v1/hello and GET /v1/status return canonical sw.net.v1 metadata and RFC 2544 synthetic plan.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "get_hello",
+          "request": {
+            "method": "GET",
+            "path": "/v1/hello"
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "protocol": "sw.net.v1",
+              "synthetic_plan.supernet": "198.18.0.0/15",
+              "synthetic_plan.local_advertised": "198.18.0.0/17",
+              "synthetic_plan.local_slot_count": 8,
+              "synthetic_plan.local_slot_prefix_bits": 20,
+              "synthetic_plan.cloud_advertised": "198.18.128.0/17",
+              "synthetic_plan.host_local": "198.19.0.0/16",
+              "synthetic_plan.host_local_slice_count": 64,
+              "synthetic_plan.host_local_slice_bits": 22,
+              "synthetic_plan.usable_per_slice": 1022
+            },
+            "json_non_empty_strings": ["daemon_instance_id"],
+            "json_present": ["drivers", "seq", "policy_rev"]
+          }
+        },
+        {
+          "name": "get_status",
+          "request": {
+            "method": "GET",
+            "path": "/v1/status"
+          },
+          "expect": {
+            "status": 200,
+            "json_non_empty_strings": ["daemon_instance_id", "gateway.verification"],
+            "json_present": ["seq", "policy_rev", "profiles", "dns_rules", "uplinks", "challenges", "gateway"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "profile_upsert_idempotency",
+      "description": "PUT /v1/profiles/{id} with Idempotency-Key replays cached response on exact repeat and rejects mismatched body with HTTP 409 SW_NET_IDEMPOTENCY_MISMATCH.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "upsert_initial_with_idempotency_key",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/corp-proxy",
+            "headers": {
+              "Idempotency-Key": "idem-profile-001"
+            },
+            "body": {
+              "driver": "proxy",
+              "mode": "socks5",
+              "endpoint": "socks5://127.0.0.1:1080",
+              "domains": ["corp.example"]
+            }
+          },
+          "expect": {
+            "status": 200,
+            "absent_headers": ["Idempotency-Replayed"],
+            "json_equals": {
+              "meta.id": "corp-proxy",
+              "meta.driver": "proxy",
+              "meta.mode": "socks5",
+              "meta.dns_mode": "split",
+              "meta.revision": 1,
+              "state": "disconnected"
+            },
+            "json_present": ["stats"]
+          }
+        },
+        {
+          "name": "upsert_exact_replay",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/corp-proxy",
+            "headers": {
+              "Idempotency-Key": "idem-profile-001"
+            },
+            "body": {
+              "driver": "proxy",
+              "mode": "socks5",
+              "endpoint": "socks5://127.0.0.1:1080",
+              "domains": ["corp.example"]
+            }
+          },
+          "expect": {
+            "status": 200,
+            "headers": {
+              "Idempotency-Replayed": "true"
+            },
+            "json_equals": {
+              "meta.id": "corp-proxy",
+              "meta.driver": "proxy",
+              "meta.revision": 1,
+              "state": "disconnected"
+            }
+          }
+        },
+        {
+          "name": "upsert_idempotency_key_mismatch",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/corp-proxy",
+            "headers": {
+              "Idempotency-Key": "idem-profile-001"
+            },
+            "body": {
+              "driver": "proxy",
+              "mode": "socks5",
+              "endpoint": "socks5://127.0.0.1:1081",
+              "domains": ["corp.example"]
+            }
+          },
+          "expect": {
+            "status": 409,
+            "json_equals": {
+              "error.code": "SW_NET_IDEMPOTENCY_MISMATCH"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "profile_optimistic_concurrency",
+      "description": "Optimistic concurrency expected_revision mismatch returns HTTP 409 SW_NET_CONFLICT, while matching revision advances revision.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "upsert_stale_expected_revision",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/corp-proxy",
+            "body": {
+              "driver": "proxy",
+              "mode": "socks5",
+              "endpoint": "socks5://127.0.0.1:1080",
+              "domains": ["corp.example"],
+              "expected_revision": 99
+            }
+          },
+          "expect": {
+            "status": 409,
+            "json_equals": {
+              "error.code": "SW_NET_CONFLICT"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        },
+        {
+          "name": "upsert_matching_expected_revision",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/corp-proxy",
+            "body": {
+              "driver": "proxy",
+              "mode": "socks5",
+              "endpoint": "socks5://127.0.0.1:1082",
+              "domains": ["corp.example"],
+              "expected_revision": 1
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "meta.id": "corp-proxy",
+              "meta.revision": 2,
+              "state": "disconnected"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "profile_secret_in_config_rejected",
+      "description": "Inline secrets (private_key in ProfileMeta.config) are rejected with HTTP 400 SW_NET_SECRET_IN_CONFIG without echoing the secret value.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "reject_inline_private_key",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/bad-secret-profile",
+            "body": {
+              "driver": "wireguard",
+              "config": {
+                "private_key": "SENTINEL-INLINE-WG-PRIVKEY-DO-NOT-ECHO"
+              }
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_SECRET_IN_CONFIG"
+            },
+            "json_non_empty_strings": ["error.message"],
+            "body_not_contains": ["SENTINEL-INLINE-WG-PRIVKEY-DO-NOT-ECHO"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "challenge_error_contracts",
+      "description": "Challenge supply rejects missing attempt_id with HTTP 400 SW_NET_INVALID_ARGUMENT and unknown/stale challenge or wrong attempt_id with HTTP 410 SW_NET_CHALLENGE_EXPIRED without echoing secrets.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "supply_missing_attempt_id",
+          "request": {
+            "method": "POST",
+            "path": "/v1/challenges/ch-missing-attempt/supply",
+            "body": {
+              "attempt_id": "",
+              "secrets": {
+                "totp": "SENTINEL-OTP-MISSING-ATTEMPT"
+              }
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_INVALID_ARGUMENT"
+            },
+            "json_non_empty_strings": ["error.message"],
+            "body_not_contains": ["SENTINEL-OTP-MISSING-ATTEMPT"]
+          }
+        },
+        {
+          "name": "supply_unknown_challenge_with_attempt_id",
+          "request": {
+            "method": "POST",
+            "path": "/v1/challenges/ch-nonexistent/supply",
+            "body": {
+              "attempt_id": "att-wrong-000",
+              "secrets": {
+                "totp": "SENTINEL-OTP-UNKNOWN-CHALLENGE"
+              }
+            }
+          },
+          "expect": {
+            "status": 410,
+            "json_equals": {
+              "error.code": "SW_NET_CHALLENGE_EXPIRED"
+            },
+            "json_non_empty_strings": ["error.message"],
+            "body_not_contains": ["SENTINEL-OTP-UNKNOWN-CHALLENGE"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "challenge_single_use_lifecycle",
+      "description": "Single-use challenge rejects empty attempt_id (400) and wrong attempt_id (410) without consuming, succeeds once (200), and rejects replay with HTTP 409 SW_NET_CHALLENGE_CONSUMED.",
+      "targets": ["fake"],
+      "seed_challenges": [
+        {
+          "id": "ch-golden-001",
+          "profile_id": "corp-proxy",
+          "attempt_id": "att-golden-001",
+          "kind": "totp",
+          "prompt": "Enter MFA TOTP code"
+        }
+      ],
+      "steps": [
+        {
+          "name": "list_seeded_challenge",
+          "request": {
+            "method": "GET",
+            "path": "/v1/challenges"
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "challenges.0.id": "ch-golden-001",
+              "challenges.0.profile_id": "corp-proxy",
+              "challenges.0.attempt_id": "att-golden-001",
+              "challenges.0.kind": "totp"
+            }
+          }
+        },
+        {
+          "name": "supply_empty_attempt_id_does_not_consume",
+          "request": {
+            "method": "POST",
+            "path": "/v1/challenges/ch-golden-001/supply",
+            "body": {
+              "attempt_id": "",
+              "profile_id": "corp-proxy",
+              "secrets": {
+                "totp": "SENTINEL-OTP-EMPTY-001"
+              }
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_INVALID_ARGUMENT"
+            },
+            "body_not_contains": ["SENTINEL-OTP-EMPTY-001"]
+          }
+        },
+        {
+          "name": "supply_wrong_attempt_id_does_not_consume",
+          "request": {
+            "method": "POST",
+            "path": "/v1/challenges/ch-golden-001/supply",
+            "body": {
+              "attempt_id": "att-wrong-999",
+              "profile_id": "corp-proxy",
+              "secrets": {
+                "totp": "SENTINEL-OTP-WRONG-002"
+              }
+            }
+          },
+          "expect": {
+            "status": 410,
+            "json_equals": {
+              "error.code": "SW_NET_CHALLENGE_EXPIRED"
+            },
+            "body_not_contains": ["SENTINEL-OTP-WRONG-002"]
+          }
+        },
+        {
+          "name": "supply_valid_single_use",
+          "request": {
+            "method": "POST",
+            "path": "/v1/challenges/ch-golden-001/supply",
+            "body": {
+              "attempt_id": "att-golden-001",
+              "profile_id": "corp-proxy",
+              "secrets": {
+                "totp": "SENTINEL-OTP-VALID-003"
+              }
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "ok": true,
+              "challenge_id": "ch-golden-001"
+            },
+            "body_not_contains": ["SENTINEL-OTP-VALID-003"]
+          }
+        },
+        {
+          "name": "supply_replay_consumed_rejected",
+          "request": {
+            "method": "POST",
+            "path": "/v1/challenges/ch-golden-001/supply",
+            "body": {
+              "attempt_id": "att-golden-001",
+              "profile_id": "corp-proxy",
+              "secrets": {
+                "totp": "SENTINEL-OTP-REPLAY-004"
+              }
+            }
+          },
+          "expect": {
+            "status": 409,
+            "json_equals": {
+              "error.code": "SW_NET_CHALLENGE_CONSUMED"
+            },
+            "json_non_empty_strings": ["error.message"],
+            "body_not_contains": ["SENTINEL-OTP-REPLAY-004"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "events_snapshot_reset",
+      "description": "GET /v1/events?instance_id=wrong-id&after=0 emits snapshot_reset as the first NDJSON frame with full daemon status.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "events_wrong_instance_id_triggers_snapshot_reset",
+          "request": {
+            "method": "GET",
+            "path": "/v1/events?instance_id=wrong-id&after=0",
+            "ndjson_first_frame": true
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "type": "snapshot_reset"
+            },
+            "json_non_empty_strings": ["instance_id", "at", "status.daemon_instance_id"],
+            "json_present": ["seq", "status.profiles", "status.dns_rules", "status.uplinks", "status.challenges", "status.gateway"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "uplink_lifecycle_and_double_delete",
+      "description": "POST /v1/uplinks creates a scoped grant (201), DELETE /v1/uplinks/{id} revokes it (200), and a second DELETE returns HTTP 404 SW_NET_NOT_FOUND.",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "create_uplink",
+          "request": {
+            "method": "POST",
+            "path": "/v1/uplinks",
+            "body": {
+              "uplink_id": "sandbox-golden-1",
+              "profile_id": "corp-proxy",
+              "allow_hosts": ["api.corp.example"],
+              "ttl_seconds": 300
+            }
+          },
+          "expect": {
+            "status": 201,
+            "json_equals": {
+              "uplink_id": "sandbox-golden-1",
+              "profile_id": "corp-proxy"
+            },
+            "json_non_empty_strings": ["socket_path", "created_at", "expires_at"]
+          }
+        },
+        {
+          "name": "revoke_uplink_first",
+          "request": {
+            "method": "DELETE",
+            "path": "/v1/uplinks/sandbox-golden-1"
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "revoked": true,
+              "uplink_id": "sandbox-golden-1"
+            }
+          }
+        },
+        {
+          "name": "revoke_uplink_double_delete_not_found",
+          "request": {
+            "method": "DELETE",
+            "path": "/v1/uplinks/sandbox-golden-1"
+          },
+          "expect": {
+            "status": 404,
+            "json_equals": {
+              "error.code": "SW_NET_NOT_FOUND"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "phase2_hardened_contracts",
+      "description": "Phase 2 hardened contracts verified across fake engines and live sw-netd (unknown-field rejection, mandatory uplink profile_id + allowlist, fail-closed disconnected DNS resolve, after>0 without instance_id snapshot_reset, honest gateway verify).",
+      "targets": ["fake", "live"],
+      "steps": [
+        {
+          "name": "reject_unknown_json_field_on_profile_upsert",
+          "request": {
+            "method": "PUT",
+            "path": "/v1/profiles/strict-unknown-check",
+            "body": {
+              "driver": "proxy",
+              "unexpected_extra_field": true
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_INVALID_ARGUMENT"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        },
+        {
+          "name": "reject_uplink_without_allowlist",
+          "request": {
+            "method": "POST",
+            "path": "/v1/uplinks",
+            "body": {
+              "uplink_id": "no-allowlist-up",
+              "profile_id": "corp-proxy"
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_INVALID_ARGUMENT"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        },
+        {
+          "name": "reject_uplink_without_profile_id",
+          "request": {
+            "method": "POST",
+            "path": "/v1/uplinks",
+            "body": {
+              "uplink_id": "no-profile-up",
+              "profile_id": "",
+              "allow_hosts": ["api.corp.example"]
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_INVALID_ARGUMENT"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        },
+        {
+          "name": "dns_resolve_disconnected_profile_returns_tunnel_down",
+          "request": {
+            "method": "POST",
+            "path": "/v1/dns/resolve",
+            "body": {
+              "qname": "api.corp.example",
+              "qtype": "A",
+              "profile_id": "corp-proxy"
+            }
+          },
+          "expect": {
+            "status": 503,
+            "json_equals": {
+              "error.code": "SW_NET_TUNNEL_DOWN",
+              "error.profile_id": "corp-proxy"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        },
+        {
+          "name": "dns_resolve_invalid_qtype_rejected",
+          "request": {
+            "method": "POST",
+            "path": "/v1/dns/resolve",
+            "body": {
+              "qname": "api.corp.example",
+              "qtype": "MX",
+              "profile_id": "corp-proxy"
+            }
+          },
+          "expect": {
+            "status": 400,
+            "json_equals": {
+              "error.code": "SW_NET_INVALID_ARGUMENT"
+            },
+            "json_non_empty_strings": ["error.message"]
+          }
+        },
+        {
+          "name": "events_after_without_instance_id_triggers_snapshot_reset",
+          "request": {
+            "method": "GET",
+            "path": "/v1/events?after=5",
+            "ndjson_first_frame": true
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "type": "snapshot_reset"
+            },
+            "json_non_empty_strings": ["instance_id", "at", "status.daemon_instance_id"]
+          }
+        },
+        {
+          "name": "gateway_verify_reports_honest_unverified",
+          "request": {
+            "method": "POST",
+            "path": "/v1/gateway/verify"
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "verification": "unverified"
+            },
+            "json_non_empty_strings": ["checked_at"],
+            "json_present": ["checks"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "dns_resolve_connected_noerror",
+      "description": "Connected profile DNS resolve returns canonical NOERROR with AuthToken across FakeNetEngine and MockNetServer.",
+      "targets": ["fake"],
+      "steps": [
+        {
+          "name": "connect_corp_proxy_for_dns",
+          "request": {
+            "method": "POST",
+            "path": "/v1/profiles/corp-proxy/connect",
+            "body": {}
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "profile.meta.id": "corp-proxy",
+              "profile.state": "connected"
+            }
+          }
+        },
+        {
+          "name": "dns_resolve_returns_canonical_noerror",
+          "request": {
+            "method": "POST",
+            "path": "/v1/dns/resolve",
+            "body": {
+              "qname": "api.corp.example",
+              "qtype": "A",
+              "profile_id": "corp-proxy"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "canonical_qname": "api.corp.example",
+              "qtype": "A",
+              "rcode": "NOERROR"
+            },
+            "json_present": ["token"]
+          }
+        },
+        {
+          "name": "disconnect_corp_proxy_after_dns",
+          "request": {
+            "method": "POST",
+            "path": "/v1/profiles/corp-proxy/disconnect"
+          },
+          "expect": {
+            "status": 200,
+            "json_equals": {
+              "profile.meta.id": "corp-proxy",
+              "profile.state": "disconnected"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

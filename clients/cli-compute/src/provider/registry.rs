@@ -15,6 +15,10 @@ use crate::helpers::{
     key_arg, no_wait_arg, parse_optional_duration, render_operation_outcome, resolve_config_path,
     submit_intent_cmd, write_line, write_structured,
 };
+use crate::provider::feed::{first_party_bundle_id, is_first_party_blood_provider};
+use crate::provider::install_fs::{
+    bundles_root, copy_generation_dir_files, read_current_target, rotate_previous_dir,
+};
 use crate::provider::sign::{
     CONFORMANCE_FILE, bundle_generation_digest, config_dir_of, is_lower_hex_64, is_sha256_prefixed,
     sha256_hex, validate_bundle_id,
@@ -178,12 +182,18 @@ pub(crate) fn cmd_rollback(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<
         .trim();
     validate_bundle_id(bundle)?;
     if sub.get_flag("offline") {
-        return Err(CliError::new(
-            "SW_MODULE_UPGRADE_OFFLINE_UNSUPPORTED",
-            format!(
-                "offline rollback for {bundle:?} is not supported here; omit --offline to roll back via swd"
-            ),
-        ));
+        let target_gen = sub
+            .get_one::<String>("target-generation")
+            .map(|s| s.trim().to_owned());
+        if let Some(ref tg) = target_gen
+            && !is_sha256_prefixed(tg)
+        {
+            return Err(CliError::new(
+                "SW_USAGE",
+                format!("--target-generation {tg:?} must be sha256:<64 lowercase hex>"),
+            ));
+        }
+        return rollback_offline(ctx, bundle, target_gen.as_deref());
     }
 
     let mut args = serde_json::Map::new();
@@ -455,3 +465,98 @@ fn locked_bundle_from_dir(dir: &Path, expected_id: &str) -> CliResult<LockedBund
 #[cfg(test)]
 #[path = "registry_tests.rs"]
 mod tests;
+
+fn rollback_offline(
+    ctx: &mut CliCtx<'_>,
+    bundle: &str,
+    target_generation: Option<&str>,
+) -> CliResult<()> {
+    let resolved = if bundles_root(ctx).join(bundle).is_dir() {
+        bundle.to_owned()
+    } else if is_first_party_blood_provider(bundle) {
+        first_party_bundle_id(bundle)
+    } else {
+        bundle.to_owned()
+    };
+    let bundle_dir = bundles_root(ctx).join(&resolved);
+    let prev_dir = bundle_dir.join(".previous");
+    let prev_meta = std::fs::symlink_metadata(&prev_dir).map_err(|_| {
+        CliError::new(
+            "SW_MODULE_UPGRADE_NO_PREVIOUS",
+            format!("no previous generation stored for bundle {resolved:?}"),
+        )
+    })?;
+    if prev_meta.file_type().is_symlink() || !prev_meta.file_type().is_dir() {
+        return Err(CliError::new(
+            "SW_BUNDLE_INVALID",
+            format!("{} is not a regular directory", prev_dir.display()),
+        ));
+    }
+    let locked = locked_bundle_from_dir(&prev_dir, &resolved)?;
+    if let Some(want) = target_generation
+        && locked.bundle_generation != want
+    {
+        return Err(CliError::new(
+            "SW_MODULE_UPGRADE_DIGEST_MISMATCH",
+            format!(
+                "previous generation {} does not match --target-generation {want}",
+                locked.bundle_generation
+            ),
+        ));
+    }
+    let slot = locked
+        .bundle_generation
+        .strip_prefix("sha256:")
+        .unwrap_or(&locked.bundle_generation)
+        .to_owned();
+    if !is_lower_hex_64(&slot) {
+        return Err(CliError::new(
+            "SW_BUNDLE_INVALID",
+            format!(
+                "invalid previous generation digest {:?}",
+                locked.bundle_generation
+            ),
+        ));
+    }
+    let target_slot_dir = bundle_dir.join(&slot);
+    if !target_slot_dir.is_dir() {
+        copy_generation_dir_files(&prev_dir, &target_slot_dir)?;
+    }
+    let prior_current = read_current_target(&bundle_dir).filter(|(name, _)| name != &slot);
+    if let Some((_, ref cur_dir)) = prior_current {
+        rotate_previous_dir(&bundle_dir, cur_dir)?;
+    }
+    write_atomic(
+        &bundle_dir.join(BUNDLE_CURRENT_FILE),
+        format!("{slot}\n").as_bytes(),
+        0o600,
+        0o750,
+    )?;
+    #[derive(serde::Serialize)]
+    struct OfflineRollbackReport {
+        bundle: String,
+        version: String,
+        generation: String,
+        current_slot: String,
+        previous_slot: Option<String>,
+        status: &'static str,
+    }
+    let report = OfflineRollbackReport {
+        bundle: resolved,
+        version: locked.version,
+        generation: locked.bundle_generation,
+        current_slot: slot,
+        previous_slot: prior_current.map(|(name, _)| name),
+        status: "rolled_back",
+    };
+    if ctx.opts.format.is_structured() {
+        return write_structured(ctx, &report);
+    }
+    write_line(
+        &mut *ctx.io.stdout,
+        format!(
+            "Rolled back {} offline to {} ({}).",
+            report.bundle, report.version, report.generation,
+        ),
+    )
+}

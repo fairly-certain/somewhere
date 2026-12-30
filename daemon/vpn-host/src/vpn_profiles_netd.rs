@@ -704,6 +704,7 @@ mod tests {
                         policy_rev: 1,
                         dns_revision: 1,
                         profiles: st.profiles.values().cloned().collect(),
+                        dns_rules: Vec::new(),
                         challenges: st.challenges.clone(),
                         uplinks: Vec::new(),
                         gateway: Default::default(),
@@ -753,7 +754,7 @@ mod tests {
                             .map_or_else(|| "disconnected".into(), |p| p.state.clone()),
                         session_id: prev.as_ref().and_then(|p| p.session_id.clone()),
                         attempt_id: prev.as_ref().and_then(|p| p.attempt_id.clone()),
-                        stats: json!({}),
+                        stats: Default::default(),
                         ..NetdProfileStatus::default()
                     };
                     st.profiles.insert(id.to_owned(), status.clone());
@@ -821,6 +822,7 @@ mod tests {
                             kind: "totp".into(),
                             prompt: "Enter 6-digit authenticator code:".into(),
                             url: Some("https://sso.corp.example/verify".into()),
+                            ..NetdChallenge::default()
                         });
                     }
                     return Ok(ok_json(&json!({

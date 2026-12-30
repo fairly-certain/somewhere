@@ -2,6 +2,7 @@
 
 pub(crate) mod allowance;
 pub(crate) mod conform;
+pub(crate) mod feed;
 pub(crate) mod format;
 pub(crate) mod hash;
 pub(crate) mod install;
@@ -14,6 +15,10 @@ pub(crate) mod sign;
 #[cfg(test)]
 #[path = "conform_tests.rs"]
 mod conform_tests;
+
+#[cfg(test)]
+#[path = "feed_tests.rs"]
+mod feed_tests;
 
 use clap::{ArgMatches, Command};
 use sw_client_cli_core::context::CliCtx;

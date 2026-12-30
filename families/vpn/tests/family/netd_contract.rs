@@ -818,12 +818,14 @@ async fn netd_client_uplinks_dns_rules_delete_and_error_envelopes() {
                     mode: "suffix".into(),
                     owner_profile_id: Some("work".into()),
                     priority: 100,
+                    ..NetdDnsRule::default()
                 },
                 NetdDnsRule {
                     suffix: "*.corp.example".into(),
                     mode: "suffix".into(),
                     owner_profile_id: Some("work".into()),
                     priority: 90,
+                    ..NetdDnsRule::default()
                 },
             ],
             Some(8),

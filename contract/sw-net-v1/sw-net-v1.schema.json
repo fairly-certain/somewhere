@@ -1,0 +1,691 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://somewhere.dev/schemas/sw-net-v1.schema.json",
+  "title": "somewhere-net sw.net.v1 Wire Protocol Schema",
+  "description": "Canonical JSON Schema (Draft 2020-12) for sw.net.v1 control requests, responses, NDJSON events, UDP error frames, and SW_NET_* error envelopes.",
+  "type": "object",
+  "anyOf": [
+    { "$ref": "#/$defs/HelloResponse" },
+    { "$ref": "#/$defs/StatusResponse" },
+    { "$ref": "#/$defs/ProfileListResponse" },
+    { "$ref": "#/$defs/ProfileStatus" },
+    { "$ref": "#/$defs/UpsertProfileRequest" },
+    { "$ref": "#/$defs/DeleteProfileResponse" },
+    { "$ref": "#/$defs/ConnectRequest" },
+    { "$ref": "#/$defs/ConnectResponse" },
+    { "$ref": "#/$defs/DisconnectRequest" },
+    { "$ref": "#/$defs/DisconnectResponse" },
+    { "$ref": "#/$defs/ChallengeListResponse" },
+    { "$ref": "#/$defs/Challenge" },
+    { "$ref": "#/$defs/SupplyChallengeRequest" },
+    { "$ref": "#/$defs/SupplyChallengeResponse" },
+    { "$ref": "#/$defs/DNSRulesResponse" },
+    { "$ref": "#/$defs/ReplaceDNSRulesRequest" },
+    { "$ref": "#/$defs/DNSResolveRequest" },
+    { "$ref": "#/$defs/DNSResolveResponse" },
+    { "$ref": "#/$defs/UplinkListResponse" },
+    { "$ref": "#/$defs/UplinkGrant" },
+    { "$ref": "#/$defs/CreateUplinkRequest" },
+    { "$ref": "#/$defs/RevokeUplinkResponse" },
+    { "$ref": "#/$defs/DialRequest" },
+    { "$ref": "#/$defs/GatewayStatus" },
+    { "$ref": "#/$defs/GatewayReconcileRequest" },
+    { "$ref": "#/$defs/GatewayVerifyResponse" },
+    { "$ref": "#/$defs/Event" },
+    { "$ref": "#/$defs/ErrorEnvelope" }
+  ],
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",
+      "description": "Strict root-helper confined identifier (1..63 chars)."
+    },
+    "ReasonCode": {
+      "type": "string",
+      "enum": [
+        "SW_NET_AUTH_REQUIRED",
+        "SW_NET_CHALLENGE_EXPIRED",
+        "SW_NET_CHALLENGE_CONSUMED",
+        "SW_NET_SECRET_IN_CONFIG",
+        "SW_NET_TUNNEL_DOWN",
+        "SW_NET_LEAK_BLOCKED",
+        "SW_NET_POLICY_DENIED",
+        "SW_NET_DNS_CONFLICT",
+        "SW_NET_DRIVER_UNSUPPORTED",
+        "SW_NET_HELPER_REQUIRED",
+        "SW_NET_SLICE_EXHAUSTED",
+        "SW_NET_MAPPING_EXHAUSTED",
+        "SW_NET_UNAUTHORIZED_PEER",
+        "SW_NET_CONFLICT",
+        "SW_NET_IDEMPOTENCY_MISMATCH",
+        "SW_NET_MTU_EXCEEDED",
+        "SW_NET_NOT_FOUND",
+        "SW_NET_INVALID_ARGUMENT",
+        "SW_NET_AUTH_FAILED",
+        "SW_NET_ENDPOINT_UNRESOLVED",
+        "SW_NET_SERVER_UNREACHABLE",
+        "SW_NET_TUNNEL_SETUP_FAILED",
+        "SW_NET_CERTIFICATE_INVALID"
+      ]
+    },
+    "NetError": {
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/ReasonCode" },
+        "message": { "type": "string" },
+        "profile_id": { "type": "string" },
+        "challenge_id": { "type": "string" },
+        "next_action": { "type": "string" }
+      }
+    },
+    "ErrorEnvelope": {
+      "type": "object",
+      "required": ["error"],
+      "additionalProperties": false,
+      "properties": {
+        "error": { "$ref": "#/$defs/NetError" }
+      }
+    },
+    "ValidationLevel": {
+      "type": "string",
+      "enum": [
+        "real_handshake",
+        "framed_loopback",
+        "enroll_only",
+        "unverified"
+      ]
+    },
+    "DriverCapabilities": {
+      "type": "object",
+      "required": ["tcp", "udp", "dns_udp", "dns_tcp", "ipv6", "numeric_dial", "inner_mtu", "validation"],
+      "additionalProperties": false,
+      "properties": {
+        "tcp": { "type": "boolean" },
+        "udp": { "type": "boolean" },
+        "dns_udp": { "type": "boolean" },
+        "dns_tcp": { "type": "boolean" },
+        "ipv6": { "type": "boolean" },
+        "numeric_dial": { "type": "boolean" },
+        "inner_mtu": { "type": "integer", "minimum": 0 },
+        "validation": { "$ref": "#/$defs/ValidationLevel" },
+        "supported_modes": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "SyntheticPlan": {
+      "type": "object",
+      "required": [
+        "supernet",
+        "local_advertised",
+        "local_slot_count",
+        "local_slot_prefix_bits",
+        "cloud_advertised",
+        "host_local",
+        "host_local_slice_count",
+        "host_local_slice_bits",
+        "usable_per_slice"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "supernet": { "type": "string", "const": "198.18.0.0/15" },
+        "local_advertised": { "type": "string", "const": "198.18.0.0/17" },
+        "local_slot_count": { "type": "integer", "const": 8 },
+        "local_slot_prefix_bits": { "type": "integer", "const": 20 },
+        "cloud_advertised": { "type": "string", "const": "198.18.128.0/17" },
+        "host_local": { "type": "string", "const": "198.19.0.0/16" },
+        "host_local_slice_count": { "type": "integer", "const": 64 },
+        "host_local_slice_bits": { "type": "integer", "const": 22 },
+        "usable_per_slice": { "type": "integer", "const": 1022 }
+      }
+    },
+    "HelloResponse": {
+      "type": "object",
+      "required": ["protocol", "daemon_instance_id", "synthetic_plan", "drivers", "seq", "policy_rev"],
+      "additionalProperties": false,
+      "properties": {
+        "protocol": { "type": "string", "const": "sw.net.v1" },
+        "daemon_instance_id": { "type": "string", "minLength": 1 },
+        "synthetic_plan": { "$ref": "#/$defs/SyntheticPlan" },
+        "drivers": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/DriverCapabilities" }
+        },
+        "seq": { "type": "integer", "minimum": 0 },
+        "policy_rev": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DNSMode": {
+      "type": "string",
+      "enum": ["split", "vpn_only", "bypass"]
+    },
+    "SessionState": {
+      "type": "string",
+      "enum": [
+        "disconnected",
+        "disconnected_guarded",
+        "connecting",
+        "needs_auth",
+        "connected",
+        "reconnecting",
+        "failed"
+      ]
+    },
+    "ProfileMeta": {
+      "type": "object",
+      "required": ["id", "driver", "revision"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "driver": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "dns_mode": { "$ref": "#/$defs/DNSMode" },
+        "dns_servers": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "domains": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "routes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allow_hosts": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "kill_switch": { "type": "boolean" },
+        "auto_reconnect": { "type": "boolean" },
+        "mtu": { "type": "integer", "minimum": 0 },
+        "secret_refs": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "config": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "revision": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "UpsertProfileRequest": {
+      "type": "object",
+      "required": ["driver"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Identifier" },
+        "driver": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "dns_mode": { "$ref": "#/$defs/DNSMode" },
+        "dns_servers": { "type": "array", "items": { "type": "string" } },
+        "domains": { "type": "array", "items": { "type": "string" } },
+        "routes": { "type": "array", "items": { "type": "string" } },
+        "allow_hosts": { "type": "array", "items": { "type": "string" } },
+        "kill_switch": { "type": "boolean" },
+        "auto_reconnect": { "type": "boolean" },
+        "mtu": { "type": "integer", "minimum": 0 },
+        "secret_refs": { "type": "object", "additionalProperties": { "type": "string" } },
+        "config": { "type": "object", "additionalProperties": true },
+        "revision": { "type": "integer", "minimum": 0 },
+        "expected_revision": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionStats": {
+      "type": "object",
+      "required": ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "inner_mtu"],
+      "additionalProperties": false,
+      "properties": {
+        "rx_bytes": { "type": "integer", "minimum": 0 },
+        "tx_bytes": { "type": "integer", "minimum": 0 },
+        "rx_packets": { "type": "integer", "minimum": 0 },
+        "tx_packets": { "type": "integer", "minimum": 0 },
+        "last_handshake": { "type": "string", "format": "date-time" },
+        "connected_at": { "type": "string", "format": "date-time" },
+        "inner_mtu": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ProfileStatus": {
+      "type": "object",
+      "required": ["meta", "state", "stats"],
+      "additionalProperties": false,
+      "properties": {
+        "meta": { "$ref": "#/$defs/ProfileMeta" },
+        "state": { "$ref": "#/$defs/SessionState" },
+        "session_id": { "type": "string" },
+        "attempt_id": { "type": "string" },
+        "stats": { "$ref": "#/$defs/SessionStats" },
+        "pushed_dns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "phase": { "$ref": "#/$defs/ConnectPhase" },
+        "phase_since": { "type": "string", "format": "date-time" },
+        "error": { "$ref": "#/$defs/NetError" }
+      }
+    },
+    "ConnectPhase": {
+      "type": "string",
+      "description": "Step an in-progress tunnel attempt has reached.",
+      "enum": ["resolving", "contacting", "authenticating", "configuring", "setting_up", "reconnecting"]
+    },
+    "ProfileListResponse": {
+      "type": "object",
+      "required": ["profiles", "policy_rev"],
+      "additionalProperties": false,
+      "properties": {
+        "profiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProfileStatus" }
+        },
+        "policy_rev": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DeleteProfileResponse": {
+      "type": "object",
+      "required": ["deleted", "profile_id"],
+      "additionalProperties": false,
+      "properties": {
+        "deleted": { "type": "boolean" },
+        "profile_id": { "$ref": "#/$defs/Identifier" }
+      }
+    },
+    "ConnectRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secrets": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Ephemeral credentials held exclusively in memory and scrubbed after handoff."
+        },
+        "expected_revision": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DisconnectRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DisconnectResponse": {
+      "type": "object",
+      "required": ["profile"],
+      "additionalProperties": false,
+      "properties": {
+        "profile": { "$ref": "#/$defs/ProfileStatus" }
+      }
+    },
+    "SessionEvent": {
+      "type": "object",
+      "required": ["profile_id", "session_id", "attempt_id", "state", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "profile_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "attempt_id": { "type": "string" },
+        "state": { "$ref": "#/$defs/SessionState" },
+        "phase": { "$ref": "#/$defs/ConnectPhase" },
+        "challenge": { "$ref": "#/$defs/Challenge" },
+        "detail": { "type": "string" },
+        "error": { "$ref": "#/$defs/NetError" },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ConnectResponse": {
+      "type": "object",
+      "required": ["event", "profile"],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "$ref": "#/$defs/SessionEvent" },
+        "profile": { "$ref": "#/$defs/ProfileStatus" }
+      }
+    },
+    "ChallengeKind": {
+      "type": "string",
+      "enum": ["totp", "passphrase", "saml_url", "token"]
+    },
+    "Challenge": {
+      "type": "object",
+      "required": [
+        "id",
+        "daemon_instance_id",
+        "profile_id",
+        "attempt_id",
+        "responder_uid",
+        "kind",
+        "prompt",
+        "created_at",
+        "expires_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "daemon_instance_id": { "type": "string", "minLength": 1 },
+        "profile_id": { "type": "string", "minLength": 1 },
+        "attempt_id": { "type": "string", "minLength": 1 },
+        "responder_uid": { "type": "integer" },
+        "kind": { "$ref": "#/$defs/ChallengeKind" },
+        "prompt": { "type": "string" },
+        "url": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ChallengeListResponse": {
+      "type": "object",
+      "required": ["challenges"],
+      "additionalProperties": false,
+      "properties": {
+        "challenges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Challenge" }
+        }
+      }
+    },
+    "SupplyChallengeRequest": {
+      "type": "object",
+      "required": ["attempt_id", "secrets"],
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": { "type": "string", "minLength": 1 },
+        "profile_id": { "type": "string" },
+        "daemon_instance_id": { "type": "string" },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "SupplyChallengeResponse": {
+      "type": "object",
+      "required": ["ok", "challenge_id"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "challenge_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DNSRule": {
+      "type": "object",
+      "required": ["pattern", "profile_id"],
+      "additionalProperties": false,
+      "properties": {
+        "pattern": { "type": "string", "minLength": 1 },
+        "canonical": { "type": "string" },
+        "kind": { "type": "string", "enum": ["exact", "wildcard", "suffix"] },
+        "profile_id": { "type": "string", "minLength": 1 },
+        "priority": { "type": "integer" }
+      }
+    },
+    "DNSRulesResponse": {
+      "type": "object",
+      "required": ["revision", "rules"],
+      "additionalProperties": false,
+      "properties": {
+        "revision": { "type": "integer", "minimum": 0 },
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DNSRule" }
+        }
+      }
+    },
+    "ReplaceDNSRulesRequest": {
+      "type": "object",
+      "required": ["rules"],
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": { "type": "integer", "minimum": 0 },
+        "rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DNSRule" }
+        }
+      }
+    },
+    "DNSResolveRequest": {
+      "type": "object",
+      "required": ["qname"],
+      "additionalProperties": false,
+      "properties": {
+        "qname": { "type": "string", "minLength": 1 },
+        "qtype": { "type": "string", "enum": ["A", "AAAA"] },
+        "profile_id": { "type": "string" },
+        "scope_id": { "type": "string" },
+        "mode": { "$ref": "#/$defs/DNSMode" },
+        "allow_hosts": { "type": "array", "items": { "type": "string" } },
+        "allocate_synthetic": { "type": "boolean" }
+      }
+    },
+    "DNSAuthToken": {
+      "type": "object",
+      "required": ["id", "profile_id", "session_id", "policy_rev", "canonical_qname", "single_use", "cached", "expires_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "scope_id": { "type": "string" },
+        "profile_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "policy_rev": { "type": "integer", "minimum": 0 },
+        "canonical_qname": { "type": "string" },
+        "single_use": { "type": "boolean" },
+        "cached": { "type": "boolean" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "DNSResolveResponse": {
+      "type": "object",
+      "required": ["canonical_qname", "qtype", "profile_id", "rcode", "effective_ttl_seconds", "used_tcp", "from_cache", "token"],
+      "additionalProperties": false,
+      "properties": {
+        "canonical_qname": { "type": "string" },
+        "qtype": { "type": "string" },
+        "profile_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "rcode": { "type": "string" },
+        "addrs": { "type": "array", "items": { "type": "string" } },
+        "cname_chain": { "type": "array", "items": { "type": "string" } },
+        "effective_ttl_seconds": { "type": "integer", "minimum": 0 },
+        "used_tcp": { "type": "boolean" },
+        "from_cache": { "type": "boolean" },
+        "token": { "$ref": "#/$defs/DNSAuthToken" },
+        "synthetic_ip": { "type": "string" }
+      }
+    },
+    "UplinkGrant": {
+      "type": "object",
+      "required": ["uplink_id", "profile_id", "socket_path", "created_at"],
+      "additionalProperties": false,
+      "properties": {
+        "uplink_id": { "$ref": "#/$defs/Identifier" },
+        "profile_id": { "$ref": "#/$defs/Identifier" },
+        "socket_path": { "type": "string", "minLength": 1 },
+        "allow_hosts": { "type": "array", "items": { "type": "string" } },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "allow_diagnostic_addrs": { "type": "array", "items": { "type": "string" } },
+        "reject_quic": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "UplinkListResponse": {
+      "type": "object",
+      "required": ["uplinks"],
+      "additionalProperties": false,
+      "properties": {
+        "uplinks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UplinkGrant" }
+        }
+      }
+    },
+    "CreateUplinkRequest": {
+      "type": "object",
+      "required": ["profile_id"],
+      "additionalProperties": false,
+      "properties": {
+        "uplink_id": { "$ref": "#/$defs/Identifier" },
+        "profile_id": { "$ref": "#/$defs/Identifier" },
+        "allow_hosts": { "type": "array", "items": { "type": "string" } },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "allow_diagnostic_addrs": { "type": "array", "items": { "type": "string" } },
+        "reject_quic": { "type": "boolean" },
+        "ttl_seconds": { "type": "integer", "minimum": 0, "maximum": 31536000 }
+      },
+      "anyOf": [
+        {
+          "required": ["allow_hosts"],
+          "properties": { "allow_hosts": { "minItems": 1 } }
+        },
+        {
+          "required": ["allow_cidrs"],
+          "properties": { "allow_cidrs": { "minItems": 1 } }
+        }
+      ]
+    },
+    "RevokeUplinkResponse": {
+      "type": "object",
+      "required": ["revoked", "uplink_id"],
+      "additionalProperties": false,
+      "properties": {
+        "revoked": { "type": "boolean" },
+        "uplink_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DialRequest": {
+      "type": "object",
+      "required": ["host", "port"],
+      "additionalProperties": false,
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "profile_id": { "type": "string" },
+        "scope_id": { "type": "string" },
+        "allow_hosts": { "type": "array", "items": { "type": "string" } },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "allow_diagnostic_addrs": { "type": "array", "items": { "type": "string" } },
+        "qtype": { "type": "string", "enum": ["A", "AAAA"] },
+        "max_datagram_bytes": { "type": "integer", "minimum": 1, "maximum": 65507 }
+      }
+    },
+    "GatewayStatus": {
+      "type": "object",
+      "required": ["enabled", "state", "verification"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "state": { "type": "string" },
+        "placement": { "type": "string" },
+        "verification": { "type": "string", "enum": ["verified", "unverified", "failed"] },
+        "detail": { "type": "string" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "GatewayReconcileRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile_id": { "type": "string" },
+        "dry_run": { "type": "boolean" },
+        "config": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "GatewayVerifyCheck": {
+      "type": "object",
+      "required": ["name", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "status": { "type": "string", "enum": ["pass", "fail", "unverified"] },
+        "detail": { "type": "string" }
+      }
+    },
+    "GatewayVerifyResponse": {
+      "type": "object",
+      "required": ["verification", "checks", "checked_at"],
+      "additionalProperties": false,
+      "properties": {
+        "verification": { "type": "string", "enum": ["verified", "unverified", "failed"] },
+        "checks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GatewayVerifyCheck" }
+        },
+        "detail": { "type": "string" },
+        "checked_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "StatusResponse": {
+      "type": "object",
+      "required": ["daemon_instance_id", "seq", "policy_rev", "profiles", "dns_rules", "uplinks", "challenges", "gateway"],
+      "additionalProperties": false,
+      "properties": {
+        "daemon_instance_id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "policy_rev": { "type": "integer", "minimum": 0 },
+        "dns_revision": { "type": "integer", "minimum": 0 },
+        "profiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProfileStatus" }
+        },
+        "dns_rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DNSRule" }
+        },
+        "uplinks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UplinkGrant" }
+        },
+        "challenges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Challenge" }
+        },
+        "gateway": { "$ref": "#/$defs/GatewayStatus" }
+      }
+    },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "snapshot_reset",
+        "profile_upserted",
+        "profile_deleted",
+        "profile_state",
+        "challenge_issued",
+        "challenge_supplied",
+        "dns_rules_updated",
+        "uplink_created",
+        "uplink_revoked",
+        "gateway_updated"
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "required": ["type", "instance_id", "seq", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "$ref": "#/$defs/EventType" },
+        "instance_id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "policy_rev": { "type": "integer", "minimum": 0 },
+        "at": { "type": "string", "format": "date-time" },
+        "status": { "$ref": "#/$defs/StatusResponse" },
+        "profile_id": { "type": "string" },
+        "session_id": { "type": "string" },
+        "attempt_id": { "type": "string" },
+        "state": { "$ref": "#/$defs/SessionState" },
+        "phase": { "$ref": "#/$defs/ConnectPhase" },
+        "challenge": { "$ref": "#/$defs/Challenge" },
+        "uplink": { "$ref": "#/$defs/UplinkGrant" },
+        "uplink_id": { "type": "string" },
+        "gateway": { "$ref": "#/$defs/GatewayStatus" },
+        "detail": { "type": "string" },
+        "error": { "$ref": "#/$defs/NetError" }
+      }
+    }
+  }
+}

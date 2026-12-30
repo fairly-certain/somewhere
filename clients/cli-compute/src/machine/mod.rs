@@ -307,10 +307,17 @@ mod tests {
             seen.push(kind);
         }
         assert!(
-            seen.len() >= 20,
-            "expected >= 20 compute providers, got {}",
+            seen.len() >= 4,
+            "expected >= 4 native in-repo compute providers, got {}",
             seen.len()
         );
+        for external in ["boat", "daytona", "modal"] {
+            assert_ne!(
+                default_machine_username(external),
+                UNKNOWN_MACHINE_USERNAME,
+                "missing default_machine_username for Blood provider {external}"
+            );
+        }
         assert_eq!(
             default_machine_username("acme-cloud"),
             UNKNOWN_MACHINE_USERNAME

@@ -18,6 +18,7 @@ pub mod mode;
 pub mod netd;
 pub mod netd_secrets;
 pub mod netd_types;
+pub mod netd_wire;
 pub mod ovpn_sanitize;
 pub mod pack_types;
 pub mod profile_discover;
@@ -44,6 +45,18 @@ pub use netd::{
 pub use netd_secrets::{
     NetdWireGuardConfig, normalize_cidr_or_host_route, split_ovpn_for_netd,
     split_wireguard_for_netd,
+};
+pub use netd_wire::{
+    NetdChallengeKind, NetdChallengeListResponse, NetdConnectPhase, NetdConnectRequest,
+    NetdConnectResponse, NetdDeleteProfileResponse, NetdDialRequest, NetdDisconnectRequest,
+    NetdDisconnectResponse, NetdDnsAuthToken, NetdDnsMode, NetdDnsQType, NetdDnsResolveRequest,
+    NetdDnsResolveResponse, NetdDnsRuleKind, NetdDnsRulesResponse, NetdDriverCapabilities,
+    NetdErrorEnvelope, NetdEvent, NetdEventType, NetdGatewayCheckStatus,
+    NetdGatewayReconcileRequest, NetdGatewayVerification, NetdGatewayVerifyCheck,
+    NetdGatewayVerifyResponse, NetdProfileListResponse, NetdReasonCode, NetdReplaceDnsRulesRequest,
+    NetdRevokeUplinkResponse, NetdSessionEvent, NetdSessionState, NetdSessionStats,
+    NetdSupplyChallengeRequest, NetdSupplyChallengeResponse, NetdSyntheticPlan,
+    NetdUplinkListResponse, NetdValidationLevel, is_valid_netd_identifier,
 };
 pub use pack_types::{
     VpnPackBindingStatus, VpnPackProfileSummary, VpnPackRuleSummary, VpnPackSource, VpnPackSummary,

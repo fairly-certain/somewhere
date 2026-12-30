@@ -6121,6 +6121,7 @@ name = "sw-vpn-types"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "jsonschema",
  "serde",
  "serde_json",
  "sw-compute",

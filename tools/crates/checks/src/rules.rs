@@ -98,12 +98,7 @@ fn match_structural_rules(p: &str) -> bool {
 }
 fn match_typescript(p: &str) -> bool {
     p.starts_with("clients/ts/")
-        || p.starts_with("sdk/ts/")
-        || p.starts_with("providers/compute/")
-        || p.starts_with("providers/ingress/")
-        || p.starts_with("providers/network/")
         || p.starts_with("testing/bench/")
-        || p.starts_with("testing/provider-testcloud/")
         || p.starts_with("evals/fixtures/gwr-two-branch/")
         || p == "package.json"
         || p == "bun.lock"

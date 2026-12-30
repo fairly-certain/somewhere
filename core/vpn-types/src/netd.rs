@@ -23,6 +23,18 @@ pub use crate::netd_types::{
     NetdGatewayStatus, NetdHello, NetdProfileMeta, NetdProfileStatus, NetdStatus, NetdUplinkGrant,
     NetdUpsertProfileRequest,
 };
+pub use crate::netd_wire::{
+    NetdChallengeKind, NetdChallengeListResponse, NetdConnectPhase, NetdConnectRequest,
+    NetdConnectResponse, NetdDeleteProfileResponse, NetdDialRequest, NetdDisconnectRequest,
+    NetdDisconnectResponse, NetdDnsAuthToken, NetdDnsMode, NetdDnsQType, NetdDnsResolveRequest,
+    NetdDnsResolveResponse, NetdDnsRuleKind, NetdDnsRulesResponse, NetdDriverCapabilities,
+    NetdErrorEnvelope, NetdEvent, NetdEventType, NetdGatewayCheckStatus,
+    NetdGatewayReconcileRequest, NetdGatewayVerification, NetdGatewayVerifyCheck,
+    NetdGatewayVerifyResponse, NetdProfileListResponse, NetdReasonCode, NetdReplaceDnsRulesRequest,
+    NetdRevokeUplinkResponse, NetdSessionEvent, NetdSessionState, NetdSessionStats,
+    NetdSupplyChallengeRequest, NetdSupplyChallengeResponse, NetdSyntheticPlan,
+    NetdUplinkListResponse, NetdValidationLevel, is_valid_netd_identifier,
+};
 
 const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
 
@@ -93,19 +105,38 @@ impl NetdClient {
         Ok((snapshot.daemon_instance_id, out))
     }
 
-    /// Upserts one secret-free profile via `PUT /v1/profiles/{id}`.
+    /// Upserts one secret-free profile via `PUT /v1/profiles/{id}` when `req.meta.id` is
+    /// non-empty, or `POST /v1/profiles` when it is empty.
     pub async fn upsert_profile(
         &self,
         req: &NetdUpsertProfileRequest,
         idempotency_key: Option<&str>,
     ) -> Result<NetdProfileStatus, String> {
-        let (method, path) = if req.meta.id.is_empty() {
+        self.upsert_profile_with_id(&req.meta.id, req, idempotency_key)
+            .await
+    }
+
+    /// Upserts one secret-free profile using an explicit route `id` (`PUT /v1/profiles/{id}`),
+    /// allowing request bodies that omit `id` (matching `sw.net.v1` `UpsertProfileRequest`).
+    ///
+    /// Falls back to `POST /v1/profiles` only when `id` is empty. Fails loudly with
+    /// `SW_NET_INVALID_ARGUMENT` if both `id` and `req.meta.id` are non-empty and disagree.
+    pub async fn upsert_profile_with_id(
+        &self,
+        id: &str,
+        req: &NetdUpsertProfileRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<NetdProfileStatus, String> {
+        if !id.is_empty() && !req.meta.id.is_empty() && id != req.meta.id {
+            return Err(format!(
+                "SW_NET_INVALID_ARGUMENT: profile id mismatch between path {id:?} and body {:?}",
+                req.meta.id
+            ));
+        }
+        let (method, path) = if id.is_empty() {
             ("POST", "/v1/profiles".to_owned())
         } else {
-            (
-                "PUT",
-                format!("/v1/profiles/{}", encode_path_segment(&req.meta.id)),
-            )
+            ("PUT", format!("/v1/profiles/{}", encode_path_segment(id)))
         };
         let body = serde_json::to_vec(req)
             .map_err(|e| format!("sw-netd upsert_profile serialize failed: {e}"))?;
@@ -138,12 +169,7 @@ impl NetdClient {
         if resp.body.iter().all(u8::is_ascii_whitespace) {
             return Ok(true);
         }
-        #[derive(Deserialize)]
-        struct DeleteResp {
-            #[serde(default)]
-            deleted: bool,
-        }
-        let parsed: DeleteResp = serde_json::from_slice(&resp.body)
+        let parsed: NetdDeleteProfileResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| format!("sw-netd DELETE {path} invalid JSON: {e}"))?;
         Ok(parsed.deleted)
     }
@@ -205,15 +231,10 @@ impl NetdClient {
             #[serde(skip_serializing_if = "Option::is_none")]
             expected_revision: Option<u64>,
         }
-        #[derive(Deserialize)]
-        struct DisconnectResp {
-            profile: NetdProfileStatus,
-        }
-
         let path = format!("/v1/profiles/{}/disconnect", encode_path_segment(id));
         let body = serde_json::to_vec(&DisconnectReq { expected_revision })
             .map_err(|e| format!("sw-netd disconnect_profile serialize failed: {e}"))?;
-        let resp: DisconnectResp = self
+        let resp: NetdDisconnectResponse = self
             .send_json("POST", &path, Some(body), idempotency_key, Self::TIMEOUT)
             .await?;
         Ok(resp.profile)
@@ -244,15 +265,27 @@ impl NetdClient {
 
     /// Lists active authentication challenges via `GET /v1/challenges`.
     pub async fn list_challenges(&self) -> Result<Vec<NetdChallenge>, String> {
-        #[derive(Deserialize)]
-        struct ChallengeListResp {
-            #[serde(default, deserialize_with = "null_as_default")]
-            challenges: Vec<NetdChallenge>,
-        }
-        let resp: ChallengeListResp = self
+        let resp: NetdChallengeListResponse = self
             .send_json("GET", "/v1/challenges", None, None, Self::TIMEOUT)
             .await?;
         Ok(resp.challenges)
+    }
+
+    /// Supplies ephemeral secrets for one explicit challenge via `POST /v1/challenges/{id}/supply`.
+    pub async fn supply_challenge(
+        &self,
+        challenge_id: &str,
+        req: &NetdSupplyChallengeRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<NetdSupplyChallengeResponse, String> {
+        let path = format!(
+            "/v1/challenges/{}/supply",
+            encode_path_segment(challenge_id)
+        );
+        let body = serde_json::to_vec(req)
+            .map_err(|e| format!("sw-netd supply_challenge serialize failed: {e}"))?;
+        self.send_json("POST", &path, Some(body), idempotency_key, Self::TIMEOUT)
+            .await
     }
 
     /// Resolves the active challenge for `profile_id` (optionally pinned to `attempt_id`) and
@@ -300,11 +333,6 @@ impl NetdClient {
             daemon_instance_id: Option<&'a str>,
             secrets: BTreeMap<String, String>,
         }
-        #[derive(Deserialize)]
-        struct SupplyResp {
-            #[serde(default)]
-            ok: bool,
-        }
 
         let payload = SupplyReq {
             attempt_id: &challenge.attempt_id,
@@ -319,7 +347,7 @@ impl NetdClient {
         );
         let body = serde_json::to_vec(&payload)
             .map_err(|e| format!("sw-netd submit_code serialize failed: {e}"))?;
-        let resp: SupplyResp = self
+        let resp: NetdSupplyChallengeResponse = self
             .send_json("POST", &path, Some(body), idempotency_key, Self::TIMEOUT)
             .await?;
         if !resp.ok {
@@ -402,6 +430,17 @@ impl NetdClient {
         Ok(resp.revision)
     }
 
+    /// Resolves a DNS name through `sw-netd` via `POST /v1/dns/resolve`.
+    pub async fn resolve_dns(
+        &self,
+        req: &NetdDnsResolveRequest,
+    ) -> Result<NetdDnsResolveResponse, String> {
+        let body = serde_json::to_vec(req)
+            .map_err(|e| format!("sw-netd resolve_dns serialize failed: {e}"))?;
+        self.send_json("POST", "/v1/dns/resolve", Some(body), None, Self::TIMEOUT)
+            .await
+    }
+
     /// Creates an immutable per-sandbox uplink grant via `POST /v1/uplinks`.
     pub async fn create_uplink(
         &self,
@@ -422,12 +461,7 @@ impl NetdClient {
 
     /// Lists active per-sandbox uplink grants via `GET /v1/uplinks`.
     pub async fn list_uplinks(&self) -> Result<Vec<NetdUplinkGrant>, String> {
-        #[derive(Deserialize)]
-        struct UplinkListResp {
-            #[serde(default, deserialize_with = "null_as_default")]
-            uplinks: Vec<NetdUplinkGrant>,
-        }
-        let resp: UplinkListResp = self
+        let resp: NetdUplinkListResponse = self
             .send_json("GET", "/v1/uplinks", None, None, Self::TIMEOUT)
             .await?;
         Ok(resp.uplinks)
@@ -450,12 +484,7 @@ impl NetdClient {
         if resp.body.iter().all(u8::is_ascii_whitespace) {
             return Ok(true);
         }
-        #[derive(Deserialize)]
-        struct RevokeResp {
-            #[serde(default)]
-            revoked: bool,
-        }
-        let parsed: RevokeResp = serde_json::from_slice(&resp.body)
+        let parsed: NetdRevokeUplinkResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| format!("sw-netd DELETE {path} invalid JSON: {e}"))?;
         Ok(parsed.revoked)
     }

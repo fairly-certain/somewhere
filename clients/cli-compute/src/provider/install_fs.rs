@@ -18,12 +18,74 @@ const BUNDLE_PREVIOUS_DIR: &str = ".previous";
 const BUNDLE_PREVIOUS_NEXT: &str = ".previous.next";
 const BUNDLE_PREVIOUS_OLD: &str = ".previous.old";
 
+pub(crate) fn bundles_root(ctx: &CliCtx<'_>) -> PathBuf {
+    ctx.daemon
+        .store
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("bundles"))
+        .unwrap_or_else(|| ctx.daemon.state_dir.join("bundles"))
+}
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+pub(crate) fn verify_bytes_signature(
+    ctx: &CliCtx<'_>,
+    payload: &[u8],
+    sig_bytes: &[u8],
+    label: &str,
+) -> CliResult<String> {
+    let signers_path = config_dir_of(ctx).join(BUNDLE_SIGNERS);
+    let lines = read_signers(&signers_path)?;
+    let principals = bundle_signer_principals(&lines);
+    if principals.is_empty() {
+        return Err(CliError::new(
+            "SW_EXTENSION_SIGNATURE",
+            format!(
+                "no trusted signer for namespace {BUNDLE_NAMESPACE} found in {}; add one with sw provider signer add",
+                signers_path.display()
+            ),
+        ));
+    }
+    let work =
+        TempDirGuard(std::env::temp_dir().join(format!("sw-verify-{}", random_hex_nonce(16))));
+    let tmp_sig = work.0.join(BUNDLE_SIGNATURE);
+    write_atomic(&tmp_sig, sig_bytes, 0o600, 0o700)?;
+
+    let mut last_err = String::new();
+    for principal in principals {
+        let spec = CommandSpec::new("ssh-keygen")
+            .args(["-q", "-Y", "verify", "-f"])
+            .arg(signers_path.as_os_str())
+            .args(["-I", &principal, "-n", BUNDLE_NAMESPACE, "-s"])
+            .arg(tmp_sig.as_os_str())
+            .stdin(payload.to_vec());
+        let out = ctx.runner.run(&spec)?;
+        if out.success {
+            return Ok(principal);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.trim().is_empty() {
+            last_err = stderr.trim().to_owned();
+        }
+    }
+    Err(CliError::new(
+        "SW_EXTENSION_SIGNATURE",
+        if last_err.is_empty() {
+            format!(
+                "{label} did not verify against any signer in {}",
+                signers_path.display()
+            )
+        } else {
+            format!("{label} verification failed: {last_err}")
+        },
+    ))
 }
 
 pub(crate) fn verify_bundle_signature(
@@ -43,56 +105,13 @@ pub(crate) fn verify_bundle_signature(
             ),
         )
     })?;
-    let signers_path = config_dir_of(ctx).join(BUNDLE_SIGNERS);
-    let lines = read_signers(&signers_path)?;
-    let principals = bundle_signer_principals(&lines);
-    if principals.is_empty() {
-        return Err(CliError::new(
-            "SW_EXTENSION_SIGNATURE",
-            format!(
-                "no trusted signer for namespace {BUNDLE_NAMESPACE} found in {}; add one with sw provider signer add",
-                signers_path.display()
-            ),
-        ));
-    }
     let statement = bundle_statement(manifest_text, schemas_text, exe_sha)?;
-    let work =
-        TempDirGuard(std::env::temp_dir().join(format!("sw-verify-{}", random_hex_nonce(16))));
-    let tmp_sig = work.0.join(BUNDLE_SIGNATURE);
-    write_atomic(&tmp_sig, &sig_bytes, 0o600, 0o700)?;
-
-    let mut last_err = String::new();
-    for principal in principals {
-        let spec = CommandSpec::new("ssh-keygen")
-            .args(["-q", "-Y", "verify", "-f"])
-            .arg(signers_path.as_os_str())
-            .args(["-I", &principal, "-n", BUNDLE_NAMESPACE, "-s"])
-            .arg(tmp_sig.as_os_str())
-            .stdin(statement.clone());
-        let out = ctx.runner.run(&spec)?;
-        if out.success {
-            return Ok(principal);
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.trim().is_empty() {
-            last_err = stderr.trim().to_owned();
-        }
-    }
-    Err(CliError::new(
-        "SW_EXTENSION_SIGNATURE",
-        if last_err.is_empty() {
-            format!(
-                "bundle signature {} did not verify against any signer in {}",
-                sig_path.display(),
-                signers_path.display()
-            )
-        } else {
-            format!(
-                "bundle signature {} verification failed: {last_err}",
-                sig_path.display()
-            )
-        },
-    ))
+    verify_bytes_signature(
+        ctx,
+        &statement,
+        &sig_bytes,
+        &format!("bundle signature {}", sig_path.display()),
+    )
 }
 
 pub(crate) fn read_current_target(bundle_dir: &Path) -> Option<(String, PathBuf)> {
@@ -133,7 +152,7 @@ fn remove_entry_any(path: &Path) {
     }
 }
 
-fn copy_generation_dir_files(src_dir: &Path, dst_dir: &Path) -> CliResult<()> {
+pub(crate) fn copy_generation_dir_files(src_dir: &Path, dst_dir: &Path) -> CliResult<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     std::fs::create_dir_all(dst_dir).map_err(|e| {

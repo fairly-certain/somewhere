@@ -267,30 +267,45 @@ jobs:
           cargo build -p sw-provider-docker --locked --profile dist --config .cargo/dist.toml --bin sw-kind-docker
           install -m 0755 target/dist/sw-kind-docker "dist/linux-${MATRIX_GOARCH}/sw-kind-docker"
           install -m 0755 "target/$guest_target/dist/sw-guestd" "${out}"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.3
-          no-cache: true
-      - name: Build first-party provider bundles
+      - name: Verify signed Blood provider release feed
         env:
+          SW_PROVIDERS_RELEASE_TAG: ${{ vars.SW_PROVIDERS_RELEASE_TAG }}
+          SW_PROVIDERS_ALLOWED_SIGNERS: ${{ vars.SW_PROVIDERS_ALLOWED_SIGNERS }}
           MATRIX_GOOS: ${{ matrix.goos }}
           MATRIX_GOARCH: ${{ matrix.goarch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bun install --frozen-lockfile
+          if [ -z "${SW_PROVIDERS_RELEASE_TAG}" ]; then
+            echo "::notice::SW_PROVIDERS_RELEASE_TAG not set; skipping signed Blood provider feed verification for fairly-certain/somewhere-providers."
+            exit 0
+          fi
+          feed_dir="$(mktemp -d)"
+          trap 'rm -rf "${feed_dir}"' EXIT
+          base_url="https://github.com/fairly-certain/somewhere-providers/releases/download/${SW_PROVIDERS_RELEASE_TAG}"
+          curl --fail --silent --show-error --location --proto "=https" --max-time 60 \
+            "${base_url}/SHA256SUMS" -o "${feed_dir}/SHA256SUMS"
+          if [ -n "${SW_PROVIDERS_ALLOWED_SIGNERS}" ]; then
+            curl --fail --silent --show-error --location --proto "=https" --max-time 60 \
+              "${base_url}/SHA256SUMS.sig" -o "${feed_dir}/SHA256SUMS.sig"
+            umask 077
+            printf '%s\n' "${SW_PROVIDERS_ALLOWED_SIGNERS}" >"${feed_dir}/allowed_signers"
+            principal="$(awk 'NF && $1 !~ /^#/ {split($1,a,","); print a[1]; exit}' "${feed_dir}/allowed_signers")"
+            test -n "${principal}" || { echo "::error::SW_PROVIDERS_ALLOWED_SIGNERS has no principal"; exit 1; }
+            ssh-keygen -q -Y verify -f "${feed_dir}/allowed_signers" -I "${principal}" -n sw-bundle \
+              -s "${feed_dir}/SHA256SUMS.sig" <"${feed_dir}/SHA256SUMS"
+          fi
           for kind in boat daytona modal; do
-            bundle="sw-kind-${kind}"
-            bundle_dir="dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/bundles/${bundle}"
-            mkdir -p "${bundle_dir}"
-            bun build --compile \
-              --outfile "${bundle_dir}/${bundle}" \
-              "providers/compute/${kind}/src/index.ts"
-            chmod 0755 "${bundle_dir}/${bundle}"
-            "${bundle_dir}/${bundle}" manifest "${bundle_dir}"
-            test -f "${bundle_dir}/manifest.json" && test -s "${bundle_dir}/manifest.json"
-            test -f "${bundle_dir}/schemas.json" && test -s "${bundle_dir}/schemas.json"
-            jq -e --arg id "${bundle}" '.bundle == $id and (.version | type == "string" and length > 0)' \
-              "${bundle_dir}/manifest.json" >/dev/null
+            archive="sw-kind-${kind}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
+            curl --fail --silent --show-error --location --proto "=https" --max-time 60 \
+              "${base_url}/${archive}" -o "${feed_dir}/${archive}"
+            curl --fail --silent --show-error --location --proto "=https" --max-time 60 \
+              "${base_url}/${archive}.sig" -o "${feed_dir}/${archive}.sig"
+            (cd "${feed_dir}" && grep -F " ${archive}" SHA256SUMS | sha256sum --check -)
+            if [ -n "${SW_PROVIDERS_ALLOWED_SIGNERS}" ]; then
+              ssh-keygen -q -Y verify -f "${feed_dir}/allowed_signers" -I "${principal}" -n sw-bundle \
+                -s "${feed_dir}/${archive}.sig" <"${feed_dir}/${archive}"
+            fi
           done
       - name: Import macOS signing identity
         if: runner.os == 'macOS'
@@ -427,17 +442,6 @@ jobs:
               shasum -a 256 "${archive}" >"${archive}.sha256"
             fi
           done
-          for kind in boat daytona modal; do
-            bundle="sw-kind-${kind}"
-            archive="${bundle}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
-            tar -C "dist/${MATRIX_GOOS}-${MATRIX_GOARCH}/bundles/${bundle}" -czf "${archive}" \
-              "manifest.json" "schemas.json" "${bundle}"
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archive}" >"${archive}.sha256"
-            else
-              shasum -a 256 "${archive}" >"${archive}.sha256"
-            fi
-          done
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -448,7 +452,6 @@ jobs:
           if [ "${MATRIX_GOOS}" = linux ]; then
             members+=(sw-guestd sw-kind-docker)
           fi
-          members+=(sw-kind-boat sw-kind-daytona sw-kind-modal)
           assets=()
           for member in "${members[@]}"; do
             archive="${member}_${MATRIX_GOOS}_${MATRIX_GOARCH}.tar.gz"
@@ -484,7 +487,7 @@ jobs:
         run: |
           rm -rf release-assets
           patterns=()
-          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker sw-kind-boat sw-kind-daytona sw-kind-modal; do
+          for member in somewhere sw swd sw-netd sw-vpnd sw-machined sw-broker sw-conform sw-guestd sw-kind-docker; do
             patterns+=(--pattern "${member}_*.tar.gz" --pattern "${member}_*.tar.gz.sha256")
           done
           gh release download "${TAG}" \
@@ -523,15 +526,6 @@ jobs:
             sw-kind-docker_linux_amd64.tar.gz
             sw-guestd_linux_arm64.tar.gz
             sw-kind-docker_linux_arm64.tar.gz
-            sw-kind-boat_darwin_arm64.tar.gz
-            sw-kind-boat_linux_amd64.tar.gz
-            sw-kind-boat_linux_arm64.tar.gz
-            sw-kind-daytona_darwin_arm64.tar.gz
-            sw-kind-daytona_linux_amd64.tar.gz
-            sw-kind-daytona_linux_arm64.tar.gz
-            sw-kind-modal_darwin_arm64.tar.gz
-            sw-kind-modal_linux_amd64.tar.gz
-            sw-kind-modal_linux_arm64.tar.gz
           )
           expected_with_sums=()
           for archive in "${expected_list[@]}"; do
@@ -565,59 +559,19 @@ jobs:
         run: |
           verify_dir="$(mktemp -d)"
           trap 'rm -rf "${verify_dir}"' EXIT
-          bundle_names=" sw-kind-boat sw-kind-daytona sw-kind-modal "
           for archive in release-assets/*.tar.gz; do
             base="$(basename "${archive}")"
             member="${base%%_*}"
-            if [[ "${bundle_names}" == *" ${member} "* ]]; then
-              listing="$(LC_ALL=C tar -tvzf "${archive}")"
-              test -n "${listing}"
-              while IFS= read -r line; do
-                [ -n "${line}" ] || continue
-                ftype="${line:0:1}"
-                if [ "${ftype}" != "-" ] && [ "${ftype}" != "d" ]; then
-                  echo "::error::refusing non-regular entry in bundle archive ${base}: ${line}"
-                  exit 1
-                fi
-              done <<<"${listing}"
-              entries="$(tar -tzf "${archive}")"
-              while IFS= read -r entry; do
-                [ -n "${entry}" ] || continue
-                case "${entry}" in
-                  /*|*\\*|..|../*|*/../*|*/..)
-                    echo "::error::unsafe path in bundle archive ${base}: ${entry}"
-                    exit 1
-                    ;;
-                esac
-              done <<<"${entries}"
-              target="${verify_dir}/$(basename "${archive}" .tar.gz)"
-              mkdir -p "${target}"
-              tar -xzf "${archive}" -C "${target}"
-              test -z "$(find "${target}" -type l)"
-              test -f "${target}/manifest.json"
-              test ! -L "${target}/manifest.json"
-              test -s "${target}/manifest.json"
-              test -f "${target}/schemas.json"
-              test ! -L "${target}/schemas.json"
-              test -s "${target}/schemas.json"
-              test -f "${target}/${member}"
-              test ! -L "${target}/${member}"
-              test -s "${target}/${member}"
-              test -x "${target}/${member}"
-              jq -e --arg id "${member}" '.bundle == $id and (.version | type == "string" and length > 0)' \
-                "${target}/manifest.json" >/dev/null
-            else
-              test "$(tar -tzf "${archive}")" = "${member}"
-              member_details="$(LC_ALL=C tar -tvzf "${archive}")"
-              test "${member_details:0:1}" = "-"
-              target="${verify_dir}/$(basename "${archive}" .tar.gz)"
-              mkdir -p "${target}"
-              tar -xzf "${archive}" -C "${target}"
-              test -f "${target}/${member}"
-              test ! -L "${target}/${member}"
-              test -s "${target}/${member}"
-              test -x "${target}/${member}"
-            fi
+            test "$(tar -tzf "${archive}")" = "${member}"
+            member_details="$(LC_ALL=C tar -tvzf "${archive}")"
+            test "${member_details:0:1}" = "-"
+            target="${verify_dir}/$(basename "${archive}" .tar.gz)"
+            mkdir -p "${target}"
+            tar -xzf "${archive}" -C "${target}"
+            test -f "${target}/${member}"
+            test ! -L "${target}/${member}"
+            test -s "${target}/${member}"
+            test -x "${target}/${member}"
           done
           verifier="${verify_dir}/somewhere_linux_amd64/somewhere"
           for arch in amd64 arm64; do
@@ -645,6 +599,8 @@ jobs:
           SUITE_READ_TOKEN: ${{ secrets.SUITE_READ_TOKEN }}
           SUITE_COMPANION_REPOS: ${{ vars.SUITE_COMPANION_REPOS }}
           SUITE_COMPONENTS_OVERRIDE: ${{ inputs.suite_components_override }}
+          SW_PROVIDERS_RELEASE_TAG: ${{ vars.SW_PROVIDERS_RELEASE_TAG }}
+          SW_PROVIDERS_ALLOWED_SIGNERS: ${{ vars.SW_PROVIDERS_ALLOWED_SIGNERS }}
         run: |
           set -euo pipefail
           test -n "${SOMEWHERE_RELEASE_SIGNING_KEY}" || { echo "::error::set the SOMEWHERE_RELEASE_SIGNING_KEY repository secret"; exit 1; }
@@ -662,23 +618,23 @@ jobs:
             --commit "${COMMIT}" \
             --build-date "${BUILD_DATE}" \
             --out release-assets/release-manifest.json
-          for plat in darwin-arm64 linux-amd64 linux-arm64; do
-            for bundle in sw-kind-boat sw-kind-daytona sw-kind-modal; do
-              jq -e \
-                --arg plat "${plat}" \
-                --arg bundle "${bundle}" \
-                '.platforms[$plat].bundles[$bundle] as $b
-                | ($b != null)
-                and ($b.bundle == $bundle)
-                and ($b.archive == ($bundle + "_" + ($plat | gsub("-"; "_")) + ".tar.gz"))
-                and ($b.archive_sha256 | test("^sha256:[0-9a-f]{64}$"))
-                and ($b.digest | test("^sha256:[0-9a-f]{64}$"))
-                and ($b.executable_name == $bundle)
-                and ($b.executable_sha256 | test("^sha256:[0-9a-f]{64}$"))
-                and ($b.size > 0)' \
-                release-assets/release-manifest.json >/dev/null
-            done
-          done
+          if [ -n "${SW_PROVIDERS_RELEASE_TAG}" ]; then
+            feed_url="https://github.com/fairly-certain/somewhere-providers/releases/download/${SW_PROVIDERS_RELEASE_TAG}"
+            curl --fail --silent --show-error --location --proto "=https" --max-time 60 \
+              "${feed_url}/SHA256SUMS" -o "${tmp_dir}/providers-SHA256SUMS"
+            if [ -n "${SW_PROVIDERS_ALLOWED_SIGNERS}" ]; then
+              curl --fail --silent --show-error --location --proto "=https" --max-time 60 \
+                "${feed_url}/SHA256SUMS.sig" -o "${tmp_dir}/providers-SHA256SUMS.sig"
+              umask 077
+              printf '%s\n' "${SW_PROVIDERS_ALLOWED_SIGNERS}" >"${tmp_dir}/providers-allowed_signers"
+              providers_principal="$(awk 'NF && $1 !~ /^#/ {split($1,a,","); print a[1]; exit}' "${tmp_dir}/providers-allowed_signers")"
+              test -n "${providers_principal}" || { echo "::error::SW_PROVIDERS_ALLOWED_SIGNERS has no principal"; exit 1; }
+              ssh-keygen -q -Y verify -f "${tmp_dir}/providers-allowed_signers" -I "${providers_principal}" -n sw-bundle \
+                -s "${tmp_dir}/providers-SHA256SUMS.sig" <"${tmp_dir}/providers-SHA256SUMS"
+            fi
+          else
+            echo "::notice::SW_PROVIDERS_RELEASE_TAG not set; canary manifest relies on default feed https://github.com/fairly-certain/somewhere-providers/releases/latest/download."
+          fi
           key_file="${tmp_dir}/release-signing-key"
           umask 077
           printf '%s\n' "${SOMEWHERE_RELEASE_SIGNING_KEY}" >"${key_file}"
@@ -883,10 +839,7 @@ jobs:
             sw-broker_darwin_arm64 sw-broker_linux_amd64 sw-broker_linux_arm64 \
             sw-conform_darwin_arm64 sw-conform_linux_amd64 sw-conform_linux_arm64 \
             sw-guestd_linux_amd64 sw-guestd_linux_arm64 \
-            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64 \
-            sw-kind-boat_darwin_arm64 sw-kind-boat_linux_amd64 sw-kind-boat_linux_arm64 \
-            sw-kind-daytona_darwin_arm64 sw-kind-daytona_linux_amd64 sw-kind-daytona_linux_arm64 \
-            sw-kind-modal_darwin_arm64 sw-kind-modal_linux_amd64 sw-kind-modal_linux_arm64; do
+            sw-kind-docker_linux_amd64 sw-kind-docker_linux_arm64; do
             gh release delete-asset "${TAG}" "${sum}.tar.gz.sha256" \
               --repo "${REPO}" --yes
           done
@@ -927,16 +880,7 @@ jobs:
             sw-guestd_linux_amd64.tar.gz \
             sw-kind-docker_linux_amd64.tar.gz \
             sw-guestd_linux_arm64.tar.gz \
-            sw-kind-docker_linux_arm64.tar.gz \
-            sw-kind-boat_darwin_arm64.tar.gz \
-            sw-kind-boat_linux_amd64.tar.gz \
-            sw-kind-boat_linux_arm64.tar.gz \
-            sw-kind-daytona_darwin_arm64.tar.gz \
-            sw-kind-daytona_linux_amd64.tar.gz \
-            sw-kind-daytona_linux_arm64.tar.gz \
-            sw-kind-modal_darwin_arm64.tar.gz \
-            sw-kind-modal_linux_amd64.tar.gz \
-            sw-kind-modal_linux_arm64.tar.gz | LC_ALL=C sort)"
+            sw-kind-docker_linux_arm64.tar.gz | LC_ALL=C sort)"
           actual_assets="$(gh release view "${TAG}" \
             --repo "${REPO}" \
             --json assets,isDraft \
