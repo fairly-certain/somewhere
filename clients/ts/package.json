@@ -13,7 +13,6 @@
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
-    "@somewhere/provider-sdk": "workspace:*",
     "effect": "4.1.7"
   }
 }

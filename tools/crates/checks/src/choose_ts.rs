@@ -189,20 +189,16 @@ pub(crate) fn ts_test_targets(files: &[String]) -> Vec<String> {
         if f == "package.json" || f == "bun.lock" {
             seen.insert("clients/ts/test".to_owned());
             seen.insert("sdk/ts/provider-sdk/test".to_owned());
-            seen.insert("sdk/ts/alchemy/test".to_owned());
             seen.insert("providers/compute".to_owned());
             seen.insert("providers/ingress".to_owned());
             seen.insert("providers/network".to_owned());
         } else if f.starts_with("clients/ts/") {
             seen.insert("clients/ts/test".to_owned());
-            seen.insert("sdk/ts/alchemy/test".to_owned());
         } else if f.starts_with("sdk/ts/provider-sdk/") {
             seen.insert("sdk/ts/provider-sdk/test".to_owned());
             seen.insert("providers/compute".to_owned());
             seen.insert("providers/ingress".to_owned());
             seen.insert("providers/network".to_owned());
-        } else if f.starts_with("sdk/ts/alchemy/") || f.starts_with("blueprints/") {
-            seen.insert("sdk/ts/alchemy/test".to_owned());
         } else if let Some(rest) = f.strip_prefix("providers/compute/") {
             if let Some((pkg, _)) = rest.split_once('/')
                 && !pkg.is_empty()

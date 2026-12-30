@@ -82,7 +82,6 @@ contexts:
       - 8080
       - 30000
   my-project:
-    blueprint: ./my-project/somewhere.env.ts
     vpn:
       mode: ""
     providers: []
@@ -130,7 +129,7 @@ contexts:
     );
     assert_eq!(
         proj.effective_bundles_lock("my-project", dir.path()),
-        std::path::PathBuf::from("./my-project/bundles.lock")
+        dir.path().join("contexts/my-project/bundles.lock")
     );
 
     // Context name validation
@@ -168,15 +167,13 @@ fn resolve_context_follows_exact_five_layer_precedence_and_active_file_persisten
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::create_dir_all(&proj_a_sub).unwrap();
     std::fs::create_dir_all(&proj_b).unwrap();
-    std::fs::write(proj_b.join("somewhere.env.ts"), "export default {};\n").unwrap();
 
     let cfg_path = cfg_dir.join("config.yaml");
     std::fs::write(
         &cfg_path,
         format!(
-            "default_context: fallback\ncontexts:\n  alpha:\n    directory: {}\n  beta-app:\n    blueprint: {}\n  fallback:\n    vpn:\n      mode: none\n  persisted:\n    vpn:\n      mode: none\n  envctx:\n    vpn:\n      mode: none\n  flagctx:\n    vpn:\n      mode: none\n",
-            proj_a.display(),
-            proj_b.join("somewhere.env.ts").display()
+            "default_context: fallback\ncontexts:\n  alpha:\n    directory: {}\n  beta-app:\n    vpn:\n      mode: none\n  fallback:\n    vpn:\n      mode: none\n  persisted:\n    vpn:\n      mode: none\n  envctx:\n    vpn:\n      mode: none\n  flagctx:\n    vpn:\n      mode: none\n",
+            proj_a.display()
         ),
     )
     .unwrap();
@@ -208,11 +205,11 @@ fn resolve_context_follows_exact_five_layer_precedence_and_active_file_persisten
         ("alpha", ContextSource::Directory)
     );
 
-    // 3b) nearest somewhere.env.ts walking up from cwd overrides active-context
+    // 3b) directory without a matching contexts.<name>.directory falls back to active-context
     let r = resolve_context(None, None, Some(&proj_b), &cfg_dir, &cfg).unwrap();
     assert_eq!(
         (r.name.as_str(), r.source),
-        ("beta-app", ContextSource::SomewhereEnvFile)
+        ("persisted", ContextSource::ActiveFile)
     );
 
     // 2) SOMEWHERE_CONTEXT env overrides cwd

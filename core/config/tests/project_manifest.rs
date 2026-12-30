@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sw_config::{
-    ProjectSourceKind, REASON_AMBIGUOUS_PROJECT_MANIFEST, compute_project_trust_digest,
-    discover_project_manifest, load_project_manifest, parse_project_manifest, path as host_path,
+    ProjectSourceKind, compute_project_trust_digest, discover_project_manifest,
+    load_project_manifest, parse_project_manifest, path as host_path,
 };
 
 fn corpus_dir() -> PathBuf {
@@ -23,7 +23,6 @@ fn shared_project_manifest_conformance_corpus_passes() {
     let dir = corpus_dir();
     let mut valid_count = 0usize;
     let mut invalid_count = 0usize;
-    let mut ambiguous_count = 0usize;
 
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
         .expect("read corpus dir")
@@ -33,6 +32,14 @@ fn shared_project_manifest_conformance_corpus_passes() {
 
     for entry in entries {
         if entry.is_dir() {
+            if entry.file_name().and_then(|n| n.to_str()) == Some("both-toml-and-env-ts") {
+                let found = discover_project_manifest(&entry)
+                    .expect("retired blueprint must not block somewhere.toml")
+                    .expect("somewhere.toml discovered");
+                assert_eq!(found.kind, ProjectSourceKind::Toml);
+                assert_eq!(found.path, entry.join("somewhere.toml"));
+                continue;
+            }
             let expected_path = entry.join("expected-error.json");
             assert!(
                 expected_path.is_file(),
@@ -58,7 +65,6 @@ fn shared_project_manifest_conformance_corpus_passes() {
                     err.message
                 );
             }
-            ambiguous_count += 1;
             continue;
         }
 
@@ -131,10 +137,6 @@ fn shared_project_manifest_conformance_corpus_passes() {
         invalid_count >= 5,
         "expected >= 5 invalid fixtures, got {invalid_count}"
     );
-    assert!(
-        ambiguous_count >= 1,
-        "expected >= 1 ambiguous directory fixture, got {ambiguous_count}"
-    );
 }
 
 #[test]
@@ -168,7 +170,7 @@ fn host_config_path_supports_config_toml_under_somewhere() {
 }
 
 #[test]
-fn discovery_recognizes_somewhere_toml_and_env_ts_and_rejects_ambiguous() {
+fn discovery_recognizes_somewhere_toml_only() {
     // 1. Upward walk finds somewhere.toml from nested subdir.
     let dir = tempfile::tempdir().expect("tempdir");
     let nested = dir.path().join("packages/app/src");
@@ -182,17 +184,7 @@ fn discovery_recognizes_somewhere_toml_and_env_ts_and_rejects_ambiguous() {
     assert_eq!(found.path, sw);
     assert_eq!(found.root, dir.path());
 
-    // 2. Upward walk finds somewhere.env.ts when no somewhere.toml exists.
-    let dir2 = tempfile::tempdir().expect("tempdir");
-    let bp = dir2.path().join("somewhere.env.ts");
-    std::fs::write(&bp, "export default {};\n").expect("write");
-    let found2 = discover_project_manifest(dir2.path())
-        .expect("discover")
-        .expect("some");
-    assert_eq!(found2.kind, ProjectSourceKind::Blueprint);
-    assert_eq!(found2.path, bp);
-
-    // 3. Legacy forge.toml and forge.env.ts are ignored (zero dual-read shims).
+    // 2. Legacy forge.toml and forge.env.ts are ignored (zero dual-read shims).
     let dir3 = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir3.path().join("forge.toml"),
@@ -205,16 +197,18 @@ fn discovery_recognizes_somewhere_toml_and_env_ts_and_rejects_ambiguous() {
         None
     );
 
-    // 4. Both somewhere.toml and somewhere.env.ts in the same directory -> AMBIGUOUS.
+    // 3. Retired blueprint files are ignored.
     let dir4 = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir4.path().join("somewhere.toml"),
         "[workspace]\nname = \"a\"\n",
     )
     .unwrap();
-    std::fs::write(dir4.path().join("somewhere.env.ts"), "export default {};\n").unwrap();
-    let amb = discover_project_manifest(dir4.path()).expect_err("ambiguous rejected");
-    assert_eq!(amb.reason, REASON_AMBIGUOUS_PROJECT_MANIFEST);
+    let found4 = discover_project_manifest(dir4.path())
+        .expect("discover")
+        .expect("some");
+    assert_eq!(found4.kind, ProjectSourceKind::Toml);
+    assert_eq!(found4.path, dir4.path().join("somewhere.toml"));
 }
 
 #[test]

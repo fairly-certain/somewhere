@@ -7,7 +7,7 @@ The [documentation index](README.md) covers other topics.
 
 Check `sw version`, `sw doctor`, `sw provider list` and `sw machine list` for binary, role, provider, locality and targets.
 Use a provider-qualified machine (`kind/name` or `instance/name`) when names overlap. Run application work inside the guest with `sw exec` or inspect/edit guest files with `sw fs read|write|patch|ls` and `sw machine cp`.
-Reconcile declarative TypeScript blueprints (`somewhere.env.ts`, `blueprints/*.env.ts`) with `sw env diff|up|down`.
+Declare project workspaces in `somewhere.toml` and launch them with `sw up`.
 See [execution and guest files](cli/exec.md), [remote providers](machines/remote-providers.md) and [provider setup](machines/README.md#compute-providers-and-sdks).
 
 ## Configuration and host updates

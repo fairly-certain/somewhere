@@ -12,17 +12,14 @@ Run `sw compute brief` and `sw provider list` to see which remote instances are 
 
 Keep the same source and Cargo target paths across builds that reuse a compiler cache in the same isolated sandbox. For concurrent builds, give each writer its own build directory. Copy back the logs and required artifacts, then remove temporary sandboxes and verify their removal with `sw provider list --refresh`.
 
-## 1. Provision a dev sandbox with `@somewhere/alchemy`
+## 1. Provision a dev sandbox with `somewhere.toml` and `sw dev`
 
-[blueprints/somewhere-dev.env.ts](../../blueprints/somewhere-dev.env.ts) is a provider-agnostic blueprint that installs the repository's pinned Rust (`1.100.0` + `x86_64-unknown-linux-musl`, `cargo-nextest`, `cargo-deny`, `mr-boxington` / `mbx` `2.4.0` with its `cargo` shim first on `PATH`; set `MBX_DISABLE=1` to bypass it), Go (`1.26.11`, `golangci-lint`), Bun, `ast-grep`, and `typos` into any provider:
+Provisioning a persistent dev sandbox on `boat`, `daytona`, `exe`, or local `firecracker` uses `sw machine create` / `sw dev up` with a `somewhere.toml` project manifest or plain shell setup script that installs the repository's pinned Rust (`1.100.0` + `x86_64-unknown-linux-musl`, `cargo-nextest`, `cargo-deny`, `mr-boxington` / `mbx` `2.4.0` with its `cargo` shim first on `PATH`; set `MBX_DISABLE=1` to bypass it), Go (`1.26.11`, `golangci-lint`), Bun, `ast-grep`, and `typos`:
 
 ```bash
-# Preview the plan on boat.dev or exe.dev
-SOMEWHERE_PROVIDER=boat sw env diff blueprints/somewhere-dev.env.ts
-
-# Provision a persistent warm dev sandbox on exe.dev ($0/h paused) or boat.dev
-SOMEWHERE_PROVIDER=exe  SOMEWHERE_MACHINE=sw-dev-1 sw env up blueprints/somewhere-dev.env.ts
-SOMEWHERE_PROVIDER=boat SOMEWHERE_MACHINE=sw-dev-1 sw env up blueprints/somewhere-dev.env.ts
+# Bind a persistent per-worktree dev sandbox on boat.dev
+sw dev up --provider boat
+sw dev run -- cargo test --locked -p sw-kernel
 ```
 
 To boot new sandboxes in seconds with warm caches, checkpoint a provisioned sandbox into a golden snapshot (for example `sw-dev`) and bind a named instance profile in `~/.config/somewhere/config.toml` (such as `boat-dev` with `from = "sw-dev"`).
@@ -34,17 +31,17 @@ Both Boat dev sandboxes and `tools/scripts/boat-desktop-qa.py` can share compile
 **Environment variables:**
 
 - `MBX_REMOTE_URL` — Bucket or prefix URL (for example `s3://somewhere-mbx-cache/rust`). Allows only `s3://`, `https://`, or loopback `http://` (`localhost`, `127.0.0.1`, `[::1]`); rejects embedded userinfo, query strings, and fragments.
-- `MBX_REMOTE_NAMESPACE` — Cache namespace. `blueprints/somewhere-dev.env.ts` defaults to `fairly-certain/somewhere`. `boat-desktop-qa.py` defaults per app (`fairly-certain/somewhere-desktop` and `fairly-certain/plugged-in-desktop`) so `--app both` keeps builds separate.
+- `MBX_REMOTE_NAMESPACE` — Cache namespace (defaulting to `fairly-certain/somewhere` for Somewhere builds; `boat-desktop-qa.py` defaults per app: `fairly-certain/somewhere-desktop` and `fairly-certain/plugged-in-desktop` so `--app both` keeps builds separate).
 - `MBX_REMOTE_MODE` — `read-only` (default) or `read-write`. `mbx 2.4.0` downgrades local (non-CI) shells to read-only even with `MBX_REMOTE_MODE=read-write` unless `MBX_REMOTE_TRUST_WRITES=true` is explicitly set.
-- `MBX_REMOTE_TRUST_WRITES` — Explicit opt-in required alongside `MBX_REMOTE_MODE=read-write` for trusted writers (`trustWrites: true` in `blueprints/somewhere-dev.env.ts`, or `--mbx-remote-trust-writes` / `MBX_REMOTE_TRUST_WRITES=true|1` in `boat-desktop-qa.py`). Rejected when effective mode is `read-only`. Verify effective policy via `mbx doctor`.
+- `MBX_REMOTE_TRUST_WRITES` — Explicit opt-in required alongside `MBX_REMOTE_MODE=read-write` for trusted writers (`--mbx-remote-trust-writes` or `MBX_REMOTE_TRUST_WRITES=true|1` in `boat-desktop-qa.py`). Rejected when effective mode is `read-only`. Verify effective policy via `mbx doctor`.
 - `MBX_REMOTE_S3_ENDPOINT` — S3-compatible endpoint URL (for Cloudflare R2, `https://<account-id>.r2.cloudflarestorage.com`). Allows only `https://` or loopback `http://`; rejects embedded userinfo, query strings, and fragments.
 - `MBX_REMOTE_S3_REGION` — S3 region. Defaults to `auto` only for Cloudflare R2 endpoints (`*.r2.cloudflarestorage.com`). AWS S3 and other S3-compatible providers use their real bucket region; set `MBX_REMOTE_S3_REGION` explicitly if needed.
 - `AWS_EC2_METADATA_DISABLED=true` — Exported automatically in `/etc/profile.d/forge-dev.sh` and `boat-desktop-qa.py` so off-EC2 Boat sandboxes never stall probing IMDSv2.
 - Credentials (host or `0600` file only, never in `/etc/profile.d/`): `boat-desktop-qa.py` does NOT forward host cache credentials by default (matching `--no-credentials`). Pass `--forward-cache-credentials` to opt in: for `s3://`, it forwards explicitly scoped `MBX_REMOTE_S3_ACCESS_KEY_ID`, `MBX_REMOTE_S3_SECRET_ACCESS_KEY`, and optional `MBX_REMOTE_S3_SESSION_TOKEN` as `AWS_*` (ambient host `AWS_*` vars are forwarded only when both `--forward-cache-credentials` and `--mbx-forward-aws-env` are passed and the corresponding `MBX_REMOTE_S3_*` var is unset). For `https://` or loopback `http://`, it forwards only `MBX_REMOTE_TOKEN`.
 
-**Boat dev sandboxes (`blueprints/somewhere-dev.env.ts`):**
+**Boat dev sandboxes:**
 
-Pass non-secret fields via `createForgeDevBlueprint({ mbxRemote: { url, namespace, mode, trustWrites, s3Endpoint, s3Region } })`. The blueprint writes single-quoted `export MBX_REMOTE_*` lines and `AWS_EC2_METADATA_DISABLED="true"` into `/etc/profile.d/forge-dev.sh` (`0644`), validates URLs to reject credentials/queries/fragments, and rejects secret keys. On login or shell startup, `/etc/profile.d/forge-dev.sh` sources `"${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"` when it is a regular file owned by the current user (with shell tracing disabled during the source). Place bucket credentials there with locked-down permissions:
+Write non-secret `export MBX_REMOTE_*` lines and `AWS_EC2_METADATA_DISABLED="true"` into `/etc/profile.d/forge-dev.sh` (`0644`), rejecting credentials/queries/fragments in URLs and never writing secret keys there. On login or shell startup, `/etc/profile.d/forge-dev.sh` sources `"${XDG_CONFIG_HOME:-$HOME/.config}/mbx/remote.env"` when it is a regular file owned by the current user (with shell tracing disabled during the source). Place bucket credentials there with locked-down permissions:
 
 ```bash
 install -d -m 700 "${XDG_CONFIG_HOME:-$HOME/.config}/mbx"

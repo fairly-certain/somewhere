@@ -12,11 +12,11 @@
  */
 import { randomBytes } from "node:crypto";
 import type * as Stream from "effect/Stream";
+import { CONTRACT_VERSION, type ProviderEconomics } from "./generated.ts";
 import {
   canonicalDigest,
   selectPriceTier,
   type JsonValue,
-  type ProviderEconomics,
 } from "./digest.ts";
 import {
   sleepAbortable,
@@ -28,7 +28,6 @@ import {
 import {
   asRecord,
   BundleProtocol2Transport,
-  CONTRACT_VERSION,
   cursorsEqual,
   DEFAULT_CONTEXT,
   defaultDaemonSocket,

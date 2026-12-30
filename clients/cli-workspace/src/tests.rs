@@ -92,7 +92,6 @@ fn command_groups_have_expected_names_and_build_cleanly() {
         vec![
             "connect",
             "exec",
-            "env",
             "dev",
             "offload",
             "readiness",

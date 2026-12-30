@@ -8,8 +8,9 @@
 import http from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { CONTRACT_VERSION } from "./generated.ts";
 
-export const CONTRACT_VERSION = 9;
+export { CONTRACT_VERSION };
 export const SW_API_HEADER = "X-Sw-API";
 export const SW_CONTEXT_HEADER = "X-Sw-Context";
 export const DEFAULT_CONTEXT = "default";

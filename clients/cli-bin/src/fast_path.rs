@@ -34,7 +34,6 @@ pub(crate) const STATIC_TOP_LEVEL_NAMES: &[&str] = &[
     "devices",
     "doctor",
     "down",
-    "env",
     "exec",
     "fanout",
     "fleet",
@@ -167,7 +166,6 @@ pub(crate) fn build_root_command_for(binary_name: &str, target: &str) -> Option<
         "attach" => sw_client_cli_workspace::attach::command(),
         "connect" => sw_client_cli_workspace::legacy::connect_command(),
         "exec" => sw_client_cli_workspace::exec::command(),
-        "env" => sw_client_cli_workspace::legacy::env_command(),
         "offload" => sw_client_cli_workspace::offload::command(),
         "readiness" => sw_client_cli_workspace::legacy::readiness_command(),
         "transfer" | "transfers" => {

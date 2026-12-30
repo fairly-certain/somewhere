@@ -3,7 +3,7 @@
 
 .PHONY: contract contract-check contract-drift compat-check registry-export registry-bless registry-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
 
-# The app contract: contract/openapi.yaml generates Rust wire types and daemon routes.
+# The app contract: contract/openapi.yaml generates Rust wire types, daemon routes and TS wire types.
 contract:
 	cargo run --quiet --locked -p sw-contract-gen
 

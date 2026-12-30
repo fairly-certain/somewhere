@@ -8,11 +8,11 @@
 - [Package-script runner (`sw run`)](run.md)
 - [Repository launcher (`sw open`)](open.md)
 
-## Fleet, blueprints and providers
+## Fleet and providers
 
 - [Fleet summary and TUI dashboard (`sw fleet`, `sw dashboard`)](dashboard.md)
-- [Remote providers, URLs, port forwarding and benchmarks (`sw provider`, `sw env`, `sw machine url|forward|wait`)](../machines/remote-providers.md)
-- Declarative TypeScript blueprints (`somewhere.env.ts`, `blueprints/starter.env.ts`, `blueprints/starter-vite.env.ts`, `blueprints/somewhere-dev.env.ts`): run `sw env diff [blueprint]`, `sw env up [blueprint]` and `sw env down [blueprint]` (`--provider`, `--machine`).
+- [Remote providers, URLs, port forwarding and benchmarks (`sw provider`, `sw machine url|forward|wait`)](../machines/remote-providers.md)
+- Project manifests (`somewhere.toml`): run `sw up` to launch declared project workspaces and services.
 
 ## Configuration and host updates
 

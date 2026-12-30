@@ -483,27 +483,6 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     lexical_clean(a) == lexical_clean(b)
 }
 
-fn sanitize_dir_context_name(dir: &Path) -> Option<String> {
-    let raw = dir.file_name()?.to_str()?;
-    let mut out = String::new();
-    for ch in raw.to_ascii_lowercase().chars() {
-        if out.is_empty() {
-            if ch.is_ascii_lowercase() {
-                out.push(ch);
-            }
-        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' {
-            out.push(ch);
-        } else if ch == '_' || ch == '.' || ch == ' ' {
-            out.push('-');
-        }
-        if out.len() == 63 {
-            break;
-        }
-    }
-    let trimmed = out.trim_end_matches('-').to_owned();
-    valid_context_name(&trimmed).then_some(trimmed)
-}
-
 fn finish_resolved(
     name: String,
     source: ContextSource,
@@ -544,7 +523,7 @@ fn finish_resolved(
 /// Resolves the active context using Contract #2's deterministic precedence order:
 /// 1) explicit `--context` flag
 /// 2) `SOMEWHERE_CONTEXT` env var
-/// 3) nearest `somewhere.env.ts` or matching `contexts.<name>.directory` walking up from `cwd`
+/// 3) matching `contexts.<name>.directory` walking up from `cwd`
 /// 4) persisted `<config_dir>/active-context`
 /// 5) `default_context` in `config.toml` (or implicit `"default"`)
 pub fn resolve_context(
@@ -565,39 +544,12 @@ pub fn resolve_context(
             if let Some((name, ctx)) = cfg.contexts.iter().find(|(_, ctx)| {
                 non_empty(ctx.directory.as_deref()).is_some_and(|d| paths_match(Path::new(d), dir))
             }) {
-                let bp = non_empty(ctx.blueprint.as_deref())
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        let candidate = dir.join("somewhere.env.ts");
-                        candidate.is_file().then_some(candidate)
-                    });
+                let bp = non_empty(ctx.blueprint.as_deref()).map(PathBuf::from);
                 return Ok(ResolvedContext {
                     name: name.clone(),
                     source: ContextSource::Directory,
                     config: Some(ctx.clone()),
                     blueprint_path: bp,
-                });
-            }
-            let candidate = dir.join("somewhere.env.ts");
-            if candidate.is_file() {
-                if let Some((name, ctx)) = cfg.contexts.iter().find(|(_, ctx)| {
-                    non_empty(ctx.blueprint.as_deref())
-                        .is_some_and(|bp| paths_match(Path::new(bp), &candidate))
-                }) {
-                    return Ok(ResolvedContext {
-                        name: name.clone(),
-                        source: ContextSource::SomewhereEnvFile,
-                        config: Some(ctx.clone()),
-                        blueprint_path: Some(candidate),
-                    });
-                }
-                let inferred =
-                    sanitize_dir_context_name(dir).unwrap_or_else(|| "default".to_owned());
-                return Ok(ResolvedContext {
-                    config: cfg.contexts.get(&inferred).cloned(),
-                    name: inferred,
-                    source: ContextSource::SomewhereEnvFile,
-                    blueprint_path: Some(candidate),
                 });
             }
         }

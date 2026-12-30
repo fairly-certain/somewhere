@@ -21,6 +21,7 @@
 use std::path::{Path, PathBuf};
 
 mod routes;
+mod ts;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
@@ -31,31 +32,46 @@ const HEADER: &str = "\
 ";
 
 fn main() -> Result<()> {
-    let check = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--check") => true,
-        Some(other) => bail!("usage: forge-contract-gen [--check], not {other}"),
-    };
+    let mut check = false;
+    let mut emit_ts_only = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--emit-ts" => emit_ts_only = true,
+            other => bail!("usage: sw-contract-gen [--check] [--emit-ts], not {other}"),
+        }
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let contract = root.join("contract/openapi.yaml");
-    let types = generate(&contract)?;
     let document = document(&contract)?;
-    let routes = rustfmt(&routes::generate(&document, &types, &routes::KERNEL)?)?;
-    let peer_routes = rustfmt(&routes::generate(&document, &types, &routes::PEERS)?)?;
-    for (out, generated) in [
-        (root.join("core/contract/src/generated.rs"), types),
-        (root.join("daemon/transport/src/routes.rs"), routes),
-        (
+    let schemas = document
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .context("the contract has no components.schemas")?;
+    let version = contract_version(schemas)?;
+    let ts_types = ts::generate(&document, version)?;
+
+    let mut outputs = Vec::new();
+    if !emit_ts_only {
+        let types = generate(&contract)?;
+        let routes = rustfmt(&routes::generate(&document, &types, &routes::KERNEL)?)?;
+        let peer_routes = rustfmt(&routes::generate(&document, &types, &routes::PEERS)?)?;
+        outputs.push((root.join("core/contract/src/generated.rs"), types));
+        outputs.push((root.join("daemon/transport/src/routes.rs"), routes));
+        outputs.push((
             root.join("daemon/transport/src/peer_routes.rs"),
             peer_routes,
-        ),
-    ] {
+        ));
+    }
+    outputs.push((root.join("clients/ts/src/generated.ts"), ts_types));
+
+    for (out, generated) in outputs {
         if check {
             let committed = std::fs::read_to_string(&out)
                 .with_context(|| format!("reading {}", out.display()))?;
             ensure!(
                 committed == generated,
-                "{} is stale: run `cargo run -p forge-contract-gen`, review and commit it",
+                "{} is stale: run `cargo run -p sw-contract-gen`, review and commit it",
                 relative(&root, &out)
             );
         } else {

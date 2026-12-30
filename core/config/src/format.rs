@@ -1,5 +1,5 @@
 //! Native TOML + YAML configuration parsing and upward workspace discovery (`somewhere.toml`,
-//! `config.toml`, `somewhere.env.ts`).
+//! `config.toml`).
 
 use std::path::{Path, PathBuf};
 
@@ -48,9 +48,9 @@ pub fn default_host_config_path(home: &Path) -> PathBuf {
     config_toml
 }
 
-/// Walks `start_dir` and its ancestors to find the nearest `somewhere.env.ts` blueprint file.
-pub fn discover_workspace_blueprint(start_dir: &Path) -> Option<PathBuf> {
-    walk_ancestors(start_dir, &["somewhere.env.ts"])
+/// Always returns `None`: TypeScript blueprints have been retired in favour of `somewhere.toml`.
+pub fn discover_workspace_blueprint(_start_dir: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// Walks `start_dir` and its ancestors to find the nearest `somewhere.toml`.
@@ -95,7 +95,6 @@ default_context = "personal"
 local_name = "dev-mac"
 
 [contexts.personal]
-blueprint = "./somewhere.env.ts"
 providers = ["docker"]
 accounts_namespace = "personal"
 destinations = ["api.github.com"]
@@ -157,11 +156,9 @@ env_file = "~/.config/personal/secrets.env"
         let ws_root = tempfile::tempdir().expect("ws_root");
         let nested = ws_root.path().join("packages/web/src");
         std::fs::create_dir_all(&nested).expect("mkdir nested");
-        let bp = ws_root.path().join("somewhere.env.ts");
         let ws_toml = ws_root.path().join("somewhere.toml");
-        std::fs::write(&bp, "export default {};\n").expect("write bp");
         std::fs::write(&ws_toml, "default_context = \"personal\"\n").expect("write ws toml");
-        assert_eq!(discover_workspace_blueprint(&nested), Some(bp));
+        assert_eq!(discover_workspace_blueprint(&nested), None);
         assert_eq!(discover_workspace_config(&nested), Some(ws_toml));
     }
 }

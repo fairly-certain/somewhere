@@ -2,8 +2,7 @@
 //! cleanly separated from user host configuration (`~/.config/somewhere/config.toml`).
 //!
 //! Enforces strict schema validation (`SW_CONFIG_KEY_UNKNOWN` on any unknown top-level or
-//! nested key), mutual exclusion against `somewhere.env.ts` blueprints in the same directory
-//! (`SW_CONFIG_AMBIGUOUS_PROJECT_MANIFEST`), non-secret literal `env` checks, service
+//! nested key), non-secret literal `env` checks, service
 //! dependency cycle detection, relative-only artifact path checks, and canonical RFC 8785
 //! `[requires]` trust digest computation.
 
@@ -597,11 +596,7 @@ pub fn load_project_manifest(path: &Path) -> Result<ProjectManifest, ConfigError
     parse_project_manifest(path, &text)
 }
 
-/// Walks `start_dir` and its ancestors to locate the nearest project manifest
-/// (`somewhere.toml`) or TypeScript blueprint (`somewhere.env.ts`).
-///
-/// If both a TOML project manifest and a TypeScript blueprint exist in the same directory,
-/// returns `SW_CONFIG_AMBIGUOUS_PROJECT_MANIFEST`.
+/// Walks `start_dir` and its ancestors to locate the nearest project manifest (`somewhere.toml`).
 pub fn discover_project_manifest(
     start_dir: &Path,
 ) -> Result<Option<DiscoveredProject>, ConfigError> {
@@ -616,32 +611,11 @@ pub fn discover_project_manifest(
 
     loop {
         let somewhere_toml = current.join("somewhere.toml");
-        let has_toml = somewhere_toml.is_file();
-
-        let somewhere_bp = current.join("somewhere.env.ts");
-        let has_bp = somewhere_bp.is_file();
-
-        if has_toml && has_bp {
-            return Err(ConfigError::ambiguous_project_manifest(format!(
-                "{}: found both TOML project manifest ({}) and TypeScript blueprint ({}); keep only one project manifest per directory",
-                current.display(),
-                somewhere_toml.display(),
-                somewhere_bp.display(),
-            )));
-        }
-
-        if has_toml {
+        if somewhere_toml.is_file() {
             return Ok(Some(DiscoveredProject {
                 root: current,
                 path: somewhere_toml,
                 kind: ProjectSourceKind::Toml,
-            }));
-        }
-        if has_bp {
-            return Ok(Some(DiscoveredProject {
-                root: current,
-                path: somewhere_bp,
-                kind: ProjectSourceKind::Blueprint,
             }));
         }
 

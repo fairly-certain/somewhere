@@ -7,6 +7,23 @@
  * so plain Node.js and Bun both import `@somewhere/client` directly without transpilation.
  */
 import { createHash } from "node:crypto";
+import type {
+  DataLocality,
+  PriceTier,
+  ProviderAllowance,
+  ProviderEconomics,
+  ProviderQuotas,
+  QuotaWindow,
+} from "./generated.ts";
+
+export type {
+  DataLocality,
+  PriceTier,
+  ProviderAllowance,
+  ProviderEconomics,
+  ProviderQuotas,
+  QuotaWindow,
+};
 
 const MAX_DEPTH = 1000;
 const HEX = "0123456789abcdef";
@@ -19,66 +36,10 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type BillingModel = "local_free" | "included_pool" | "payg";
-export type EconomicsSource = "api" | "provider_default" | "config_override";
-
-export interface PriceTier {
-  size: string;
-  vcpu: number;
-  memory_mib: number;
-  running_usd_per_hour: number;
-  stopped_usd_per_day?: number;
-  available?: boolean;
-  unavailable_reason?: string;
-}
-
-export interface ProviderAllowance {
-  included_remaining_usd?: number;
-  included_total_usd?: number;
-  wallet_usd?: number;
-  renews_at?: string;
-}
-
-export interface QuotaWindow {
-  used: number;
-  limit: number;
-  remaining?: number;
-  overage_usd_per_unit?: number;
-}
-
-export interface ProviderQuotas {
-  active_sandboxes?: QuotaWindow;
-  saved_snapshots?: QuotaWindow;
-  starts_minute?: QuotaWindow;
-  starts_hour?: QuotaWindow;
-  starts_day?: QuotaWindow;
-  can_start?: boolean;
-  start_blocked_reason?: string;
-}
-
-export type DataResidency = "local" | "eu" | "us" | "ch" | "uk" | "ap";
-export type DataJurisdiction = "local" | "eu_sovereign" | "us_entity" | "ch_sovereign" | "uk_entity";
-
-export interface DataLocality {
-  region?: string;
-  residency?: DataResidency;
-  jurisdiction?: DataJurisdiction;
-}
-
-export interface ProviderEconomics {
-  currency: string;
-  billing_model: BillingModel;
-  source: EconomicsSource;
-  as_of?: string;
-  observed_at?: string;
-  tiers?: PriceTier[];
-  allowance?: ProviderAllowance;
-  quotas?: ProviderQuotas;
-  data_locality?: DataLocality;
-  notes?: string;
-  account_scope?: string;
-  server_ttl_exempt?: boolean;
-}
+export type BillingModel = ProviderEconomics["billing_model"];
+export type EconomicsSource = ProviderEconomics["source"];
+export type DataResidency = NonNullable<DataLocality["residency"]>;
+export type DataJurisdiction = NonNullable<DataLocality["jurisdiction"]>;
 
 /** Formats a finite IEEE 754 double per RFC 8785 section 3.2.2.3. */
 function formatCanonicalNumber(n: number): string {

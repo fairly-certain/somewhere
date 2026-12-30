@@ -104,9 +104,9 @@ pub fn clear_active_context(dir: &Path) -> CliResult<()> {
     }
 }
 
-/// Walks `start_dir` and its ancestors for `somewhere.env.ts`.
-pub fn discover_blueprint(start_dir: &Path) -> Option<PathBuf> {
-    walk_ancestors(start_dir, "somewhere.env.ts")
+/// Always returns `None`: TypeScript blueprints have been retired in favour of `somewhere.toml`.
+pub fn discover_blueprint(_start_dir: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// Walks `start_dir` and its ancestors for `somewhere.toml`.

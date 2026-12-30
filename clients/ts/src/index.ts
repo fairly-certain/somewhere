@@ -3,9 +3,11 @@
  * `Effect.Stream` cursor subscriptions, contiguous-prefix watermark tracker, tear-free
  * `Cursor`-aligned multi-View reads, and priority-boosted `Slot.suspend()` concurrency pooling.
  */
+export { CONTRACT_VERSION } from "./generated.ts";
+export type * from "./generated.ts";
+
 export {
   BundleProtocol2Transport,
-  CONTRACT_VERSION,
   cursorsEqual,
   DEFAULT_CONTEXT,
   defaultDaemonSocket,

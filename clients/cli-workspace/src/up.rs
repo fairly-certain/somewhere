@@ -99,13 +99,6 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let manifest_found = discover_somewhere_toml(&work_dir);
-    let has_blueprint = work_dir.join("somewhere.env.ts").is_file();
-    if manifest_found.is_some() && has_blueprint {
-        return Err(CliError::new(
-            "SW_CONFIG_VALIDATION_FAILED",
-            "both somewhere.toml and somewhere.env.ts exist; remove one to resolve ambiguity",
-        ));
-    }
 
     if let Some(t) = target
         && is_claim_target(t)
@@ -127,17 +120,6 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             key,
             no_wait,
         );
-    }
-
-    if has_blueprint {
-        return Err(CliError::new(
-            "SW_CONFIG_VALIDATION_FAILED",
-            format!(
-                "TypeScript blueprint {} cannot be compiled directly by `up`",
-                work_dir.join("somewhere.env.ts").display()
-            ),
-        )
-        .with_hint("Use `somewhere.toml` for declarative startup, or run `sw env up`."));
     }
 
     run_adhoc(ctx, &work_dir, target, plan_only, key, no_wait)

@@ -79,7 +79,7 @@ pub struct ContextIntegrationsConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextConfig {
-    /// Blueprint path (`somewhere.env.ts`).
+    /// Optional legacy blueprint path (retired).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub blueprint: String,
     /// Primary workspace directory.

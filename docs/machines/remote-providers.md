@@ -49,12 +49,6 @@ Equivalently, call `machine.create.v1` directly (for example to supply `--key` o
 sw mcp call machine.create.v1 '{"instance":"boat-small","machine":"boat-small/app-check"}' --key create-app-check
 ```
 
-Or deploy a declarative stack with a provider-agnostic blueprint:
-
-```bash
-SOMEWHERE_PROVIDER=boat-core SOMEWHERE_MACHINE=demo-app sw env up blueprints/starter-vite.env.ts
-```
-
 Remote profiles that boot from a sealed golden snapshot start their enabled systemd services automatically on boot (typically 15–45 seconds for core services, or 60–120 seconds for full microservice profiles). `sw machine wait` replaces ad-hoc shell polling loops across all compute providers.
 
 ## 3. Open or inspect the machine URL

@@ -51,7 +51,7 @@ pub const HINTS: &[Hint] = &[
     ),
     hint(
         "SW_CONFIG_AMBIGUOUS_PROJECT_MANIFEST",
-        "Keep either somewhere.toml or somewhere.env.ts in the project root, then run work.plan.v1 again.",
+        "Keep a single somewhere.toml manifest in the project root, then run work.plan.v1 again.",
     ),
     hint(
         "SW_CONTEXT_BOUNDARY_VIOLATION",

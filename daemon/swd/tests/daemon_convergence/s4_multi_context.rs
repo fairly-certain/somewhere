@@ -740,10 +740,7 @@ guest_user = "dev"
     .expect("write config.toml");
 
     let config = sw_config::load(&toml_path).expect("load config.toml");
-    assert_eq!(
-        sw_config::discover_workspace_blueprint(&ws_root),
-        Some(blueprint_file)
-    );
+    assert_eq!(sw_config::discover_workspace_blueprint(&ws_root), None);
     let resolved =
         resolve_context(None, None, None, &config_dir, &config).expect("resolve default personal");
     assert_eq!(resolved.name, "personal");

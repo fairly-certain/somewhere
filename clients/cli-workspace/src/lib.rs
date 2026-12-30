@@ -72,13 +72,12 @@ pub fn plumbing_commands() -> Vec<Command> {
     vec![fanout::command(), attach::command()]
 }
 
-/// Hidden legacy commands owned by this crate: `connect`, `exec`, `env`, `dev`, `offload`,
+/// Hidden legacy commands owned by this crate: `connect`, `exec`, `dev`, `offload`,
 /// `readiness`, `transfer`, `artifacts`.
 pub fn legacy_commands() -> Vec<Command> {
     vec![
         legacy::connect_command(),
         exec::command(),
-        legacy::env_command(),
         dev::command(),
         offload::command(),
         legacy::readiness_command(),
@@ -107,7 +106,6 @@ pub fn dispatch(ctx: &mut CliCtx<'_>, cmd_name: &str, matches: &ArgMatches) -> C
         "attach" => attach::run(ctx, matches)?,
         "connect" => legacy::run_connect(ctx, matches)?,
         "exec" => exec::run(ctx, matches)?,
-        "env" => legacy::run_env(ctx, matches)?,
         "dev" => dev::run(ctx, matches)?,
         "offload" => offload::run(ctx, matches)?,
         "readiness" => legacy::run_readiness(ctx, matches)?,

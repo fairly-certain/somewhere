@@ -502,6 +502,15 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
         ),
         ("sw-conform", empty_target()),
         ("sw-golden", empty_target()),
+        ("sw-hostfile", empty_target()),
+        ("sw-runtime-wire", empty_target()),
+        (
+            "sw-guest-protocol-derive",
+            Target {
+                make: &["guestd-rust"],
+                ..empty_target()
+            },
+        ),
         (
             "sw-conformance",
             Target {

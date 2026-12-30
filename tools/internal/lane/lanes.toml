@@ -101,8 +101,6 @@ paths = [
     # Repo tools outside checks and scenarios (forge-eval, forge-testcloud, forge-testconn, boundary-drill).
     "tools/",
     "evals/",
-    "sdk/ts/alchemy/",
-    "blueprints/",
 ]
 
 [lanes.scenarios]

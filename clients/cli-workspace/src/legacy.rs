@@ -1,12 +1,9 @@
-//! Hidden legacy commands: `connect`, `env`, `readiness`.
-
-use std::path::Path;
+//! Hidden legacy commands: `connect`, `readiness`.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
-use sw_client_cli_core::process::{CommandSpec, look_path};
 
 use crate::helpers::{emit_structured_or, open_daemon, opt_str, writeln_out};
 
@@ -24,25 +21,6 @@ pub fn connect_command() -> Command {
         .arg(Arg::new("action").long("action").default_value("start"))
         .arg(Arg::new("port").long("port").action(ArgAction::Append))
         .arg(Arg::new("wake").long("wake").action(ArgAction::SetTrue))
-}
-
-/// Builds the hidden `env` clap command.
-pub fn env_command() -> Command {
-    Command::new("env")
-        .hide(true)
-        .about("Reconcile declarative TypeScript environment blueprints (somewhere.env.ts)")
-        .subcommand_required(true)
-        .subcommand(env_action_cmd("diff"))
-        .subcommand(env_action_cmd("up"))
-        .subcommand(env_action_cmd("down"))
-}
-
-fn env_action_cmd(action: &'static str) -> Command {
-    Command::new(action)
-        .arg(Arg::new("blueprint").default_value("somewhere.env.ts"))
-        .arg(Arg::new("provider").long("provider"))
-        .arg(Arg::new("machine").long("machine"))
-        .arg(Arg::new("state-dir").long("state-dir"))
 }
 
 /// Builds the hidden `readiness` clap command.
@@ -90,60 +68,6 @@ pub fn run_connect(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> 
     emit_structured_or(ctx, &payload, |ctx| {
         writeln_out(ctx, &format!("connect {action} {machine} via {host}"))
     })
-}
-
-/// Executes `env`.
-pub fn run_env(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
-    let Some((action, sub_m)) = matches.subcommand() else {
-        return Err(CliError::new("SW_USAGE", "specify env diff, up, or down"));
-    };
-    let bp = sub_m
-        .get_one::<String>("blueprint")
-        .map(String::as_str)
-        .unwrap_or("somewhere.env.ts");
-    let bp_path = Path::new(bp);
-    if !bp_path.is_file() {
-        return Err(CliError::new(
-            "SW_BLUEPRINT_NOT_FOUND",
-            format!("blueprint {bp:?} was not found"),
-        ));
-    }
-    let Some(bun) = look_path("bun") else {
-        return Err(
-            CliError::new("SW_BUN_MISSING", "bun is not installed on PATH").with_hint(
-                "Install Bun (https://bun.sh) to execute TypeScript environment blueprints.",
-            ),
-        );
-    };
-    let mut spec = CommandSpec::new(bun.to_string_lossy().into_owned())
-        .arg("run")
-        .arg(bp)
-        .arg("--action")
-        .arg(action);
-    if let Some(sd) = opt_str(sub_m, "state-dir") {
-        spec = spec.arg("--state-dir").arg(sd);
-    }
-    spec = spec
-        .arg("--socket")
-        .arg(ctx.daemon.socket.to_string_lossy().into_owned())
-        .env("SOMEWHERE_ENV_ACTION", action)
-        .env("SOMEWHERE_CONTEXT", ctx.daemon.effective_context());
-    if let Some(p) = opt_str(sub_m, "provider") {
-        spec = spec.env("SOMEWHERE_PROVIDER", p);
-    }
-    if let Some(m) = opt_str(sub_m, "machine") {
-        spec = spec.env("SOMEWHERE_MACHINE", m);
-    }
-    let out = ctx.runner.run(&spec)?;
-    if !out.success {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(CliError::new(
-            "SW_BLUEPRINT_FAILED",
-            format!("blueprint {bp} ({action}) failed: {}", stderr.trim()),
-        ));
-    }
-    let _ = ctx.io.stdout.write_all(&out.stdout);
-    Ok(())
 }
 
 /// Executes `readiness <subject>`.

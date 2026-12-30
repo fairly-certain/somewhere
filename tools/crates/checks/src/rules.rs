@@ -104,7 +104,6 @@ fn match_typescript(p: &str) -> bool {
         || p.starts_with("providers/network/")
         || p.starts_with("testing/bench/")
         || p.starts_with("testing/provider-testcloud/")
-        || p.starts_with("blueprints/")
         || p.starts_with("evals/fixtures/gwr-two-branch/")
         || p == "package.json"
         || p == "bun.lock"
