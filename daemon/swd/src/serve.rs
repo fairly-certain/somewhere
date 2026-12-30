@@ -1263,8 +1263,8 @@ mod next_actions {
         "SW_RENDEZVOUS_SESSION_TOKEN",
     ];
 
-    /// The crates that answer no caller: the scenario runner and the boundary test.
-    const NOT_SERVED: &[&str] = &["scenario", "boundary", "contract-gen"];
+    /// The crates that answer no caller: the scenario runner, gates suite, and boundary test.
+    const NOT_SERVED: &[&str] = &["scenario", "gates", "boundary", "contract-gen"];
 
     /// One source file's code before its first test module.
     fn shipped(text: &str) -> &str {
