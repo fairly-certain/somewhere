@@ -16,7 +16,7 @@ use sw_verb::schema::{array, object, open, string};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::share_verbs::{
     DEFAULT_SHARE_PROVIDER, DEFAULT_SHARE_TTL_SECONDS, MAX_SHARE_TTL_SECONDS, MIN_SHARE_TTL_SECONDS,
 };
@@ -58,6 +58,7 @@ pub(crate) struct ForkShareArguments {
     pub(crate) provider: String,
     /// Audience scope (`"tailnet"` or `"public"`, default `"tailnet"`).
     #[serde(default)]
+    #[schemars(schema_with = "crate::types::share_scope_schema")]
     pub(crate) scope: ShareScope,
     /// Share lifetime in seconds (60..=86400, default 3600).
     #[serde(default = "default_ttl")]
@@ -278,7 +279,7 @@ impl Verb for ForkShare {
     type Input = ForkShareArguments;
     type Output = ForkShared;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -334,7 +335,8 @@ impl Verb for ForkShare {
             return Err(IngressError::Failed(format!(
                 "machine.fork.v1 of {source_machine} into {copy} ended {:?}",
                 fork.state
-            )));
+            ))
+            .into());
         }
         let destinations = args.normalized_destinations();
         for dest in &destinations {
@@ -348,7 +350,8 @@ impl Verb for ForkShare {
                 return Err(IngressError::Failed(format!(
                     "access.revoke.v1 for destination {dest:?} on {copy} ended {:?}",
                     rev.state
-                )));
+                ))
+                .into());
             }
         }
         let share_child = find_outcome(call.children, "share").ok_or_else(|| {
@@ -360,7 +363,8 @@ impl Verb for ForkShare {
             return Err(IngressError::Failed(format!(
                 "ingress.share.v1 on forked copy {copy} ended {:?}",
                 share_child.state
-            )));
+            ))
+            .into());
         }
         let share_val = share_child.output.get("share").cloned().ok_or_else(|| {
             IngressError::Failed("ingress.share.v1 output lacked share payload".into())
@@ -530,7 +534,7 @@ impl Verb for ForkShareUndo {
     type Input = ForkShareUndoArguments;
     type Output = ForkShareUndone;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {

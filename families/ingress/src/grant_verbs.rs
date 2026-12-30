@@ -17,7 +17,7 @@ use sw_verb::schema::{array, object, open, string};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
 
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::{ActiveGrant, GrantRequest, IngressRuntime};
 
 pub const DEFAULT_GRANT_TTL_SECONDS: u64 = 900;
@@ -138,7 +138,7 @@ impl Verb for Grant {
     type Input = GrantArguments;
     type Output = Granted;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -184,10 +184,10 @@ impl Verb for Grant {
         if let Some(port) = args.port
             && port < 1024
         {
-            return Err(IngressError::PortInvalid(port));
+            return Err(IngressError::PortInvalid(port).into());
         }
         if !(MIN_GRANT_TTL_SECONDS..=MAX_GRANT_TTL_SECONDS).contains(&args.ttl_seconds) {
-            return Err(IngressError::TtlInvalid(args.ttl_seconds));
+            return Err(IngressError::TtlInvalid(args.ttl_seconds).into());
         }
         let persona = args
             .persona
@@ -281,7 +281,7 @@ impl Verb for GrantRevoke {
     type Input = GrantRevokeArguments;
     type Output = GrantRevoked;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -356,7 +356,7 @@ impl Verb for GrantsSweep {
     type Input = GrantSweepArguments;
     type Output = GrantsSwept;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {

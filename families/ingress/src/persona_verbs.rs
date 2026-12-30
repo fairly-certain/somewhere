@@ -23,7 +23,7 @@ use sw_verb::{
     Described, IdempotentWrite, Options, Plain, Ran, RepeatableRead, Verb, complete, declare,
 };
 
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::{ActivePersonaBinding, IngressRuntime, PersonaSetRequest, PersonaSpec};
 use crate::{ADAPTER, RegisterError};
 
@@ -68,7 +68,7 @@ impl Verb for ObservePersonas {
     type Input = ObservePersonasArguments;
     type Output = ObservedPersonas;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -160,7 +160,7 @@ impl Verb for PersonaSet {
     type Input = PersonaSetArguments;
     type Output = PersonaSetResult;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -193,18 +193,16 @@ impl Verb for PersonaSet {
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         let machine = args.machine.trim();
         if machine.is_empty() {
-            return Err(IngressError::Failed(
-                "machine name must not be empty".into(),
-            ));
+            return Err(IngressError::Failed("machine name must not be empty".into()).into());
         }
         let persona = args.persona.trim();
         if persona.is_empty() {
-            return Err(IngressError::PersonaUnavailable(
-                "persona name must not be empty".into(),
-            ));
+            return Err(
+                IngressError::PersonaUnavailable("persona name must not be empty".into()).into(),
+            );
         }
         if !(MIN_PERSONA_TTL_SECONDS..=MAX_PERSONA_TTL_SECONDS).contains(&args.ttl_seconds) {
-            return Err(IngressError::TtlInvalid(args.ttl_seconds));
+            return Err(IngressError::TtlInvalid(args.ttl_seconds).into());
         }
         let acting_principal = call
             .delegation
@@ -276,7 +274,7 @@ impl Verb for PersonaClear {
     type Input = PersonaClearArguments;
     type Output = PersonaCleared;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -300,9 +298,7 @@ impl Verb for PersonaClear {
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         let machine = args.machine.trim();
         if machine.is_empty() {
-            return Err(IngressError::Failed(
-                "machine name must not be empty".into(),
-            ));
+            return Err(IngressError::Failed("machine name must not be empty".into()).into());
         }
         let outcome = self.runtime.clear_persona(machine).await?;
         let summary = if outcome.cleared {

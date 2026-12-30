@@ -49,12 +49,12 @@ pub fn open_private_write_nofollow(
         if truncate {
             flags |= OFlags::TRUNC;
         }
-        let fd = open(
-            path,
-            flags,
-            Mode::from_bits_truncate(mode.try_into().unwrap_or(0)),
-        )
-        .map_err(io::Error::from)?;
+        #[allow(
+            clippy::useless_conversion,
+            reason = "rustix::fs::RawMode is u16 on macOS and u32 on Linux"
+        )]
+        let raw_mode = mode.try_into().unwrap_or(0);
+        let fd = open(path, flags, Mode::from_bits_truncate(raw_mode)).map_err(io::Error::from)?;
         let stat = fstat(&fd).map_err(io::Error::from)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
             return Err(io::Error::new(

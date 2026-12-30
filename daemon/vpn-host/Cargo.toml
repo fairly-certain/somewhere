@@ -1,0 +1,38 @@
+[package]
+name = "sw-vpn-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "In-process host crate for VPN profile discovery, netd client/keeper, Tailscale gateway controller, and VPN pack hosting."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-bundle = { path = "../bundle" }
+sw-compute = { path = "../../core/compute" }
+sw-config = { path = "../../core/config" }
+sw-core = { path = "../../core/driver" }
+sw-digest = { path = "../../core/digest" }
+sw-extensions = { path = "../extensions" }
+sw-forks = { path = "../forks" }
+sw-kernel = { path = "../../core/kernel" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-store = { path = "../../core/store" }
+sw-vpn-types = { path = "../../core/vpn-types" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+sw-family-vpn = { path = "../../families/vpn" }
+sw-forks = { path = "../forks", features = ["test-forks"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

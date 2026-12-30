@@ -12,7 +12,7 @@ use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
 use crate::binding_types::{BindingMode, RebindRequest, ServiceBinding};
 use crate::binding_verbs::{MAX_BINDING_TTL_SECONDS, MIN_BINDING_TTL_SECONDS, trim_opt};
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::IngressRuntime;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -24,6 +24,7 @@ pub(crate) struct RebindArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) expected_incarnation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::binding_types::opt_binding_mode_schema")]
     pub(crate) mode: Option<BindingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tap: Option<bool>,
@@ -50,7 +51,7 @@ impl Verb for Rebind {
     type Input = RebindArguments;
     type Output = Rebound;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -84,16 +85,15 @@ impl Verb for Rebind {
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         let binding_id = args.binding_id.trim();
         if binding_id.is_empty() {
-            return Err(IngressError::BindingInvalid(
-                "binding_id must not be empty".into(),
-            ));
+            return Err(IngressError::BindingInvalid("binding_id must not be empty".into()).into());
         }
         if let Some(ttl) = args.ttl_seconds
             && !(MIN_BINDING_TTL_SECONDS..=MAX_BINDING_TTL_SECONDS).contains(&ttl)
         {
             return Err(IngressError::BindingInvalid(format!(
                 "ttl_seconds {ttl} must be between {MIN_BINDING_TTL_SECONDS} and {MAX_BINDING_TTL_SECONDS}"
-            )));
+            ))
+            .into());
         }
         let outcome = self
             .runtime

@@ -21,16 +21,16 @@ use sw_verb::{
 
 use crate::attach_verbs::is_valid_service_name;
 use crate::binding_types::{
-    BindRequest, BindingMode, ServiceBinding, ServiceWitness, UnbindRequest, WitnessRequest,
+    BindRequest, BindingMode, ServiceBinding, UnbindRequest, WitnessOutput, WitnessRequest,
 };
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::IngressRuntime;
 use crate::{ADAPTER, OBSERVE_INTERVAL, RegisterError, Settings, WRITE_TIMEOUT};
 
 pub const BINDINGS_VIEW: &str = "bindings";
-pub const DEFAULT_BINDING_TTL_SECONDS: u64 = 14_400;
-pub const MIN_BINDING_TTL_SECONDS: u64 = 60;
-pub const MAX_BINDING_TTL_SECONDS: u64 = 86_400;
+pub use crate::binding_types::{
+    DEFAULT_BINDING_TTL_SECONDS, MAX_BINDING_TTL_SECONDS, MIN_BINDING_TTL_SECONDS,
+};
 
 fn default_binding_ttl() -> u64 {
     DEFAULT_BINDING_TTL_SECONDS
@@ -60,6 +60,7 @@ pub(crate) struct BindArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) consumer_generation: Option<String>,
     #[serde(default)]
+    #[schemars(schema_with = "crate::binding_types::binding_mode_schema")]
     pub(crate) mode: BindingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) port: Option<u16>,
@@ -94,7 +95,7 @@ impl Verb for Bind {
     type Input = BindArguments;
     type Output = Bound;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -123,31 +124,31 @@ impl Verb for Bind {
         let machine = args.machine.trim();
         let service = args.service.trim();
         if machine.is_empty() {
-            return Err(IngressError::BindingInvalid(
+            return Err(VerbError(IngressError::BindingInvalid(
                 "machine name must not be empty".into(),
-            ));
+            )));
         }
         if !is_valid_service_name(service) {
-            return Err(IngressError::BindingInvalid(format!(
+            return Err(VerbError(IngressError::BindingInvalid(format!(
                 "service name {service:?} must match [a-z][a-z0-9-]{{0,30}} without \"--\""
-            )));
+            ))));
         }
         if let Some(p) = args.port
             && p < 1024
         {
-            return Err(IngressError::PortInvalid(p));
+            return Err(VerbError(IngressError::PortInvalid(p)));
         }
         if let Some(lp) = args.listen_port
             && lp != 0
             && lp < 1024
         {
-            return Err(IngressError::PortInvalid(lp));
+            return Err(VerbError(IngressError::PortInvalid(lp)));
         }
         if !(MIN_BINDING_TTL_SECONDS..=MAX_BINDING_TTL_SECONDS).contains(&args.ttl_seconds) {
-            return Err(IngressError::BindingInvalid(format!(
+            return Err(VerbError(IngressError::BindingInvalid(format!(
                 "ttl_seconds {} must be between {MIN_BINDING_TTL_SECONDS} and {MAX_BINDING_TTL_SECONDS}",
                 args.ttl_seconds
-            )));
+            ))));
         }
         let consumer_scope = trim_opt(args.consumer_scope)
             .or_else(|| {
@@ -232,7 +233,7 @@ impl Verb for Unbind {
     type Input = UnbindArguments;
     type Output = Unbound;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -260,9 +261,9 @@ impl Verb for Unbind {
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         let binding_id = args.binding_id.trim();
         if binding_id.is_empty() {
-            return Err(IngressError::BindingInvalid(
+            return Err(VerbError(IngressError::BindingInvalid(
                 "binding_id must not be empty".into(),
-            ));
+            )));
         }
         let outcome = self
             .runtime
@@ -307,7 +308,7 @@ impl Verb for ObserveBindings {
     type Input = NoArguments;
     type Output = ObservedBindings;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -365,7 +366,7 @@ impl Verb for BindingsSweep {
     type Input = NoArguments;
     type Output = BindingsSwept;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -430,9 +431,9 @@ pub(crate) struct Witness {
 impl Verb for Witness {
     const NAME: &'static str = "ingress.witness.v1";
     type Input = WitnessArguments;
-    type Output = ServiceWitness;
+    type Output = WitnessOutput;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -462,9 +463,9 @@ impl Verb for Witness {
         let machine = trim_opt(args.machine);
         let service = trim_opt(args.service);
         if binding_id.is_none() && (machine.is_none() || service.is_none()) {
-            return Err(IngressError::BindingInvalid(
+            return Err(VerbError(IngressError::BindingInvalid(
                 "specify binding_id or both machine and service".into(),
-            ));
+            )));
         }
         let witness = self
             .runtime
@@ -488,7 +489,7 @@ impl Verb for Witness {
             "probe_status": witness.probe_status, "incarnation_match": witness.incarnation_match, "revision_match": witness.revision_match,
             "fixture_match": witness.fixture_match, "responding_fixture_ref": witness.responding_fixture_ref,
         });
-        Ok(Ran::new(witness, native, summary))
+        Ok(Ran::new(witness.into(), native, summary))
     }
 }
 

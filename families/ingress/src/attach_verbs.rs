@@ -13,7 +13,7 @@ use sw_verb::schema::{array, integer, object, open, string};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::{AttachRequest, DetachRequest, HostRewrite, IngressRuntime, ServiceEndpoint};
 
 /// Whether `name` matches `[a-z0-9][a-z0-9-]{0,62}`.
@@ -51,6 +51,7 @@ pub(crate) struct AttachArguments {
     pub(crate) port: u16,
     /// Upstream `Host` header rewrite mode (`"preserve"` or `"localhost"`, default `"preserve"`).
     #[serde(default)]
+    #[schemars(schema_with = "crate::types::host_rewrite_schema")]
     pub(crate) host_rewrite: HostRewrite,
     /// Optional listener incarnation identity (changes when the process restarts on the same port).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,7 +83,7 @@ impl Verb for Attach {
     type Input = AttachArguments;
     type Output = Attached;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -126,22 +127,24 @@ impl Verb for Attach {
         if !is_valid_machine_name(machine) {
             return Err(IngressError::Failed(format!(
                 "machine name {machine:?} must match [a-z0-9][a-z0-9-]{{0,62}}"
-            )));
+            ))
+            .into());
         }
         let service = args.service.trim();
         if !is_valid_service_name(service) {
             return Err(IngressError::Failed(format!(
                 "service name {service:?} must match [a-z][a-z0-9-]{{0,30}} and must not contain \"--\""
-            )));
+            ))
+            .into());
         }
         if args.port < 1024 {
-            return Err(IngressError::PortInvalid(args.port));
+            return Err(IngressError::PortInvalid(args.port).into());
         }
         let incarnation = match args.incarnation {
             Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    return Err(IngressError::Failed("incarnation must not be empty".into()));
+                    return Err(IngressError::Failed("incarnation must not be empty".into()).into());
                 }
                 Some(trimmed.to_owned())
             }
@@ -153,7 +156,8 @@ impl Verb for Attach {
                 if !is_valid_machine_name(trimmed) {
                     return Err(IngressError::Failed(format!(
                         "realm {trimmed:?} must match [a-z0-9][a-z0-9-]{{0,62}}"
-                    )));
+                    ))
+                    .into());
                 }
                 Some(trimmed.to_owned())
             }
@@ -230,7 +234,7 @@ impl Verb for Detach {
     type Input = DetachArguments;
     type Output = Detached;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -263,13 +267,15 @@ impl Verb for Detach {
         if !is_valid_machine_name(machine) {
             return Err(IngressError::Failed(format!(
                 "machine name {machine:?} must match [a-z0-9][a-z0-9-]{{0,62}}"
-            )));
+            ))
+            .into());
         }
         let service = args.service.trim();
         if !is_valid_service_name(service) {
             return Err(IngressError::Failed(format!(
                 "service name {service:?} must match [a-z][a-z0-9-]{{0,30}} and must not contain \"--\""
-            )));
+            ))
+            .into());
         }
         let outcome = self
             .runtime

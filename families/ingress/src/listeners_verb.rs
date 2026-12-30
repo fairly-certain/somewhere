@@ -14,7 +14,7 @@ use sw_verb::{Described, Plain, Ran, RepeatableRead, Verb, complete, declare};
 
 use crate::binding_types::LocalListener;
 use crate::binding_verbs::NoArguments;
-use crate::failure::IngressError;
+use crate::failure::VerbError;
 use crate::types::IngressRuntime;
 use crate::{ADAPTER, RegisterError};
 
@@ -37,7 +37,7 @@ impl Verb for ObserveListeners {
     type Input = NoArguments;
     type Output = ObservedListeners;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {

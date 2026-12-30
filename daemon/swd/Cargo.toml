@@ -35,7 +35,7 @@ required-features = ["harness"]
 # `cargo build --bin swd-harness`. With it here both resolve the same features and share
 # one. Rule 7 keeps it out of swd's default graph, and sw-boundary holds the two graphs
 # equal (the_harness_tests_build_the_harness_binarys_packages_once).
-harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults", "tokio/test-util"]
+harness = ["dep:sw-provider-fake", "sw-provider-fake/faults", "sw-kernel/faults", "sw-forks/test-forks", "tokio/test-util"]
 # Opt-in sovereign iroh 1.6 carrier (Track E / W4-03): disabled by default so standard swd
 # builds link zero iroh crates unless explicitly built with `--features iroh`.
 iroh = ["dep:sw-federation-iroh"]
@@ -43,6 +43,12 @@ iroh = ["dep:sw-federation-iroh"]
 [dependencies]
 # The provider bundles' sessions and the daemon's own paths no deps.http request reaches (K2).
 sw-bundle = { path = "../../daemon/bundle" }
+sw-forks = { path = "../forks" }
+sw-mobile-session = { path = "../mobile-session" }
+sw-devices = { path = "../devices" }
+sw-web-proxy = { path = "../web-proxy" }
+sw-vpn-host = { path = "../vpn-host" }
+sw-updates = { path = "../updates" }
 # Brokered access (track D's D2): the pipe's protocol to forge-broker, and the access family.
 sw-broker = { path = "../../daemon/broker" }
 sw-claims = { path = "../../core/claims" }
@@ -115,6 +121,8 @@ path = "tests/harness/main.rs"
 required-features = ["harness"]
 
 [dev-dependencies]
+# Shared process-wide FORKS mutex across swd and extracted host crates during tests.
+sw-forks = { path = "../forks", features = ["test-forks"] }
 # Property tests for ingress redirect sanitization and request-path invariants (05-F04).
 proptest.workspace = true
 # The home, flags and client of the wiring rows (testing/harness).

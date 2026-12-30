@@ -1,0 +1,20 @@
+[package]
+name = "sw-vpn-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runtime-free shared VPN protocol, gateway ledger, CIDR, and profile vocabulary shared between sw-family-vpn and sw-vpn-host."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sw-compute = { path = "../compute" }
+sw-digest = { path = "../digest" }
+sw-kernel-types = { path = "../kernel-types" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

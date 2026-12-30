@@ -43,6 +43,7 @@ pub const GATEWAY_RECONCILE: &str = ReconcileGateway::NAME;
 pub(crate) struct ReconcileGatewayArguments {
     /// Desired gateway placement (`off`, `local-linux`, `local-macos`, `remote`).
     #[serde(default)]
+    #[schemars(with = "Option<crate::schemas::GatewayPlacementSchema>")]
     pub(crate) placement: Option<GatewayPlacement>,
     /// Domains to point at `target_ip` (or clear when `clear=true` or `placement=off`).
     #[serde(default)]
@@ -74,6 +75,7 @@ pub(crate) struct ReconcileGatewayArguments {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = open)]
 pub(crate) struct ReconcileGatewayOutput {
+    #[schemars(with = "crate::schemas::GatewayPlacementSchema")]
     pub(crate) placement: GatewayPlacement,
     pub(crate) dry_run: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

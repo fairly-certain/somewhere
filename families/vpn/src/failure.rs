@@ -134,3 +134,24 @@ impl From<VpnFailure> for EffectError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::reason;
+
+    #[test]
+    fn reason_constants_match_sw_vpn_types() {
+        assert_eq!(
+            reason::SW_VPN_SPLIT_DNS_STALE.as_str(),
+            sw_vpn_types::failure::reason::SW_VPN_SPLIT_DNS_STALE
+        );
+        assert_eq!(
+            reason::SW_VPN_ROUTE_UNAPPROVED.as_str(),
+            sw_vpn_types::failure::reason::SW_VPN_ROUTE_UNAPPROVED
+        );
+        assert_eq!(
+            reason::SW_VPN_FULL_TUNNEL_CONFLICT.as_str(),
+            sw_vpn_types::failure::reason::SW_VPN_FULL_TUNNEL_CONFLICT
+        );
+    }
+}

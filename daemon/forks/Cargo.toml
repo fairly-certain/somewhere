@@ -1,0 +1,19 @@
+[package]
+name = "sw-forks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Process-wide fork/exec test lock shared across swd and its extracted host crates so concurrent listener drop tests never race pre-exec FD inheritance."
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Enabled by dev-dependencies of swd and extracted host crates so all 6 crates lock the
+# exact same process-wide FORKS mutex during test runs.
+test-forks = []
+
+[dependencies]
+tokio = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true

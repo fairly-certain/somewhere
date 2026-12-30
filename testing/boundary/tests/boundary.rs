@@ -27,6 +27,16 @@ struct Boundary {
     extra_lints: BTreeMap<String, ExtraLints>,
     file_size: FileSize,
     api_listing: ApiListing,
+    #[serde(default)]
+    forks_guard: ForksGuard,
+}
+
+/// Cross-crate FORKS spawn ratchet covering `swd` and extracted in-process host crates.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForksGuard {
+    #[serde(default)]
+    crates: BTreeSet<String>,
 }
 
 /// Rule 13: the crates whose public API tests/api.rs lists.
@@ -2064,4 +2074,403 @@ invalid:
             .any(|f| f.contains("synthetic-empty-invalid") && f.contains("no invalid: entries")),
         "fixture with empty invalid: [] must fail loudly: {findings:?}"
     );
+}
+
+fn is_command_ctor(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Call(call) => {
+            if let syn::Expr::Path(p) = &*call.func {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segs.len() >= 2
+                    && segs[segs.len() - 2] == "Command"
+                    && segs[segs.len() - 1] == "new"
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        syn::Expr::MethodCall(mc) => is_command_ctor(&mc.receiver),
+        syn::Expr::Reference(r) => is_command_ctor(&r.expr),
+        syn::Expr::Paren(p) => is_command_ctor(&p.expr),
+        _ => false,
+    }
+}
+
+fn is_forks_guard_call(call: &syn::ExprCall) -> bool {
+    let syn::Expr::Path(p) = &*call.func else {
+        return false;
+    };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if segs.len() < 2 {
+        return false;
+    }
+    let last = segs[segs.len() - 1].as_str();
+    let prev = segs[segs.len() - 2].as_str();
+    matches!(prev, "sw_forks" | "crate") && matches!(last, "spawn_tokio" | "output_std")
+}
+
+fn root_ident_of(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            Some(p.path.segments[0].ident.to_string())
+        }
+        syn::Expr::MethodCall(mc) => root_ident_of(&mc.receiver),
+        syn::Expr::Reference(r) => root_ident_of(&r.expr),
+        syn::Expr::Paren(p) => root_ident_of(&p.expr),
+        _ => None,
+    }
+}
+
+fn returns_command(output: &syn::ReturnType) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let syn::Type::Path(tp) = &**ty else {
+        return false;
+    };
+    tp.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "Command")
+}
+
+#[derive(Default)]
+struct FnForksAudit {
+    cmd_vars: BTreeSet<String>,
+    cmd_news: usize,
+    guard_calls: usize,
+    direct_methods: Vec<String>,
+}
+
+fn audit_block_forks(block: &syn::Block, out: &mut FnForksAudit) {
+    for stmt in &block.stmts {
+        audit_stmt_forks(stmt, out);
+    }
+}
+
+fn audit_stmt_forks(stmt: &syn::Stmt, out: &mut FnForksAudit) {
+    match stmt {
+        syn::Stmt::Local(local) => {
+            if let Some(init) = &local.init {
+                if is_command_ctor(&init.expr) {
+                    if let syn::Pat::Ident(pi) = &local.pat {
+                        out.cmd_vars.insert(pi.ident.to_string());
+                    } else if let syn::Pat::Type(pt) = &local.pat
+                        && let syn::Pat::Ident(pi) = &*pt.pat
+                    {
+                        out.cmd_vars.insert(pi.ident.to_string());
+                    }
+                }
+                audit_expr_forks(&init.expr, out);
+                if let Some((_, diverge)) = &init.diverge {
+                    audit_expr_forks(diverge, out);
+                }
+            }
+        }
+        syn::Stmt::Expr(expr, _) => audit_expr_forks(expr, out),
+        syn::Stmt::Item(_) | syn::Stmt::Macro(_) => {}
+    }
+}
+
+fn audit_expr_forks(expr: &syn::Expr, out: &mut FnForksAudit) {
+    match expr {
+        syn::Expr::Call(call) => {
+            if let syn::Expr::Path(p) = &*call.func {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segs.len() >= 2
+                    && segs[segs.len() - 2] == "Command"
+                    && segs[segs.len() - 1] == "new"
+                {
+                    out.cmd_news += 1;
+                }
+            }
+            if is_forks_guard_call(call) {
+                out.guard_calls += 1;
+            }
+            audit_expr_forks(&call.func, out);
+            for arg in &call.args {
+                audit_expr_forks(arg, out);
+            }
+        }
+        syn::Expr::MethodCall(mc) => {
+            let m = mc.method.to_string();
+            if matches!(m.as_str(), "spawn" | "output" | "status") {
+                let on_cmd = is_command_ctor(&mc.receiver)
+                    || root_ident_of(&mc.receiver).is_some_and(|id| out.cmd_vars.contains(&id));
+                if on_cmd {
+                    out.direct_methods.push(format!(".{m}()"));
+                }
+            }
+            audit_expr_forks(&mc.receiver, out);
+            for arg in &mc.args {
+                audit_expr_forks(arg, out);
+            }
+        }
+        syn::Expr::Block(b) => audit_block_forks(&b.block, out),
+        syn::Expr::Async(a) => audit_block_forks(&a.block, out),
+        syn::Expr::Unsafe(u) => audit_block_forks(&u.block, out),
+        syn::Expr::Loop(l) => audit_block_forks(&l.body, out),
+        syn::Expr::While(w) => {
+            audit_expr_forks(&w.cond, out);
+            audit_block_forks(&w.body, out);
+        }
+        syn::Expr::ForLoop(f) => {
+            audit_expr_forks(&f.expr, out);
+            audit_block_forks(&f.body, out);
+        }
+        syn::Expr::If(i) => {
+            audit_expr_forks(&i.cond, out);
+            audit_block_forks(&i.then_branch, out);
+            if let Some((_, eb)) = &i.else_branch {
+                audit_expr_forks(eb, out);
+            }
+        }
+        syn::Expr::Match(m) => {
+            audit_expr_forks(&m.expr, out);
+            for arm in &m.arms {
+                audit_expr_forks(&arm.body, out);
+            }
+        }
+        syn::Expr::Closure(c) => audit_expr_forks(&c.body, out),
+        syn::Expr::Let(l) => audit_expr_forks(&l.expr, out),
+        syn::Expr::Assign(a) => {
+            audit_expr_forks(&a.left, out);
+            audit_expr_forks(&a.right, out);
+        }
+        syn::Expr::Binary(b) => {
+            audit_expr_forks(&b.left, out);
+            audit_expr_forks(&b.right, out);
+        }
+        syn::Expr::Unary(u) => audit_expr_forks(&u.expr, out),
+        syn::Expr::Reference(r) => audit_expr_forks(&r.expr, out),
+        syn::Expr::Paren(p) => audit_expr_forks(&p.expr, out),
+        syn::Expr::Try(t) => audit_expr_forks(&t.expr, out),
+        syn::Expr::Await(a) => audit_expr_forks(&a.base, out),
+        syn::Expr::Return(r) => {
+            if let Some(e) = &r.expr {
+                audit_expr_forks(e, out);
+            }
+        }
+        syn::Expr::Tuple(t) => {
+            for e in &t.elems {
+                audit_expr_forks(e, out);
+            }
+        }
+        syn::Expr::Array(a) => {
+            for e in &a.elems {
+                audit_expr_forks(e, out);
+            }
+        }
+        syn::Expr::Struct(s) => {
+            for f in &s.fields {
+                audit_expr_forks(&f.expr, out);
+            }
+            if let Some(rest) = &s.rest {
+                audit_expr_forks(rest, out);
+            }
+        }
+        syn::Expr::Field(f) => audit_expr_forks(&f.base, out),
+        syn::Expr::Index(i) => {
+            audit_expr_forks(&i.expr, out);
+            audit_expr_forks(&i.index, out);
+        }
+        syn::Expr::Cast(c) => audit_expr_forks(&c.expr, out),
+        _ => {}
+    }
+}
+
+fn audit_fn_forks(
+    rel: &str,
+    name: &str,
+    sig: &syn::Signature,
+    block: &syn::Block,
+    findings: &mut Vec<String>,
+) {
+    let mut audit = FnForksAudit::default();
+    audit_block_forks(block, &mut audit);
+    for method in &audit.direct_methods {
+        findings.push(format!(
+            "{rel}::{name} calls Command{method} directly instead of sw_forks::spawn_tokio / sw_forks::output_std"
+        ));
+    }
+    if audit.cmd_news > 0 && !returns_command(&sig.output) && audit.guard_calls < audit.cmd_news {
+        findings.push(format!(
+            "{rel}::{name} constructs {} Command::new(...) call(s) but routes only {} through sw_forks::spawn_tokio / sw_forks::output_std",
+            audit.cmd_news, audit.guard_calls
+        ));
+    }
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(item) = stmt {
+            walk_item_forks(rel, item, findings);
+        }
+    }
+}
+
+fn walk_item_forks(rel: &str, item: &syn::Item, findings: &mut Vec<String>) {
+    match item {
+        syn::Item::Fn(f) => {
+            audit_fn_forks(rel, &f.sig.ident.to_string(), &f.sig, &f.block, findings);
+        }
+        syn::Item::Impl(imp) => {
+            for ii in &imp.items {
+                if let syn::ImplItem::Fn(m) = ii {
+                    audit_fn_forks(rel, &m.sig.ident.to_string(), &m.sig, &m.block, findings);
+                }
+            }
+        }
+        syn::Item::Trait(tr) => {
+            for ti in &tr.items {
+                if let syn::TraitItem::Fn(m) = ti
+                    && let Some(block) = &m.default
+                {
+                    audit_fn_forks(rel, &m.sig.ident.to_string(), &m.sig, block, findings);
+                }
+            }
+        }
+        syn::Item::Mod(m) => {
+            if let Some((_, items)) = &m.content {
+                for sub in items {
+                    walk_item_forks(rel, sub, findings);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_forks_guard_source(rel: &str, text: &str) -> Vec<String> {
+    if !text.contains("Command::new") {
+        return Vec::new();
+    }
+    let Ok(file) = syn::parse_file(text) else {
+        return vec![format!("{rel} failed to parse for forks_guard audit")];
+    };
+    let mut findings = Vec::new();
+    for item in &file.items {
+        walk_item_forks(rel, item, &mut findings);
+    }
+    findings
+}
+
+#[test]
+fn every_guarded_crate_spawns_through_forks_guard() -> Result<()> {
+    let ws = Workspace::load()?;
+    let members = ws.member_names();
+    let mut findings = Vec::new();
+    for name in &ws.boundary.forks_guard.crates {
+        if !members.contains(name) {
+            findings.push(format!(
+                "forks_guard names {name}, which is not a workspace member"
+            ));
+            continue;
+        }
+        let Some(pkg) = ws.members().find(|p| p.name == *name) else {
+            continue;
+        };
+        let src = pkg
+            .manifest_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("src");
+        let mut stack = vec![src];
+        while let Some(dir) = stack.pop() {
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    if path.file_name().and_then(|s| s.to_str()) == Some("lib.rs")
+                        && pkg.name == "swd"
+                    {
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(&ws.root)
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string();
+                    let text = std::fs::read_to_string(&path)?;
+                    findings.extend(check_forks_guard_source(&rel, &text));
+                }
+            }
+        }
+    }
+    report(
+        "forks_guard: every guarded crate routes Command::new through sw-forks",
+        findings,
+    )
+}
+
+#[test]
+fn planted_forks_guard_violation_fails() {
+    let mixed_same_file = r#"
+        fn safe() {
+            let mut ok_cmd = tokio::process::Command::new("echo");
+            let _ = sw_forks::spawn_tokio(&mut ok_cmd);
+        }
+        fn leak_alt_binding() {
+            let mut c = tokio::process::Command::new("echo");
+            let _ = c.spawn();
+        }
+        fn leak_status() {
+            let _ = std::process::Command::new("echo").status();
+        }
+        fn mixed_single_fn() {
+            let mut first = tokio::process::Command::new("echo");
+            let _ = sw_forks::spawn_tokio(&mut first);
+            let mut second = std::process::Command::new("true");
+            let _ = second.output();
+        }
+    "#;
+    let findings = check_forks_guard_source("daemon/example/src/mixed.rs", mixed_same_file);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("leak_alt_binding") && f.contains(".spawn()")),
+        "alternative binding .spawn() must fail: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("leak_status") && f.contains(".status()")),
+        "chained Command::new().status() must fail: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("mixed_single_fn") && f.contains(".output()")),
+        "mixed guarded + direct .output() in one fn must fail: {findings:?}"
+    );
+
+    let good = r#"
+        fn make_cmd() -> tokio::process::Command {
+            tokio::process::Command::new("busctl")
+        }
+        fn safe(resp: &HttpResp) {
+            let _ = resp.status();
+            let mut c = tokio::process::Command::new("echo");
+            let _ = sw_forks::spawn_tokio(&mut c);
+        }
+    "#;
+    let ok = check_forks_guard_source("daemon/example/src/good.rs", good);
+    assert!(ok.is_empty(), "expected clean guard usage to pass: {ok:?}");
 }

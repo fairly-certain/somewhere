@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use jiff::SignedDuration;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use sw_compose::FamilyRegistrar as Composer;
 use sw_kernel_types::EffectCall;
@@ -19,17 +19,7 @@ use crate::{ADAPTER, Family, RegisterError};
 /// Newest lines kept in an answer, so it stays readable and within an Operation's inline budget.
 const MAX_LINES: usize = 150;
 
-/// One line the VPN engine wrote, with credentials already removed by the engine's host.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConnectionLogLine {
-    #[serde(default)]
-    pub at: String,
-    /// `info`, `warning` or `error`.
-    #[serde(default)]
-    pub level: String,
-    #[serde(default)]
-    pub text: String,
-}
+pub use sw_vpn_types::ConnectionLogLine;
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(crate = "sw_verb::schemars", transform = open)]

@@ -97,6 +97,25 @@ pub(crate) const fn empty_target() -> Target {
 pub fn all_crate_targets() -> Vec<(&'static str, Target)> {
     let mut out = crate::targets_core::core_and_family_targets();
     out.extend(crate::targets_core::platform_and_tool_targets());
+    for name in [
+        "sw-forks",
+        "sw-ingress-types",
+        "sw-vpn-types",
+        "sw-mobile-session",
+        "sw-devices-usb",
+        "sw-devices",
+        "sw-web-proxy",
+        "sw-vpn-host",
+        "sw-updates",
+    ] {
+        out.push((
+            name,
+            Target {
+                make: &["rust-boundary"],
+                ..empty_target()
+            },
+        ));
+    }
     out
 }
 

@@ -1,0 +1,19 @@
+[package]
+name = "sw-ingress-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Runtime-free shared ingress vocabulary, traits, and path filters shared between sw-family-ingress and sw-web-proxy."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sw-compute = { path = "../compute" }
+sw-kernel-types = { path = "../kernel-types" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

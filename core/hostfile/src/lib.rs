@@ -245,12 +245,12 @@ pub fn read_root_regular_at(
     let is_regular = FileType::from_raw_mode(info.st_mode) == FileType::RegularFile;
     let uid_ok = required_uid.is_none_or(|uid| info.st_uid == uid);
     let size_ok = u64::try_from(info.st_size).is_ok_and(|sz| sz <= max_bytes as u64);
-    if !is_regular
-        || !uid_ok
-        || u32::from(info.st_mode & 0o7777) != mode
-        || info.st_nlink != 1
-        || !size_ok
-    {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "rustix st_mode is u16 on macOS and u32 on Linux"
+    )]
+    let actual_mode = u32::from(info.st_mode & 0o7777);
+    if !is_regular || !uid_ok || actual_mode != mode || info.st_nlink != 1 || !size_ok {
         return Err(HostFileError::Invalid(format!(
             "{} must be a single regular root-owned file with mode {mode:04o}",
             name.to_string_lossy()

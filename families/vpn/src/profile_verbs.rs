@@ -107,6 +107,7 @@ pub(crate) struct ProfileUpsertArguments {
     /// Tunnel engine (`openvpn`, `wireguard`, `openconnect`, `tailscale`, `host-interface`).
     /// Omitted on update preserves the existing profile's driver (defaults to `openvpn` on create).
     #[serde(default)]
+    #[schemars(with = "Option<crate::schemas::VpnDriverSchema>")]
     pub(crate) driver: Option<VpnDriver>,
     /// Optional raw `.ovpn` or WireGuard `.conf` text to import into `0600` private storage.
     #[serde(default)]
@@ -122,6 +123,7 @@ pub(crate) struct ProfileUpsertArguments {
     pub(crate) protocol: Option<String>,
     /// Routing isolation mode (`split_gateway` default, `proxy_only`, or `full_tunnel`).
     #[serde(default)]
+    #[schemars(with = "Option<crate::schemas::VpnRoutingModeSchema>")]
     pub(crate) routing_mode: Option<VpnRoutingMode>,
     /// Optional username for auth-user-pass / OpenConnect.
     #[serde(default)]
@@ -137,6 +139,7 @@ pub(crate) struct ProfileUpsertArguments {
     pub(crate) clear_credentials: bool,
     /// Two-factor authentication mode (`auto`, `none`, `otp_prompt`, `static_challenge`).
     #[serde(default)]
+    #[schemars(with = "Option<crate::schemas::VpnMfaModeSchema>")]
     pub(crate) mfa_mode: Option<VpnMfaMode>,
     /// Optional named secret binding (`kind = "otp"`) resolved automatically on 2FA challenge.
     #[serde(default)]

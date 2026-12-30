@@ -1,0 +1,25 @@
+[package]
+name = "sw-devices-usb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Private OS socket/interface FFI seam isolating unsafe getifaddrs/setsockopt/getsockopt for USB link-local UDP forwarding."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tracing.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"

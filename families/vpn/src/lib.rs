@@ -39,6 +39,7 @@ mod profile_log;
 pub mod profile_store;
 pub mod profile_verbs;
 pub mod profiles;
+mod schemas;
 
 use std::sync::Arc;
 
@@ -102,7 +103,7 @@ pub const PROFILE_DELETE: &str = profile_verbs::DeleteProfile::NAME;
 pub const PROFILE_CONNECT: &str = profile_verbs::ConnectProfile::NAME;
 pub const PROFILE_DISCONNECT: &str = profile_verbs::DisconnectProfile::NAME;
 pub const PROFILE_SWITCH_DEFAULT: &str = profile_verbs::SwitchDefaultProfile::NAME;
-pub const VPN_VIEW: &str = "vpn";
+pub const VPN_VIEW: &str = sw_vpn_types::VPN_VIEW;
 
 /// What the family reaches.
 #[derive(Debug)]

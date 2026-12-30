@@ -16,7 +16,7 @@ use sw_verb::schema::{array, object, open, string};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
 
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::{ActiveShare, IngressRuntime, ShareRequest, ShareScope};
 
 pub const DEFAULT_SHARE_TTL_SECONDS: u64 = 3600;
@@ -54,6 +54,7 @@ pub(crate) struct ShareArguments {
     pub(crate) provider: String,
     /// Audience scope (`"tailnet"` or `"public"`, default `"tailnet"`).
     #[serde(default)]
+    #[schemars(schema_with = "crate::types::share_scope_schema")]
     pub(crate) scope: ShareScope,
     /// Share lifetime in seconds (60..=86400, default 3600).
     #[serde(default = "default_ttl")]
@@ -82,7 +83,7 @@ impl Verb for Share {
     type Input = ShareArguments;
     type Output = Shared;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -123,10 +124,10 @@ impl Verb for Share {
         if let Some(port) = args.port
             && port < 1024
         {
-            return Err(IngressError::PortInvalid(port));
+            return Err(IngressError::PortInvalid(port).into());
         }
         if !(MIN_SHARE_TTL_SECONDS..=MAX_SHARE_TTL_SECONDS).contains(&args.ttl_seconds) {
-            return Err(IngressError::TtlInvalid(args.ttl_seconds));
+            return Err(IngressError::TtlInvalid(args.ttl_seconds).into());
         }
         let provider = args.provider.trim();
         let provider = if provider.is_empty() {
@@ -218,7 +219,7 @@ impl Verb for Revoke {
     type Input = RevokeArguments;
     type Output = Revoked;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -303,7 +304,7 @@ impl Verb for SharesSweep {
     type Input = SweepArguments;
     type Output = Swept;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {

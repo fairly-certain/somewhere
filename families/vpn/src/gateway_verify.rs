@@ -50,6 +50,7 @@ pub(crate) struct VerifyGatewayOutput {
     pub(crate) binding: String,
     pub(crate) tag: String,
     #[serde(flatten)]
+    #[schemars(with = "crate::schemas::GatewayVerifyReportSchema")]
     pub(crate) report: GatewayVerifyReport,
 }
 

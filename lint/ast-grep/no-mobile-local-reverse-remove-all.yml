@@ -6,9 +6,9 @@ severity: error
 message: forbidden adb reverse "--remove-all" inside mobile_session
 note: Local mobile session revoke must never invoke `adb reverse --remove-all`, as it destroys developer Metro forwards.
 files:
-  - "daemon/swd/src/mobile_session/**/*.rs"
+  - "daemon/mobile-session/src/**/*.rs"
 ignores:
-  - "daemon/swd/src/mobile_session/tests*.rs"
+  - "daemon/mobile-session/src/tests*.rs"
 rule:
   any:
     - kind: string_literal

@@ -1,0 +1,40 @@
+[package]
+name = "sw-devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "In-process host crate for seat coordination, device authorisation, screen sharing, and USB forwarding policy."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+p256.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-compute = { path = "../../core/compute" }
+sw-devices-usb = { path = "../devices-usb" }
+sw-federation = { path = "../federation" }
+sw-kernel = { path = "../../core/kernel" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-store = { path = "../../core/store" }
+sw-transport = { path = "../transport" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+reqwest.workspace = true
+sw-core = { path = "../../core/driver" }
+sw-digest = { path = "../../core/digest" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

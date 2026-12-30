@@ -4963,6 +4963,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-devices"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "futures-util",
+ "jiff",
+ "p256 0.14.0",
+ "rand 0.10.5",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-compute",
+ "sw-core",
+ "sw-devices-usb",
+ "sw-digest",
+ "sw-federation",
+ "sw-kernel",
+ "sw-kernel-types",
+ "sw-store",
+ "sw-transport",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "sw-devices-usb"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "sw-digest"
 version = "0.2.0"
 dependencies = [
@@ -5124,6 +5163,7 @@ dependencies = [
  "sw-compose",
  "sw-compute",
  "sw-golden",
+ "sw-ingress-types",
  "sw-kernel-types",
  "sw-names",
  "sw-verb",
@@ -5240,6 +5280,7 @@ dependencies = [
  "sw-kernel",
  "sw-kernel-types",
  "sw-verb",
+ "sw-vpn-types",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5359,6 +5400,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-forks"
+version = "0.2.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "sw-gates"
 version = "0.2.0"
 dependencies = [
@@ -5436,6 +5484,18 @@ name = "sw-ident"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sw-ingress-types"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "sw-compute",
+ "sw-kernel-types",
  "thiserror 2.0.21",
 ]
 
@@ -5650,6 +5710,28 @@ dependencies = [
  "sw-machined-core",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sw-mobile-session"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sw-bundle",
+ "sw-compute",
+ "sw-kernel-types",
+ "sw-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5942,6 +6024,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-updates"
+version = "0.2.0"
+dependencies = [
+ "futures-util",
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-compose",
+ "sw-compute",
+ "sw-config",
+ "sw-core",
+ "sw-digest",
+ "sw-federation",
+ "sw-forks",
+ "sw-kernel",
+ "sw-kernel-types",
+ "sw-names",
+ "sw-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "sw-verb"
 version = "0.2.0"
 dependencies = [
@@ -5952,6 +6061,88 @@ dependencies = [
  "sw-kernel",
  "sw-kernel-types",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sw-vpn-host"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-bundle",
+ "sw-compute",
+ "sw-config",
+ "sw-core",
+ "sw-digest",
+ "sw-extensions",
+ "sw-family-vpn",
+ "sw-forks",
+ "sw-kernel",
+ "sw-kernel-types",
+ "sw-store",
+ "sw-vpn-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "sw-vpn-types"
+version = "0.2.0"
+dependencies = [
+ "jiff",
+ "serde",
+ "serde_json",
+ "sw-compute",
+ "sw-digest",
+ "sw-kernel-types",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sw-web-proxy"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "p256 0.14.0",
+ "proptest",
+ "rand 0.10.5",
+ "reqwest",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.11.1",
+ "ssh-key",
+ "sw-bundle",
+ "sw-compute",
+ "sw-core",
+ "sw-digest",
+ "sw-extensions",
+ "sw-family-ingress",
+ "sw-family-machines",
+ "sw-federation",
+ "sw-forks",
+ "sw-ingress-types",
+ "sw-kernel",
+ "sw-kernel-types",
+ "sw-names",
+ "sw-provider-fake",
+ "sw-store",
+ "sw-transport",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6001,6 +6192,7 @@ dependencies = [
  "sw-config",
  "sw-contract",
  "sw-core",
+ "sw-devices",
  "sw-digest",
  "sw-extensions",
  "sw-family-access",
@@ -6017,9 +6209,11 @@ dependencies = [
  "sw-family-workspace",
  "sw-federation",
  "sw-federation-iroh",
+ "sw-forks",
  "sw-harness",
  "sw-kernel",
  "sw-kernel-types",
+ "sw-mobile-session",
  "sw-names",
  "sw-provider-apple",
  "sw-provider-fake",
@@ -6027,7 +6221,10 @@ dependencies = [
  "sw-provider-hostdir",
  "sw-store",
  "sw-transport",
+ "sw-updates",
  "sw-verb",
+ "sw-vpn-host",
+ "sw-web-proxy",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

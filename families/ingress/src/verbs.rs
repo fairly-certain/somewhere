@@ -14,7 +14,7 @@ use sw_verb::schema::{array, integer, object, open, string};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, RepeatableRead, Verb};
 
-use crate::failure::IngressError;
+use crate::failure::{IngressError, VerbError};
 use crate::types::{IngressRuntime, PortConflict, PortPin, ServiceEndpoint};
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -97,7 +97,7 @@ impl Verb for Observe {
     type Input = ObserveArguments;
     type Output = Observed;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -126,7 +126,9 @@ impl Verb for Observe {
         args: Self::Input,
         _call: EffectCall<'_>,
     ) -> Result<Ran<Self::Output>, Self::Failure> {
-        run_observe(self.runtime.as_ref(), args.reread).await
+        run_observe(self.runtime.as_ref(), args.reread)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -140,7 +142,7 @@ impl Verb for Poll {
     type Input = ObserveArguments;
     type Output = Observed;
     type Class = RepeatableRead;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -161,7 +163,9 @@ impl Verb for Poll {
         args: Self::Input,
         _call: EffectCall<'_>,
     ) -> Result<Ran<Self::Output>, Self::Failure> {
-        run_observe(self.runtime.as_ref(), args.reread).await
+        run_observe(self.runtime.as_ref(), args.reread)
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -199,7 +203,7 @@ impl Verb for Pin {
     type Input = PinArguments;
     type Output = Pinned;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -231,7 +235,7 @@ impl Verb for Pin {
         _call: EffectCall<'_>,
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         if args.port < 1024 {
-            return Err(IngressError::PortInvalid(args.port));
+            return Err(IngressError::PortInvalid(args.port).into());
         }
         let outcome = self
             .runtime
@@ -293,7 +297,7 @@ impl Verb for Unpin {
     type Input = UnpinArguments;
     type Output = Unpinned;
     type Class = IdempotentWrite;
-    type Failure = IngressError;
+    type Failure = VerbError;
     type Mode = Plain;
 
     fn describe() -> Described {
@@ -320,7 +324,7 @@ impl Verb for Unpin {
         _call: EffectCall<'_>,
     ) -> Result<Ran<Self::Output>, Self::Failure> {
         if args.port < 1024 {
-            return Err(IngressError::PortInvalid(args.port));
+            return Err(IngressError::PortInvalid(args.port).into());
         }
         let outcome = self.runtime.unpin(args.port).await?;
         let summary = match (&outcome.previous_machine, outcome.removed) {

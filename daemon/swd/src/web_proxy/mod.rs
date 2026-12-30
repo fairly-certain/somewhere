@@ -1,238 +1,212 @@
-//! The machine web proxy (machine-web-proxy-plan.md): `forged` serves every local machine's
-//! web apps at `http://<machine>.localhost:<guest port>/` on 127.0.0.1, for the ports each
-//! guest declares in its routes file, without waking a stopped machine.
-//!
-//! `machine.proxy.status.v1` is the read that keeps it current: at each start and every 30
-//! seconds it lists the local instances' machines, reads the routes files that are due inside
-//! its own Operation, binds the declared ports and closes the rest. `machine.proxy.install.v1`
-//! and `machine.proxy.uninstall.v1` remove the Apple LaunchAgent that served the old ports, and
-//! `forged --serve-apple-proxy` retires that agent when launchd still starts it.
-
-pub(crate) mod binding;
-mod binding_proxy;
-mod binding_rebind;
-mod endpoints;
-pub(crate) mod grant;
-mod host;
-mod incarnation;
-mod ingress_runtime;
-mod known;
-mod legacy;
-mod listeners;
-mod machines;
-mod net;
-pub(crate) mod observed;
-mod peer_mux;
-pub(crate) mod persona;
-mod persona_auth;
-mod proxy;
-mod routes;
-mod serve;
-pub(crate) mod share;
-pub(crate) mod share_backend;
-pub(crate) mod share_proxy;
-mod tap;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod tests_bindings;
-#[cfg(test)]
-mod tests_grant;
-#[cfg(test)]
-mod tests_hostdir;
-#[cfg(test)]
-mod tests_hostdir_hardening;
-#[cfg(test)]
-mod tests_ingress;
-#[cfg(test)]
-mod tests_persona;
-#[cfg(test)]
-mod tests_phase2;
-#[cfg(test)]
-mod tests_rebind;
-#[cfg(test)]
-mod tests_serve;
-#[cfg(test)]
-mod tests_share;
-mod upstream;
-mod witness;
+//! Thin wiring shim re-exporting `sw-web-proxy` and attaching `swd`-owned dependencies
+//! (`SwdError`, `artifacts::PORT`, `mirror::serve::PORT`, `host_pressure::is_local_instance`,
+//! `process::Runner`, and `sw_family_machines::PreviewUrlSlot`).
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use jiff::SignedDuration;
-use serde_json::{Map, Value, json};
-use sw_compute::{Clock, OperationContext, ProcessRunner};
-use sw_core::{Composer, StartRead};
-use sw_kernel::describe::{CliHint, Describe};
-use sw_kernel::{
-    CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
-    Rate, Reason, Receipt, Recurrence, SchemaDoc, SourceBudget,
-};
+use sw_compute::{Clock, ProcessRunner};
+use sw_core::{Composer, DaemonSlot};
+use sw_family_machines::PreviewUrlSlot;
+use sw_kernel::{DaemonIdentity, EffectError, EffectFuture, Reason};
 
-pub(crate) use binding::BindingManager;
-pub(crate) use grant::GrantManager;
-pub use ingress_runtime::InstancesRouteReader;
-pub(crate) use ingress_runtime::WebProxyIngress;
-pub use legacy::retire;
-pub(crate) use observed::ObservedStore;
-pub(crate) use persona::{PERSONAS_CONFIG_FILE, PersonaManager};
-pub use proxy::WebProxy;
-pub(crate) use share::{HostShareBackend, ShareManager};
-pub(crate) use upstream::{
-    BoxStream, DaemonWakeController, FederationPeerDialer, PreviewCloudResolver,
+pub use sw_web_proxy::{
+    ADAPTER, BoxStream, CloudResolver, CloudTarget, DaemonWakeController, FederationPeerDialer,
+    HostShareBackend, INSTALL_CAPABILITY, InstancesRouteReader, OBSERVED_PROVIDER, ObservedStore,
+    PERSONAS_CONFIG_FILE, POLL_CAPABILITY, STATUS_CAPABILITY, UNINSTALL_CAPABILITY,
 };
 
 use crate::SwdError;
 
-pub const ADAPTER: &str = "apple-proxy";
-pub const STATUS_CAPABILITY: &str = "machine.proxy.status.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
-pub const POLL_CAPABILITY: &str = "machine.proxy.poll.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
-pub const INSTALL_CAPABILITY: &str = "machine.proxy.install.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
-pub const UNINSTALL_CAPABILITY: &str = "machine.proxy.uninstall.v1"; // ast-grep-ignore: no-capability-literal-rust -- home(names): forged's own verb name
+/// Thin wrapper around [`sw_web_proxy::WebProxy`] exposing `resolve_peer_tcp_target` (which
+/// depends on `sw_family_machines::PreviewUrlSlot`, kept out of `sw-web-proxy`'s normal deps).
+#[derive(Debug)]
+pub struct WebProxy(Arc<sw_web_proxy::WebProxy>);
 
-/// How often the daemon reads the machines and their routes.
-const INTERVAL: SignedDuration = SignedDuration::from_secs(30);
+impl Deref for WebProxy {
+    type Target = sw_web_proxy::WebProxy;
 
-const REASON_FAILED: Reason = Reason::new("SW_WEB_PROXY_FAILED");
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
-const STATUS_INPUT: &str =
-    r#"{"type":"object","additionalProperties":false,"properties":{"reread":{"type":"boolean"}}}"#;
-const EMPTY_INPUT: &str = r#"{"type":"object","additionalProperties":false}"#;
-const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"installed":{"type":"boolean"},"running":{"type":"boolean"},"removed":{"type":"boolean"},"message":{"type":"string"},"serving":{"type":"boolean"},"ports":{"type":"array","items":{"type":"integer"}},"mux_port":{"type":"integer"},"mux_conflict":{"type":"string"},"conflicts":{"type":"array"},"machines":{"type":"array"},"duplicates":{"type":"array"},"unlisted":{"type":"array"}}}"#;
+impl WebProxy {
+    pub async fn serve_while<F: std::future::Future>(&self, until: F) -> F::Output {
+        self.0.serve_while(until).await
+    }
 
-/// Resolves the conflict-free loopback mux port from `SOMEWHERE_WEB_PROXY_MUX_PORT`.
-/// Unset defaults to [`proxy::DEFAULT_MUX_PORT`] (`7480`); `"0"` disables the mux listener.
-fn mux_port_from_env() -> Option<u16> {
-    match std::env::var("SOMEWHERE_WEB_PROXY_MUX_PORT") {
-        Err(_) => Some(proxy::DEFAULT_MUX_PORT),
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Some(proxy::DEFAULT_MUX_PORT);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_peer_tcp_target(
+        &self,
+        slot: &PreviewUrlSlot,
+        machine: &str,
+        port: u16,
+        instance: Option<&str>,
+        generation: Option<&str>,
+        daemon: DaemonIdentity,
+        now: jiff::Timestamp,
+    ) -> Result<(String, u16), EffectError> {
+        let trimmed_instance = instance.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_instance == Some(OBSERVED_PROVIDER) {
+            if generation.is_some_and(|g| !g.trim().is_empty()) {
+                return Err(crate::error::err_failed(
+                    Reason::new("SW_INGRESS_PIN_STALE"),
+                    format!(
+                        "observed endpoint {machine} does not carry a machine generation; refusing pinned tunnel request"
+                    ),
+                ));
             }
-            if trimmed == "0" {
-                return None;
+            if port == 0 || !self.0.has_observed_port(machine, port) {
+                return Err(crate::error::err_failed(
+                    Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
+                    format!("observed endpoint {machine} has no attached listener on port {port}"),
+                ));
             }
-            match trimmed.parse::<u16>().ok().filter(|p| *p >= 1024) {
-                Some(port) => Some(port),
-                None => {
-                    tracing::warn!(
-                        value = %trimmed,
-                        default = proxy::DEFAULT_MUX_PORT,
-                        "web-proxy.mux-port-invalid"
-                    );
-                    Some(proxy::DEFAULT_MUX_PORT)
-                }
-            }
+            return Ok(("127.0.0.1".to_owned(), port));
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Op {
-    Status,
-    Poll,
-    Install,
-    Uninstall,
-}
-
-struct Handler {
-    proxy: Arc<WebProxy>,
-    instances: machines::Instances,
-    agent: legacy::Agent,
-    op: Op,
-}
-
-fn failed(message: String) -> EffectError {
-    EffectError {
-        code: Code::Failed,
-        reason: REASON_FAILED,
-        message,
-        chain: Vec::new(),
-        retryable: false,
-    }
-}
-
-/// One line on what the proxy serves.
-fn message(status: &proxy::Status) -> String {
-    let ports = |ports: &mut dyn Iterator<Item = u16>| {
-        ports.map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
-    };
-    let mut line = if !status.serving {
-        "this daemon does not serve the web proxy".to_owned()
-    } else if status.ports.is_empty() {
-        match (status.mux_port, &status.mux_conflict) {
-            (Some(mux), _) => format!("serving <machine>.sw.localhost on 127.0.0.1 mux port {mux}"),
-            (None, Some(_)) => "serving no port".to_owned(),
-            (None, None) => "no local machine declares a web route".to_owned(),
+        let (host, resolved_port) = slot
+            .resolve_tcp_target_checked(machine, port, trimmed_instance, generation, daemon, now)
+            .await?;
+        if slot.is_process_target(machine, trimmed_instance) {
+            let bare = machine.rsplit_once('/').map_or(machine, |(_, name)| name);
+            let lookup = match trimmed_instance {
+                Some(inst) => format!("{inst}/{bare}"),
+                None => machine.to_owned(),
+            };
+            self.0
+                .verify_host_tunnel_port(&lookup, resolved_port)
+                .await
+                .map_err(|msg| {
+                    crate::error::err_failed(Reason::new("SW_INGRESS_ROUTE_UNDECLARED"), msg)
+                })?;
         }
-    } else {
-        let mut base = format!(
-            "serving <machine>.sw.localhost on 127.0.0.1 ports {}",
-            ports(&mut status.ports.iter().copied())
-        );
-        if let Some(mux) = status.mux_port {
-            base.push_str(&format!(" (mux {mux})"));
-        }
-        base
-    };
-    if !status.conflicts.is_empty() {
-        line.push_str(&format!(
-            "; cannot bind {} (in use by another process)",
-            ports(&mut status.conflicts.iter().map(|c| c.port))
-        ));
+        Ok((host, resolved_port))
     }
-    if let Some(error) = &status.mux_conflict {
-        line.push_str(&format!("; cannot bind the mux port ({error})"));
-    }
-    line
 }
 
-impl Execute for Handler {
-    fn execute<'a>(
-        &'a self,
-        call: EffectCall<'a>,
-    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+pub(crate) struct ShareManager;
+#[allow(
+    clippy::new_ret_no_self,
+    reason = "thin swd compatibility shim unwrapping WebProxy newtype"
+)]
+impl ShareManager {
+    pub(crate) fn new(
+        proxy: Arc<WebProxy>,
+        clock: Arc<dyn Clock>,
+        backend: Arc<sw_web_proxy::HostShareBackend>,
+        state_path: PathBuf,
+        authority: String,
+    ) -> sw_web_proxy::ShareManager {
+        sw_web_proxy::ShareManager::new(proxy.0.clone(), clock, backend, state_path, authority)
+    }
+}
+
+pub(crate) struct PersonaManager;
+#[allow(
+    clippy::new_ret_no_self,
+    reason = "thin swd compatibility shim unwrapping WebProxy newtype"
+)]
+impl PersonaManager {
+    pub(crate) fn new(
+        proxy: Arc<WebProxy>,
+        clock: Arc<dyn Clock>,
+        config_path: PathBuf,
+        state_path: PathBuf,
+        authority: String,
+    ) -> sw_web_proxy::PersonaManager {
+        sw_web_proxy::PersonaManager::new(
+            proxy.0.clone(),
+            clock,
+            config_path,
+            state_path,
+            authority,
+        )
+    }
+}
+
+pub(crate) struct GrantManager;
+#[allow(
+    clippy::new_ret_no_self,
+    reason = "thin swd compatibility shim unwrapping WebProxy newtype"
+)]
+impl GrantManager {
+    pub(crate) fn new(
+        proxy: Arc<WebProxy>,
+        clock: Arc<dyn Clock>,
+        state_path: PathBuf,
+        authority: String,
+    ) -> sw_web_proxy::GrantManager {
+        sw_web_proxy::GrantManager::new(proxy.0.clone(), clock, state_path, authority)
+    }
+}
+
+pub(crate) struct BindingManager;
+#[allow(
+    clippy::new_ret_no_self,
+    reason = "thin swd compatibility shim unwrapping WebProxy newtype"
+)]
+impl BindingManager {
+    pub(crate) fn new(
+        proxy: Arc<WebProxy>,
+        clock: Arc<dyn Clock>,
+        state_path: PathBuf,
+        authority: String,
+    ) -> sw_web_proxy::BindingManager {
+        sw_web_proxy::BindingManager::new(proxy.0.clone(), clock, state_path, authority)
+    }
+}
+
+pub(crate) struct WebProxyIngress;
+#[allow(
+    clippy::new_ret_no_self,
+    reason = "thin swd compatibility shim unwrapping WebProxy newtype"
+)]
+impl WebProxyIngress {
+    pub(crate) fn new(proxy: Arc<WebProxy>, authority: String) -> sw_web_proxy::WebProxyIngress {
+        sw_web_proxy::WebProxyIngress::new(proxy.0.clone(), authority)
+    }
+}
+
+/// Production [`CloudResolver`] backed by `PreviewUrlSlot` (e.g. Boat, Exe, Daytona, E2B).
+pub(crate) struct PreviewCloudResolver {
+    pub(crate) slot: Arc<PreviewUrlSlot>,
+    pub(crate) daemon: DaemonSlot,
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+impl CloudResolver for PreviewCloudResolver {
+    fn resolve_cloud(
+        &self,
+        machine: &str,
+        port: u16,
+    ) -> EffectFuture<'_, Result<Option<CloudTarget>, String>> {
+        let machine = machine.to_owned();
         Box::pin(async move {
-            let removed = match self.op {
-                Op::Status | Op::Poll => false,
-                // Only a Mac had the agent.
-                Op::Install | Op::Uninstall => {
-                    cfg!(target_os = "macos") && self.agent.remove().await?
-                }
+            let Some(daemon) = self.daemon.get() else {
+                return Ok(None);
             };
-            let reread = call
-                .arguments
-                .get("reread")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let op = OperationContext::of(&call, None);
-            let status = self
-                .proxy
-                .refresh(&self.instances.reader(&op), reread)
-                .await;
-            let mut summary = message(&status);
-            if removed {
-                summary = format!("removed the Apple proxy's LaunchAgent; {summary}");
+            let identity = DaemonIdentity::alone(daemon.info().id);
+            let now = self.clock.now();
+            let Ok(resolved) = self.slot.resolve(&machine, port, None, identity, now).await else {
+                return Ok(None);
+            };
+            // Local machines with a host-routable TCP target are served via local TCP, not cloud HTTP.
+            if resolved.tcp_target.is_some() {
+                return Ok(None);
             }
-            let value = serde_json::to_value(&status).map_err(|e| failed(e.to_string()))?;
-            let mut output = match value {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            };
-            output.insert("installed".into(), json!(status.serving));
-            output.insert("running".into(), json!(status.serving));
-            output.insert("removed".into(), json!(removed));
-            output.insert("message".into(), json!(summary));
-            Ok(Receipt {
-                provider: ADAPTER.into(),
-                native: json!({"ports": status.ports, "conflicts": status.conflicts.len()}),
-                output,
-                summary,
-                resource_generation: None,
-            })
+            let raw_url = resolved
+                .launch_url
+                .as_deref()
+                .unwrap_or(resolved.result.url.as_str());
+            let headers: Vec<(String, String)> = resolved
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Ok(CloudTarget::from_resolved(raw_url, &headers))
         })
     }
 }
@@ -246,10 +220,8 @@ fn reserved_ports() -> BTreeMap<u16, &'static str> {
     ])
 }
 
-/// Registers the three capabilities over the instances the composer holds and answers the
-/// proxy (along with a route reader for `families/ingress`), which binds ports only when
-/// `serving`. A serving proxy's status read is followed from each start and recurs every 30
-/// seconds.
+/// Registers the web proxy capabilities on `composer` using `swd`'s reserved ports and local
+/// instance predicate.
 pub fn register(
     composer: &mut Composer,
     runner: Arc<dyn ProcessRunner>,
@@ -259,180 +231,31 @@ pub fn register(
     serving: bool,
     fallback_routes_path: Option<&str>,
 ) -> Result<(Arc<WebProxy>, Arc<InstancesRouteReader>), SwdError> {
-    let bad =
-        |e: &dyn std::fmt::Display| SwdError::Failed(format!("the web proxy capabilities: {e}"));
-    composer.adapter(ADAPTER);
-    let instances = machines::Instances::of(composer.instances(), fallback_routes_path);
-    let reserved = reserved_ports();
-    let mux_port = serving.then(mux_port_from_env).flatten();
-    let proxy = Arc::new(
-        WebProxy::new(Arc::new(instances.clone()), clock, serving, reserved)
-            .with_mux_port(mux_port)
-            .with_pins_path(state_dir.join("ingress-pins.json")),
-    );
-    let route_reader = Arc::new(InstancesRouteReader::new(instances.clone()));
-    let agent = legacy::Agent::new(runner, home);
-    let specs: [(&str, Op, &str, Option<&str>, &str); 4] = [
-        (
-            STATUS_CAPABILITY,
-            Op::Status,
-            "Read the host's machines and the routes they declare, bind the declared loopback ports, and report what the web proxy serves.",
-            Some("status"),
-            STATUS_INPUT,
-        ),
-        (
-            POLL_CAPABILITY,
-            Op::Poll,
-            "Recurring background poll that refreshes the loopback web proxy's bound ports and guest routes every 30 seconds.",
-            None,
-            STATUS_INPUT,
-        ),
-        (
-            INSTALL_CAPABILITY,
-            Op::Install,
-            "Remove the old per-user Apple web proxy LaunchAgent; swd itself serves the web proxy.",
-            Some("install"),
-            EMPTY_INPUT,
-        ),
-        (
-            UNINSTALL_CAPABILITY,
-            Op::Uninstall,
-            "Remove the old per-user Apple web proxy LaunchAgent.",
-            Some("uninstall"),
-            EMPTY_INPUT,
-        ),
-    ];
-    for (cap, op, summary, subcmd, input) in specs {
-        let handler = Arc::new(Handler {
-            proxy: proxy.clone(),
-            instances: instances.clone(),
-            agent: agent.clone(),
-            op,
-        });
-        let effect = match op {
-            Op::Status | Op::Poll => Effect::RepeatableRead(handler),
-            Op::Install | Op::Uninstall => Effect::IdempotentWrite(handler),
-        };
-        let mut decl = CapabilityDecl::new(
-            CapabilityName::new(cap).map_err(|e| bad(&e))?,
-            SchemaDoc::parse(input).map_err(|e| bad(&e))?,
-            SchemaDoc::parse(OUTPUT_SCHEMA).map_err(|e| bad(&e))?,
-            effect,
-            ADAPTER,
-        );
-        decl.timeout = SignedDuration::from_secs(45);
-        decl.publishes = vec!["operation".into()];
-        let mut arguments = BTreeMap::new();
-        if matches!(op, Op::Status | Op::Poll) {
-            arguments.insert(
-                "reread".into(),
-                "Read every running machine's routes file again now, not only the ones due.".into(),
-            );
-        }
-        decl.describe = Describe {
-            summary: summary.into(),
-            use_when: Some(match op {
-                Op::Poll => "Never directly: daemon-internal recurring schedule; clients should invoke one-shot machine.proxy.status.v1 or ingress.observe.v1 instead.".into(),
-                _ => "Never directly: invoked by sw machine proxy to report or repair the loopback web proxy for this host's machines.".into(),
-            }),
-            avoid_when: matches!(op, Op::Poll).then(|| {
-                "Submitting interactively from CLI or MCP: recurring capabilities never settle; use machine.proxy.status.v1 or ingress.observe.v1.".into()
-            }),
-            prerequisites: Vec::new(),
-            example: Some(json!({})),
-            arguments,
-            cli: subcmd.map(|sub| CliHint {
-                path: Some(vec!["machine".into(), "proxy".into(), sub.into()]),
-                positional: Vec::new(),
-                columns: Vec::new(),
-            }),
-        };
-        if matches!(op, Op::Poll) {
-            decl = decl.recurring(Recurrence {
-                interval: INTERVAL,
-                jitter: SignedDuration::from_secs(5),
-                while_failing: None,
-                source: Arc::new(|_| Ok(ADAPTER.to_owned())),
-                // Twice the schedule's rate, so a read by hand never waits.
-                budget: SourceBudget {
-                    capacity: 4,
-                    refill: Rate {
-                        tokens_per_hour: 2.0 * 3600.0 / INTERVAL.as_secs_f64(),
-                    },
-                },
-            });
-            if proxy.serving() {
-                composer.follow(StartRead {
-                    name: "web-proxy".into(),
-                    capability: decl.name.clone(),
-                    arguments: json!({}),
-                });
-            }
-        }
-        composer.capability(decl);
-    }
-    Ok((proxy, route_reader))
+    let (proxy, route_reader) = sw_web_proxy::register(
+        composer,
+        runner,
+        clock,
+        sw_web_proxy::RegisterConfig {
+            home,
+            state_dir,
+            serving,
+            fallback_routes_path,
+            reserved_ports: reserved_ports(),
+            is_local_instance: crate::host_pressure::is_local_instance,
+        },
+    )
+    .map_err(|e| SwdError::Failed(e.to_string()))?;
+    Ok((Arc::new(WebProxy(proxy)), route_reader))
 }
 
-/// The readiness step `web-proxy`: it holds unless a declared port or the mux port is held
-/// by another process.
+/// The readiness step `web-proxy`.
 pub(crate) fn readiness(proxy: &WebProxy) -> (bool, String) {
-    let status = proxy.status();
-    let warning = unreachable_warning(&status);
-    if let Some(error) = &status.mux_conflict {
-        return (
-            false,
-            format!(
-                "The web proxy cannot bind its mux port ({error}), so no <port>--<machine>.sw.localhost URL answers. Stop the process that holds it or set SOMEWHERE_WEB_PROXY_MUX_PORT; swd binds it at its next read, within 30 seconds.{warning}"
-            ),
-        );
-    }
-    if status.conflicts.is_empty() {
-        return (
-            true,
-            format!("The web proxy is {}.{warning}", message(&status)),
-        );
-    }
-    let conflicts: Vec<String> = status
-        .conflicts
-        .iter()
-        .map(|c| format!("port {} ({})", c.port, c.error))
-        .collect();
-    (
-        false,
-        format!(
-            "Another process holds {}, which a machine declares in its routes file. Stop that process or free the port; forged binds it at its next read, within 30 seconds.{warning}",
-            conflicts.join(", ")
-        ),
-    )
+    sw_web_proxy::readiness(&proxy.0)
 }
 
-/// A warning naming each machine whose last request could not reach it, empty when none.
-/// The step still holds: the guest may simply have stopped answering.
-fn unreachable_warning(status: &proxy::Status) -> String {
-    let unreachable: Vec<String> = status
-        .machines
-        .iter()
-        .filter_map(|m| {
-            let error = m.upstream_error.as_ref().filter(|e| e.unreachable)?;
-            Some(format!(
-                "{} on port {} ({})",
-                m.name, error.port, error.error
-            ))
-        })
-        .collect();
-    if unreachable.is_empty() {
-        return String::new();
-    }
-    let cause = if cfg!(target_os = "macos") {
-        " On macOS the likely cause is the Local Network permission: allow forged under System Settings > Privacy & Security > Local Network, then restart it."
-    } else {
-        " Check that the machine is up and its network answers from this host."
-    };
-    format!(
-        " Warning: the proxy could not reach {}.{cause}",
-        unreachable.join(", ")
-    )
+/// `swd --serve-apple-proxy`: retires the legacy LaunchAgent using `swd`'s process runner.
+pub fn retire() {
+    sw_web_proxy::retire(Arc::new(crate::process::Runner));
 }
 
 #[cfg(test)]
@@ -443,62 +266,10 @@ mod mod_tests {
     fn default_mux_port_does_not_collide_with_reserved_ports() {
         let reserved = reserved_ports();
         assert!(
-            !reserved.contains_key(&proxy::DEFAULT_MUX_PORT),
+            !reserved.contains_key(&sw_web_proxy::DEFAULT_MUX_PORT),
             "DEFAULT_MUX_PORT {} collides with reserved port: {:?}",
-            proxy::DEFAULT_MUX_PORT,
-            reserved.get(&proxy::DEFAULT_MUX_PORT)
-        );
-    }
-
-    #[test]
-    fn status_capability_is_one_shot_and_poll_capability_is_recurring() {
-        #[derive(Debug)]
-        struct NoRunner;
-        impl ProcessRunner for NoRunner {
-            fn run(
-                &self,
-                _request: sw_compute::ProcessRequest,
-            ) -> EffectFuture<'_, Result<sw_compute::ProcessOutput, sw_compute::ProcessError>>
-            {
-                Box::pin(async {
-                    Err(sw_compute::ProcessError::Spawn {
-                        program: "unused".into(),
-                        message: "unused".into(),
-                    })
-                })
-            }
-        }
-        let mut composer = Composer::default();
-        let runner = Arc::new(NoRunner);
-        let clock = Arc::new(sw_compute::ManualClock::new(
-            "2026-12-01T12:00:00Z".parse().unwrap(),
-        ));
-        register(
-            &mut composer,
-            runner,
-            clock,
-            PathBuf::from("/tmp"),
-            PathBuf::from("/tmp"),
-            true,
-            None,
-        )
-        .unwrap();
-        let composed = composer.compose(1).unwrap();
-        let status = composed
-            .registry
-            .get(&CapabilityName::new(STATUS_CAPABILITY).unwrap())
-            .expect("status registered");
-        assert!(
-            status.schedule.is_none(),
-            "machine.proxy.status.v1 must be one-shot so CLI sw machine proxy status settles"
-        );
-        let poll = composed
-            .registry
-            .get(&CapabilityName::new(POLL_CAPABILITY).unwrap())
-            .expect("poll registered");
-        assert!(
-            poll.schedule.is_some(),
-            "machine.proxy.poll.v1 must own the background recurrence"
+            sw_web_proxy::DEFAULT_MUX_PORT,
+            reserved.get(&sw_web_proxy::DEFAULT_MUX_PORT)
         );
     }
 }

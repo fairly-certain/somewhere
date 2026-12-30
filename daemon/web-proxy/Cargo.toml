@@ -1,0 +1,53 @@
+[package]
+name = "sw-web-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "In-process host crate for the local web reverse proxy, ingress listeners, shares, personas, grants, and preview routing."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+base64.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jiff.workspace = true
+p256.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ssh-key.workspace = true
+sw-bundle = { path = "../bundle" }
+sw-compute = { path = "../../core/compute" }
+sw-core = { path = "../../core/driver" }
+sw-digest = { path = "../../core/digest" }
+sw-extensions = { path = "../extensions" }
+sw-federation = { path = "../federation" }
+sw-forks = { path = "../forks" }
+sw-ingress-types = { path = "../../core/ingress-types" }
+sw-kernel = { path = "../../core/kernel" }
+sw-kernel-types = { path = "../../core/kernel-types" }
+sw-names = { path = "../../core/names" }
+sw-store = { path = "../../core/store" }
+sw-transport = { path = "../transport" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+sw-family-ingress = { path = "../../families/ingress" }
+sw-family-machines = { path = "../../families/machines" }
+sw-forks = { path = "../forks", features = ["test-forks"] }
+sw-provider-fake = { path = "../../testing/provider-fake" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

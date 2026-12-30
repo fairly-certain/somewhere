@@ -18,8 +18,12 @@ sw-contract-guard = ["sw-digest"]
 sw-ident = []
 # Runtime-free privileged host-file O_NOFOLLOW/ownership/RENAME_NOREPLACE primitives.
 sw-hostfile = []
+# Runtime-free shared ingress vocabulary, traits, and path filters (shared by sw-family-ingress and sw-web-proxy).
+sw-ingress-types = ["sw-compute", "sw-kernel-types"]
 # Runtime-free shared typed Intent argument structs shared between families and clients.
 sw-intent-types = ["sw-ident"]
+# Runtime-free shared VPN vocabulary, ledger, CIDR, and netd wire types (shared by sw-family-vpn and sw-vpn-host).
+sw-vpn-types = ["sw-compute", "sw-digest", "sw-kernel-types"]
 # sw-broker parses what a guest sends, so it reaches no workspace crate: no kernel, no
 # store and no family (checkpoints-grants-pools.md, "One broker for D2 and K3"). forged reads
 # its protocol module.
@@ -39,6 +43,15 @@ sw-config = ["sw-digest", "sw-ident"]
 # sw-bundle holds both sides of the provider protocol (K2, decision 4). sw-digest: the
 # manifest's digest a provider process says hello with.
 sw-bundle = ["sw-compute", "sw-conditions", "sw-digest", "sw-kernel-types"]
+# Shared process-wide FORKS mutex for swd and extracted host crates.
+sw-forks = []
+# In-process host crates extracted from swd (A4, Option A: zero sw-family-* normal edges).
+sw-mobile-session = ["sw-bundle", "sw-compute", "sw-kernel-types", "sw-store"]
+sw-devices-usb = []
+sw-devices = ["sw-compute", "sw-core", "sw-devices-usb", "sw-digest", "sw-federation", "sw-kernel", "sw-kernel-types", "sw-store", "sw-transport"]
+sw-web-proxy = ["sw-bundle", "sw-compute", "sw-core", "sw-digest", "sw-extensions", "sw-family-ingress", "sw-family-machines", "sw-federation", "sw-forks", "sw-ingress-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-provider-fake", "sw-store", "sw-transport"]
+sw-vpn-host = ["sw-bundle", "sw-compute", "sw-config", "sw-core", "sw-digest", "sw-extensions", "sw-family-vpn", "sw-forks", "sw-kernel", "sw-kernel-types", "sw-store", "sw-vpn-types"]
+sw-updates = ["sw-compose", "sw-compute", "sw-config", "sw-core", "sw-digest", "sw-federation", "sw-forks", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store"]
 # The runner behind forge provider conform (K3): it hosts a kind's bundle with the module
 # host's own spawn and box, runs sw-broker as forged does, and runs the conformance suite
 # through the adapter under the pipe's faults. A binary that nothing depends on, so the suite's
@@ -82,7 +95,7 @@ sw-family-claims = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-dige
 sw-family-compute = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # The ingress family: abstract ServiceEndpoint observation (endpoints View) and Generation-bound localhost port pins.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.
-sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
+sw-family-ingress = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-ingress-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
 # sw-digest: the facts and diagnosis packets' fold Generations and a build's or test's input digest.
 # sw-store: a checkpoint export writes its files through sw_store::durable, so each sync and
 # rename is the store's own and the power-loss model hears of it (F156).
@@ -98,7 +111,7 @@ sw-family-pools = ["sw-compose", "sw-compute", "sw-core", "sw-golden", "sw-kerne
 # sw-store: env-file secret provider writes 0600 .env files durably through sw_store::durable.
 sw-family-secrets = ["sw-compose", "sw-compute", "sw-config", "sw-core", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
 # sw-store: native VPN setup writes settings, profile files, LaunchAgent plists and forge.yaml through sw_store::durable.
-sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb"]
+sw-family-vpn = ["sw-compose", "sw-compute", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-store", "sw-verb", "sw-vpn-types"]
 # The work family (Track F3): work.plan.v1, plan.apply.v1, project manifest compilation & trust gate, zero kind names (Rule 14).
 # sw-compute, sw-core and sw-kernel are development edges only.
 sw-family-work = ["sw-bundle", "sw-claims", "sw-compose", "sw-compute", "sw-conditions", "sw-config", "sw-core", "sw-digest", "sw-golden", "sw-kernel", "sw-kernel-types", "sw-names", "sw-verb"]
@@ -170,7 +183,7 @@ sw-golden = []
 sw-harness = ["sw-client-core"]
 # Test only: the cut gates suite against the Rust swd (ported from tools/internal/gates).
 sw-gates = ["sw-client-core", "sw-contract", "sw-names", "sw-scorecard", "sw-testconn", "sw-tools-core"]
-swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-harness", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-provider-hostdir", "sw-store", "sw-transport", "sw-verb"]
+swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-devices", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-forks", "sw-harness", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-mobile-session", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-provider-hostdir", "sw-store", "sw-transport", "sw-updates", "sw-verb", "sw-vpn-host", "sw-web-proxy"]
 # Repository tooling crates (tools/crates/*): thin, synchronous, runtime-free tools (except sw-testcloud's HTTPS server).
 sw-tools-core = ["sw-compute"]
 sw-lane = ["sw-tools-core"]
@@ -219,7 +232,7 @@ max_file_lines = 600
 
 # Rule 2: crates with no path to an async runtime in their normal dependencies.
 [runtime_free]
-crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-golden", "sw-guest-protocol", "sw-guest-protocol-derive", "sw-hostfile", "sw-ident", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-runtime-wire", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-worktree"]
+crates = ["boundary-drill", "sw-checks", "sw-claims", "sw-client-cli-compute", "sw-client-cli-core", "sw-client-cli-workspace", "sw-client-core", "sw-compose", "sw-conditions", "sw-config", "sw-contract", "sw-contract-guard", "sw-dev-loop", "sw-digest", "sw-eval", "sw-golden", "sw-guest-protocol", "sw-guest-protocol-derive", "sw-hostfile", "sw-ident", "sw-ingress-types", "sw-intent-types", "sw-kernel", "sw-kernel-types", "sw-land", "sw-lane", "sw-machined-base", "sw-machined-core", "sw-machined-guest", "sw-machined-store", "sw-names", "sw-policy", "sw-register", "sw-runtime-wire", "sw-scorecard", "sw-store", "sw-testconn", "sw-tools-core", "sw-verb", "sw-vpn-types", "sw-worktree"]
 runtimes = ["tokio", "hyper", "axum", "async-std", "smol", "async-executor", "futures-executor", "compio", "monoio"]
 
 # Lints: every member sets `lints.workspace = true`, except a member listed here, whose own
@@ -235,7 +248,11 @@ reason = "test only, never linked into forged: the power-loss VFS implements SQL
 
 [lint_overrides.swd]
 lints = { "rust.unsafe_code" = "deny" }
-reason = "socket activation takes the descriptor systemd passes and calls launchd's launch_activate_socket, the process runner kills a process group, the store's disk headroom reads free space with statvfs, on Linux the daemon returns freed heap pages through glibc's malloc_trim, and the USB link-local UDP forwarder enumerates interfaces with getifaddrs and tunes socket buffers with setsockopt/getsockopt; each module that does allows unsafe code and each block has its SAFETY comment"
+reason = "socket activation takes the descriptor systemd passes and calls launchd's launch_activate_socket, the process runner kills a process group, the store's disk headroom reads free space with statvfs, and on Linux the daemon returns freed heap pages through glibc's malloc_trim; each module that does allows unsafe code and each block has its SAFETY comment"
+
+[lint_overrides.sw-devices-usb]
+lints = { "rust.unsafe_code" = "deny" }
+reason = "isolates the USB link-local UDP forwarder's libc interface enumeration (getifaddrs) and socket buffer tuning (setsockopt/getsockopt) so sw-devices stays unsafe_code = \"forbid\""
 
 [lint_overrides.sw-provider-docker]
 lints = { "rust.unsafe_code" = "deny" }
@@ -300,6 +317,12 @@ reason = "every converted family's handlers run through its adapter, and a new e
 # listing needs the core lane's review (rust-workspace.md, "The public API listings").
 [api_listing]
 crates = ["sw-client-core", "sw-contract", "sw-core", "sw-kernel", "sw-kernel-types", "sw-sdk", "sw-verb"]
+
+# Cross-crate FORKS guard ratchet (A4): every crate listed here must route Command::new(...)
+# spawns/outputs through sw_forks::spawn_tokio / sw_forks::output_std (or crate::spawn_tokio /
+# crate::output_std) so concurrent listener-drop tests never race pre-exec FD inheritance.
+[forks_guard]
+crates = ["swd", "sw-mobile-session", "sw-devices", "sw-web-proxy", "sw-vpn-host", "sw-updates"]
 
 # Rule 12, the file-size ratchet: no Rust file under a member's src/ holds more than
 # max_file_lines lines counted as rule 10 counts them. A file over the limit when the ratchet

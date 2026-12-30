@@ -11,6 +11,7 @@ publish.workspace = true
 sw-compose = { path = "../../core/compose" }
 sw-compute = { path = "../../core/compute" }
 sw-kernel-types = { path = "../../core/kernel-types" }
+sw-vpn-types = { path = "../../core/vpn-types" }
 sw-verb = { path = "../../core/verb" }
 jiff.workspace = true
 serde.workspace = true

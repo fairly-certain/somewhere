@@ -946,7 +946,7 @@ fn typescript_packages_have_tsconfig_coverage() {
 fn vpn_gateway_prefix_and_socket_parity() {
     let root = repo_root();
     let go_cfg = read_rel(&root, "runtime/internal/workvpn/config.go");
-    let rust_ledger = read_rel(&root, "families/vpn/src/gateway_ledger.rs");
+    let rust_ledger = read_rel(&root, "core/vpn-types/src/gateway_ledger.rs");
     for prefix in ["198.18.0.0/20", "198.18.0.0/17", "198.18.128.0/17"] {
         assert!(
             go_cfg.contains(prefix),
@@ -954,17 +954,17 @@ fn vpn_gateway_prefix_and_socket_parity() {
         );
         assert!(
             rust_ledger.contains(prefix),
-            "families/vpn/src/gateway_ledger.rs missing {prefix}"
+            "core/vpn-types/src/gateway_ledger.rs missing {prefix}"
         );
     }
-    let rust_vpn = read_rel(&root, "daemon/swd/src/vpn.rs");
+    let rust_vpn = read_rel(&root, "daemon/vpn-host/src/paths.rs");
     for sock in [
         "/var/run/somewhere/netd/control.sock",
         "/run/somewhere/netd/control.sock",
     ] {
         assert!(
             rust_vpn.contains(sock),
-            "daemon/swd/src/vpn.rs missing root socket {sock}"
+            "daemon/vpn-host/src/paths.rs missing root socket {sock}"
         );
     }
 }

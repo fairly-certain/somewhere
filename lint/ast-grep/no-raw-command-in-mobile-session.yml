@@ -1,14 +1,14 @@
-# Managed mobile sessions must run host subprocesses through `crate::process::Runner`
+# Managed mobile sessions must run host subprocesses through `sw_compute::ProcessRunner`
 # so bounded timeouts, output caps, and process-group kill-on-drop apply consistently.
 id: no-raw-command-in-mobile-session
 language: rust
 severity: error
 message: spawning a raw process Command directly in mobile_session
-note: Use `crate::process::Runner` instead of `tokio::process::Command::new` or `std::process::Command::new` (qualified or imported) inside `daemon/swd/src/mobile_session/`.
+note: Use `sw_compute::ProcessRunner` instead of `tokio::process::Command::new` or `std::process::Command::new` (qualified or imported) inside `daemon/mobile-session/src/`.
 files:
-  - "daemon/swd/src/mobile_session/**/*.rs"
+  - "daemon/mobile-session/src/**/*.rs"
 ignores:
-  - "daemon/swd/src/mobile_session/tests*.rs"
+  - "daemon/mobile-session/src/tests*.rs"
 rule:
   any:
     - pattern: tokio::process::Command::new($$$ARGS)
