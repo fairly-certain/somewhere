@@ -13,6 +13,7 @@ severity = 3
 knowledge_class = "private-org"
 fact = "Never edit ORIGINS.body_schema in daemon/federation/src/store.rs; existing replica caches must migrate in place via Catalogue::with_history ADDITIONS."
 fix = "Append new columns to Catalogue::with_history ADDITIONS instead of changing ORIGINS.body_schema."
+error_needle = "ORIGINS baseline schema digest moved"
 path_globs = ["daemon/federation/**"]
 trust = "human-authored"
 
@@ -23,6 +24,8 @@ severity = 3
 knowledge_class = "private-org"
 fact = "Wire Option<T> fields need #[serde(skip_serializing_if = \"Option::is_none\")]; preserve plugged-in-seat max_fps (1..=240, None=60, reject 0/>240 fail-closed)."
 fix = "Annotate wire Option<T>, keep max_fps validation fail-closed, and run SOMEWHERE_SCHEMA_BLESS=1 cargo test -p <family> && make skills after verb/schema edits."
+error_code = "SW_DEVICE_SEAT_PROTOCOL"
+error_needle = "max_fps"
 path_globs = ["**/*wire*.rs", "daemon/swd/src/serve/devices/seat_*.rs", "daemon/transport/src/devices_seat.rs", "daemon/federation/src/seat.rs"]
 trust = "human-authored"
 
@@ -43,5 +46,50 @@ severity = 2
 knowledge_class = "private-org"
 fact = "Unix socket path limit (103B): prefix TMPDIR=/tmp for smoke/eval-quick/swd-harness; never run make dev-install while delegated agents use swd."
 fix = "Set TMPDIR=/tmp for local socket tests and avoid make dev-install during active swd sessions."
+error_needle = "Unix sockets allow at most 103"
 path_globs = ["Makefile", "daemon/swd/**", "**/tests/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml bans fs writes (use sw_store::durable), wall time/sleep (use Clock/HostClock), Command::new (use Runner), rusqlite::Connection::open (use sw_store), and unowned spawn."
+fix = "Use sw_store::durable, Clock/HostClock, Runner, sw_store, and owned tasks instead of banned std/tokio/rusqlite calls."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "core/**", "daemon/**", "clients/**", "guest/**"]
+trust = "observed-verified"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Every new CLI verb/namespace must be claimed by a skill group in clients/cli-core/src/skills_gen (groups.rs) and blessed via SOMEWHERE_SCHEMA_BLESS=1 cargo test -p <family> && make skills."
+fix = "Add the namespace to a group in clients/cli-core/src/skills_gen/groups.rs, then re-bless schemas and run make skills."
+error_code = "SW_SKILLS_UNCLAIMED"
+path_globs = ["clients/cli-core/src/skills_gen/**", "clients/cli-*/**"]
+trust = "observed-verified"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Another process holding the sw store advisory lock fails open/write with StoreError::Locked (SW_STORE_LOCKED / SW_STORE_ERROR)."
+fix = "Wait for the owning sw/swd process to release the store lock or use an isolated state directory."
+error_needle = "the store is locked by another process"
+path_globs = ["core/store/**", "clients/cli-core/src/daemon/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Non-interactive destructive sw commands refuse execution unless --yes is passed."
+fix = "Pass --yes for intentional non-interactive destructive sw machine operations."
+error_code = "SW_MACHINE_CONFIRMATION_REQUIRED"
+path_globs = ["clients/cli-compute/**"]
 trust = "human-authored"
