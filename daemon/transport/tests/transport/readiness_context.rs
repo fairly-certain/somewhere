@@ -387,19 +387,9 @@ async fn non_default_context_schedule_synthesized_only_in_scope() {
 
     let mut failed = false;
     for _ in 0..20 {
-        let failing = started
-            .daemon
-            .failing_schedules()
-            .await
-            .expect("failing_schedules");
-        if failing.iter().any(|s| s.operation == ctx_b_op) {
-            failed = true;
-            break;
-        }
-        clock.advance(jiff::SignedDuration::from_secs(1000));
-        started.daemon.tick();
-        for _ in 0..64 {
-            tokio::task::yield_now().await;
+        // Wait for any in-flight attempt to finish before advancing the manual clock so
+        // advancing past the recurrence interval never trips the 600 s effect timeout.
+        for _ in 0..1024 {
             let failing = started
                 .daemon
                 .failing_schedules()
@@ -409,10 +399,27 @@ async fn non_default_context_schedule_synthesized_only_in_scope() {
                 failed = true;
                 break;
             }
+            let waiting = started
+                .daemon
+                .operation(ctx_b_op)
+                .await
+                .expect("operation")
+                .is_some_and(|op| {
+                    matches!(
+                        op.record.state,
+                        sw_kernel::OperationState::Live(sw_kernel::Live::Waiting)
+                    )
+                });
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
         if failed {
             break;
         }
+        clock.advance(jiff::SignedDuration::from_secs(60));
+        started.daemon.tick();
     }
     assert!(failed, "ctx-b schedule did not reach failing threshold");
 
