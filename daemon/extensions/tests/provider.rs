@@ -46,6 +46,8 @@ use sw_kernel::{
 
 #[path = "provider/hot_reload_and_startup.rs"]
 mod hot_reload_and_startup;
+#[path = "support/mod.rs"]
+mod support;
 
 const BUNDLE: &str = "sw-kind-filed";
 

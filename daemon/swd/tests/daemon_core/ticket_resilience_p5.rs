@@ -12,12 +12,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
+use crate::support::{kill_group, sha256_hex};
 use jiff::SignedDuration;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_compute::{Clock, SystemClock};
 use sw_core::driver::{self, DriverConfig, Open, Started};
 use sw_core::{Composer, Composition};
@@ -28,22 +27,6 @@ use sw_kernel::{
     CapabilityName, ContextId, Intent, IntentKey, KernelConfig, Operation, OperationState,
     Principal, RngIds, Submitted, Terminal, bundle,
 };
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn kill_group(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
-    let _ = Command::new("kill")
-        .args(["-9", "--", &format!("-{pid}")])
-        .status();
-}
 
 fn allow_all_policy() -> Policy {
     let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n";

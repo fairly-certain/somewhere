@@ -25,8 +25,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::support::{make_paths, offline, sha256_hex as sha256};
 use serde_json::json;
-use sha2::Digest as _;
 use sw_compute::{
     Allocation, Clock, Constraints, Factory, Instance, InventoryQuery, Isolation, Persistence,
     ProviderKind, SystemClock, Verb,
@@ -44,7 +44,7 @@ use sw_kernel::{
 use sw_names as names;
 use swd::SwdError;
 use swd::readiness::Running;
-use swd::serve::{Extras, Paths, compose_offline};
+use swd::serve::{Extras, compose_offline};
 
 const BUNDLE_ID: &str = "sw-kind-mockcloud";
 const KIND: &str = "mockcloud";
@@ -368,49 +368,27 @@ impl Extras for CaptureExtras {
     }
 
     fn observe_accounts_at_start(&self) -> bool {
-        false
+        offline().observe_accounts_at_start()
     }
 
-    fn follow_aws_session(&self, _configured: bool) -> bool {
-        false
+    fn follow_aws_session(&self, configured: bool) -> bool {
+        offline().follow_aws_session(configured)
     }
 
-    fn follow_vpn(&self, _configured: bool) -> bool {
-        false
+    fn follow_vpn(&self, configured: bool) -> bool {
+        offline().follow_vpn(configured)
     }
 
     fn follow_mirrors(&self) -> bool {
-        false
+        offline().follow_mirrors()
     }
 
     fn serve_web_proxy(&self) -> bool {
-        false
+        offline().serve_web_proxy()
     }
 
     fn vpn_family(&self) -> bool {
-        false
-    }
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    sha2::Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn make_paths(home: &Path) -> Paths {
-    let config_dir = home.join("config");
-    let state_dir = home.join("state");
-    std::fs::create_dir_all(&config_dir).expect("config dir");
-    std::fs::create_dir_all(&state_dir).expect("state dir");
-    Paths {
-        home: home.to_path_buf(),
-        config: config_dir.join("config.toml"),
-        state: state_dir.clone(),
-        store: state_dir.join("swd.db"),
-        socket: state_dir.join("sw-api.sock"),
-        control: None,
+        offline().vpn_family()
     }
 }
 

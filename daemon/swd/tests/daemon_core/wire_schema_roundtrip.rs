@@ -446,3 +446,128 @@ fn real_rust_wire_structs_omit_none_and_reject_planted_null() {
         "explicit null for AccountField.value must fail OpenAPI schema"
     );
 }
+
+#[test]
+fn planted_unannotated_option_output_struct_fails_strict_output_schema() {
+    #[derive(serde::Serialize)]
+    struct PlantedUnannotatedAccount {
+        id: String,
+        kind: AccountKind,
+        login: bool,
+        state: AccountState,
+        title: String,
+        fields: Vec<AccountField>,
+        // Intentionally missing `#[serde(skip_serializing_if = "Option::is_none")]`
+        // so `None` serializes as `"identity": null`.
+        identity: Option<String>,
+    }
+
+    let openapi_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/openapi.yaml");
+    let yaml = std::fs::read_to_string(&openapi_path).expect("read openapi.yaml");
+    let options = serde_saphyr::options!(strict_booleans: true);
+    let openapi: Value =
+        serde_saphyr::from_str_with_options(&yaml, options).expect("parse openapi.yaml");
+    let (schemas, mut refs) = (&openapi["components"]["schemas"], Map::new());
+    let mut stack = vec!["Account".to_owned()];
+    while let Some(k) = stack.pop() {
+        if refs.contains_key(&k) {
+            continue;
+        }
+        let s = schemas[&k].clone();
+        for tok in s.to_string().split("#/components/schemas/").skip(1) {
+            let name: String = tok
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !refs.contains_key(&name) {
+                stack.push(name);
+            }
+        }
+        refs.insert(k, s);
+    }
+    let mut acct_schema = schemas["Account"].clone();
+    acct_schema["components"] = json!({ "schemas": refs });
+    let doc = SchemaDoc::parse(&serde_json::to_string(&acct_schema).expect("schema json"))
+        .expect("compile Account schema");
+
+    let planted = serde_json::to_value(PlantedUnannotatedAccount {
+        id: "gitlab".to_owned(),
+        kind: AccountKind::Token,
+        login: false,
+        state: AccountState::Missing,
+        title: "GitLab".to_owned(),
+        fields: Vec::new(),
+        identity: None,
+    })
+    .expect("serialize planted output struct");
+    assert!(
+        planted.get("identity") == Some(&Value::Null),
+        "planted struct must emit explicit null for None"
+    );
+    assert!(
+        doc.check(&planted).is_err(),
+        "planted unannotated Option<String> output struct serializing null must fail schema"
+    );
+
+    // Also prove the shipped registry's output schemas reject an unannotated `Option<String>`
+    // output struct that serializes `None` as `null` for a non-nullable optional property.
+    #[derive(serde::Serialize)]
+    struct PlantedRegistryOutput {
+        #[serde(flatten)]
+        base: Map<String, Value>,
+        // Intentionally missing `#[serde(skip_serializing_if = "Option::is_none")]`.
+        #[serde(rename = "optional")]
+        field: Option<String>,
+    }
+    let decls = compose_shipped_registry();
+    let mut checked = 0usize;
+    for decl in &decls {
+        let schema = decl.output.value();
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let Some((opt_key, _)) = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|p| {
+                p.iter().find(|(k, v)| {
+                    !required.contains(&k.as_str())
+                        && has_type_constraint(v, schema)
+                        && !allows_null(v, schema)
+                })
+            })
+        else {
+            continue;
+        };
+        let mut base = minimal_value(schema, schema, 0)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        base.remove(opt_key);
+        let mut raw = serde_json::to_value(PlantedRegistryOutput { base, field: None })
+            .expect("serialize planted registry output");
+        if opt_key != "optional" {
+            let null_val = raw
+                .as_object_mut()
+                .expect("object")
+                .remove("optional")
+                .expect("planted field");
+            raw.as_object_mut()
+                .expect("object")
+                .insert(opt_key.clone(), null_val);
+        }
+        assert!(
+            decl.output.check(&raw).is_err(),
+            "{} output schema must reject planted unannotated Option<String> null on {opt_key:?}",
+            decl.name
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "expected at least one shipped output schema with a non-nullable optional property"
+    );
+}

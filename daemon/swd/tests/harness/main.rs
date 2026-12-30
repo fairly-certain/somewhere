@@ -9,6 +9,7 @@
 mod bundle;
 mod daemon;
 mod lifecycle;
+mod m8_gdocs_extensibility;
 mod placement;
 mod wiring;
 mod workspace;

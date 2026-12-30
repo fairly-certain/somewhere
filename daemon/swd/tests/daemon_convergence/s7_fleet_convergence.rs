@@ -316,22 +316,22 @@ impl swd::serve::Extras for S7Extras {
         "forged"
     }
     fn follow_mirrors(&self) -> bool {
-        false
+        crate::support::offline().follow_mirrors()
     }
-    fn follow_vpn(&self, _: bool) -> bool {
-        false
+    fn follow_vpn(&self, configured: bool) -> bool {
+        crate::support::offline().follow_vpn(configured)
     }
     fn observe_accounts_at_start(&self) -> bool {
-        false
+        crate::support::offline().observe_accounts_at_start()
     }
-    fn follow_aws_session(&self, _: bool) -> bool {
-        false
+    fn follow_aws_session(&self, configured: bool) -> bool {
+        crate::support::offline().follow_aws_session(configured)
     }
     fn vpn_family(&self) -> bool {
-        false
+        crate::support::offline().vpn_family()
     }
     fn serve_web_proxy(&self) -> bool {
-        false
+        crate::support::offline().serve_web_proxy()
     }
     fn convergence_hooks(&self) -> Option<swd::updates::ConvergenceHooks> {
         self.hooks.clone()

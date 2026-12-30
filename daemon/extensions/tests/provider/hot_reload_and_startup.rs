@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::support::{kill_group, script_bytes as support_script_bytes, sha256_hex};
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_compute::{
     Allocation, Clock, Constraints, Deps, Factory, Instance, InstanceConfig, InstanceId,
     InstanceRegistry, Inventory, InventoryPage, InventoryQuery, Isolation, MachineState,
@@ -151,22 +151,6 @@ fn provider_role(kind: &str, version: &str, with_dest: bool) -> sw_bundle::Role 
 
 // --- Test helpers ----------------------------------------------------------------------
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn kill_group(group: u32) {
-    if group <= 1 {
-        return;
-    }
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{group}")])
-        .status();
-}
-
 fn policy() -> Policy {
     Policy {
         layers: vec![
@@ -202,13 +186,11 @@ fn policy() -> Policy {
 }
 
 fn script_bytes(kind: &str, version: &str, tag: &str, with_dest: bool) -> Vec<u8> {
-    let me = std::env::current_exe().expect("current_exe");
-    let dest = if with_dest { " dest" } else { "" };
-    format!(
-        "#!/bin/sh\nexec '{}' --hot-provider '{kind}' '{version}' '{tag}'{dest}\n",
-        me.display()
-    )
-    .into_bytes()
+    if with_dest {
+        support_script_bytes(&["--hot-provider", kind, version, tag, "dest"])
+    } else {
+        support_script_bytes(&["--hot-provider", kind, version, tag])
+    }
 }
 
 struct WrittenBundle {

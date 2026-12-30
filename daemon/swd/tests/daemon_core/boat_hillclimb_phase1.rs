@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::support::make_paths;
 use serde_json::{Value, json};
 use sw_compute::{
     Allocation, AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, Clock,
@@ -40,7 +41,7 @@ use sw_kernel::{
 use sw_names as names;
 use sw_transport::{Owner, Transport};
 use swd::readiness::Running;
-use swd::serve::{Extras, Paths, compose_offline};
+use swd::serve::{Extras, compose_offline};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const KIND: &str = "mockcloud";
@@ -335,21 +336,6 @@ impl Extras for TestExtras {
     }
     fn auto_enroll_hostdir(&self) -> bool {
         false
-    }
-}
-
-fn make_paths(home: &Path) -> Paths {
-    let config_dir = home.join("config");
-    let state_dir = home.join("state");
-    std::fs::create_dir_all(&config_dir).expect("config dir");
-    std::fs::create_dir_all(&state_dir).expect("state dir");
-    Paths {
-        home: home.to_path_buf(),
-        config: config_dir.join("config.toml"),
-        state: state_dir.clone(),
-        store: state_dir.join("swd.db"),
-        socket: state_dir.join("sw-api.sock"),
-        control: None,
     }
 }
 

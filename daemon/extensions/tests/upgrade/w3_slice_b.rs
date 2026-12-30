@@ -14,8 +14,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::support::{script_bytes as support_script_bytes, sha256_hex};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_bundle::frame::{self, CallError, Conn};
 use sw_compute::{Clock, SystemClock};
 use sw_core::{Composer, DriverConfig, Open, Started, driver};
@@ -496,13 +496,6 @@ async fn handle_invoke_in_sub(
 
 // --- Helpers ---------------------------------------------------------------------------
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 fn schema_doc(val: Value) -> (String, Value) {
     let dig = sw_digest::digest::<sw_digest::Schema>(&val.to_string())
         .expect("schema digest")
@@ -511,12 +504,7 @@ fn schema_doc(val: Value) -> (String, Value) {
 }
 
 fn script_bytes(digest: &str) -> Vec<u8> {
-    let me = std::env::current_exe().expect("current_exe");
-    format!(
-        "#!/bin/sh\nexec '{}' --host-cb-subprocess '{digest}'\n",
-        me.display()
-    )
-    .into_bytes()
+    support_script_bytes(&["--host-cb-subprocess", digest])
 }
 
 fn policy() -> Policy {

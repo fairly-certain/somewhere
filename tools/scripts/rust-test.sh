@@ -21,7 +21,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 want="${NEXTEST_VERSION:-$(sed -n 's/^NEXTEST_VERSION ?= //p' "$here/../../Makefile")}"
 
 # The test binaries with harness = false, as nextest names them.
-HARNESS_LESS=" sw-extensions::security sw-extensions::provider sw-extensions::upgrade sw-extensions::w3_slice_d_gates "
+HARNESS_LESS=" sw-extensions::security sw-extensions::provider sw-extensions::upgrade "
 # The test binaries whose file is compiled only with a feature: without it they list no test.
 FEATURE_GATED=" sw-provider-fake::conformance sw-scenario::sweep sw-scenario::storage_loss "
 # The library crates that carry doctests; harnessless_test.go holds this list exact so nextest
@@ -96,7 +96,7 @@ while [[ $# -gt 0 ]]; do
     --all-features | --no-default-features) feature_args+=("$arg") ;;
     --locked | --offline | --frozen | --release) resolve_args+=("$arg") ;;
     --test)
-      matches_selector w4_external_org_pack "$value" && w4_target=1
+      matches_selector daemon_convergence "$value" && w4_target=1
       named+=("$value"); target_args+=(--test "$value"); has_integration=1 ;;
     --lib | --bins) units=1; target_args+=("$arg") ;;
     --tests) all_tests=1; units=1; target_args+=("$arg"); has_integration=1 ;;

@@ -1,10 +1,13 @@
-//! Integration tests for `kernel.module.upgrade.v1` and `network_role` bundle alignment:
+//! Durable hot-swap and rollback tests (`kernel.module.upgrade.v1`, `network_role`, W3-A, W3-B)
+//! plus permanent Wave-3 Slice W3-D gates on a stock daemon (`Composer` + `sw_extensions::register`,
+//! zero compiled-in org or LLM code):
 //! 1) Live compute (`provider-role`) hot-swap preserving configured instance with zero downtime;
 //! 2) Live `network_role` hot-swap + rollback + missing `.previous/` refusal;
 //! 3) Faulty v2 (probe failure / configure failure) auto-rolls back leaving v1 live & healthy;
 //! 4) Untrusted bundle or unsigned/tampered conformance refuses authoritative promotion while
 //!    trusted + signed + passing conformance auto-promotes;
-//! 5) Mid-upgrade candidate crash + digest mismatch on fetched blob.
+//! 5) Mid-upgrade candidate crash + digest mismatch on fetched blob;
+//! 6) W3-D zero-LLM slow-path observer and out-of-tree `acme-pack` / transactional upgrade gates.
 #![allow(
     clippy::disallowed_methods,
     reason = "tests: the ast-grep rule no-real-time-in-test-files holds them to the time rule"
@@ -17,7 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_bundle::frame::{self, Conn};
 use sw_compute::{
     Allocation, Clock, Constraints, Deps, Factory, Instance, InstanceConfig, InstanceId,
@@ -31,21 +33,37 @@ use sw_extensions::installed::{self, Trust};
 use sw_extensions::upgrade::{
     BundleFetcher, FetchError, FetchRequest, FetchedBundle, UpgradeSettings,
 };
-use sw_extensions::{Settings, manifest};
+use sw_extensions::{Extensions, RuntimeConfig, Settings, manifest};
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
-    CapabilityName, EffectFuture, Intent, IntentKey, KernelConfig, OperationId, Principal,
-    ProviderClass, RngIds, SchemaDoc, Submitted, ViewRequest,
+    CapabilityDecl, CapabilityName, EffectFuture, Intent, IntentKey, KernelConfig, OperationId,
+    Principal, ProviderClass, RngIds, SchemaDoc, Submitted, ViewRequest,
 };
 use tokio::io::BufReader;
 
+#[path = "support/mod.rs"]
+mod support;
 #[path = "upgrade/w3_slice_a.rs"]
 mod w3_slice_a;
 #[path = "upgrade/w3_slice_b.rs"]
 mod w3_slice_b;
+mod w3_slice_d;
+
+pub(crate) use support::{
+    auto_sign_fetcher, kill_group, sha256_hex, sign_fetched_if_unsigned, submit_and_settle,
+    write_wrapper,
+};
 
 const PROVIDER_BUNDLE: &str = "sw-kind-filed";
 const NETWORK_BUNDLE: &str = "net-wg";
+
+enum TestEntry {
+    Async(
+        &'static str,
+        fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+    ),
+    Sync(&'static str, fn()),
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -62,27 +80,337 @@ fn main() {
         Some("--host-cb-subprocess") => {
             std::process::exit(w3_slice_b::run_cb_subprocess_from_args(&args))
         }
+        Some("--w3d-observer") => {
+            std::process::exit(w3_slice_d::observer::run_subprocess(&args[2..]))
+        }
+        Some("--w3d-acme") => std::process::exit(w3_slice_d::acme_pack::run_subprocess(&args[2..])),
+        Some("--w3d-real-observer") => std::process::exit(
+            w3_slice_d::r7_gates::run_real_observer_subprocess(&args[2..]),
+        ),
+        Some("--w3d-tx") => std::process::exit(w3_slice_d::r7_gates::run_tx_subprocess(&args[2..])),
+        Some("--w3d-reload-code") => {
+            std::process::exit(w3_slice_d::r7_gates::run_reload_code_subprocess(&args[2..]))
+        }
         _ => {}
     }
-    if args.iter().any(|a| a == "--list") {
+
+    let tests: &[TestEntry] = &[
+        TestEntry::Async("live_provider_hotswap_and_faulty_rollback", || {
+            Box::pin(test_live_provider_hotswap_and_faulty_rollback())
+        }),
+        TestEntry::Async("live_network_role_hotswap_and_rollback", || {
+            Box::pin(test_live_network_role_hotswap_and_rollback())
+        }),
+        TestEntry::Async("promotion_gating_and_digest_mismatch", || {
+            Box::pin(test_promotion_gating_and_digest_mismatch())
+        }),
+        TestEntry::Async("w3_slice_a", || Box::pin(w3_slice_a::run_all())),
+        TestEntry::Async("w3_slice_b", || Box::pin(w3_slice_b::run_all())),
+        TestEntry::Sync(
+            "zero_llm_synthetic_observer_watermark_and_dedup",
+            w3_slice_d::observer::run_gate,
+        ),
+        TestEntry::Sync(
+            "background_callback_cannot_escalate_to_daemon_ops",
+            w3_slice_d::observer::run_privilege_boundary_gate,
+        ),
+        TestEntry::Sync(
+            "out_of_tree_acme_pack_end_to_end_stock_daemon",
+            w3_slice_d::acme_pack::run_gate,
+        ),
+        TestEntry::Sync(
+            "real_host_observer_discovers_failed_operation_notes_and_acks_with_context_isolation",
+            w3_slice_d::r7_gates::run_real_observer_gate,
+        ),
+        TestEntry::Sync(
+            "transactional_upgrade_rollback_restores_views_current_and_serving_process",
+            w3_slice_d::r7_gates::run_transactional_upgrade_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "reloaded_generation_attaches_role_session_after_stop_reinstall_start",
+            w3_slice_d::r7_gates::run_reloaded_role_session_gate,
+        ),
+        TestEntry::Sync(
+            "real_shipped_doctor_ts_bundle_notes_real_rust_daemon_fault_and_stops_cleanly",
+            w3_slice_d::r7_gates::run_real_shipped_doctor_ts_gate,
+        ),
+        TestEntry::Sync(
+            "symlink_current_pointer_preserved_on_upgrade_rollback",
+            w3_slice_d::r7_gates::run_symlink_current_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "rollback_failure_preserves_previous_backup_for_retry",
+            w3_slice_d::r7_gates::run_rollback_preserves_previous_gate,
+        ),
+        TestEntry::Sync(
+            "sibling_digest_reinstall_updates_unpinned_start_and_keeps_pinned_v1",
+            w3_slice_d::r7_gates::run_sibling_digest_reinstall_gate,
+        ),
+        TestEntry::Sync(
+            "unreadable_current_pointer_aborts_upgrade_without_unlinking",
+            w3_slice_d::r7_gates::run_unreadable_current_pointer_gate,
+        ),
+        TestEntry::Sync(
+            "failed_upgrade_preserves_existing_previous_backup",
+            w3_slice_d::r7_gates::run_failed_upgrade_preserves_previous_gate,
+        ),
+        TestEntry::Sync(
+            "isolation_change_reload_recomputes_process_key_and_context_settings",
+            w3_slice_d::r7_gates::run_isolation_change_reload_gate,
+        ),
+        TestEntry::Sync(
+            "nested_generations_dir_reinstall_and_pinned_v1",
+            w3_slice_d::r7_gates::run_nested_generations_reinstall_gate,
+        ),
+        TestEntry::Sync(
+            "nested_generations_upgrade_preserves_pinned_v1_across_contexts",
+            w3_slice_d::r7_gates::run_nested_generations_upgrade_preserves_pinned_v1_gate,
+        ),
+        TestEntry::Sync(
+            "failed_upgrade_onto_preexisting_v1_preserves_v1_dir",
+            w3_slice_d::r7_gates::run_failed_upgrade_onto_preexisting_v1_preserves_v1_dir_gate,
+        ),
+        TestEntry::Sync(
+            "interrupted_previous_rotation_recovers_on_rollback",
+            w3_slice_d::r7_gates::run_interrupted_previous_rotation_recovers_on_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "sha256_prefixed_generation_dir_retained_across_upgrade",
+            w3_slice_d::r7_gates::run_sha256_prefixed_generation_dir_retained_across_upgrade_gate,
+        ),
+        TestEntry::Sync(
+            "mid_rotation_crash_v2_prev_v1_recovers_v1_not_v2",
+            w3_slice_d::r12_gates::run_mid_rotation_crash_recovers_v1_gate,
+        ),
+        TestEntry::Sync(
+            "failed_current_publish_undoes_candidate_claims",
+            w3_slice_d::r12_gates::run_failed_current_publish_undoes_candidate_claims_gate,
+        ),
+        TestEntry::Sync(
+            "reuse_verified_generation_in_place_and_startup_stash_recovery",
+            w3_slice_d::r12_gates::run_reuse_verified_generation_and_startup_recovery_gate,
+        ),
+        TestEntry::Sync(
+            "coexisting_flat_v1_and_sha256_prefixed_v1_survives_upgrade_to_v2",
+            w3_slice_d::r12_gates::run_coexisting_flat_and_prefixed_v1_survives_upgrade_gate,
+        ),
+        TestEntry::Sync(
+            "regular_file_previous_recovery_and_same_gen_reapply_preserves_previous",
+            w3_slice_d::r13_gates::run_regular_file_previous_and_same_gen_reapply_gate,
+        ),
+        TestEntry::Sync(
+            "failed_current_publish_preserves_preexisting_claim_and_undoes_only_new",
+            w3_slice_d::r13_gates::run_failed_current_preserves_preexisting_claims_gate,
+        ),
+        TestEntry::Sync(
+            "corrupted_existing_generation_executable_is_repaired_via_replaced_stashed",
+            w3_slice_d::r13_gates::run_corrupted_existing_executable_repaired_gate,
+        ),
+        TestEntry::Sync(
+            "reinstall_signed_v1_updates_trust_in_place_and_rolls_back_on_current_failure",
+            w3_slice_d::r13_gates::run_reinstall_signed_trust_update_and_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "nested_boot_orphan_cleanup_and_untrusted_to_trusted_conformance_sync",
+            w3_slice_d::r13_gates::run_nested_boot_orphan_cleanup_and_untrusted_to_trusted_sync_gate,
+        ),
+        TestEntry::Sync(
+            "same_gen_renamed_executable_swaps_atomically_and_preserves_inode",
+            w3_slice_d::r14_gates::run_same_gen_renamed_executable_hardlink_gate,
+        ),
+        TestEntry::Sync(
+            "symlink_and_unreadable_bundle_sig_preserved_intact_on_upgrade_rollback",
+            w3_slice_d::r14_gates::run_symlink_and_unreadable_sig_preserved_on_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "atomic_metadata_swap_and_current_aware_generation_crash_recovery",
+            w3_slice_d::r14_gates::run_atomic_metadata_swap_and_crash_recovery_gate,
+        ),
+        TestEntry::Sync(
+            "dot_prefixed_executable_upgrade_backup_and_rollback",
+            w3_slice_d::r15_gates::run_dot_prefixed_executable_upgrade_backup_and_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "absent_target_unconditionally_restores_damaged_stashed_old",
+            w3_slice_d::r15_gates::run_absent_target_unconditionally_restores_damaged_stashed_old_gate,
+        ),
+        TestEntry::Sync(
+            "current_generation_damaged_metadata_restores_stashed_old",
+            w3_slice_d::r15_gates::run_current_generation_damaged_metadata_restores_stashed_old_gate,
+        ),
+        TestEntry::Sync(
+            "abs_current_symlink_and_manifestless_old_recovery",
+            w3_slice_d::r16_gates::run_abs_current_symlink_and_manifestless_old_recovery_gate,
+        ),
+        TestEntry::Sync(
+            "upgrade_tmp_named_executable_backup_and_rollback",
+            w3_slice_d::r16_gates::run_upgrade_tmp_named_executable_backup_and_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "dangling_conformance_sig_and_mismatched_class_recovery",
+            w3_slice_d::r16_gates::run_dangling_conformance_sig_and_mismatched_class_recovery_gate,
+        ),
+    ];
+
+    self_check_arg_parser();
+    let parsed = parse_test_args(&args[1..]);
+
+    if parsed.list {
+        if parsed.ignored {
+            return;
+        }
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        for entry in tests {
+            let name = match entry {
+                TestEntry::Async(n, _) | TestEntry::Sync(n, _) => *n,
+            };
+            if matches_test(name, &parsed) {
+                let _ = writeln!(out, "{name}: test");
+            }
+        }
         return;
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        test_live_provider_hotswap_and_faulty_rollback().await;
-        eprintln!("test live_provider_hotswap_and_faulty_rollback ... ok");
-        test_live_network_role_hotswap_and_rollback().await;
-        eprintln!("test live_network_role_hotswap_and_rollback ... ok");
-        test_promotion_gating_and_digest_mismatch().await;
-        eprintln!("test promotion_gating_and_digest_mismatch ... ok");
-        w3_slice_a::run_all().await;
-        w3_slice_b::run_all().await;
-    });
+    let mut runtime: Option<tokio::runtime::Runtime> = None;
+    let mut ran = 0usize;
+    for entry in tests {
+        let name = match entry {
+            TestEntry::Async(n, _) | TestEntry::Sync(n, _) => *n,
+        };
+        if !matches_test(name, &parsed) {
+            continue;
+        }
+        match entry {
+            TestEntry::Async(_, f) => {
+                let rt = runtime.get_or_insert_with(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                        .expect("runtime")
+                });
+                rt.block_on(f());
+                eprintln!("test {name} ... ok");
+            }
+            TestEntry::Sync(_, f) => {
+                eprintln!("running {name} ...");
+                f();
+                eprintln!("test {name} ... ok");
+            }
+        }
+        ran += 1;
+    }
+    assert!(
+        ran > 0,
+        "no upgrade tests matched filters {:?} (skips {:?})",
+        parsed.filters,
+        parsed.skips
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TestArgs {
+    list: bool,
+    ignored: bool,
+    exact: bool,
+    filters: Vec<String>,
+    skips: Vec<String>,
+}
+
+fn parse_test_args(args: &[String]) -> TestArgs {
+    let mut list = false;
+    let mut ignored = false;
+    let mut exact = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut after_dashdash = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if after_dashdash {
+            filters.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_dashdash = true,
+            "--list" => list = true,
+            "--ignored" => ignored = true,
+            "--exact" => exact = true,
+            "--skip" => {
+                if let Some(val) = iter.next() {
+                    skips.push(val.clone());
+                }
+            }
+            "--test-threads" | "--format" | "--color" | "--logfile" | "--shuffle-seed" => {
+                let _ = iter.next();
+            }
+            s => {
+                if let Some(val) = s.strip_prefix("--skip=") {
+                    skips.push(val.to_owned());
+                } else if !s.starts_with('-') {
+                    filters.push(s.to_owned());
+                }
+            }
+        }
+    }
+
+    TestArgs {
+        list,
+        ignored,
+        exact,
+        filters,
+        skips,
+    }
+}
+
+fn matches_test(name: &str, parsed: &TestArgs) -> bool {
+    let matches_pattern = |pat: &str| {
+        if parsed.exact {
+            name == pat
+        } else {
+            name.contains(pat)
+        }
+    };
+    let included = parsed.filters.is_empty() || parsed.filters.iter().any(|f| matches_pattern(f));
+    let skipped = parsed.skips.iter().any(|s| matches_pattern(s));
+    included && !skipped
+}
+
+fn self_check_arg_parser() {
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+    let threads = parse_test_args(&s(&["--test-threads", "1", "--list"]));
+    assert!(threads.list);
+    assert!(threads.filters.is_empty());
+    assert!(matches_test("any_test_name", &threads));
+
+    let multi = parse_test_args(&s(&[
+        "--test-threads=1",
+        "--format",
+        "terse",
+        "--color",
+        "never",
+        "--logfile",
+        "/tmp/log",
+        "alpha",
+        "beta",
+        "--skip",
+        "alpha_skip",
+        "--skip=beta_skip",
+    ]));
+    assert_eq!(multi.filters, s(&["alpha", "beta"]));
+    assert_eq!(multi.skips, s(&["alpha_skip", "beta_skip"]));
+    assert!(matches_test("alpha_one", &multi));
+    assert!(matches_test("beta_two", &multi));
+    assert!(!matches_test("alpha_skip_one", &multi));
+    assert!(!matches_test("beta_skip_two", &multi));
+    assert!(!matches_test("gamma", &multi));
+
+    let exact = parse_test_args(&s(&["--exact", "alpha", "beta", "--skip", "beta"]));
+    assert!(matches_test("alpha", &exact));
+    assert!(!matches_test("alpha_extra", &exact));
+    assert!(!matches_test("beta", &exact));
 }
 
 // --- Subprocess modes ------------------------------------------------------------------
@@ -289,125 +617,6 @@ fn run_network_bundle(version: &str) -> i32 {
 
 // --- Test Harness & Fetcher ------------------------------------------------------------
 
-#[derive(Debug)]
-struct AutoSignFetcher {
-    config_dir: PathBuf,
-    inner: Arc<dyn BundleFetcher>,
-}
-
-pub(crate) fn test_signing_key() -> &'static (tempfile::TempDir, PathBuf, String) {
-    static KEY: std::sync::OnceLock<(tempfile::TempDir, PathBuf, String)> =
-        std::sync::OnceLock::new();
-    KEY.get_or_init(|| {
-        let dir = tempfile::Builder::new()
-            .prefix("sw-test-key-")
-            .tempdir_in("/tmp")
-            .expect("key tempdir");
-        let priv_key = dir.path().join("key");
-        let out = std::process::Command::new("ssh-keygen")
-            .args([
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                "test-pub",
-                "-f",
-                priv_key.to_str().expect("utf8"),
-            ])
-            .output()
-            .expect("ssh-keygen");
-        assert!(out.status.success(), "ssh-keygen: {out:?}");
-        let pub_key = std::fs::read_to_string(dir.path().join("key.pub")).expect("pub");
-        (dir, priv_key, pub_key)
-    })
-}
-
-pub(crate) fn sign_fetched_if_unsigned(config_dir: &Path, fetched: &mut FetchedBundle) {
-    if fetched.bundle_sig.is_some() {
-        return;
-    }
-    let (_, priv_key, pub_key) = test_signing_key();
-    let signer = "test-publisher@example";
-    let signers_path = sw_extensions::signature::signers_path(config_dir);
-    let _ = std::fs::create_dir_all(config_dir);
-    let line = format!(
-        "{signer} namespaces=\"{}\" {pub_key}",
-        sw_extensions::signature::NAMESPACE
-    );
-    let existing = std::fs::read_to_string(&signers_path).unwrap_or_default();
-    if !existing.contains(pub_key.trim()) {
-        let _ = std::fs::write(&signers_path, format!("{existing}{line}"));
-    }
-    let Ok(schemas) = serde_json::from_str::<BTreeMap<String, Value>>(&fetched.schemas_json) else {
-        return;
-    };
-    let Ok(manifest) = manifest::Manifest::read(&fetched.manifest_json, &schemas) else {
-        return;
-    };
-    let Ok(schemas_dig) = sw_extensions::signature::schemas_digest(&fetched.schemas_json) else {
-        return;
-    };
-    let plat = manifest::platform();
-    let Ok(stmt) = sw_extensions::signature::Statement {
-        bundle: manifest.id(),
-        version: &manifest.manifest.version,
-        platform: &plat,
-        manifest: manifest.digest.to_string(),
-        schemas: schemas_dig,
-        executable_sha256: &fetched.executable_sha256,
-    }
-    .text() else {
-        return;
-    };
-    let work = tempfile::Builder::new()
-        .prefix("sw-sign-")
-        .tempdir_in("/tmp")
-        .expect("sign tmp");
-    let stmt_path = work.path().join("stmt");
-    std::fs::write(&stmt_path, stmt).expect("write stmt");
-    let out = std::process::Command::new("ssh-keygen")
-        .args([
-            "-q",
-            "-Y",
-            "sign",
-            "-f",
-            priv_key.to_str().expect("utf8"),
-            "-n",
-            sw_extensions::signature::NAMESPACE,
-            stmt_path.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("ssh-keygen sign");
-    assert!(out.status.success(), "ssh-keygen sign: {out:?}");
-    let sig = std::fs::read_to_string(work.path().join("stmt.sig")).expect("read sig");
-    fetched.bundle_sig = Some(sig);
-    fetched.signer = Some(signer.to_owned());
-}
-
-impl BundleFetcher for AutoSignFetcher {
-    fn fetch<'a>(
-        &'a self,
-        request: &'a FetchRequest,
-    ) -> EffectFuture<'a, Result<FetchedBundle, FetchError>> {
-        let fut = self.inner.fetch(request);
-        let cfg = self.config_dir.clone();
-        Box::pin(async move {
-            let mut res = fut.await?;
-            sign_fetched_if_unsigned(&cfg, &mut res);
-            Ok(res)
-        })
-    }
-}
-
-pub(crate) fn auto_sign_fetcher(
-    config_dir: PathBuf,
-    inner: Arc<dyn BundleFetcher>,
-) -> Arc<dyn BundleFetcher> {
-    Arc::new(AutoSignFetcher { config_dir, inner })
-}
-
 #[derive(Debug, Default)]
 struct MockFetcher {
     next: Mutex<Option<Result<FetchedBundle, FetchError>>>,
@@ -434,16 +643,223 @@ impl BundleFetcher for MockFetcher {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn script_executable(flag: &str) -> Vec<u8> {
+    support::script_bytes(&[flag])
 }
 
-fn script_executable(flag: &str) -> Vec<u8> {
-    let me = std::env::current_exe().expect("current_exe");
-    format!("#!/bin/sh\nexec '{}' {flag}\n", me.display()).into_bytes()
+pub(crate) fn allow_policy(contexts: &[&str]) -> Policy {
+    let user_yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {principal: '*', action: '*'}, effect: allow}\n";
+    Policy {
+        layers: vec![
+            Layer::shipped("test").expect("shipped"),
+            Layer::parse("policy.yaml", user_yaml).expect("user"),
+        ],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new(
+            "approvals",
+            contexts
+                .iter()
+                .flat_map(|ctx| {
+                    ["*@*", "agent:bundle/*"]
+                        .into_iter()
+                        .map(move |principal| SavedPattern {
+                            scope: LayerName::User,
+                            principal: principal.into(),
+                            action: "*".into(),
+                            resources: vec!["*".into()],
+                            context: ctx.parse().expect("ctx"),
+                        })
+                })
+                .collect(),
+        )
+        .expect("saved"),
+        evaluator: sw_digest::digest("{}").expect("digest"),
+    }
+}
+
+pub(crate) fn default_only_policy() -> Policy {
+    Policy {
+        layers: vec![Layer::shipped("test").expect("shipped")],
+        ceilings: BTreeMap::new(),
+        saved: Saved::new("approvals", Vec::new()).expect("saved"),
+        evaluator: sw_digest::digest("{}").expect("digest"),
+    }
+}
+
+pub(crate) struct StockDaemon {
+    pub(crate) started: Started,
+    pub(crate) ext: Extensions,
+    pub(crate) daemon_socket: PathBuf,
+    pub(crate) _listener: tokio::net::UnixListener,
+}
+
+pub(crate) async fn start_stock_daemon(
+    root: &Path,
+    installed_dir: &Path,
+    contexts: &[&str],
+    extra_capabilities: Vec<CapabilityDecl>,
+    extra_register: impl FnOnce(
+        &mut Composer,
+        &Extensions,
+        &Path,
+        &Path,
+        &Path,
+        Confine,
+        Arc<dyn Clock>,
+    ),
+) -> StockDaemon {
+    start_stock_daemon_with_runtime(
+        root,
+        installed_dir,
+        RuntimeConfig::default(),
+        allow_policy(contexts),
+        extra_capabilities,
+        extra_register,
+    )
+    .await
+}
+
+pub(crate) async fn start_stock_daemon_with_runtime(
+    root: &Path,
+    installed_dir: &Path,
+    runtime: RuntimeConfig,
+    policy: Policy,
+    extra_capabilities: Vec<CapabilityDecl>,
+    extra_register: impl FnOnce(
+        &mut Composer,
+        &Extensions,
+        &Path,
+        &Path,
+        &Path,
+        Confine,
+        Arc<dyn Clock>,
+    ),
+) -> StockDaemon {
+    start_stock_daemon_with_claims(
+        root,
+        installed_dir,
+        runtime,
+        policy,
+        None,
+        extra_capabilities,
+        extra_register,
+    )
+    .await
+}
+
+pub(crate) async fn start_stock_daemon_with_claims(
+    root: &Path,
+    installed_dir: &Path,
+    runtime: RuntimeConfig,
+    policy: Policy,
+    claim_types: Option<sw_claims::ClaimTypeRegistry>,
+    extra_capabilities: Vec<CapabilityDecl>,
+    extra_register: impl FnOnce(
+        &mut Composer,
+        &Extensions,
+        &Path,
+        &Path,
+        &Path,
+        Confine,
+        Arc<dyn Clock>,
+    ),
+) -> StockDaemon {
+    let state_dir = root.join("state");
+    let work_dir = state_dir.join("work");
+    let config_dir = root.join("config");
+    let sock_dir = root.join("sock");
+    for d in [&state_dir, &work_dir, &config_dir, &sock_dir] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let daemon_socket = sock_dir.join("sw-api.sock");
+    let _ = std::fs::remove_file(&daemon_socket);
+    let listener = tokio::net::UnixListener::bind(&daemon_socket).expect("bind dummy daemon sock");
+    let confine = Confine {
+        state: state_dir.clone(),
+        socket: daemon_socket.clone(),
+        config: config_dir.clone(),
+        runtime: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        sockets: Vec::new(),
+    };
+
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let reading = clock.clone();
+    let mut composer = Composer::new();
+    composer.hints(sw_extensions::HINTS);
+    for decl in extra_capabilities {
+        composer.adapter("synth");
+        composer.capability(decl);
+    }
+
+    let ext = sw_extensions::register_with_runtime(
+        &mut composer,
+        Settings {
+            installed: installed_dir.to_path_buf(),
+            compiled: Vec::new(),
+            work: work_dir.clone(),
+            now: Arc::new(move || reading.now()),
+            kill_group: Arc::new(kill_group),
+            brokering: None,
+            confine: confine.clone(),
+            providers: Default::default(),
+            ceilings: Default::default(),
+            claim_types,
+        },
+        runtime,
+    )
+    .expect("register extensions")
+    .expect("some extensions");
+
+    extra_register(
+        &mut composer,
+        &ext,
+        installed_dir,
+        &config_dir,
+        &work_dir,
+        confine,
+        clock.clone(),
+    );
+
+    let composition = composer.compose(1).expect("compose");
+    let store_path = state_dir.join("swd.db");
+    let started = driver::open(
+        &composition,
+        Open {
+            path: &store_path,
+            policy,
+            kernel: KernelConfig {
+                bundles: composition.bundles.clone(),
+                builtin: Some(
+                    sw_extensions::builtin(&composition.registry, "w3-slice-d").expect("builtin"),
+                ),
+                ..KernelConfig::default()
+            },
+            ids: Box::new(RngIds::from_system()),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open stock daemon");
+
+    StockDaemon {
+        started,
+        ext,
+        daemon_socket,
+        _listener: listener,
+    }
+}
+
+pub(crate) fn schema_doc(val: Value) -> (String, Value) {
+    let text = serde_json::to_string(&val).expect("schema json");
+    let digest = sw_digest::digest::<sw_digest::Schema>(&text)
+        .expect("schema digest")
+        .to_string();
+    (digest, val)
+}
+
+pub(crate) fn obj_schema() -> (String, Value) {
+    schema_doc(json!({"type": "object"}))
 }
 
 fn policy() -> Policy {
@@ -602,15 +1018,6 @@ async fn submit_upgrade(daemon: &sw_core::Daemon, key: &str, args: Value) -> Val
         other => panic!("unexpected submit: {other:?}"),
     };
     settled(daemon, op).await
-}
-
-fn kill_group(group: u32) {
-    if group <= 1 {
-        return;
-    }
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{group}")])
-        .status();
 }
 
 // --- Tests -----------------------------------------------------------------------------

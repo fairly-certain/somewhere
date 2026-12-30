@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::support::{offline, sha256_hex};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 use sw_compute::{
     Allocation, Clock, Constraints, CoverageScope, ExecChunk, ExecSession, Executor, Factory,
@@ -248,19 +248,19 @@ impl Extras for TestExtras {
     }
 
     fn observe_accounts_at_start(&self) -> bool {
-        false
+        offline().observe_accounts_at_start()
     }
 
-    fn follow_aws_session(&self, _configured: bool) -> bool {
-        false
+    fn follow_aws_session(&self, configured: bool) -> bool {
+        offline().follow_aws_session(configured)
     }
 
-    fn follow_vpn(&self, _configured: bool) -> bool {
-        false
+    fn follow_vpn(&self, configured: bool) -> bool {
+        offline().follow_vpn(configured)
     }
 
     fn follow_mirrors(&self) -> bool {
-        false
+        offline().follow_mirrors()
     }
 
     fn serve_web_proxy(&self) -> bool {
@@ -288,13 +288,6 @@ fn allow_all() -> Policy {
         saved: Saved::new("test", Vec::new()).expect("saved"),
         evaluator: sw_digest::digest(r#"{"evaluator":"test"}"#).expect("digest"),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 fn synthetic_guestd_elf() -> Vec<u8> {

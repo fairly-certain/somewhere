@@ -5,11 +5,11 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::support::sha256_hex;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, put};
 use axum::{Json, Router};
-use sha2::{Digest as _, Sha256};
 use sw_bundle::registry_role::{
     ArtifactLocation, PublishRequest, PublishedVersion, RegistryKind, RegistryLookupResult,
 };
@@ -20,13 +20,6 @@ struct StandInState {
     base_url: String,
     items: Vec<(ArtifactLocation, Vec<u8>)>,
     tamper_download: bool,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 #[tokio::test]

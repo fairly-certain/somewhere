@@ -114,12 +114,6 @@ name = "harness"
 path = "tests/harness/main.rs"
 required-features = ["harness"]
 
-[[test]]
-# Uses swd::gdocs test-support connector bundle.
-name = "m8_gdocs_extensibility"
-path = "tests/m8_gdocs_extensibility.rs"
-required-features = ["harness"]
-
 [dev-dependencies]
 # Property tests for ingress redirect sanitization and request-path invariants (05-F04).
 proptest.workspace = true

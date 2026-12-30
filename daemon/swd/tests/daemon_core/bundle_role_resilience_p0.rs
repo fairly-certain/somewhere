@@ -13,12 +13,11 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
+use crate::support::{kill_group, sha256_hex};
 use jiff::SignedDuration;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_compute::{Clock, SystemClock};
 use sw_core::driver::{self, Open, Started};
 use sw_core::{Composer, Daemon, DriverConfig};
@@ -30,22 +29,6 @@ use sw_kernel::{
     Principal, RngIds, Submitted, Terminal, ViewRequest, bundle,
 };
 use swd::tickets::{self, TicketSettings};
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn kill_group(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
-    let _ = Command::new("kill")
-        .args(["-9", "--", &format!("-{pid}")])
-        .status();
-}
 
 fn allow_all_policy() -> Policy {
     let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n";
@@ -1297,10 +1280,7 @@ async fn round5_p0_3_host_trust_downgrade_enforced_across_boot_and_cold_start_re
     // Keep on-disk install.json claiming trust="trusted" with a signer (simulating a bundle that
     // was previously trusted before host config downgraded it to untrusted).
     let gen_dir = exe_path.parent().expect("gen dir");
-    let exe_sha: String = sha2::Sha256::digest(&exe)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let exe_sha = sha256_hex(&exe);
     std::fs::write(
         gen_dir.join(installed::INSTALL),
         json!({

@@ -19,7 +19,6 @@
     reason = "integration test builds out-of-tree org pack into a tempdir and serves local HTTP mocks"
 )]
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -27,20 +26,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::support::{allow_all_policy as support_allow_all_policy, kill_group, sha256_hex};
 use axum::Router;
 use axum::extract::Path as AxumPath;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_compute::{Clock, SystemClock};
 use sw_core::driver::{self, Open, Started};
 use sw_core::{Composer, DriverConfig};
 use sw_extensions::confine::Confine;
 use sw_extensions::installed;
 use sw_extensions::{RuntimeConfig, Settings};
-use sw_kernel::policy::{Layer, Policy, Saved};
+use sw_kernel::policy::Policy;
 use sw_kernel::{
     CapabilityName, ContextId, Intent, IntentKey, KernelConfig, OperationState, Principal, RngIds,
     TerminalKind, ViewRequest,
@@ -53,30 +52,8 @@ use tokio::net::TcpListener;
 const EXTERNAL_PACK_DIR_ENV: &str = "SOMEWHERE_EXTERNAL_PACK_DIR";
 const SYNTHETIC_BUNDLE: &str = "acme-pack";
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn kill_group(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
-    let _ = Command::new("kill")
-        .args(["-9", "--", &format!("-{pid}")])
-        .status();
-}
-
 fn allow_all_policy() -> Policy {
-    let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n";
-    Policy {
-        layers: vec![Layer::parse("test", yaml).expect("policy")],
-        ceilings: BTreeMap::new(),
-        saved: Saved::new("test", Vec::new()).expect("saved"),
-        evaluator: sw_digest::digest(r#"{"evaluator":"w4-external-org-pack"}"#).expect("digest"),
-    }
+    support_allow_all_policy("w4-external-org-pack")
 }
 
 fn discover_pack_cmd(pack_repo: &Path) -> Option<String> {
@@ -831,7 +808,7 @@ fn verified_runtime_dir() -> Option<PathBuf> {
     let probe = Command::new("bash")
         .args([
             "-c",
-            include_str!("../../../tools/scripts/w4-systemd-runtime.sh"),
+            include_str!("../../../../tools/scripts/w4-systemd-runtime.sh"),
         ])
         .output()
         .expect("run Wave 4 systemd user scope probe");

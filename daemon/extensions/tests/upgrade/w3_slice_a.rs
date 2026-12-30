@@ -17,8 +17,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::support::{kill_group, script_bytes as support_script_bytes, sha256_hex};
 use serde_json::{Map, Value, json};
-use sha2::{Digest as _, Sha256};
 use sw_bundle::frame::{self, Conn};
 use sw_compute::{Clock, SystemClock};
 use sw_core::{Composer, DriverConfig, Open, Started, driver};
@@ -178,13 +178,6 @@ fn run_pack_subprocess(digest: &str, mode: &str) -> i32 {
 
 // --- Helpers ---------------------------------------------------------------------------
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 fn schema_doc(val: Value) -> (String, Value) {
     let dig = sw_digest::digest::<sw_digest::Schema>(&val.to_string())
         .expect("schema digest")
@@ -193,12 +186,7 @@ fn schema_doc(val: Value) -> (String, Value) {
 }
 
 fn script_bytes(digest: &str, mode: &str) -> Vec<u8> {
-    let me = std::env::current_exe().expect("current_exe");
-    format!(
-        "#!/bin/sh\nexec '{}' --pack-subprocess '{digest}' '{mode}'\n",
-        me.display()
-    )
-    .into_bytes()
+    support_script_bytes(&["--pack-subprocess", digest, mode])
 }
 
 fn policy() -> Policy {
@@ -225,15 +213,6 @@ fn policy() -> Policy {
         .expect("saved"),
         evaluator: sw_digest::digest("{}").expect("digest"),
     }
-}
-
-fn kill_group(group: u32) {
-    if group <= 1 {
-        return;
-    }
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{group}")])
-        .status();
 }
 
 async fn settled(daemon: &sw_core::Daemon, operation: OperationId) -> Value {

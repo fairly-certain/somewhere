@@ -61,16 +61,12 @@ harness = false
 name = "provider"
 harness = false
 
-# Durable hot-swap and rollback tests: this binary also acts as v1/v2/faulty provider and
-# network_role subprocesses over real pipes.
+# Durable hot-swap and rollback tests plus permanent Wave-3 Slice W3-D gates (zero-LLM
+# synthetic slow-path observer & stock-daemon out-of-tree org fixture pack `acme-pack`).
+# This binary also acts as v1/v2/faulty provider, network_role, and confined w3d subprocesses
+# over real pipes.
 [[test]]
 name = "upgrade"
-harness = false
-
-# Permanent Wave-3 Slice W3-D gates: zero-LLM synthetic slow-path observer & stock-daemon
-# out-of-tree org fixture pack (`acme-pack`). This binary also acts as confined subprocesses.
-[[test]]
-name = "w3_slice_d_gates"
 harness = false
 
 [lints]

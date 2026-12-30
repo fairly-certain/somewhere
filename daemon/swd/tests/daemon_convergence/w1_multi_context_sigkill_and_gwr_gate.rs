@@ -497,19 +497,19 @@ impl Extras for MultiContextExtras {
     }
 
     fn observe_accounts_at_start(&self) -> bool {
-        false
+        crate::support::offline().observe_accounts_at_start()
     }
 
-    fn follow_aws_session(&self, _configured: bool) -> bool {
-        false
+    fn follow_aws_session(&self, configured: bool) -> bool {
+        crate::support::offline().follow_aws_session(configured)
     }
 
-    fn follow_vpn(&self, _configured: bool) -> bool {
-        false
+    fn follow_vpn(&self, configured: bool) -> bool {
+        crate::support::offline().follow_vpn(configured)
     }
 
     fn follow_mirrors(&self) -> bool {
-        false
+        crate::support::offline().follow_mirrors()
     }
 
     fn serve_web_proxy(&self) -> bool {
@@ -1294,19 +1294,19 @@ impl Extras for GwrExtras {
     }
 
     fn observe_accounts_at_start(&self) -> bool {
-        false
+        crate::support::offline().observe_accounts_at_start()
     }
 
-    fn follow_aws_session(&self, _configured: bool) -> bool {
-        false
+    fn follow_aws_session(&self, configured: bool) -> bool {
+        crate::support::offline().follow_aws_session(configured)
     }
 
-    fn follow_vpn(&self, _configured: bool) -> bool {
-        false
+    fn follow_vpn(&self, configured: bool) -> bool {
+        crate::support::offline().follow_vpn(configured)
     }
 
     fn follow_mirrors(&self) -> bool {
-        false
+        crate::support::offline().follow_mirrors()
     }
 
     fn serve_web_proxy(&self) -> bool {

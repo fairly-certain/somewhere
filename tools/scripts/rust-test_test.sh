@@ -162,10 +162,10 @@ grep -q 'falls back to cargo test' "$work/err" || fail "the fallback says nothin
 
 # Both runners must stop a selected suite before running any tests. A stale socket
 # alone does not prove the manager can launch a scope.
-export FAKE_BINARIES="swd::w4_external_org_pack" FAKE_TESTS="swd::w4_external_org_pack proof"
+export FAKE_BINARIES="swd::daemon_convergence" FAKE_TESTS="swd::daemon_convergence proof"
 for FAKE_NEXTEST in 99.0.0 0.1.0; do
   export FAKE_NEXTEST FAKE_SCOPE_FAILURE=1
-  for selection in '-p swd' '--workspace' '--test=w4_external_org_pack'; do
+  for selection in '-p swd' '--workspace' '--test=daemon_convergence'; do
     # shellcheck disable=SC2086 # one or two arguments
     run $selection
     [[ $status -ne 0 && -z "$ran" ]] || fail "ran $selection with unusable scope: $ran"
@@ -181,7 +181,7 @@ for FAKE_NEXTEST in 99.0.0 0.1.0; do
   SOMEWHERE_EXTERNAL_PACK_DIR="$work/pack" SOMEWHERE_ALLOW_NO_SYSTEMD_SCOPE=1 run -p swd
   [[ $status -ne 0 && -z "$ran" ]] || fail "skipped a required external pack"
   unset FAKE_SCOPE_FAILURE
-  run -p swd --test w4_external_org_pack
+  run -p swd --test daemon_convergence
   [[ $status -eq 0 && -n "$ran" ]] || fail "healthy scope: $(cat "$work/err")"
 done
 
