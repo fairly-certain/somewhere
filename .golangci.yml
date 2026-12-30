@@ -69,11 +69,11 @@ linters:
         # if/else chains over a switch is a house-style call we have not made.
         - ifElseChain
       enabled-checks:
-        # The rules in lint/rules; cause.go is the dropped-error-cause rule.
+        # The rules in runtime/lint/rules; cause.go is the dropped-error-cause rule.
         - ruleguard
       settings:
         ruleguard:
-          rules: "${config-path}/tools/lint/rules/*.go"
+          rules: "${config-path}/runtime/lint/rules/*.go"
           failOn: all
     nolintlint:
       require-explanation: true
@@ -113,11 +113,6 @@ linters:
         text: '"(files|process): '
       # atomicfile is the home of direct file replacement.
       - path: ^(?:runtime/)?internal/atomicfile/
-        linters:
-          - forbidigo
-        text: '"files: '
-      # gatetypes/atomicfile is the gate-local home of direct file replacement.
-      - path: ^(?:tools/)?internal/gatetypes/atomicfile/
         linters:
           - forbidigo
         text: '"files: '

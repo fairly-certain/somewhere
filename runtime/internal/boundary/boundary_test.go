@@ -1,9 +1,9 @@
 // Package boundary checks the import boundaries core-and-federation.md, "Structure and
 // ownership", says are enforced by import checks rather than contributor memory, over the
-// two Go modules beside the Rust forged (runtime, tools): the inter-module
-// dependency DAG, the kernel vocabulary's dependencies, what providers may not import, what
-// the evaluation harness may import, which domain packages import each other, and who
-// imports the generated wire types.
+// over the runtime Go module beside the Rust forged: the inter-module dependency DAG,
+// the kernel vocabulary's dependencies, what providers may not import, what the evaluation
+// harness may import, which domain packages import each other, and who imports the
+// generated wire types.
 package boundary
 
 import (
@@ -23,8 +23,8 @@ import (
 	"testing"
 )
 
-// goModules lists the two Go module directories relative to the repository root.
-var goModules = []string{"runtime", "tools"}
+// goModules lists the Go module directories relative to the repository root.
+var goModules = []string{"runtime"}
 
 // pkg is one package directory across the repository's Go modules: its import path relative
 // to its module, its owning module directory, and the imports of its non-test and test files.
@@ -43,7 +43,7 @@ var (
 	readErr  error
 )
 
-// module reads every package across runtime and tools once.
+// module reads every package in runtime once.
 func module(t *testing.T) map[string]*pkg {
 	t.Helper()
 	read.Do(func() { readPkgs, readErr = readModules() })
@@ -475,16 +475,13 @@ func TestOnlyAdaptersImportTheWireTypes(t *testing.T) {
 	report(t, contractImports(module(t), contractImporters))
 }
 
-// TestTheModuleIsRead guards the reader: it finds packages from both Go modules.
+// TestTheModuleIsRead guards the reader: it finds packages from the runtime Go module.
 func TestTheModuleIsRead(t *testing.T) {
 	pkgs := module(t)
 	if _, ok := pkgs["internal/multivpn"]; !ok {
 		t.Error("runtime/internal/multivpn was not read")
 	}
-	if _, ok := pkgs["internal/gates"]; !ok {
-		t.Error("tools/internal/gates was not read")
-	}
-	if len(pkgs) < 20 {
+	if len(pkgs) < 5 {
 		t.Errorf("only %d packages were read", len(pkgs))
 	}
 }

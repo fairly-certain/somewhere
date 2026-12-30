@@ -1,4 +1,4 @@
-// Package lint proves that the phase 2 Go lints in cli/.golangci.yml fire. The planted
+// Package lint proves that the phase 2 Go lints in .golangci.yml fire. The planted
 // examples are kept in testdata/plant as .go.txt files, so neither ./... nor the pre-commit
 // hook lints them; the test copies them into a module of their own outside the tree.
 package lint
@@ -50,7 +50,7 @@ func TestPlantedLints(t *testing.T) {
 		}
 	}
 	if len(dslSums) == 0 {
-		t.Fatalf("cli/go.sum has no %s", dslModule)
+		t.Fatalf("runtime/go.sum has no %s", dslModule)
 	}
 	version := strings.Fields(dslSums[0])[1]
 	version = strings.TrimSuffix(version, "/go.mod")
@@ -86,8 +86,8 @@ func TestTheHomesStayExempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	for file, call := range map[string]string{
-		"../../runtime/internal/atomicfile/atomicfile.go": "os.Rename(",
-		"../../runtime/internal/runner/runner.go":         "exec.CommandContext(",
+		"../internal/atomicfile/atomicfile.go": "os.Rename(",
+		"../internal/runner/runner.go":         "exec.CommandContext(",
 	} {
 		source, err := os.ReadFile(file)
 		if err != nil {
@@ -97,7 +97,7 @@ func TestTheHomesStayExempt(t *testing.T) {
 			t.Fatalf("%s no longer calls %s, so this test proves nothing; plant another call", file, call)
 		}
 	}
-	if got, output := findings(t, "../../runtime", "--config", config, "./internal/atomicfile", "./internal/runner"); len(got) != 0 {
+	if got, output := findings(t, "..", "--config", config, "./internal/atomicfile", "./internal/runner"); len(got) != 0 {
 		t.Fatalf("the homes have findings %q\n%s", got, output)
 	}
 }
@@ -112,7 +112,7 @@ func findings(t *testing.T, dir string, args ...string) ([]string, []byte) {
 	}
 	version := versionLine.FindSubmatch(makefile)
 	if version == nil {
-		t.Fatal("GOLANGCI_LINT_VERSION not found in cli/Makefile")
+		t.Fatal("GOLANGCI_LINT_VERSION not found in Makefile")
 	}
 	report := filepath.Join(t.TempDir(), "report.json")
 	command := exec.Command("go", append([]string{"run",

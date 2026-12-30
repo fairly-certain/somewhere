@@ -1,5 +1,5 @@
 // Package plant holds planted examples of each phase 2 Go lint class. TestPlantedLints copies
-// it into a package, runs golangci-lint with cli/.golangci.yml and expects a finding of the
+// it into a package, runs golangci-lint with .golangci.yml and expects a finding of the
 // named class on each line that ends with a `want` comment, and on no other line.
 package plant
 

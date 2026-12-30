@@ -11,16 +11,11 @@ var domains = map[string]string{
 // runtimes and the shared infrastructure every domain uses.
 var notDomains = map[string]string{
 	"internal/boundary":   "this check",
-	"internal/scorecard":  "the quality loop's measurement record and its known failures, used by the cut gates",
-	"internal/gates":      "the cut gates' suites against the Rust forged, run by make forged-rust",
-	"internal/drill":      "the service-boundary drill: a client of forged's socket that judges a sleep, a logout or a restart, used by the cut gates",
-	"internal/gatetypes":  "slim gate-local copies of contract, kernel, capability, wait, and atomicfile types decoupled from the Rust CLI",
 	"internal/atomicfile": "infrastructure: atomic file replacement for runtime sidecar",
 	"internal/netenv":     "infrastructure: host CA bundles, proxy environment, and interface-bound socket dialing",
 	"internal/runner":     "infrastructure: external-process boundary for runtime sidecar",
 	"internal/testutil":   "infrastructure: runtime test fixtures",
 	"internal/version":    "infrastructure: build identity for runtime sidecar",
-	"internal/extensions": "providers: the connector side of the host protocol and the test connector",
 }
 
 // domainEdges are the imports between domain packages that existed when the check was
@@ -31,7 +26,4 @@ var domainEdges = map[string]string{
 
 // contractImporters are the packages other than the adapters that import the wire types
 // today: domain and infrastructure packages that use the generated types directly.
-var contractImporters = map[string]string{
-	"internal/gates": "the cut gates decode the Rust forged's answers as the contract's types (rust-r2.md)",
-	"internal/drill": "the drill reads forged's socket by the contract's version and Operation states (durability/unattended-recovery.md)",
-}
+var contractImporters = map[string]string{}
