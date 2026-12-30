@@ -138,25 +138,26 @@ fn compare_schema_node(
         compare_schema_node(&format!("{pointer}/items"), bi, ci, false, findings);
     }
 
-    if let (Some(ba), Some(ca)) = (b.get("additionalProperties"), c.get("additionalProperties"))
-        && ba.is_object()
-        && ca.is_object()
+    if let (Some(base_add), Some(curr_add)) =
+        (b.get("additionalProperties"), c.get("additionalProperties"))
+        && base_add.is_object()
+        && curr_add.is_object()
     {
         compare_schema_node(
             &format!("{pointer}/additionalProperties"),
-            ba,
-            ca,
+            base_add,
+            curr_add,
             false,
             findings,
         );
     }
 
     for kw in ["allOf", "anyOf", "oneOf"] {
-        if let (Some(ba), Some(ca)) = (
+        if let (Some(base_items), Some(curr_items)) = (
             b.get(kw).and_then(Value::as_array),
             c.get(kw).and_then(Value::as_array),
         ) {
-            for (idx, (bi, ci)) in ba.iter().zip(ca.iter()).enumerate() {
+            for (idx, (bi, ci)) in base_items.iter().zip(curr_items.iter()).enumerate() {
                 compare_schema_node(&format!("{pointer}/{kw}/{idx}"), bi, ci, false, findings);
             }
         }

@@ -314,11 +314,11 @@ fi
 #    Provision the Rust sw-lane crate into the test repo so check-tool.sh builds it from main.
 if command -v cargo >/dev/null 2>&1; then
   mkdir -p core tools/crates
-  cp -R "$real_root/core/compute" "$real_root/core/kernel-types" "$real_root/core/digest" core/
+  cp -R "$real_root/core/compute" "$real_root/core/ident" "$real_root/core/kernel-types" "$real_root/core/digest" core/
   cp -R "$real_root/tools/crates/core" "$real_root/tools/crates/lane" tools/crates/
   cp "$real_root/clippy.toml" .
   {
-    printf '[workspace]\nresolver = "3"\nmembers = [\n  "crates/demo",\n  "core/compute",\n  "core/kernel-types",\n  "core/digest",\n  "tools/crates/core",\n  "tools/crates/lane",\n]\n\n'
+    printf '[workspace]\nresolver = "3"\nmembers = [\n  "crates/demo",\n  "core/compute",\n  "core/ident",\n  "core/kernel-types",\n  "core/digest",\n  "tools/crates/core",\n  "tools/crates/lane",\n]\n\n'
     sed -n '/^\[workspace\.package\]/,$p' "$real_root/Cargo.toml"
   } >Cargo.toml
   cp "$real_root/Cargo.lock" Cargo.lock
