@@ -199,7 +199,7 @@ pub(super) fn register_upgrade_with_trust(
             now: Arc::new(move || clock.now()),
             default_drain_timeout: std::time::Duration::from_secs(5),
             probe_timeout: std::time::Duration::from_secs(5),
-            modules: Some(Arc::clone(ext.modules())),
+            modules: Arc::clone(ext.modules()),
             daemon: daemon_slot,
         },
         "swd",

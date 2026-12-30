@@ -21,6 +21,7 @@ use crate::{SwdError, activation, http, listen, process, stamp};
 
 mod bootstrap;
 mod bundles;
+mod bundles_observer;
 mod catalogue;
 mod devices;
 mod devices_agent;

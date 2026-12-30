@@ -55,7 +55,6 @@ pub mod role_wire;
 pub mod serve;
 mod serve_clock;
 pub mod serve_role;
-pub mod serve_role_ingress;
 mod serve_transfer;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -78,7 +77,7 @@ pub use role::{Narrowing, Provider, Resources, Role, Sealed, SocketRule};
 pub use role_session::{RoleSession, RoleSessionOptions};
 pub use serve::{main, serve};
 pub use serve_role::{
-    RoleDeps, RoleRouter, serve_code, serve_code_with, serve_registry, serve_registry_with,
-    serve_roles, serve_roles_with, serve_ticket, serve_ticket_with,
+    RoleDeps, RoleRouter, serve_code, serve_code_with, serve_ingress, serve_ingress_with,
+    serve_registry, serve_registry_with, serve_roles, serve_roles_with, serve_ticket,
+    serve_ticket_with,
 };
-pub use serve_role_ingress::{serve_ingress, serve_ingress_with};

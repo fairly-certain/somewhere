@@ -14,12 +14,14 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use serde_json::Value;
 use sw_digest::{Bundle as BundleKind, Digest};
 
 use crate::ExtensionError;
 use crate::manifest::Manifest;
+
+mod record;
+pub use record::{Install, Trust};
 
 pub const MANIFEST: &str = "manifest.json";
 pub const SCHEMAS: &str = "schemas.json";
@@ -27,34 +29,6 @@ pub const INSTALL: &str = "install.json";
 /// File inside `<bundles_dir>/<bundle_id>/` naming the active content-addressed generation
 /// subdirectory (64-hex or `sha256-<64-hex>`).
 pub const CURRENT: &str = ".current";
-
-/// The operator's trust in a bundle, from its install record; a manifest never states its
-/// own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Trust {
-    Trusted,
-    Untrusted,
-}
-
-/// The operator's install record.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Install {
-    pub executable: String,
-    /// The executable's SHA-256 as the operator installed it: 64 lowercase hexadecimal
-    /// digits.
-    pub executable_sha256: String,
-    pub trust: Trust,
-    /// The principal whose signature verified at install (K4): required of an untrusted
-    /// bundle, whose every start checks it again.
-    #[serde(default)]
-    pub signer: Option<String>,
-    /// The digest of the passing conformance report of this build, kept beside it as
-    /// `conformance.json`, when `sw provider install` found one (K3, K4).
-    #[serde(default)]
-    pub conformance: Option<String>,
-}
 
 /// One installed subprocess bundle: its checked manifest, its executable with the digest
 /// its install record gives, its trust and the Generation they make together.
@@ -442,8 +416,8 @@ pub fn read(dir: &Path) -> Result<Installed, ExtensionError> {
     let manifest_text = text(MANIFEST)?;
     let schemas: BTreeMap<String, Value> = serde_json::from_str(&text(SCHEMAS)?)
         .map_err(|e| problem(&dir.join(SCHEMAS), e.to_string()))?;
-    let install: Install = serde_json::from_str(&text(INSTALL)?)
-        .map_err(|e| problem(&dir.join(INSTALL), e.to_string()))?;
+    let install: Install =
+        Install::parse(&text(INSTALL)?).map_err(|e| problem(&dir.join(INSTALL), e.to_string()))?;
     if install.executable.is_empty()
         || install.executable.contains(['/', '\\'])
         || install.executable == "."
@@ -586,8 +560,7 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| {
-                std::fs::symlink_metadata(p)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                is_real_dir(p)
                     && !p
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -607,16 +580,15 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
             }
             let mut push_one = |candidate: &Path| -> Option<(String, Digest<BundleKind>)> {
                 match read(candidate) {
-                    Ok(installed) => match installed.past(ceilings) {
+                    Ok(inst) => match inst.past(ceilings) {
                         Some(past) => {
                             problems.push(past);
                             None
                         }
                         None => {
-                            let id = installed.manifest.id().to_owned();
-                            let gen_id = installed.generation;
+                            let (id, gen_id) = (inst.manifest.id().to_owned(), inst.generation);
                             if seen_generations.insert(gen_id) {
-                                loaded.push(installed);
+                                loaded.push(inst);
                             }
                             Some((id, gen_id))
                         }
@@ -628,22 +600,18 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
                 }
             };
             let nested = digest_subdirs(&bundle_dir);
-            let mut cur_for_dir = None;
-            if let Some(cur_path) = current_dir(&bundle_dir)
-                && let Ok(cur_inst) = read(&cur_path)
-                && cur_inst.past(ceilings).is_none()
-            {
-                cur_for_dir = Some((cur_inst.manifest.id().to_owned(), cur_inst.generation));
-            }
-            let dir_bundle_name = bundle_dir
+            let cur_for_dir = current_dir(&bundle_dir)
+                .and_then(|p| read(&p).ok())
+                .filter(|inst| inst.past(ceilings).is_none())
+                .map(|inst| (inst.manifest.id().to_owned(), inst.generation));
+            let dir_name = bundle_dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(str::to_owned);
+            let has_cur = std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok();
             if nested.is_empty() {
-                if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok()
-                    && cur_for_dir.is_none()
-                {
-                    if let Some(name) = dir_bundle_name
+                if has_cur && cur_for_dir.is_none() {
+                    if let Some(name) = dir_name
                         && !current.contains_key(&name)
                     {
                         invalid_current.insert(name);
@@ -676,10 +644,8 @@ pub fn load_from_roots(roots: &[&Path], ceilings: &crate::scope::Ceilings) -> Lo
                 if !invalid_current.contains(&id) {
                     current.entry(id).or_insert(gen_id);
                 }
-            } else if std::fs::symlink_metadata(bundle_dir.join(CURRENT)).is_ok() {
-                if let Some(name) = dir_bundle_name {
-                    seen_ids.insert(name);
-                }
+            } else if has_cur {
+                seen_ids.extend(dir_name);
                 for id in seen_ids {
                     if !current.contains_key(&id) {
                         invalid_current.insert(id);

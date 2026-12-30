@@ -138,8 +138,12 @@ impl Modules {
             installed.dir.clone()
         };
         let mut fresh = crate::installed::read(&target_dir).map_err(extension_error)?;
-        crate::quarantine::ensure_not_quarantined(&target_dir, &fresh.generation.to_string())
-            .map_err(|msg| modules::failed(Reason::new("SW_MODULE_START_FAILED"), msg))?;
+        crate::quarantine::refuse(
+            &target_dir,
+            fresh.manifest.id(),
+            &fresh.generation.to_string(),
+            crate::quarantine::Phase::Start,
+        )?;
         if fresh.manifest.id() != installed.manifest.id() {
             return Err(modules::failed(
                 Reason::new("SW_MODULE_START_FAILED"),

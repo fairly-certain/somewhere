@@ -504,7 +504,12 @@ impl Modules {
                 Ok(None)
             }
             Behind::Installed(installed) => {
-                crate::quarantine::ensure_installed_not_quarantined(installed)?;
+                crate::quarantine::refuse(
+                    &installed.dir,
+                    installed.manifest.id(),
+                    &installed.generation.to_string(),
+                    crate::quarantine::Phase::Start,
+                )?;
                 let reference = installed.manifest.reference();
                 if (installed.signer.is_some()
                     || installed.trust == crate::installed::Trust::Untrusted)

@@ -27,13 +27,10 @@ pub use crate::upgrade_health::{
     RollbackOutcome, auto_rollback_unhealthy_generation, verify_previous_rollback_trust,
     verify_promoted_health,
 };
-use crate::upgrade_health::{
-    enforce_post_promotion_health, refuse_if_quarantined, spawn_candidate_gated,
-};
+use crate::upgrade_health::{enforce_post_promotion_health, spawn_candidate_gated};
 use crate::upgrade_rollback::stage_rollback;
-pub(crate) use crate::upgrade_stage::register_modules;
 use crate::upgrade_stage::{
-    StagingDir, drain_old, failed, lookup_modules, rolled_back_error, submit_upgrade_start,
+    StagingDir, drain_old, failed, rolled_back_error, submit_upgrade_start,
     verify_fetched_and_stage,
 };
 use crate::{ExtensionError, KillGroup, Now};
@@ -117,7 +114,7 @@ pub struct UpgradeSettings {
     pub probe_timeout: Duration,
     pub default_drain_timeout: Duration,
     pub fetcher: Arc<dyn BundleFetcher>,
-    pub modules: Option<Arc<Modules>>,
+    pub modules: Arc<Modules>,
 }
 
 impl std::fmt::Debug for UpgradeSettings {
@@ -262,10 +259,7 @@ async fn run_upgrade(
     operation: OperationId,
     context: &ContextId,
 ) -> Result<Receipt, EffectError> {
-    let modules = settings
-        .modules
-        .clone()
-        .or_else(|| lookup_modules(&settings.bundles_dir, &settings.config_dir));
+    let modules = &settings.modules;
     let bundle_dir = settings.bundles_dir.join(&args.bundle);
     let previous_dir = bundle_dir.join(PREVIOUS_DIR);
     let (_bundle_lock, current_dir) = crate::bundle_lock::lock_and_check_current(&bundle_dir)
@@ -274,9 +268,7 @@ async fn run_upgrade(
     let current_installed = current_dir.as_deref().and_then(|d| installed::read(d).ok());
     let from_generation = current_installed.as_ref().map(|i| i.generation.to_string());
 
-    let work_root = modules
-        .as_ref()
-        .map_or_else(|| settings.work_dir.clone(), |m| m.work());
+    let work_root = modules.work();
     let staging_guard =
         StagingDir(work_root.join(format!("staging-{}-{}", args.bundle, operation)));
     let staging = &staging_guard.0;
@@ -305,7 +297,12 @@ async fn run_upgrade(
                 from_generation.as_deref(),
                 operation,
             )?;
-            refuse_if_quarantined(&bundle_dir, &args.bundle, &staged.generation.to_string())?;
+            crate::quarantine::refuse(
+                &bundle_dir,
+                &args.bundle,
+                &staged.generation.to_string(),
+                crate::quarantine::Phase::Promote,
+            )?;
             (staged, auto_promoted, evidence)
         }
         UpgradeAction::Rollback => stage_rollback(
@@ -317,33 +314,21 @@ async fn run_upgrade(
         )?,
     };
 
-    if let Some(modules) = &modules
-        && let Err(err) = modules.validate_settings_for_in(&staged_installed.manifest, context)
-    {
+    if let Err(err) = modules.validate_settings_for_in(&staged_installed.manifest, context) {
         return Err(failed(
             Reason::new("SW_CONFIG_VALIDATION_FAILED"),
             err.to_string(),
         ));
     }
     let is_provider_bundle = staged_installed.manifest.provider().is_some()
-        || modules
-            .as_ref()
-            .is_some_and(|m| m.settings.providers.has_bundle(&args.bundle))
+        || modules.settings.providers.has_bundle(&args.bundle)
         || settings.providers.has_bundle(&args.bundle);
-    let upgrade_guard = if is_provider_bundle && let Some(modules) = &modules {
+    let upgrade_guard = if is_provider_bundle {
         Some(modules.begin_provider_upgrade(&args.bundle)?)
     } else {
         None
     };
-    if let Some(modules) = &modules {
-        modules.guard_provider_upgrade(&args.bundle, &staged_installed, context)?;
-    } else {
-        crate::lifecycle_ext::check_provider_upgrade_compat(
-            &settings.providers,
-            &staged_installed,
-            context,
-        )?;
-    }
+    modules.guard_provider_upgrade(&args.bundle, &staged_installed, context)?;
 
     let to_generation = staged_installed.generation.to_string();
     let version = staged_installed.manifest.manifest.version.clone();
@@ -359,9 +344,12 @@ async fn run_upgrade(
         context,
         None,
     );
-    let old_running: Option<(ProcessKey, Arc<Process>)> = modules.as_ref().and_then(|m| {
-        let offered = m.offered_read();
-        let running = m.running.lock().unwrap_or_else(PoisonError::into_inner);
+    let old_running: Option<(ProcessKey, Arc<Process>)> = {
+        let offered = modules.offered_read();
+        let running = modules
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         running.iter().find_map(|(key, r)| match r {
             Running::Process(p)
                 if key.context == target_key.context
@@ -374,10 +362,11 @@ async fn run_upgrade(
             }
             _ => None,
         })
-    });
+    };
     let session = modules
-        .as_ref()
-        .and_then(|m| m.settings.providers.session_in(&args.bundle, context))
+        .settings
+        .providers
+        .session_in(&args.bundle, context)
         .or_else(|| settings.providers.session_in(&args.bundle, context));
 
     drain_old(
@@ -387,18 +376,10 @@ async fn run_upgrade(
     )
     .await?;
 
-    let brokering = modules.as_ref().and_then(|m| m.settings.brokering.clone());
+    let brokering = modules.settings.brokering.clone();
     let principal = if !staged_installed.manifest.manifest.destinations.is_empty() {
-        let Some(m) = modules.as_ref() else {
-            return Err(rolled_back_error(
-                &args.bundle,
-                from_generation.as_deref(),
-                &to_generation,
-                "broker_grant",
-                "destinations require an active module host",
-            ));
-        };
-        m.grant(&staged_installed, operation, &target_key)
+        modules
+            .grant(&staged_installed, operation, &target_key)
             .await
             .map_err(|e| {
                 rolled_back_error(
@@ -413,9 +394,7 @@ async fn run_upgrade(
         None
     };
     let broker = brokering.as_deref().zip(principal.as_deref());
-    let resolved_settings = modules
-        .as_ref()
-        .and_then(|m| m.settings_for(&args.bundle, context));
+    let resolved_settings = modules.settings_for(&args.bundle, context);
     let (candidate_proc, candidate_requests) = match spawn_candidate_gated(
         &staged_installed,
         operation,
@@ -432,11 +411,7 @@ async fn run_upgrade(
         Ok(spawned) => spawned,
         Err(err) => {
             if let Some(principal) = principal.as_deref() {
-                if let Some(m) = modules.as_ref() {
-                    m.close_broker_if_unused(principal);
-                } else if let Some((b, p)) = broker {
-                    b.close(p);
-                }
+                modules.close_broker_if_unused(principal);
             }
             return Err(err);
         }
@@ -459,8 +434,8 @@ async fn run_upgrade(
             Ok(prep) => Some(prep),
             Err(why) => {
                 candidate_proc.stop(&settings.kill_group).await;
-                if let Some((b, p)) = broker {
-                    b.close(p);
+                if let Some(principal) = principal.as_deref() {
+                    modules.close_broker_if_unused(principal);
                 }
                 return Err(rolled_back_error(
                     &args.bundle,
@@ -478,7 +453,6 @@ async fn run_upgrade(
     // Re-verify no sibling Context started while draining/spawning before committing disk or
     // session state.
     if is_provider_bundle
-        && let Some(modules) = &modules
         && let Err(err) = modules.ensure_no_sibling_context_running(&args.bundle, context)
     {
         candidate_proc.stop(&settings.kill_group).await;
@@ -495,7 +469,7 @@ async fn run_upgrade(
         claim_attempt_owner,
     } = commit_generation_transactional(CommitContext {
         settings,
-        modules: modules.as_ref(),
+        modules,
         bundle: &args.bundle,
         action: args.action,
         bundle_dir: &bundle_dir,
@@ -514,7 +488,7 @@ async fn run_upgrade(
     if args.action == UpgradeAction::Upgrade
         && let Err(err) = enforce_post_promotion_health(
             settings,
-            modules.as_ref(),
+            modules,
             &args.bundle,
             &bundle_dir,
             &previous_dir,
@@ -523,7 +497,6 @@ async fn run_upgrade(
             claim_attempt_owner.as_deref(),
             &candidate_proc,
             principal.as_deref(),
-            broker,
             &work_root,
         )
         .await
@@ -532,78 +505,73 @@ async fn run_upgrade(
         return Err(err);
     }
 
-    if let Some(modules) = &modules {
-        let new_digest = final_installed.generation;
-        let new_key = ProcessKey {
-            digest: new_digest,
-            context: target_key.context.clone(),
-            authority: target_key.authority.clone(),
-        };
-        modules.commit_upgraded_process(
-            &args.bundle,
-            &bundle_dir,
-            &final_installed,
-            new_key.clone(),
-            candidate_proc.clone(),
-            old_running.as_ref().map(|(k, _)| k),
+    let new_digest = final_installed.generation;
+    let new_key = ProcessKey {
+        digest: new_digest,
+        context: target_key.context.clone(),
+        authority: target_key.authority.clone(),
+    };
+    modules.commit_upgraded_process(
+        &args.bundle,
+        &bundle_dir,
+        &final_installed,
+        new_key.clone(),
+        candidate_proc.clone(),
+        old_running.as_ref().map(|(k, _)| k),
+    );
+    modules.set_active_generation(args.bundle.clone(), new_digest);
+    modules.record_context_generation(&args.bundle, context, new_digest, Some(new_digest));
+    let forbidden = sw_bundle::Forbidden {
+        socket: Some(settings.confine.socket.clone()),
+        state: Some(settings.confine.state.clone()),
+    };
+    modules.roles.sync_vpn_pack(&final_installed);
+    modules
+        .roles
+        .refresh_bundle_in(&final_installed, &forbidden, context);
+    modules
+        .settings
+        .providers
+        .refresh_bundle(&final_installed, &forbidden);
+    let role_arg = modules.roles.session_in(&args.bundle, context).map(|rs| {
+        let ep = rs.attach_with_broker(
+            candidate_proc.conn.clone(),
+            candidate_proc.limit.clone(),
+            to_generation.clone(),
+            candidate_proc.group().map(|group| {
+                let kill = settings.kill_group.clone();
+                Arc::new(move || kill(group)) as sw_bundle::remote::End
+            }),
+            candidate_proc.broker_socket(),
         );
-        modules.set_active_generation(args.bundle.clone(), new_digest);
-        modules.record_context_generation(&args.bundle, context, new_digest, Some(new_digest));
-        let forbidden = sw_bundle::Forbidden {
-            socket: Some(settings.confine.socket.clone()),
-            state: Some(settings.confine.state.clone()),
-        };
-        modules.roles.sync_vpn_pack(&final_installed);
-        modules
-            .roles
-            .refresh_bundle_in(&final_installed, &forbidden, context);
-        modules
-            .settings
-            .providers
-            .refresh_bundle(&final_installed, &forbidden);
-        let role_arg = modules.roles.session_in(&args.bundle, context).map(|rs| {
-            let ep = rs.attach_with_broker(
-                candidate_proc.conn.clone(),
-                candidate_proc.limit.clone(),
-                to_generation.clone(),
-                candidate_proc.group().map(|group| {
-                    let kill = settings.kill_group.clone();
-                    Arc::new(move || kill(group)) as sw_bundle::remote::End
-                }),
-                candidate_proc.broker_socket(),
-            );
-            (rs, ep)
-        });
-        let provider_arg = if let (Some(prep), Some(sess)) = (prepared, session) {
-            let new_epoch = prep.epoch();
-            let _old_epoch = sess.commit_swap(prep);
-            Some((sess, new_epoch))
-        } else {
-            None
-        };
-        modules.spawn_task(modules::supervise(
-            modules.me.clone(),
-            candidate_proc,
-            candidate_requests,
-            new_key,
-            args.bundle.clone(),
-            provider_arg,
-            role_arg,
-        ));
-        if let Some((_, old_proc)) = old_running {
-            old_proc.stopping.store(true, Ordering::SeqCst);
-            old_proc.stop(&settings.kill_group).await;
-            if let Some(p) = &old_proc.principal {
-                modules.close_broker_if_unused(p);
-            }
-        }
-        drop(upgrade_guard);
-        if let Some(daemon) = settings.daemon.get().or_else(|| modules.slot.get()) {
-            submit_upgrade_start(daemon, &args.bundle, operation, &to_generation, context).await;
-        }
+        (rs, ep)
+    });
+    let provider_arg = if let (Some(prep), Some(sess)) = (prepared, session) {
+        let new_epoch = prep.epoch();
+        let _old_epoch = sess.commit_swap(prep);
+        Some((sess, new_epoch))
     } else {
-        drop(upgrade_guard);
-        candidate_proc.stop(&settings.kill_group).await;
+        None
+    };
+    modules.spawn_task(modules::supervise(
+        modules.me.clone(),
+        candidate_proc,
+        candidate_requests,
+        new_key,
+        args.bundle.clone(),
+        provider_arg,
+        role_arg,
+    ));
+    if let Some((_, old_proc)) = old_running {
+        old_proc.stopping.store(true, Ordering::SeqCst);
+        old_proc.stop(&settings.kill_group).await;
+        if let Some(p) = &old_proc.principal {
+            modules.close_broker_if_unused(p);
+        }
+    }
+    drop(upgrade_guard);
+    if let Some(daemon) = settings.daemon.get().or_else(|| modules.slot.get()) {
+        submit_upgrade_start(daemon, &args.bundle, operation, &to_generation, context).await;
     }
 
     let mut output = Map::new();

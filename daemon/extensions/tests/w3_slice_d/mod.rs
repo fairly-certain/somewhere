@@ -6,3 +6,4 @@ pub(crate) mod r14_gates;
 pub(crate) mod r15_gates;
 pub(crate) mod r16_gates;
 pub(crate) mod r7_gates;
+pub(crate) mod w4_gates;

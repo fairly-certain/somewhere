@@ -195,8 +195,6 @@ pub(crate) fn load_pins_following(
     digests(load_following(work_dir, active).pins)
 }
 
-static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
-
 fn persist_context_generations(work_dir: &Path, sidecar: &Sidecar) {
     let mut nested = sidecar.unknown.clone();
     for ((bundle, ctx), pin) in &sidecar.pins {
@@ -213,14 +211,7 @@ fn persist_context_generations(work_dir: &Path, sidecar: &Sidecar) {
         return;
     };
     let path = context_generations_path(work_dir);
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    if let Err(err) = crate::upgrade_stage::write_atomic_via(&path, &tmp, &bytes) {
+    if let Err(err) = crate::state_file::replace(&path, &bytes) {
         tracing::debug!(path = %path.display(), %err, "context_generations.persist_skipped");
     }
 }

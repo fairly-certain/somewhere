@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sw_core::Daemon;
 use sw_kernel::EffectError;
@@ -22,6 +22,11 @@ use crate::upgrade_stage::{
     rename_dir, rolled_back_error, sha256_hex, write_atomic,
 };
 
+pub(crate) use crate::upgrade_journal::{
+    Journal, current_ptr_references_dir, restore_current_pointer, snapshot_current_pointer,
+    write_current_pointer,
+};
+
 static CLAIM_ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const TRACKED_METADATA_FILES: [&str; 7] = [
@@ -34,65 +39,9 @@ const TRACKED_METADATA_FILES: [&str; 7] = [
     CONFORMANCE_SIGNATURE,
 ];
 
-#[derive(Debug, Clone)]
-enum OldCurrentPointer {
-    Symlink(PathBuf),
-    File(Vec<u8>),
-    Absent,
-}
-
-fn snapshot_current_pointer(current_ptr: &Path) -> Result<OldCurrentPointer, EffectError> {
-    match std::fs::symlink_metadata(current_ptr) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(OldCurrentPointer::Absent),
-        Err(err) => Err(failed(
-            ROLLED_BACK,
-            format!("stat {}: {err}", current_ptr.display()),
-        )),
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(current_ptr)
-            .map(OldCurrentPointer::Symlink)
-            .map_err(|err| {
-                failed(
-                    ROLLED_BACK,
-                    format!("readlink {}: {err}", current_ptr.display()),
-                )
-            }),
-        Ok(meta) if meta.is_file() => std::fs::read(current_ptr)
-            .map(OldCurrentPointer::File)
-            .map_err(|err| {
-                failed(
-                    ROLLED_BACK,
-                    format!("read {}: {err}", current_ptr.display()),
-                )
-            }),
-        Ok(_) => Err(failed(
-            ROLLED_BACK,
-            format!("unexpected file type at {}", current_ptr.display()),
-        )),
-    }
-}
-
-fn restore_current_pointer(current_ptr: &Path, old: &OldCurrentPointer) {
-    match old {
-        OldCurrentPointer::Symlink(target) => {
-            let tmp =
-                current_ptr.with_file_name(format!(".current.restore.{}", std::process::id()));
-            let _ = std::fs::remove_file(&tmp);
-            if std::os::unix::fs::symlink(target, &tmp).is_ok() {
-                let _ = rename_dir(&tmp, current_ptr, "restore .current symlink");
-            }
-        }
-        OldCurrentPointer::File(bytes) => {
-            let _ = write_atomic(current_ptr, bytes);
-        }
-        OldCurrentPointer::Absent => {
-            let _ = std::fs::remove_file(current_ptr);
-        }
-    }
-}
-
 pub(crate) struct CommitContext<'a> {
     pub(crate) settings: &'a UpgradeSettings,
-    pub(crate) modules: Option<&'a Arc<Modules>>,
+    pub(crate) modules: &'a Arc<Modules>,
     pub(crate) bundle: &'a str,
     pub(crate) action: UpgradeAction,
     pub(crate) bundle_dir: &'a Path,
@@ -116,12 +65,12 @@ pub(crate) struct CommittedGeneration {
 
 async fn stop_candidate(
     settings: &UpgradeSettings,
-    modules: Option<&Arc<Modules>>,
+    modules: &Arc<Modules>,
     candidate_proc: &Arc<Process>,
     principal: Option<&str>,
 ) {
     candidate_proc.stop(&settings.kill_group).await;
-    if let (Some(modules), Some(principal)) = (modules, principal) {
+    if let Some(principal) = principal {
         modules.close_broker_if_unused(principal);
     }
 }
@@ -339,65 +288,167 @@ pub(crate) fn commit_target_tmp_dir(
     }
 }
 
-/// Atomically updates `<bundle_root>/.current` to point to `digest_hex`.
-fn write_current_pointer(bundle_root: &Path, digest_hex: &str) -> Result<(), EffectError> {
-    write_atomic(&bundle_root.join(installed::CURRENT), digest_hex.as_bytes())
-}
-
-pub(crate) fn unregister_attempt_claims(modules: Option<&Arc<Modules>>, owner: &str) {
-    if let Some(modules) = modules {
-        crate::manifest::Manifest::unregister_claims_by_owner(
-            modules.settings.claim_types.as_ref(),
-            owner,
-        );
-    }
+pub(crate) fn unregister_attempt_claims(modules: &Arc<Modules>, owner: &str) {
+    crate::manifest::Manifest::unregister_claims_by_owner(
+        modules.settings.claim_types.as_ref(),
+        owner,
+    );
 }
 
 pub(crate) fn rollback_target_dir(
     target_dir: &Path,
     disposition: &TargetDisposition,
     current_dir: Option<&Path>,
-) {
+    current_ptr: Option<&Path>,
+    current_restore_failed: bool,
+) -> Result<(), String> {
+    let is_current_dir = current_dir.is_some_and(|cur| {
+        cur == target_dir
+            || matches!(
+                (std::fs::canonicalize(cur), std::fs::canonicalize(target_dir)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    });
+    let unexpected_ref = current_restore_failed
+        || (!is_current_dir
+            && current_ptr.is_some_and(|ptr| current_ptr_references_dir(ptr, target_dir)));
     match disposition {
-        TargetDisposition::Unchanged => {}
+        TargetDisposition::Unchanged => Ok(()),
         TargetDisposition::ReplacedStashed(target_old) => {
+            if unexpected_ref {
+                return Err(format!(
+                    "preserved {} and {} because .current restoration failed or still references it",
+                    target_dir.display(),
+                    target_old.display()
+                ));
+            }
+            if std::fs::symlink_metadata(target_old).is_err() {
+                return Err(format!(
+                    "preserved {} because stashed backup {} is missing",
+                    target_dir.display(),
+                    target_old.display()
+                ));
+            }
             remove_entry_any(target_dir);
-            let _ = rename_dir(target_old, target_dir, "restore existing target");
+            rename_dir(target_old, target_dir, "restore existing target").map_err(|e| e.message)
         }
         TargetDisposition::CreatedNew => {
-            if current_dir != Some(target_dir) {
-                remove_entry_any(target_dir);
+            if is_current_dir {
+                return Ok(());
             }
+            if unexpected_ref {
+                return Err(format!(
+                    "preserved {} because .current restoration failed or still references it",
+                    target_dir.display()
+                ));
+            }
+            remove_entry_any(target_dir);
+            Ok(())
         }
     }
 }
 
-fn rollback_previous_swap(
-    staged_backup: bool,
-    had_prev_old: bool,
-    previous_dir: &Path,
-    prev_old: &Path,
-) {
-    if staged_backup {
-        remove_entry_any(previous_dir);
-        if had_prev_old {
-            let _ = rename_dir(prev_old, previous_dir, "restore .previous");
+/// Shared transactional generation installer used by both `commit_generation_transactional`
+/// and `upgrade_health::auto_rollback_unhealthy_generation`:
+/// snapshots `.current`, prepares and verifies `.<hex>.tmp`, invokes `before_swap` (claims &
+/// `.previous` rotation for upgrades), swaps `<hex>`, verifies `installed::read(&target_dir)`,
+/// and publishes `.current` — registering every undo step on `journal` so any error unwinds
+/// cleanly in reverse order, including restoring `.current`.
+pub(crate) fn install_generation(
+    bundle_root: &Path,
+    staging: &Path,
+    staged_installed: &Installed,
+    current_dir: Option<&Path>,
+    journal: &mut Journal,
+    before_swap: impl FnOnce(&mut Journal) -> Result<(), EffectError>,
+) -> Result<(TargetDisposition, Installed), EffectError> {
+    let current_ptr = bundle_root.join(installed::CURRENT);
+    let old_current = snapshot_current_pointer(&current_ptr)?;
+    let target_hex = installed::digest_dir_name(&staged_installed.generation);
+    let target_dir = bundle_root.join(&target_hex);
+    let target_tmp = bundle_root.join(format!(".{target_hex}.tmp"));
+
+    std::fs::create_dir_all(bundle_root)
+        .map_err(|e| failed(ROLLED_BACK, format!("mkdir {}: {e}", bundle_root.display())))?;
+    let unchanged_target = verified_unchanged_target(&target_dir, staging, staged_installed);
+    if !unchanged_target {
+        let tmp_undo = target_tmp.clone();
+        journal.push(move || remove_entry_any(&tmp_undo));
+        prepare_target_tmp_dir(staging, &target_dir, &target_tmp, staged_installed)?;
+        let staged_check = installed::read(&target_tmp)
+            .map_err(|e| failed(ROLLED_BACK, format!("staged install read: {e}")))?;
+        let actual_sha = std::fs::read(&staged_check.executable)
+            .map(|b| sha256_hex(&b))
+            .map_err(|e| failed(ROLLED_BACK, format!("read target executable: {e}")))?;
+        let actual_gen = installed::generation(&staged_check.manifest.digest, &actual_sha)
+            .map_err(|e| failed(ROLLED_BACK, format!("target generation: {e}")))?;
+        if actual_gen != staged_installed.generation
+            || actual_sha != staged_installed.executable_sha256
+        {
+            return Err(failed(
+                ROLLED_BACK,
+                format!(
+                    "target integrity mismatch: expected {}, got {actual_gen}",
+                    staged_installed.generation
+                ),
+            ));
         }
     }
+
+    before_swap(journal)?;
+
+    let current_restore_failed = Arc::new(AtomicBool::new(false));
+    let disposition = if unchanged_target {
+        TargetDisposition::Unchanged
+    } else {
+        let disp = commit_target_tmp_dir(bundle_root, &target_hex, &target_tmp, &target_dir)?;
+        let undo_target = target_dir.clone();
+        let undo_current = current_dir.map(Path::to_path_buf);
+        let undo_ptr = current_ptr.clone();
+        let undo_restore_failed = Arc::clone(&current_restore_failed);
+        let undo_disp = match &disp {
+            TargetDisposition::Unchanged => TargetDisposition::Unchanged,
+            TargetDisposition::CreatedNew => TargetDisposition::CreatedNew,
+            TargetDisposition::ReplacedStashed(old) => {
+                TargetDisposition::ReplacedStashed(old.clone())
+            }
+        };
+        journal.push_fallible(move || {
+            rollback_target_dir(
+                &undo_target,
+                &undo_disp,
+                undo_current.as_deref(),
+                Some(&undo_ptr),
+                undo_restore_failed.load(Ordering::SeqCst),
+            )
+        });
+        disp
+    };
+
+    let final_installed = installed::read(&target_dir)
+        .map_err(|e| failed(ROLLED_BACK, format!("final install read: {e}")))?;
+    let flag = Arc::clone(&current_restore_failed);
+    journal.push_fallible(move || {
+        let res = restore_current_pointer(&current_ptr, &old_current);
+        if res.is_err() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        res
+    });
+    write_current_pointer(bundle_root, &target_hex)?;
+    Ok((disposition, final_installed))
 }
 
 /// Atomically commits declarations, `.previous` backup, `<digest>/` + `.current`, and claim types.
-/// On any failure before completion, restores `.current`, flat manifest, and kernel declarations
-/// and stops `candidate_proc` so the previous generation stays live and serving.
+/// On any failure before completion, unwinds every step via [`Journal`], restores kernel
+/// declarations, and stops `candidate_proc` so the previous generation stays live and serving.
 pub(crate) async fn commit_generation_transactional(
     ctx: CommitContext<'_>,
 ) -> Result<CommittedGeneration, EffectError> {
-    if let Some(modules) = ctx.modules
-        && let Err(err) = ctx.staged_installed.manifest.validate_claims(
-            modules.settings.claim_types.as_ref(),
-            &ctx.staged_installed.generation,
-        )
-    {
+    if let Err(err) = ctx.staged_installed.manifest.validate_claims(
+        ctx.modules.settings.claim_types.as_ref(),
+        &ctx.staged_installed.generation,
+    ) {
         stop_candidate(ctx.settings, ctx.modules, ctx.candidate_proc, ctx.principal).await;
         return Err(rolled_back_error(
             ctx.bundle,
@@ -416,19 +467,8 @@ pub(crate) async fn commit_generation_transactional(
         .current_installed
         .map(|i| i.manifest.notification_rules().to_vec())
         .unwrap_or_default();
-    let current_ptr = ctx.bundle_dir.join(installed::CURRENT);
-    let old_current = match snapshot_current_pointer(&current_ptr) {
-        Ok(old) => old,
-        Err(err) => {
-            stop_candidate(ctx.settings, ctx.modules, ctx.candidate_proc, ctx.principal).await;
-            return Err(err);
-        }
-    };
 
-    let daemon: Option<&Daemon> = ctx
-        .modules
-        .and_then(|m| ctx.settings.daemon.get().or_else(|| m.slot.get()));
-
+    let daemon: Option<&Daemon> = ctx.settings.daemon.get().or_else(|| ctx.modules.slot.get());
     if let Some(daemon) = daemon
         && let Err(err) = daemon
             .replace_bundle_declarations(
@@ -452,11 +492,11 @@ pub(crate) async fn commit_generation_transactional(
     let prev_old = ctx.bundle_dir.join(".previous.old");
     let target_hex = installed::digest_dir_name(&ctx.staged_installed.generation);
     let target_tmp = ctx.bundle_dir.join(format!(".{target_hex}.tmp"));
-    let disk_and_claims = (|| -> Result<CommittedGeneration, EffectError> {
-        // Caller (`run_upgrade`) already holds `<bundle_dir>/.lock` across prior-state reads,
-        // staging, commit, and error rollback cleanup.
-        // Step 1: Recover interrupted generations/previous and stage `.previous.next` backup
-        // (for Upgrade), UNLESS reapplying the same active generation (preserving `.previous`).
+    let mut journal = Journal::new();
+    let disk_and_claims = (|| -> Result<(TargetDisposition, CommittedGeneration), EffectError> {
+        let prev_next_undo = prev_next.clone();
+        journal.push(move || remove_entry_any(&prev_next_undo));
+
         installed::recover_interrupted_generations(ctx.bundle_dir);
         recover_interrupted_previous(ctx.bundle_dir, ctx.previous_dir);
 
@@ -474,166 +514,88 @@ pub(crate) async fn commit_generation_transactional(
             UpgradeAction::Rollback => (false, false),
         };
 
-        // Step 2: Prepare and verify `.<target_hex>.tmp` (unless `<target_hex>` is already
-        // byte-for-byte identical to `staging`) WITHOUT touching `<target_hex>`, `.previous`, or
-        // claims yet.
-        std::fs::create_dir_all(ctx.bundle_dir).map_err(|e| {
-            failed(
-                ROLLED_BACK,
-                format!("mkdir {}: {e}", ctx.bundle_dir.display()),
-            )
-        })?;
-        let target_dir = ctx.bundle_dir.join(&target_hex);
-        let unchanged_target =
-            verified_unchanged_target(&target_dir, ctx.staging, ctx.staged_installed);
-        if !unchanged_target {
-            if let Err(err) =
-                prepare_target_tmp_dir(ctx.staging, &target_dir, &target_tmp, ctx.staged_installed)
-            {
-                remove_entry_any(&target_tmp);
-                return Err(err);
-            }
-            match installed::read(&target_tmp) {
-                Ok(inst) if inst.generation == ctx.staged_installed.generation => {}
-                Ok(inst) => {
-                    remove_entry_any(&target_tmp);
-                    return Err(failed(
-                        ROLLED_BACK,
-                        format!(
-                            "staged install generation {} != expected {}",
-                            inst.generation, ctx.staged_installed.generation
-                        ),
-                    ));
-                }
-                Err(e) => {
-                    remove_entry_any(&target_tmp);
-                    return Err(failed(ROLLED_BACK, format!("staged install read: {e}")));
-                }
-            }
-        }
-
-        // Step 3: Register candidate claim types under a per-attempt owner while `<target_hex>`,
-        // `.previous`, and `.current` are all still untouched.
         let claim_attempt_owner = format!(
             "attempt:{}:{}",
             CLAIM_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed),
             ctx.staged_installed.generation
         );
-        let registered_claim_owner = if let Some(modules) = ctx.modules {
-            if let Err(e) = ctx.staged_installed.manifest.register_claims_with_owner(
-                modules.settings.claim_types.as_ref(),
-                &claim_attempt_owner,
-            ) {
-                remove_entry_any(&target_tmp);
-                return Err(failed(ROLLED_BACK, e.to_string()));
-            }
-            Some(claim_attempt_owner.clone())
-        } else {
-            None
-        };
+        let (disposition, final_installed) = install_generation(
+            ctx.bundle_dir,
+            ctx.staging,
+            ctx.staged_installed,
+            ctx.current_dir,
+            &mut journal,
+            |j| {
+                ctx.staged_installed
+                    .manifest
+                    .register_claims_with_owner(
+                        ctx.modules.settings.claim_types.as_ref(),
+                        &claim_attempt_owner,
+                    )
+                    .map_err(|e| failed(ROLLED_BACK, e.to_string()))?;
+                let undo_modules = Arc::clone(ctx.modules);
+                let undo_owner = claim_attempt_owner.clone();
+                j.push(move || unregister_attempt_claims(&undo_modules, &undo_owner));
 
-        // Step 4: Rotate `.previous` -> `.previous.old` and `.previous.next` -> `.previous`
-        // before committing `<target_hex>` and `.current`.
-        let mut had_prev_old = false;
-        if staged_backup {
-            remove_entry_any(&prev_old);
-            had_prev_old = if std::fs::symlink_metadata(ctx.previous_dir).is_ok() {
-                if let Err(err) = rename_dir(ctx.previous_dir, &prev_old, "stash .previous.old") {
-                    unregister_attempt_claims(ctx.modules, &claim_attempt_owner);
-                    remove_entry_any(&target_tmp);
-                    return Err(err);
+                if staged_backup {
+                    remove_entry_any(&prev_old);
+                    let had_prev_old = if std::fs::symlink_metadata(ctx.previous_dir).is_ok() {
+                        rename_dir(ctx.previous_dir, &prev_old, "stash .previous.old")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let undo_prev = ctx.previous_dir.to_path_buf();
+                    let undo_prev_old = prev_old.clone();
+                    if let Err(err) = rename_dir(&prev_next, ctx.previous_dir, "backup .previous") {
+                        if had_prev_old {
+                            let _ = rename_dir(&prev_old, ctx.previous_dir, "restore .previous");
+                        }
+                        return Err(err);
+                    }
+                    j.push_fallible(move || {
+                        remove_entry_any(&undo_prev);
+                        if had_prev_old {
+                            rename_dir(&undo_prev_old, &undo_prev, "restore .previous")
+                                .map_err(|e| e.message)?;
+                        }
+                        Ok(())
+                    });
                 }
-                true
-            } else {
-                false
-            };
-            if let Err(err) = rename_dir(&prev_next, ctx.previous_dir, "backup .previous") {
-                if had_prev_old {
-                    let _ = rename_dir(&prev_old, ctx.previous_dir, "restore .previous");
-                }
-                unregister_attempt_claims(ctx.modules, &claim_attempt_owner);
-                remove_entry_any(&target_tmp);
-                return Err(err);
-            }
-        }
+                Ok(())
+            },
+        )?;
 
-        // Step 5: Atomically commit `.<target_hex>.tmp` -> `<target_hex>` (or keep `Unchanged`)
-        // and publish `.current`. Any error rolls back claims, `.previous`, and `<target_hex>`.
-        let disposition = if unchanged_target {
-            TargetDisposition::Unchanged
-        } else {
-            match commit_target_tmp_dir(ctx.bundle_dir, &target_hex, &target_tmp, &target_dir) {
-                Ok(disposition) => disposition,
-                Err(err) => {
-                    unregister_attempt_claims(ctx.modules, &claim_attempt_owner);
-                    rollback_previous_swap(
-                        staged_backup,
-                        had_prev_old,
-                        ctx.previous_dir,
-                        &prev_old,
-                    );
-                    remove_entry_any(&target_tmp);
-                    return Err(err);
-                }
-            }
-        };
-        let final_installed = match installed::read(&target_dir) {
-            Ok(installed) => installed,
-            Err(e) => {
-                unregister_attempt_claims(ctx.modules, &claim_attempt_owner);
-                rollback_previous_swap(staged_backup, had_prev_old, ctx.previous_dir, &prev_old);
-                rollback_target_dir(&target_dir, &disposition, ctx.current_dir);
-                return Err(failed(ROLLED_BACK, format!("final install read: {e}")));
-            }
-        };
-        let final_class = class::class_of(&target_dir, ctx.to_generation)
+        let final_class = class::class_of(&final_installed.dir, ctx.to_generation)
             .0
             .name()
             .to_owned();
-
-        if let Err(err) = write_current_pointer(ctx.bundle_dir, &target_hex) {
-            unregister_attempt_claims(ctx.modules, &claim_attempt_owner);
-            rollback_previous_swap(staged_backup, had_prev_old, ctx.previous_dir, &prev_old);
-            rollback_target_dir(&target_dir, &disposition, ctx.current_dir);
-            return Err(err);
-        }
-
-        // Step 6: Remove stashed old backups, temporary staging, and legacy flat-root files
-        // (or Rollback `.previous`) only AFTER `.current` has been published.
-        remove_entry_any(&prev_old);
-        remove_entry_any(&target_tmp);
-        if let TargetDisposition::ReplacedStashed(target_old) = &disposition {
-            remove_entry_any(target_old);
-        }
-        match ctx.action {
-            UpgradeAction::Upgrade => {
-                if ctx.current_dir == Some(ctx.bundle_dir) {
-                    clean_flat_root(ctx.bundle_dir);
-                }
-            }
-            UpgradeAction::Rollback => {
-                remove_entry_any(ctx.previous_dir);
-                remove_entry_any(&prev_next);
-                remove_entry_any(&prev_old);
-                if ctx.bundle_dir.join(MANIFEST).is_file() {
-                    clean_flat_root(ctx.bundle_dir);
-                }
-            }
-        }
-        Ok(CommittedGeneration {
-            previous_preserved,
-            final_installed,
-            final_class,
-            claim_attempt_owner: registered_claim_owner,
-        })
+        Ok((
+            disposition,
+            CommittedGeneration {
+                previous_preserved,
+                final_installed,
+                final_class,
+                claim_attempt_owner: Some(claim_attempt_owner),
+            },
+        ))
+        // Note: cleanup runs below after journal.commit().
     })();
 
-    match disk_and_claims {
-        Ok(committed) => Ok(committed),
+    let (disposition, committed) = match disk_and_claims {
+        Ok(ok) => {
+            journal.commit();
+            ok
+        }
         Err(mut err) => {
-            remove_entry_any(&prev_next);
-            remove_entry_any(&target_tmp);
-            restore_current_pointer(&current_ptr, &old_current);
+            let rollback_errors = journal.rollback();
+            if !rollback_errors.is_empty() {
+                err.message = format!(
+                    "{}; rollback_errors={}",
+                    err.message,
+                    rollback_errors.join("; ")
+                );
+            }
             if let Some(daemon) = daemon
                 && let Err(restore_err) = daemon
                     .replace_bundle_declarations(ctx.bundle.to_owned(), old_views, old_rules)
@@ -645,7 +607,29 @@ pub(crate) async fn commit_generation_transactional(
                 );
             }
             stop_candidate(ctx.settings, ctx.modules, ctx.candidate_proc, ctx.principal).await;
-            Err(err)
+            return Err(err);
+        }
+    };
+
+    remove_entry_any(&prev_old);
+    remove_entry_any(&target_tmp);
+    if let TargetDisposition::ReplacedStashed(target_old) = &disposition {
+        remove_entry_any(target_old);
+    }
+    match ctx.action {
+        UpgradeAction::Upgrade => {
+            if ctx.current_dir == Some(ctx.bundle_dir) {
+                clean_flat_root(ctx.bundle_dir);
+            }
+        }
+        UpgradeAction::Rollback => {
+            remove_entry_any(ctx.previous_dir);
+            remove_entry_any(&prev_next);
+            remove_entry_any(&prev_old);
+            if ctx.bundle_dir.join(MANIFEST).is_file() {
+                clean_flat_root(ctx.bundle_dir);
+            }
         }
     }
+    Ok(committed)
 }

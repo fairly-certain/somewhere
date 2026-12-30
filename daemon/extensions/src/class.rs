@@ -458,13 +458,18 @@ fn write(dir: &Path, recorded: &Recorded) -> Result<(), EffectError> {
         std::fs::create_dir_all(parent)
             .map_err(|e| refuse(WRITE, format!("{}: {e}", parent.display())))?;
     }
-    let temporary = target.with_extension("json.tmp");
-    crate::upgrade_stage::write_atomic_via(&target, &temporary, text.as_bytes())
-        .map_err(|e| refuse(WRITE, format!("{}: {}", target.display(), e.message)))?;
+    crate::state_file::replace(&target, text.as_bytes())
+        .map_err(|e| refuse(WRITE, format!("{}: {e}", target.display())))?;
     let latest = latest_sidecar_path(dir);
-    if latest != target {
-        let latest_tmp = latest.with_extension("json.tmp");
-        let _ = crate::upgrade_stage::write_atomic_via(&latest, &latest_tmp, text.as_bytes());
+    if latest != target
+        && let Err(e) = crate::state_file::replace(&latest, text.as_bytes())
+    {
+        tracing::warn!(
+            path = %latest.display(),
+            generation = %recorded.generation,
+            error = %e,
+            "class promotion committed to generation sidecar, but fallback latest.json write failed"
+        );
     }
     Ok(())
 }
@@ -903,5 +908,30 @@ mod tests {
                 .expect_err(label);
             assert!(!err.is_empty(), "{label}");
         }
+    }
+
+    #[test]
+    fn write_succeeds_when_secondary_latest_sidecar_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hex = "a".repeat(64);
+        let gen_dir = dir.path().join("bundle").join(&hex);
+        std::fs::create_dir_all(&gen_dir).expect("mkdir gen");
+        // Block the secondary fallback `latest.json` with a directory so writing it fails.
+        let latest = latest_sidecar_path(&gen_dir);
+        std::fs::create_dir_all(&latest).expect("block latest.json with dir");
+
+        let recorded = Recorded {
+            generation: format!("sha256:{hex}"),
+            class: "authoritative".into(),
+            chain: vec!["systemd".into()],
+            operation: "op-1".into(),
+            report: Some(format!("sha256:{}", "b".repeat(64))),
+        };
+        write(&gen_dir, &recorded).expect("authoritative sidecar commit must succeed");
+        let (class, why) = class_of(&gen_dir, &recorded.generation);
+        assert!(
+            matches!(class, ProviderClass::Authoritative { .. }),
+            "expected authoritative class, got {class:?} ({why})"
+        );
     }
 }

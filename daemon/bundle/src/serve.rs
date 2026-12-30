@@ -36,8 +36,8 @@ pub use crate::serve_role::{
 use crate::frame::{self, CallError, Conn, Incoming, Notice, RpcError};
 use crate::role::{self, Role};
 use crate::wire::{
-    self, Asked, Bytes, PART, PROTOCOL, Part, WireClock, WireDisposition, WireHttp, WireHttpAnswer,
-    WireLookup, WireOp, WirePart, WireRan, WireStdin, WireTrace, method, verb_name,
+    self, Asked, Bytes, PART, PROTOCOL, Part, WireClock, WireDisposition, WireLookup, WireOp,
+    WireRan, WireStdin, WireTrace, method, verb_name,
 };
 
 /// The broker's socket the host named in hello: the process's route to its HTTPS destinations
@@ -89,75 +89,14 @@ struct Client {
     instance: InstanceId,
 }
 
-fn forged(message: impl Into<String>) -> ProcessError {
-    ProcessError::Io {
-        program: "swd".into(),
-        message: message.into(),
-    }
-}
-
 impl UnixHttp for Client {
     fn request(
         &self,
         request: HttpRequest,
     ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
-        let call = CALL.try_with(|c| *c);
+        let call = CALL.try_with(|c| *c).ok();
         Box::pin(async move {
-            let call = call.map_err(|_| forged("an exchange outside any call of the daemon"))?;
-            let limit = request.limit;
-            let in_memory = request.transfer == sw_compute::Transfer::InMemory;
-            let params = json!({
-                "instance": self.instance,
-                "call": call,
-                "request": WireHttp::of(&request),
-            });
-            let answer = self
-                .conn
-                .call_waiting(method::HTTP, params)
-                .await
-                .map_err(|e| forged(format!("deps.http: {e}")))?;
-            let answer: WireHttpAnswer = serde_json::from_value(answer)
-                .map_err(|e| forged(format!("deps.http's answer does not decode: {e}")))?;
-            match answer {
-                WireHttpAnswer::Unanswered(error) => Err(error.into()),
-                WireHttpAnswer::Answered {
-                    status,
-                    headers,
-                    body,
-                    rest,
-                } => {
-                    let mut body = body.0;
-                    if let Some(rest) = rest {
-                        for part in 1.. {
-                            let next = self
-                                .conn
-                                .call_waiting(
-                                    method::HTTP_PART,
-                                    json!({"rest": rest, "part": part}),
-                                )
-                                .await
-                                .map_err(|e| forged(format!("deps.http.part: {e}")))?;
-                            let next: WirePart = serde_json::from_value(next).map_err(|e| {
-                                forged(format!("deps.http.part's answer does not decode: {e}"))
-                            })?;
-                            body.extend(next.body.0);
-                            if in_memory && body.len() > limit {
-                                return Err(forged(format!(
-                                    "the answer is longer than its limit of {limit} bytes"
-                                )));
-                            }
-                            if next.last {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(HttpResponse {
-                        status,
-                        headers,
-                        body,
-                    })
-                }
-            }
+            crate::role_http::exchange(&self.conn, call, Some(&self.instance), request).await
         })
     }
 }

@@ -17,7 +17,6 @@ use sw_kernel::{ContextId, Reason};
 use crate::ExtensionError;
 use crate::installed::Installed;
 use crate::modules::{Behind, Modules};
-use crate::upgrade_stage::write_atomic_via;
 
 const FAILED_INPUTS_FILE: &str = "extensions-failed-inputs.json";
 pub(crate) const FAILED_INPUTS_DIR: &str = ".failed-inputs";
@@ -25,8 +24,6 @@ pub(crate) const FAILED_INPUTS_DIR: &str = ".failed-inputs";
 pub(crate) use crate::bundle_lock::clear_stale_work_dirs;
 const REPAIR_BUCKET_CAPACITY: f64 = 3.0;
 const REPAIR_REFILL_PER_HOUR: f64 = 6.0;
-
-static FAILED_PERSIST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted snapshot of the last failed start's inputs for a `(bundle, ContextId)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,14 +278,7 @@ impl FailedInputStore {
             return;
         };
         let path = failed_inputs_path(&self.work_dir);
-        if let Some(parent) = path.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
-        let write_id = FAILED_PERSIST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{write_id}", std::process::id()));
-        if let Err(err) = write_atomic_via(&path, &tmp, &bytes) {
+        if let Err(err) = crate::state_file::replace(&path, &bytes) {
             tracing::debug!(path = %path.display(), %err, "failed_inputs.persist_skipped");
         }
     }

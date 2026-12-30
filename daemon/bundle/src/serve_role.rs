@@ -1,9 +1,9 @@
-//! Process-side Protocol 2 dispatchers for `ticket_role`, `code_role`, and `registry_role`.
+//! Process-side Protocol 2 dispatchers for `ticket_role`, `code_role`, `registry_role`, and
+//! `ingress_role`.
 //!
-//! A Rust Plane-2 pack calls [`serve_ticket`], [`serve_code`], [`serve_registry`], or
-//! [`serve_roles`] (for a multi-role pack sharing one stdio pipe) with zero custom framing
-//! boilerplate. Each request runs in an owned [`tokio::task::JoinSet`] task with
-//! [`crate::serve::current_trace`] and `deps.http` broker socket forwarding wired automatically.
+//! A Rust Plane-2 pack calls [`serve_roles`] / [`serve_roles_with`] (or the single-role
+//! convenience wrappers [`serve_ticket`], [`serve_code`], [`serve_registry`], [`serve_ingress`]
+//! and their `*_with` forms) with zero custom framing boilerplate.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ use sw_compute::{Action, ProviderError, reason};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::task::{AbortHandle, JoinSet};
 
+mod ingress;
+
 use crate::code_role::{CodeDescribe, CodeKind, CodeVerb, DynCodeHost};
 use crate::frame::{self, Conn, Ended, Incoming, Notice, RpcError};
 use crate::ingress_role::{DynIngressProvider, IngressDescribe, IngressKind};
@@ -24,27 +26,18 @@ use crate::registry_role::{
     DynArtifactRegistry, PublishRequest, RegistryDescribe, RegistryKind, RegistryVerb,
 };
 pub use crate::role_http::RoleDeps;
-use crate::role_wire::{
-    CodeBranchRequest, CodeBranchResponse, CodeChangesRequest, CodeChangesResponse,
-    CodeLookupRequest, CodeLookupResponse, CodePipelinesRequest, CodePipelinesResponse,
-    CodeProposeRequest, CodeProposeResponse, CodeResolveRequest, CodeResolveResponse,
-    RegistryLookupRequest, RegistryLookupResponse, RegistryObserveRequest, RegistryObserveResponse,
-    RegistryPublishRequest, RegistryPublishResponse, RegistryResolveRequest,
-    RegistryResolveResponse, TicketLinkRequest, TicketLinkResponse, TicketLookupRequest,
-    TicketLookupResponse, TicketReadRequest, TicketReadResponse, TicketResolveRequest,
-    TicketResolveResponse, TicketSearchRequest, TicketSearchResponse, WireArtifactBytes,
-};
+use crate::role_wire::*;
 use crate::serve::{scope_call_and_trace, set_broker};
 use crate::serve_clock::DaemonClock;
 use crate::ticket_role::{DynTicketSource, TicketDescribe, TicketKind, TicketVerb};
-use crate::wire::{self, PROTOCOL, Part, WireClock, WireTrace, method};
+use crate::wire::{self, PROTOCOL, Part, WireClock, WireTrace};
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Multi-role router registering any combination of `ticket_role`, `code_role`, and
-/// `registry_role` handlers on a single Protocol 2 stdio connection.
+/// Multi-role router registering any combination of `ticket_role`, `code_role`, `registry_role`,
+/// and `ingress_role` handlers on a single Protocol 2 stdio connection.
 #[derive(Debug)]
 pub struct RoleRouter {
     bundle: String,
@@ -68,149 +61,91 @@ impl RoleRouter {
     }
 
     pub fn with_ticket<T: TicketKind + std::fmt::Debug>(mut self, kind: T) -> Self {
-        let describe = kind.describe();
-        self.ticket = Some((describe, Arc::new(kind)));
+        self.ticket = Some((kind.describe(), Arc::new(kind)));
         self
     }
 
     pub fn with_code<C: CodeKind + std::fmt::Debug>(mut self, kind: C) -> Self {
-        let describe = kind.describe();
-        self.code = Some((describe, Arc::new(kind)));
+        self.code = Some((kind.describe(), Arc::new(kind)));
         self
     }
 
     pub fn with_registry<R: RegistryKind + std::fmt::Debug>(mut self, kind: R) -> Self {
-        let describe = kind.describe();
-        self.registry = Some((describe, Arc::new(kind)));
+        self.registry = Some((kind.describe(), Arc::new(kind)));
         self
     }
 
     pub fn with_ingress<I: IngressKind + std::fmt::Debug>(mut self, kind: I) -> Self {
-        let describe = kind.describe();
-        self.ingress = Some((describe, Arc::new(kind)));
+        self.ingress = Some((kind.describe(), Arc::new(kind)));
         self
     }
 }
 
-/// Serves a single [`TicketKind`] over `reader` and `writer` until the daemon closes them.
-pub async fn serve_ticket<T, R, W>(kind: T, reader: R, writer: W) -> Result<(), String>
-where
-    T: TicketKind + std::fmt::Debug,
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let digest = format!("ticket:{}", T::NAME);
-    serve_roles(
-        RoleRouter::new(T::NAME, digest).with_ticket(kind),
-        reader,
-        writer,
-    )
-    .await
+macro_rules! role_entry {
+    ($serve:ident, $serve_with:ident, $trait:ident, $with_method:ident, $prefix:literal) => {
+        /// Serves a single role implementation over `reader` and `writer`.
+        pub async fn $serve<T, R, W>(kind: T, reader: R, writer: W) -> Result<(), String>
+        where
+            T: $trait + std::fmt::Debug,
+            R: AsyncRead + Unpin + Send + 'static,
+            W: AsyncWrite + Unpin + Send + 'static,
+        {
+            serve_roles(
+                RoleRouter::new(T::NAME, format!(concat!($prefix, ":{}"), T::NAME))
+                    .$with_method(kind),
+                reader,
+                writer,
+            )
+            .await
+        }
+
+        /// Serves a single role implementation constructed with [`RoleDeps`].
+        pub async fn $serve_with<T, F, R, W>(
+            bundle: impl Into<String>,
+            digest: impl Into<String>,
+            build: F,
+            reader: R,
+            writer: W,
+        ) -> Result<(), String>
+        where
+            T: $trait + std::fmt::Debug,
+            F: FnOnce(RoleDeps) -> T,
+            R: AsyncRead + Unpin + Send + 'static,
+            W: AsyncWrite + Unpin + Send + 'static,
+        {
+            let (bundle, digest) = (bundle.into(), digest.into());
+            serve_roles_with(
+                move |deps| RoleRouter::new(bundle, digest).$with_method(build(deps)),
+                reader,
+                writer,
+            )
+            .await
+        }
+    };
 }
 
-/// Serves a [`TicketKind`] constructed with [`RoleDeps`] (including `deps.http` broker access).
-pub async fn serve_ticket_with<T, F, R, W>(
-    bundle: impl Into<String>,
-    digest: impl Into<String>,
-    build: F,
-    reader: R,
-    writer: W,
-) -> Result<(), String>
-where
-    T: TicketKind + std::fmt::Debug,
-    F: FnOnce(RoleDeps) -> T,
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let bundle = bundle.into();
-    let digest = digest.into();
-    serve_roles_with(
-        move |deps| RoleRouter::new(bundle, digest).with_ticket(build(deps)),
-        reader,
-        writer,
-    )
-    .await
-}
-
-/// Serves a single [`CodeKind`] over `reader` and `writer` until the daemon closes them.
-pub async fn serve_code<C, R, W>(kind: C, reader: R, writer: W) -> Result<(), String>
-where
-    C: CodeKind + std::fmt::Debug,
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let digest = format!("code:{}", C::NAME);
-    serve_roles(
-        RoleRouter::new(C::NAME, digest).with_code(kind),
-        reader,
-        writer,
-    )
-    .await
-}
-
-/// Serves a [`CodeKind`] constructed with [`RoleDeps`] (including `deps.http` broker access).
-pub async fn serve_code_with<C, F, R, W>(
-    bundle: impl Into<String>,
-    digest: impl Into<String>,
-    build: F,
-    reader: R,
-    writer: W,
-) -> Result<(), String>
-where
-    C: CodeKind + std::fmt::Debug,
-    F: FnOnce(RoleDeps) -> C,
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let bundle = bundle.into();
-    let digest = digest.into();
-    serve_roles_with(
-        move |deps| RoleRouter::new(bundle, digest).with_code(build(deps)),
-        reader,
-        writer,
-    )
-    .await
-}
-
-/// Serves a single [`RegistryKind`] over `reader` and `writer` until the daemon closes them.
-pub async fn serve_registry<K, R, W>(kind: K, reader: R, writer: W) -> Result<(), String>
-where
-    K: RegistryKind + std::fmt::Debug,
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let digest = format!("registry:{}", K::NAME);
-    serve_roles(
-        RoleRouter::new(K::NAME, digest).with_registry(kind),
-        reader,
-        writer,
-    )
-    .await
-}
-
-/// Serves a [`RegistryKind`] constructed with [`RoleDeps`] (including `deps.http` broker access).
-pub async fn serve_registry_with<K, F, R, W>(
-    bundle: impl Into<String>,
-    digest: impl Into<String>,
-    build: F,
-    reader: R,
-    writer: W,
-) -> Result<(), String>
-where
-    K: RegistryKind + std::fmt::Debug,
-    F: FnOnce(RoleDeps) -> K,
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let bundle = bundle.into();
-    let digest = digest.into();
-    serve_roles_with(
-        move |deps| RoleRouter::new(bundle, digest).with_registry(build(deps)),
-        reader,
-        writer,
-    )
-    .await
-}
+role_entry!(
+    serve_ticket,
+    serve_ticket_with,
+    TicketKind,
+    with_ticket,
+    "ticket"
+);
+role_entry!(serve_code, serve_code_with, CodeKind, with_code, "code");
+role_entry!(
+    serve_registry,
+    serve_registry_with,
+    RegistryKind,
+    with_registry,
+    "registry"
+);
+role_entry!(
+    serve_ingress,
+    serve_ingress_with,
+    IngressKind,
+    with_ingress,
+    "ingress"
+);
 
 /// Serves any registered roles in `router` over `reader` and `writer`.
 pub async fn serve_roles<R, W>(router: RoleRouter, reader: R, writer: W) -> Result<(), String>
@@ -238,8 +173,7 @@ where
     let _closing = Closing(conn.clone());
     let clock = Arc::new(DaemonClock::default());
     let broker = Arc::new(Mutex::new(None));
-    let deps = RoleDeps::new(conn.clone(), clock.clone(), broker.clone());
-    let router = build(deps);
+    let router = build(RoleDeps::new(conn.clone(), clock.clone(), broker.clone()));
     let state = Arc::new(RoleServeState {
         router,
         conn: conn.clone(),
@@ -259,17 +193,13 @@ where
             },
             request = inbox.requests.recv() => {
                 let Some(request) = request else { return Ok(()) };
-                while let Ok(notice) = inbox.notices.try_recv() {
-                    state.notice(notice);
-                }
+                while let Ok(notice) = inbox.notices.try_recv() { state.notice(notice); }
                 state.clone().request(request, &mut tasks);
             }
-            ended = conn.closed() => {
-                return match ended {
-                    Ended::Violation(why) => Err(why),
-                    _ => Ok(()),
-                };
-            }
+            ended = conn.closed() => return match ended {
+                Ended::Violation(why) => Err(why),
+                _ => Ok(()),
+            },
         }
     }
 }
@@ -294,18 +224,40 @@ fn encode_res<T: Serialize>(value: T) -> Result<Value, ProviderError> {
         .map_err(|e| wire::protocol_error(format!("the answer does not encode: {e}")))
 }
 
-fn unsupported(action: &'static str, detail: &str) -> ProviderError {
-    ProviderError::refused(
-        reason::SW_PROVIDER_ACTION_UNSUPPORTED,
-        Action::named(action),
-        detail,
-    )
+fn check_verb<'a, V, D, H>(
+    bundle: &str,
+    role: &'static str,
+    slot: &'a Option<(D, Arc<H>)>,
+    verbs: impl FnOnce(&D) -> &[V],
+    verb: V,
+    action: &'static str,
+) -> Result<&'a H, ProviderError>
+where
+    V: PartialEq + std::fmt::Debug,
+    H: ?Sized,
+{
+    let refuse = |detail: String| {
+        ProviderError::refused(
+            reason::SW_PROVIDER_ACTION_UNSUPPORTED,
+            Action::named(action),
+            detail,
+        )
+    };
+    let Some((desc, handler)) = slot else {
+        return Err(refuse(format!("bundle {bundle} serves no {role}")));
+    };
+    if !verbs(desc).contains(&verb) {
+        return Err(refuse(format!(
+            "bundle {bundle} {role} does not serve `{verb:?}`"
+        )));
+    }
+    Ok(handler.as_ref())
 }
 
 impl RoleServeState {
     fn notice(&self, notice: Notice) {
         match notice.method.as_str() {
-            method::CANCEL => {
+            wire::method::CANCEL => {
                 if let Some(call) = notice.params["call"].as_i64()
                     && let Some(task) = lock(&self.calls).remove(&call)
                 {
@@ -381,234 +333,259 @@ impl RoleServeState {
                 data: None,
             });
         }
-        let mut out = json!({
-            "protocol": PROTOCOL,
-            "bundle": self.router.digest,
-            "capabilities": [],
-        });
-        if let Some((desc, _)) = &self.router.ticket {
-            out["ticket_role"] = json!({"kind": desc.kind, "verbs": desc.verbs});
+        let mut out =
+            json!({"protocol": PROTOCOL, "bundle": self.router.digest, "capabilities": []});
+        if let Some((d, _)) = &self.router.ticket {
+            out["ticket_role"] = json!({"kind": d.kind, "verbs": d.verbs});
         }
-        if let Some((desc, _)) = &self.router.code {
-            out["code_role"] = json!({"kind": desc.kind, "verbs": desc.verbs});
+        if let Some((d, _)) = &self.router.code {
+            out["code_role"] = json!({"kind": d.kind, "verbs": d.verbs});
         }
-        if let Some((desc, _)) = &self.router.registry {
-            out["registry_role"] = json!({"kind": desc.kind, "verbs": desc.verbs});
+        if let Some((d, _)) = &self.router.registry {
+            out["registry_role"] = json!({"kind": d.kind, "verbs": d.verbs});
         }
-        if let Some((desc, _)) = &self.router.ingress {
-            out["ingress_role"] =
-                json!({"kind": desc.kind, "verbs": desc.verbs, "scopes": desc.scopes});
+        if let Some((d, _)) = &self.router.ingress {
+            out["ingress_role"] = json!({"kind": d.kind, "verbs": d.verbs, "scopes": d.scopes});
         }
         Ok(out)
     }
 
     async fn dispatch(&self, request: Incoming) -> Result<Value, ProviderError> {
+        let b = &self.router.bundle;
+        let params = request.params;
         match request.method.as_str() {
             method::TICKET_RESOLVE => {
-                let req: TicketResolveRequest = decode_req(method::TICKET_RESOLVE, request.params)?;
-                let ticket = self.ticket(TicketVerb::Resolve, method::TICKET_RESOLVE)?;
+                let req: TicketResolveRequest = decode_req(method::TICKET_RESOLVE, params)?;
+                let h = check_verb(
+                    b,
+                    "ticket_role",
+                    &self.router.ticket,
+                    |d| &d.verbs,
+                    TicketVerb::Resolve,
+                    method::TICKET_RESOLVE,
+                )?;
                 encode_res(TicketResolveResponse {
-                    ticket: ticket.resolve(&req.key_or_url).await?,
+                    ticket: h.resolve(&req.key_or_url).await?,
                 })
             }
             method::TICKET_READ => {
-                let req: TicketReadRequest = decode_req(method::TICKET_READ, request.params)?;
-                let ticket = self.ticket(TicketVerb::Read, method::TICKET_READ)?;
+                let req: TicketReadRequest = decode_req(method::TICKET_READ, params)?;
+                let h = check_verb(
+                    b,
+                    "ticket_role",
+                    &self.router.ticket,
+                    |d| &d.verbs,
+                    TicketVerb::Read,
+                    method::TICKET_READ,
+                )?;
                 encode_res(TicketReadResponse {
-                    ticket: ticket.read(&req.ticket_id).await?,
+                    ticket: h.read(&req.ticket_id).await?,
                 })
             }
             method::TICKET_SEARCH => {
-                let req: TicketSearchRequest = decode_req(method::TICKET_SEARCH, request.params)?;
-                let ticket = self.ticket(TicketVerb::Search, method::TICKET_SEARCH)?;
+                let req: TicketSearchRequest = decode_req(method::TICKET_SEARCH, params)?;
+                let h = check_verb(
+                    b,
+                    "ticket_role",
+                    &self.router.ticket,
+                    |d| &d.verbs,
+                    TicketVerb::Search,
+                    method::TICKET_SEARCH,
+                )?;
                 encode_res(TicketSearchResponse {
-                    tickets: ticket.search(&req.query).await?,
+                    tickets: h.search(&req.query).await?,
                 })
             }
             method::TICKET_LINK => {
-                let req: TicketLinkRequest = decode_req(method::TICKET_LINK, request.params)?;
-                let ticket = self.ticket(TicketVerb::Link, method::TICKET_LINK)?;
+                let req: TicketLinkRequest = decode_req(method::TICKET_LINK, params)?;
+                let h = check_verb(
+                    b,
+                    "ticket_role",
+                    &self.router.ticket,
+                    |d| &d.verbs,
+                    TicketVerb::Link,
+                    method::TICKET_LINK,
+                )?;
                 encode_res(TicketLinkResponse {
-                    link: ticket
-                        .link(&req.attempt_key, &req.ticket_id, &req.link)
-                        .await?,
+                    link: h.link(&req.attempt_key, &req.ticket_id, &req.link).await?,
                 })
             }
             method::TICKET_LOOKUP => {
-                let req: TicketLookupRequest = decode_req(method::TICKET_LOOKUP, request.params)?;
-                let ticket = self.ticket(TicketVerb::Lookup, method::TICKET_LOOKUP)?;
+                let req: TicketLookupRequest = decode_req(method::TICKET_LOOKUP, params)?;
+                let h = check_verb(
+                    b,
+                    "ticket_role",
+                    &self.router.ticket,
+                    |d| &d.verbs,
+                    TicketVerb::Lookup,
+                    method::TICKET_LOOKUP,
+                )?;
                 encode_res(TicketLookupResponse {
-                    result: ticket.lookup(&req.ticket_id, &req.url).await?,
+                    result: h.lookup(&req.ticket_id, &req.url).await?,
                 })
             }
             method::CODE_RESOLVE => {
-                let req: CodeResolveRequest = decode_req(method::CODE_RESOLVE, request.params)?;
-                let code = self.code(CodeVerb::Resolve, method::CODE_RESOLVE)?;
+                let req: CodeResolveRequest = decode_req(method::CODE_RESOLVE, params)?;
+                let h = check_verb(
+                    b,
+                    "code_role",
+                    &self.router.code,
+                    |d| &d.verbs,
+                    CodeVerb::Resolve,
+                    method::CODE_RESOLVE,
+                )?;
                 encode_res(CodeResolveResponse {
-                    repository: code.resolve(&req.repository).await?,
+                    repository: h.resolve(&req.repository).await?,
                 })
             }
             method::CODE_BRANCH => {
-                let req: CodeBranchRequest = decode_req(method::CODE_BRANCH, request.params)?;
-                let code = self.code(CodeVerb::Branch, method::CODE_BRANCH)?;
+                let req: CodeBranchRequest = decode_req(method::CODE_BRANCH, params)?;
+                let h = check_verb(
+                    b,
+                    "code_role",
+                    &self.router.code,
+                    |d| &d.verbs,
+                    CodeVerb::Branch,
+                    method::CODE_BRANCH,
+                )?;
                 encode_res(CodeBranchResponse {
-                    receipt: code.branch(&req.attempt_key, &req.request).await?,
+                    receipt: h.branch(&req.attempt_key, &req.request).await?,
                 })
             }
             method::CODE_PROPOSE => {
-                let req: CodeProposeRequest = decode_req(method::CODE_PROPOSE, request.params)?;
-                let code = self.code(CodeVerb::Propose, method::CODE_PROPOSE)?;
+                let req: CodeProposeRequest = decode_req(method::CODE_PROPOSE, params)?;
+                let h = check_verb(
+                    b,
+                    "code_role",
+                    &self.router.code,
+                    |d| &d.verbs,
+                    CodeVerb::Propose,
+                    method::CODE_PROPOSE,
+                )?;
                 encode_res(CodeProposeResponse {
-                    change: code.propose(&req.attempt_key, &req.request).await?,
+                    change: h.propose(&req.attempt_key, &req.request).await?,
                 })
             }
             method::CODE_CHANGES => {
-                let req: CodeChangesRequest = decode_req(method::CODE_CHANGES, request.params)?;
-                let code = self.code(CodeVerb::Changes, method::CODE_CHANGES)?;
+                let req: CodeChangesRequest = decode_req(method::CODE_CHANGES, params)?;
+                let h = check_verb(
+                    b,
+                    "code_role",
+                    &self.router.code,
+                    |d| &d.verbs,
+                    CodeVerb::Changes,
+                    method::CODE_CHANGES,
+                )?;
                 encode_res(CodeChangesResponse {
-                    changes: code.changes(&req.repository).await?,
+                    changes: h.changes(&req.repository).await?,
                 })
             }
             method::CODE_PIPELINES => {
-                let req: CodePipelinesRequest = decode_req(method::CODE_PIPELINES, request.params)?;
-                let code = self.code(CodeVerb::Pipelines, method::CODE_PIPELINES)?;
+                let req: CodePipelinesRequest = decode_req(method::CODE_PIPELINES, params)?;
+                let h = check_verb(
+                    b,
+                    "code_role",
+                    &self.router.code,
+                    |d| &d.verbs,
+                    CodeVerb::Pipelines,
+                    method::CODE_PIPELINES,
+                )?;
                 encode_res(CodePipelinesResponse {
-                    pipelines: code.pipelines(&req.repository, &req.reference).await?,
+                    pipelines: h.pipelines(&req.repository, &req.reference).await?,
                 })
             }
             method::CODE_LOOKUP => {
-                let req: CodeLookupRequest = decode_req(method::CODE_LOOKUP, request.params)?;
-                let code = self.code(CodeVerb::Lookup, method::CODE_LOOKUP)?;
+                let req: CodeLookupRequest = decode_req(method::CODE_LOOKUP, params)?;
+                let h = check_verb(
+                    b,
+                    "code_role",
+                    &self.router.code,
+                    |d| &d.verbs,
+                    CodeVerb::Lookup,
+                    method::CODE_LOOKUP,
+                )?;
                 encode_res(CodeLookupResponse {
-                    result: code.lookup(&req.attempt_key).await?,
+                    result: h.lookup(&req.attempt_key).await?,
                 })
             }
             method::REGISTRY_RESOLVE => {
-                let req: RegistryResolveRequest =
-                    decode_req(method::REGISTRY_RESOLVE, request.params)?;
-                let reg = self.registry(RegistryVerb::Resolve, method::REGISTRY_RESOLVE)?;
+                let req: RegistryResolveRequest = decode_req(method::REGISTRY_RESOLVE, params)?;
+                let h = check_verb(
+                    b,
+                    "registry_role",
+                    &self.router.registry,
+                    |d| &d.verbs,
+                    RegistryVerb::Resolve,
+                    method::REGISTRY_RESOLVE,
+                )?;
                 encode_res(RegistryResolveResponse {
-                    artifact: reg.resolve(&req.name, &req.version).await?,
+                    artifact: h.resolve(&req.name, &req.version).await?,
                 })
             }
             method::REGISTRY_OBSERVE => {
-                let req: RegistryObserveRequest =
-                    decode_req(method::REGISTRY_OBSERVE, request.params)?;
-                let reg = self.registry(RegistryVerb::Observe, method::REGISTRY_OBSERVE)?;
+                let req: RegistryObserveRequest = decode_req(method::REGISTRY_OBSERVE, params)?;
+                let h = check_verb(
+                    b,
+                    "registry_role",
+                    &self.router.registry,
+                    |d| &d.verbs,
+                    RegistryVerb::Observe,
+                    method::REGISTRY_OBSERVE,
+                )?;
                 encode_res(RegistryObserveResponse {
-                    versions: reg.observe(&req.name).await?,
+                    versions: h.observe(&req.name).await?,
                 })
             }
             method::REGISTRY_PUBLISH => {
-                let req: RegistryPublishRequest =
-                    decode_req(method::REGISTRY_PUBLISH, request.params)?;
-                let reg = self.registry(RegistryVerb::Publish, method::REGISTRY_PUBLISH)?;
-                let bytes = self.reassemble_payload(req.payload)?;
+                let req: RegistryPublishRequest = decode_req(method::REGISTRY_PUBLISH, params)?;
+                let h = check_verb(
+                    b,
+                    "registry_role",
+                    &self.router.registry,
+                    |d| &d.verbs,
+                    RegistryVerb::Publish,
+                    method::REGISTRY_PUBLISH,
+                )?;
                 let publish = PublishRequest {
                     name: req.name,
                     version: req.version,
                     digest: req.digest,
                     source_ref: req.source_ref,
-                    bytes,
+                    bytes: self.reassemble_payload(req.payload)?,
                 };
                 encode_res(RegistryPublishResponse {
-                    artifact: reg.publish(&req.attempt_key, &publish).await?,
+                    artifact: h.publish(&req.attempt_key, &publish).await?,
                 })
             }
             method::REGISTRY_LOOKUP => {
-                let req: RegistryLookupRequest =
-                    decode_req(method::REGISTRY_LOOKUP, request.params)?;
-                let reg = self.registry(RegistryVerb::Lookup, method::REGISTRY_LOOKUP)?;
+                let req: RegistryLookupRequest = decode_req(method::REGISTRY_LOOKUP, params)?;
+                let h = check_verb(
+                    b,
+                    "registry_role",
+                    &self.router.registry,
+                    |d| &d.verbs,
+                    RegistryVerb::Lookup,
+                    method::REGISTRY_LOOKUP,
+                )?;
                 encode_res(RegistryLookupResponse {
-                    result: reg.lookup(&req.digest).await?,
+                    result: h.lookup(&req.digest).await?,
                 })
             }
-            other => {
-                if let Some(res) = crate::serve_role_ingress::dispatch_ingress(
-                    &self.router.bundle,
-                    &self.router.ingress,
-                    other,
-                    request.params,
-                )
+            method_name @ (method::INGRESS_INSPECT
+            | method::INGRESS_EXPOSE
+            | method::INGRESS_VERIFY
+            | method::INGRESS_REVOKE
+            | method::INGRESS_LOOKUP) => ingress::dispatch(self, method_name, params)
                 .await
-                {
-                    return res;
-                }
-                Err(wire::protocol_error(format!(
-                    "{other} is not a method the {} role bundle serves",
-                    self.router.bundle
-                )))
-            }
+                .unwrap_or_else(|| {
+                    Err(wire::protocol_error(format!(
+                        "{method_name} is not a method the {b} role bundle serves"
+                    )))
+                }),
+            other => Err(wire::protocol_error(format!(
+                "{other} is not a method the {b} role bundle serves"
+            ))),
         }
-    }
-
-    fn ticket(
-        &self,
-        verb: TicketVerb,
-        action: &'static str,
-    ) -> Result<&dyn DynTicketSource, ProviderError> {
-        let Some((desc, handler)) = &self.router.ticket else {
-            return Err(unsupported(
-                action,
-                &format!("bundle {} serves no ticket_role", self.router.bundle),
-            ));
-        };
-        if !desc.verbs.contains(&verb) {
-            return Err(unsupported(
-                action,
-                &format!(
-                    "bundle {} ticket_role does not serve `{verb:?}`",
-                    self.router.bundle
-                ),
-            ));
-        }
-        Ok(handler.as_ref())
-    }
-
-    fn code(
-        &self,
-        verb: CodeVerb,
-        action: &'static str,
-    ) -> Result<&dyn DynCodeHost, ProviderError> {
-        let Some((desc, handler)) = &self.router.code else {
-            return Err(unsupported(
-                action,
-                &format!("bundle {} serves no code_role", self.router.bundle),
-            ));
-        };
-        if !desc.verbs.contains(&verb) {
-            return Err(unsupported(
-                action,
-                &format!(
-                    "bundle {} code_role does not serve `{verb:?}`",
-                    self.router.bundle
-                ),
-            ));
-        }
-        Ok(handler.as_ref())
-    }
-
-    fn registry(
-        &self,
-        verb: RegistryVerb,
-        action: &'static str,
-    ) -> Result<&dyn DynArtifactRegistry, ProviderError> {
-        let Some((desc, handler)) = &self.router.registry else {
-            return Err(unsupported(
-                action,
-                &format!("bundle {} serves no registry_role", self.router.bundle),
-            ));
-        };
-        if !desc.verbs.contains(&verb) {
-            return Err(unsupported(
-                action,
-                &format!(
-                    "bundle {} registry_role does not serve `{verb:?}`",
-                    self.router.bundle
-                ),
-            ));
-        }
-        Ok(handler.as_ref())
     }
 
     fn reassemble_payload(&self, payload: WireArtifactBytes) -> Result<Vec<u8>, ProviderError> {

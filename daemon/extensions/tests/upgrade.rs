@@ -250,6 +250,14 @@ fn main() {
             "dangling_conformance_sig_and_mismatched_class_recovery",
             w3_slice_d::r16_gates::run_dangling_conformance_sig_and_mismatched_class_recovery_gate,
         ),
+        TestEntry::Sync(
+            "symlink_current_upgrade_and_rollback_relative_and_absolute",
+            w3_slice_d::w4_gates::run_symlink_current_upgrade_and_rollback_gate,
+        ),
+        TestEntry::Sync(
+            "fresh_install_preserves_settings_and_modules",
+            w3_slice_d::w4_gates::run_fresh_install_preserves_settings_and_modules_gate,
+        ),
     ];
 
     self_check_arg_parser();
@@ -1114,7 +1122,7 @@ async fn test_live_provider_hotswap_and_faulty_rollback() {
                 probe_timeout: Duration::from_secs(5),
                 default_drain_timeout: Duration::from_secs(2),
                 fetcher: auto_sign_fetcher(config.clone(), fetcher.clone()),
-                modules: Some(extensions.modules().clone()),
+                modules: extensions.modules().clone(),
             },
             "swd",
         )
@@ -1292,7 +1300,7 @@ async fn test_live_network_role_hotswap_and_rollback() {
                 probe_timeout: Duration::from_secs(5),
                 default_drain_timeout: Duration::from_secs(2),
                 fetcher: auto_sign_fetcher(config.clone(), fetcher.clone()),
-                modules: Some(extensions.modules().clone()),
+                modules: extensions.modules().clone(),
             },
             "swd",
         )
@@ -1566,7 +1574,7 @@ async fn test_promotion_gating_and_digest_mismatch() {
                 probe_timeout: Duration::from_secs(5),
                 default_drain_timeout: Duration::from_secs(2),
                 fetcher: fetcher.clone(),
-                modules: Some(extensions.modules().clone()),
+                modules: extensions.modules().clone(),
             },
             "swd",
         )

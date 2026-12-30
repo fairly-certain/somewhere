@@ -8,12 +8,11 @@ use serde_json::{Value, json};
 use sw_kernel::EffectError;
 
 use crate::class::{self, CONFORMANCE};
-use crate::installed::{self, INSTALL, Installed, MANIFEST, Trust};
+use crate::installed::{self, Install, Installed, MANIFEST, Trust};
 use crate::signature::{self, CONFORMANCE_SIGNATURE};
 use crate::upgrade::{ROLLED_BACK, UpgradeSettings};
 use crate::upgrade_stage::{
     copy_dir_contents, failed, recover_interrupted_previous, remove_entry_any, sha256_hex,
-    write_atomic,
 };
 
 /// Re-hashes the staged `.previous` executable, asserts its SHA-256 and derived generation match
@@ -73,22 +72,15 @@ pub(crate) fn verify_staged_previous_integrity(
         ));
     }
 
-    let install_path = staging.join(INSTALL);
-    let raw_install = std::fs::read_to_string(&install_path)
-        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json: {e}")))?;
-    let mut install_val: Value = serde_json::from_str(&raw_install)
-        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json invalid: {e}")))?;
+    let install =
+        Install::read_from(staging).map_err(|e| failed(ROLLED_BACK, format!(".previous {e}")))?;
     let conf_path = staging.join(CONFORMANCE);
     let conf_sig_path = staging.join(CONFORMANCE_SIGNATURE);
-    let expected_conf = install_val
-        .get("conformance")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let has_conf_key = install_val.get("conformance").is_some();
+    let has_conf_key = install.conformance.is_some();
     let has_conf_file = std::fs::symlink_metadata(&conf_path).is_ok();
     let has_conf_sig = std::fs::symlink_metadata(&conf_sig_path).is_ok();
     if has_conf_key || has_conf_file || has_conf_sig {
-        let valid = match expected_conf.as_deref() {
+        let valid = match install.conformance.as_deref() {
             Some(want) => {
                 std::fs::symlink_metadata(&conf_path)
                     .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
@@ -106,12 +98,10 @@ pub(crate) fn verify_staged_previous_integrity(
             None => false,
         };
         if !valid {
-            if let Some(obj) = install_val.as_object_mut() {
-                obj.remove("conformance");
-            }
-            let rewritten = serde_json::to_vec_pretty(&install_val)
-                .map_err(|e| failed(ROLLED_BACK, format!("serialize install.json: {e}")))?;
-            write_atomic(&install_path, &rewritten)?;
+            install
+                .without_conformance()
+                .write(staging)
+                .map_err(|e| failed(ROLLED_BACK, e))?;
             remove_entry_any(&conf_path);
             remove_entry_any(&conf_sig_path);
             staged.conformance = None;
@@ -191,23 +181,11 @@ pub(crate) fn stage_rollback(
     copy_dir_contents(previous_dir, staging, false)?;
     // Apply current host config trust tier (Option A) before reading/validating staged rollback
     // so rolling back to an older trusted .previous can never undo a host trust downgrade.
-    let install_path = staging.join(INSTALL);
-    let raw_install = std::fs::read_to_string(&install_path)
-        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json: {e}")))?;
-    let mut install_val: Value = serde_json::from_str(&raw_install)
-        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json invalid: {e}")))?;
-    if let Some(obj) = install_val.as_object_mut() {
-        obj.insert(
-            "trust".into(),
-            json!(match host_trust {
-                Trust::Trusted => "trusted",
-                Trust::Untrusted => "untrusted",
-            }),
-        );
-    }
-    let rewritten = serde_json::to_vec_pretty(&install_val)
-        .map_err(|e| failed(ROLLED_BACK, format!("serialize install.json: {e}")))?;
-    write_atomic(&install_path, &rewritten)?;
+    Install::read_from(staging)
+        .map_err(|e| failed(ROLLED_BACK, format!(".previous {e}")))?
+        .with_trust(host_trust)
+        .write(staging)
+        .map_err(|e| failed(ROLLED_BACK, e))?;
     let mut staged = installed::read(staging)
         .map_err(|e| failed(ROLLED_BACK, format!(".previous invalid: {e}")))?;
     if staged.manifest.id() != bundle {
@@ -234,10 +212,11 @@ pub(crate) fn stage_rollback(
         ));
     }
     if let Some(bundle_root) = previous_dir.parent() {
-        crate::upgrade_health::refuse_if_quarantined(
+        crate::quarantine::refuse(
             bundle_root,
             bundle,
             &staged.generation.to_string(),
+            crate::quarantine::Phase::Rollback,
         )?;
     }
     if let Some(past) = staged.past(&settings.ceilings) {

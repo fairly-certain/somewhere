@@ -60,10 +60,7 @@ pub const PROBE: &str = "probe";
 pub const INVOKE: &str = "invoke";
 pub const CANCEL: &str = "cancel";
 pub const ASK: &str = "ask";
-pub const HOST_VIEW: &str = "host.view";
-pub const HOST_INVOKE: &str = "host.invoke";
-pub const HOST_CURSOR_READ: &str = "host.cursor.read";
-pub const HOST_CURSOR_ACK: &str = "host.cursor.ack";
+pub use crate::host_wire::method::{HOST_CURSOR_ACK, HOST_CURSOR_READ, HOST_INVOKE, HOST_VIEW};
 
 /// JSON-RPC's own error codes, and the one for a typed failure.
 pub const METHOD_NOT_FOUND: i64 = -32601;

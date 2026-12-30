@@ -4,22 +4,27 @@
 //! malformed files (fail closed), and blocks re-promoting or starting quarantined generations
 //! until explicitly cleared or rolled back.
 
-use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::bundle_lock::bundle_root_of;
 use crate::installed::valid_sha256;
+use crate::state_file;
 
 /// File name stored directly under `<bundle_root>/`.
 pub const QUARANTINE_FILE: &str = ".quarantine.json";
 
-/// Temporary sibling used for atomic rename.
-const QUARANTINE_TMP: &str = ".quarantine.json.tmp";
-
 /// Maximum accepted size of `.quarantine.json` (64 KiB).
 pub const MAX_QUARANTINE_BYTES: u64 = 64 * 1024;
+
+/// Lifecycle phase used for unified quarantine refusal messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Promote,
+    Start,
+    Rollback,
+}
 
 /// One durably quarantined bundle generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,90 +42,28 @@ fn valid_generation(generation: &str) -> bool {
     generation.strip_prefix("sha256:").is_some_and(valid_sha256)
 }
 
-fn check_not_symlink(path: &Path, label: &str) -> Result<Option<std::fs::Metadata>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(format!("refusing symlink {label}: {}", path.display()))
-        }
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("stat {label} {}: {err}", path.display())),
-    }
-}
-
 /// Validates that `bundle_dir`, its resolved `bundle_root`, and any intermediate
 /// `generations` directory inside `bundle_root` are not symlinks, returning
 /// `(bundle_root, <bundle_root>/.quarantine.json)`.
 fn quarantine_path(bundle_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-    check_not_symlink(bundle_dir, "bundle directory")?;
+    state_file::check_not_symlink(bundle_dir, "bundle directory")?;
     let root = bundle_root_of(bundle_dir).to_path_buf();
     if root != bundle_dir {
-        check_not_symlink(&root, "bundle root")?;
+        state_file::check_not_symlink(&root, "bundle root")?;
         if let Some(parent) = bundle_dir.parent()
             && parent != root
         {
-            check_not_symlink(parent, "bundle generations directory")?;
+            state_file::check_not_symlink(parent, "bundle generations directory")?;
         }
     }
     let path = root.join(QUARANTINE_FILE);
     Ok((root, path))
 }
 
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        a.len() == b.len() && a.file_type() == b.file_type()
-    }
-}
-
 fn read_quarantine_file(path: &Path) -> Result<Vec<QuarantineEntry>, String> {
-    let Some(pre) = check_not_symlink(path, QUARANTINE_FILE)? else {
+    let Some(bytes) = state_file::read_bounded(path, MAX_QUARANTINE_BYTES)? else {
         return Ok(Vec::new());
     };
-    if !pre.file_type().is_file() {
-        return Err(format!(
-            "refusing non-regular {QUARANTINE_FILE}: {}",
-            path.display()
-        ));
-    }
-    if pre.len() > MAX_QUARANTINE_BYTES {
-        return Err(format!(
-            "{QUARANTINE_FILE} exceeds {MAX_QUARANTINE_BYTES} bytes: {}",
-            path.display()
-        ));
-    }
-    let file =
-        std::fs::File::open(path).map_err(|err| format!("open {}: {err}", path.display()))?;
-    let post = file
-        .metadata()
-        .map_err(|err| format!("fstat {}: {err}", path.display()))?;
-    if !post.file_type().is_file() || !same_file(&pre, &post) {
-        return Err(format!(
-            "refusing changed or non-regular {QUARANTINE_FILE}: {}",
-            path.display()
-        ));
-    }
-    if post.len() > MAX_QUARANTINE_BYTES {
-        return Err(format!(
-            "{QUARANTINE_FILE} exceeds {MAX_QUARANTINE_BYTES} bytes: {}",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(post.len()).unwrap_or(0));
-    file.take(MAX_QUARANTINE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("read {}: {err}", path.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_QUARANTINE_BYTES {
-        return Err(format!(
-            "{QUARANTINE_FILE} exceeds {MAX_QUARANTINE_BYTES} bytes: {}",
-            path.display()
-        ));
-    }
     let entries: Vec<QuarantineEntry> = serde_json::from_slice(&bytes)
         .map_err(|err| format!("malformed {QUARANTINE_FILE} at {}: {err}", path.display()))?;
     for entry in &entries {
@@ -135,17 +78,7 @@ fn read_quarantine_file(path: &Path) -> Result<Vec<QuarantineEntry>, String> {
     Ok(entries)
 }
 
-fn write_quarantine_file(
-    root: &Path,
-    path: &Path,
-    entries: &[QuarantineEntry],
-) -> Result<(), String> {
-    if check_not_symlink(path, QUARANTINE_FILE)?.is_some_and(|meta| !meta.file_type().is_file()) {
-        return Err(format!(
-            "refusing non-regular {QUARANTINE_FILE}: {}",
-            path.display()
-        ));
-    }
+fn write_quarantine_file(path: &Path, entries: &[QuarantineEntry]) -> Result<(), String> {
     let mut payload = serde_json::to_vec_pretty(entries)
         .map_err(|err| format!("serialize {QUARANTINE_FILE}: {err}"))?;
     payload.push(b'\n');
@@ -154,46 +87,7 @@ fn write_quarantine_file(
             "{QUARANTINE_FILE} would exceed {MAX_QUARANTINE_BYTES} bytes"
         ));
     }
-    std::fs::create_dir_all(root).map_err(|err| format!("mkdir {}: {err}", root.display()))?;
-    let tmp = root.join(QUARANTINE_TMP);
-    if let Some(tmp_meta) = check_not_symlink(&tmp, QUARANTINE_TMP)? {
-        if !tmp_meta.file_type().is_file() {
-            return Err(format!(
-                "refusing non-regular {QUARANTINE_TMP}: {}",
-                tmp.display()
-            ));
-        }
-        std::fs::remove_file(&tmp)
-            .map_err(|err| format!("remove stale {}: {err}", tmp.display()))?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let written = (|| -> std::io::Result<()> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(files): durable quarantine temp file created with create_new, synced, and renamed atomically"
-        )]
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "debt(files): durable quarantine record written via synced temp file and atomic rename"
-        )]
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {err}", path.display()));
-    }
-    Ok(())
+    state_file::replace(path, &payload).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 /// Loads all quarantined generations for `bundle_dir`.
@@ -217,33 +111,35 @@ pub fn is_quarantined(
     Ok(entries.into_iter().find(|e| e.generation == generation))
 }
 
-/// Fails closed with a descriptive message when `generation` is quarantined or when
-/// `.quarantine.json` cannot be safely read.
-pub(crate) fn ensure_not_quarantined(bundle_dir: &Path, generation: &str) -> Result<(), String> {
-    match is_quarantined(bundle_dir, generation)? {
-        None => Ok(()),
-        Some(entry) => Err(format!(
-            "generation {generation} is quarantined ({}, crashes={}): {}",
-            entry.reason, entry.crashes, entry.detail
-        )),
-    }
-}
-
-/// Checks that `installed`'s generation is not durably quarantined for its resolved bundle root
-/// (supporting flat `<bundle_root>/<digest>` and nested `<bundle_root>/generations/<digest>`),
-/// failing closed with [`crate::upgrade::PROMOTION_REFUSED`] before spawning any process.
-pub(crate) fn ensure_installed_not_quarantined(
-    installed: &crate::installed::Installed,
+/// Single quarantine refusal gate shared across upgrade, rollback, reload, and startup.
+///
+/// Fails closed with [`crate::upgrade::PROMOTION_REFUSED`] when `generation` is quarantined or
+/// when `.quarantine.json` is symlinked, oversized, or malformed.
+pub(crate) fn refuse(
+    bundle_dir: &Path,
+    bundle: &str,
+    generation: &str,
+    phase: Phase,
 ) -> Result<(), sw_kernel::EffectError> {
-    ensure_not_quarantined(&installed.dir, &installed.generation.to_string()).map_err(|msg| {
-        crate::modules::failed(
+    let verb = match phase {
+        Phase::Promote => "promote",
+        Phase::Start => "start",
+        Phase::Rollback => "roll back to",
+    };
+    match is_quarantined(bundle_dir, generation) {
+        Ok(None) => Ok(()),
+        Ok(Some(entry)) => Err(crate::modules::failed(
             crate::upgrade::PROMOTION_REFUSED,
             format!(
-                "{} did not start: {msg}; nothing ran",
-                installed.manifest.reference()
+                "refusing to {verb} quarantined generation {generation} of {bundle} (reason={}, crashes={}): {}",
+                entry.reason, entry.crashes, entry.detail
             ),
-        )
-    })
+        )),
+        Err(err) => Err(crate::modules::failed(
+            crate::upgrade::PROMOTION_REFUSED,
+            format!("refusing to {verb} {bundle}: quarantine check failed: {err}"),
+        )),
+    }
 }
 
 /// Durably records (or updates) a quarantined generation in `<bundle_root>/.quarantine.json`.
@@ -254,7 +150,7 @@ pub fn record_quarantine(bundle_dir: &Path, entry: QuarantineEntry) -> Result<()
             entry.generation
         ));
     }
-    let (root, path) = quarantine_path(bundle_dir)?;
+    let (_root, path) = quarantine_path(bundle_dir)?;
     let mut entries = read_quarantine_file(&path)?;
     if let Some(existing) = entries
         .iter_mut()
@@ -267,7 +163,7 @@ pub fn record_quarantine(bundle_dir: &Path, entry: QuarantineEntry) -> Result<()
     } else {
         entries.push(entry);
     }
-    write_quarantine_file(&root, &path, &entries)
+    write_quarantine_file(&path, &entries)
 }
 
 /// Removes `generation` from `<bundle_root>/.quarantine.json`.
@@ -275,7 +171,7 @@ pub fn record_quarantine(bundle_dir: &Path, entry: QuarantineEntry) -> Result<()
 /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if it was not present. Fails closed
 /// if `.quarantine.json` is symlinked, oversized, or malformed.
 pub fn clear_quarantine(bundle_dir: &Path, generation: &str) -> Result<bool, String> {
-    let (root, path) = quarantine_path(bundle_dir)?;
+    let (_root, path) = quarantine_path(bundle_dir)?;
     let mut entries = read_quarantine_file(&path)?;
     let before = entries.len();
     entries.retain(|e| e.generation != generation);
@@ -285,7 +181,7 @@ pub fn clear_quarantine(bundle_dir: &Path, generation: &str) -> Result<bool, Str
     if entries.is_empty() {
         std::fs::remove_file(&path).map_err(|err| format!("remove {}: {err}", path.display()))?;
     } else {
-        write_quarantine_file(&root, &path, &entries)?;
+        write_quarantine_file(&path, &entries)?;
     }
     Ok(true)
 }

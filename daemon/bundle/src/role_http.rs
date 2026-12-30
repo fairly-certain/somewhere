@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use jiff::SignedDuration;
 use serde_json::{Value, json};
-use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, Transfer, UnixHttp};
+use sw_compute::{Clock, HttpRequest, HttpResponse, InstanceId, ProcessError, Transfer, UnixHttp};
 use sw_kernel_types::EffectFuture;
 
 use crate::frame::{Conn, Detail, FAILED, Incoming, RpcError};
@@ -69,6 +69,68 @@ impl RoleDeps {
     }
 }
 
+/// Shared process-side `deps.http` / `deps.http.part` paginated exchange used by both
+/// `serve::Client` (provider roles, with `instance`) and `RoleHttpClient` (pack roles).
+pub(crate) async fn exchange(
+    conn: &Conn,
+    call: Option<i64>,
+    instance: Option<&InstanceId>,
+    request: HttpRequest,
+) -> Result<HttpResponse, ProcessError> {
+    let call = call.ok_or_else(|| forged("an exchange outside any call of the daemon"))?;
+    let limit = request.limit;
+    let in_memory = request.transfer == Transfer::InMemory;
+    let mut params = json!({
+        "call": call,
+        "request": WireHttp::of(&request),
+    });
+    if let Some(instance) = instance {
+        params["instance"] = json!(instance);
+    }
+    let answer = conn
+        .call_waiting(method::HTTP, params)
+        .await
+        .map_err(|e| forged(format!("deps.http: {e}")))?;
+    let answer: WireHttpAnswer = serde_json::from_value(answer)
+        .map_err(|e| forged(format!("deps.http's answer does not decode: {e}")))?;
+    match answer {
+        WireHttpAnswer::Unanswered(error) => Err(error.into()),
+        WireHttpAnswer::Answered {
+            status,
+            headers,
+            body,
+            rest,
+        } => {
+            let mut body = body.0;
+            if let Some(rest) = rest {
+                for part in 1.. {
+                    let next = conn
+                        .call_waiting(method::HTTP_PART, json!({"rest": rest, "part": part}))
+                        .await
+                        .map_err(|e| forged(format!("deps.http.part: {e}")))?;
+                    let next: WirePart = serde_json::from_value(next).map_err(|e| {
+                        forged(format!("deps.http.part's answer does not decode: {e}"))
+                    })?;
+                    body.extend(next.body.0);
+                    if in_memory && body.len() > limit {
+                        return Err(forged(format!(
+                            "the answer is longer than its limit of {limit} bytes"
+                        )));
+                    }
+                    if next.last {
+                        break;
+                    }
+                }
+            }
+            Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            })
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RoleHttpClient {
     conn: Conn,
@@ -80,62 +142,7 @@ impl UnixHttp for RoleHttpClient {
         request: HttpRequest,
     ) -> EffectFuture<'_, Result<HttpResponse, ProcessError>> {
         let call = current_call_id();
-        Box::pin(async move {
-            let call = call.ok_or_else(|| forged("an exchange outside any call of the daemon"))?;
-            let limit = request.limit;
-            let in_memory = request.transfer == Transfer::InMemory;
-            let params = json!({
-                "call": call,
-                "request": WireHttp::of(&request),
-            });
-            let answer = self
-                .conn
-                .call_waiting(method::HTTP, params)
-                .await
-                .map_err(|e| forged(format!("deps.http: {e}")))?;
-            let answer: WireHttpAnswer = serde_json::from_value(answer)
-                .map_err(|e| forged(format!("deps.http's answer does not decode: {e}")))?;
-            match answer {
-                WireHttpAnswer::Unanswered(error) => Err(error.into()),
-                WireHttpAnswer::Answered {
-                    status,
-                    headers,
-                    body,
-                    rest,
-                } => {
-                    let mut body = body.0;
-                    if let Some(rest) = rest {
-                        for part in 1.. {
-                            let next = self
-                                .conn
-                                .call_waiting(
-                                    method::HTTP_PART,
-                                    json!({"rest": rest, "part": part}),
-                                )
-                                .await
-                                .map_err(|e| forged(format!("deps.http.part: {e}")))?;
-                            let next: WirePart = serde_json::from_value(next).map_err(|e| {
-                                forged(format!("deps.http.part's answer does not decode: {e}"))
-                            })?;
-                            body.extend(next.body.0);
-                            if in_memory && body.len() > limit {
-                                return Err(forged(format!(
-                                    "the answer is longer than its limit of {limit} bytes"
-                                )));
-                            }
-                            if next.last {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(HttpResponse {
-                        status,
-                        headers,
-                        body,
-                    })
-                }
-            }
-        })
+        Box::pin(async move { exchange(&self.conn, call, None, request).await })
     }
 }
 

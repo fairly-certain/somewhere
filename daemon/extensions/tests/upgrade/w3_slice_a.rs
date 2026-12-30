@@ -829,7 +829,7 @@ async fn test_two_level_content_addressed_store_coexistence() {
                         resolved_reference: Some("mock://org-pack:3.0.0".into()),
                     })))),
                 ),
-                modules: Some(extensions.modules().clone()),
+                modules: extensions.modules().clone(),
             },
             "swd",
         )

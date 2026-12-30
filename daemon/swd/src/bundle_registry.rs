@@ -5,7 +5,7 @@
 //! to `gh` or `docker`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use sw_kernel::EffectFuture;
 
 use crate::SwdError;
 use crate::artifacts::registry::ProGetHttpRegistry;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::serve::Paths;
 
 pub(crate) fn desired_trust_map(config: &Config) -> BTreeMap<String, Trust> {
@@ -43,51 +43,62 @@ pub(crate) fn desired_trust_map(config: &Config) -> BTreeMap<String, Trust> {
         .collect()
 }
 
-/// Registers `kernel.module.upgrade.v1` on the `"forged"` adapter using [`OciBundleFetcher`],
-/// optionally wired with bundle-backed [`sw_extensions::Roles`] for `RegistryRole` lookups.
+/// Retained for `host_services::register` compatibility; `kernel.module.upgrade.v1` is now
+/// registered in [`register_with_modules`] once `sw_extensions` constructs `Arc<Modules>`.
 pub(crate) fn register_with_roles(
+    _composer: &mut Composer,
+    _paths: &Paths,
+    _config: &Config,
+    _clock: Arc<dyn Clock>,
+    _roles: Option<sw_extensions::Roles>,
+) -> Result<(), SwdError> {
+    Ok(())
+}
+
+/// Dependencies for registering `kernel.module.upgrade.v1` with the live [`sw_extensions::Modules`] host.
+pub(crate) struct UpgradeRegistration {
+    pub(crate) roles: sw_extensions::Roles,
+    pub(crate) modules: Arc<sw_extensions::Modules>,
+    pub(crate) providers: Providers,
+    pub(crate) desired_trust: BTreeMap<String, Trust>,
+    pub(crate) ceilings: sw_extensions::scope::Ceilings,
+    pub(crate) confine: Confine,
+}
+
+/// Registers `kernel.module.upgrade.v1` on the `"swd"` adapter with the live [`sw_extensions::Modules`]
+/// host (no `MODULES_REGISTRY` global).
+pub(crate) fn register_with_modules(
     composer: &mut Composer,
     paths: &Paths,
     config: &Config,
     clock: Arc<dyn Clock>,
-    roles: Option<sw_extensions::Roles>,
+    reg: UpgradeRegistration,
 ) -> Result<(), SwdError> {
     let config_dir = paths
         .config
         .parent()
         .unwrap_or(Path::new("."))
         .to_path_buf();
-    // Content-addressed Plane-2 bundle store (`<data_dir>/bundles/<id>/<sha256>/`) under
-    // `paths.state` so multiple Contexts pinning different digests coexist without clobbering.
     let bundles_dir = paths.state.join("bundles");
     let fetcher = Arc::new(
         OciBundleFetcher::new(config.bundle_registries.clone(), config.bundles.clone())
-            .with_roles(roles),
+            .with_roles(Some(reg.roles)),
     );
-    let desired_trust = desired_trust_map(config);
     let settings = UpgradeSettings {
         bundles_dir,
-        config_dir: config_dir.clone(),
+        config_dir,
         work_dir: paths.state.join("extensions"),
-        confine: Confine {
-            state: paths.state.clone(),
-            socket: paths.socket.clone(),
-            config: config_dir,
-            runtime: std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .filter(|d| d.is_absolute()),
-            sockets: paths.control.iter().cloned().collect(),
-        },
-        ceilings: config::ceilings(&config.extensions),
+        confine: reg.confine,
+        ceilings: reg.ceilings,
         kill_group: Arc::new(crate::process::kill_group),
         now: Arc::new(move || clock.now()),
-        providers: Providers::default(),
+        providers: reg.providers,
         daemon: composer.daemon(),
-        desired_trust,
+        desired_trust: reg.desired_trust,
         probe_timeout: Duration::from_secs(5),
         default_drain_timeout: Duration::from_secs(5),
         fetcher,
-        modules: None,
+        modules: reg.modules,
     };
     let decl = sw_extensions::upgrade::declaration(settings, "swd")
         .map_err(|e| SwdError::Failed(format!("kernel.module.upgrade.v1: {e}")))?;

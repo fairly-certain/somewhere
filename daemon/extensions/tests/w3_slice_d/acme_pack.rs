@@ -825,7 +825,7 @@ pub(crate) fn run_gate() {
                                 config_dir.to_path_buf(),
                                 Arc::clone(&fetcher),
                             ),
-                            modules: Some(ext.modules().clone()),
+                            modules: ext.modules().clone(),
                         },
                         "swd",
                     )

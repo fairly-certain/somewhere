@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sw_kernel::{Code, EffectError, OperationId, ProviderClass, Reason};
 
 use crate::ExtensionError;
 use crate::class::{self, CLASS, CONFORMANCE, Recorded};
-use crate::installed::{self, INSTALL, Installed, MANIFEST, SCHEMAS, Trust};
+use crate::installed::{self, Install, Installed, MANIFEST, SCHEMAS, Trust};
 use crate::signature::{self, CONFORMANCE_SIGNATURE, SIGNATURE};
 use crate::upgrade::{
     DIGEST_MISMATCH, FETCH_FAILED, FetchedBundle, PROMOTION_REFUSED, ROLLED_BACK, UpgradeArgs,
@@ -24,17 +23,6 @@ impl Drop for StagingDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct InstallRecord {
-    executable: String,
-    executable_sha256: String,
-    trust: Trust,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    conformance: Option<String>,
 }
 
 pub(crate) fn failed(reason: Reason, message: impl Into<String>) -> EffectError {
@@ -66,24 +54,9 @@ pub(crate) fn rolled_back_error(
 
 pub(crate) use sw_digest::sha256_hex;
 
-pub(crate) fn write_atomic_via(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), EffectError> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "debt(files): bundle file written via temporary sibling and rename"
-    )]
-    let written = std::fs::write(tmp, bytes).and_then(|()| std::fs::rename(tmp, path));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(tmp);
-        return Err(failed(
-            ROLLED_BACK,
-            format!("write {}: {e}", path.display()),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), EffectError> {
-    write_atomic_via(path, &path.with_extension("upgrade.tmp"), bytes)
+    crate::state_file::replace(path, bytes)
+        .map_err(|e| failed(ROLLED_BACK, format!("write {}: {e}", path.display())))
 }
 
 pub(crate) fn copy_dir_contents(src: &Path, dst: &Path, skip_dot: bool) -> Result<(), EffectError> {
@@ -352,16 +325,15 @@ pub(crate) fn verify_fetched_and_stage(
         _ => None,
     };
 
-    write_install(
-        staging,
-        &InstallRecord {
-            executable: fetched.executable_name.clone(),
-            executable_sha256: actual_sha.clone(),
-            trust,
-            signer: verified_signer.clone(),
-            conformance: conformance_digest.clone(),
-        },
-    )?;
+    Install {
+        executable: fetched.executable_name.clone(),
+        executable_sha256: actual_sha.clone(),
+        trust,
+        signer: verified_signer.clone(),
+        conformance: conformance_digest.clone(),
+    }
+    .write(staging)
+    .map_err(|e| failed(FETCH_FAILED, e))?;
 
     let staged = installed::read(staging).map_err(|e| match e {
         ExtensionError::Manifest { reason, message } if reason == installed::UNTRUSTED => {
@@ -422,12 +394,6 @@ pub(crate) fn verify_fetched_and_stage(
     Ok((staged, auto_promoted, evidence))
 }
 
-fn write_install(dir: &Path, rec: &InstallRecord) -> Result<(), EffectError> {
-    let text =
-        serde_json::to_string_pretty(rec).map_err(|e| failed(FETCH_FAILED, e.to_string()))?;
-    write_atomic(&dir.join(INSTALL), text.as_bytes())
-}
-
 fn check_signed_conformance(
     conformance_json: Option<&str>,
     conformance_sig: Option<&str>,
@@ -454,44 +420,6 @@ fn check_signed_conformance(
         Ok(()) => (true, "verified".into()),
         Err(why) => (false, why),
     }
-}
-
-static MODULES_REGISTRY: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::BTreeMap<std::path::PathBuf, std::sync::Weak<crate::modules::Modules>>,
-    >,
-> = std::sync::LazyLock::new(std::sync::Mutex::default);
-
-fn canonical_dir(dir: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(dir)
-        .unwrap_or_else(|_| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
-}
-
-/// Associates `bundles_dir` with the live [`crate::modules::Modules`] host so
-/// `kernel.module.upgrade.v1` can hot-swap running bundles even when registered prior to
-/// [`crate::register`].
-pub(crate) fn register_modules(
-    bundles_dir: &Path,
-    modules: &std::sync::Arc<crate::modules::Modules>,
-) {
-    let key = canonical_dir(bundles_dir);
-    let mut map = MODULES_REGISTRY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.retain(|_, w| w.strong_count() > 0);
-    map.insert(key, std::sync::Arc::downgrade(modules));
-}
-
-pub(crate) fn lookup_modules(
-    bundles_dir: &Path,
-    config_dir: &Path,
-) -> Option<std::sync::Arc<crate::modules::Modules>> {
-    let map = MODULES_REGISTRY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.get(&canonical_dir(bundles_dir))
-        .or_else(|| map.get(&canonical_dir(&config_dir.join("bundles"))))
-        .and_then(std::sync::Weak::upgrade)
 }
 
 pub(crate) async fn drain_old(
@@ -533,14 +461,37 @@ pub(crate) async fn submit_upgrade_start(
 ) {
     let key = format!("upgrade-start-{operation}");
     let start_args = json!({"bundle": bundle, "digest": to_generation});
-    let _ = crate::modules::submit_settled_in_context(
+    match crate::modules::submit_settled_in_context(
         daemon,
         &key,
         sw_kernel::bundle::START,
         start_args,
         context.clone(),
     )
-    .await;
+    .await
+    {
+        Ok(state) if state == "succeeded" => {}
+        Ok(state) => {
+            tracing::warn!(
+                bundle,
+                operation = %operation,
+                generation = to_generation,
+                context = %context,
+                state,
+                "post-upgrade kernel.module.start.v1 did not succeed"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                bundle,
+                operation = %operation,
+                generation = to_generation,
+                context = %context,
+                error = %error,
+                "post-upgrade kernel.module.start.v1 submission failed"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -714,17 +665,36 @@ mod tests {
             stmt.as_bytes(),
         );
 
+        let confine = crate::confine::Confine {
+            state: dir.path().join("state"),
+            socket: dir.path().join("state/sw.sock"),
+            config: cfg_dir.clone(),
+            runtime: None,
+            sockets: Vec::new(),
+        };
+        let modules = crate::empty_modules(
+            crate::Settings {
+                installed: dir.path().join("bundles"),
+                compiled: Vec::new(),
+                work: dir.path().join("work"),
+                now: std::sync::Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+                kill_group: std::sync::Arc::new(|_| {}),
+                brokering: None,
+                confine: confine.clone(),
+                providers: Default::default(),
+                ceilings: crate::scope::Ceilings::default(),
+                claim_types: None,
+            },
+            crate::roles::Roles::default(),
+            BTreeMap::from([("conf-test".into(), Trust::Trusted)]),
+            sw_core::DaemonSlot::default(),
+        )
+        .expect("empty_modules");
         let settings = UpgradeSettings {
             bundles_dir: dir.path().join("bundles"),
             config_dir: cfg_dir,
             work_dir: dir.path().join("work"),
-            confine: crate::confine::Confine {
-                state: dir.path().join("state"),
-                socket: dir.path().join("state/sw.sock"),
-                config: dir.path().join("config"),
-                runtime: None,
-                sockets: Vec::new(),
-            },
+            confine,
             ceilings: crate::scope::Ceilings::default(),
             kill_group: std::sync::Arc::new(|_| {}),
             now: std::sync::Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
@@ -734,7 +704,7 @@ mod tests {
             probe_timeout: std::time::Duration::from_secs(5),
             default_drain_timeout: std::time::Duration::from_secs(5),
             fetcher: std::sync::Arc::new(NoopFetcher),
-            modules: None,
+            modules,
         };
         let args: UpgradeArgs = serde_json::from_value(json!({
             "bundle": "conf-test",

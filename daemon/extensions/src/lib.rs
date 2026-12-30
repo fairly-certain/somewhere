@@ -64,9 +64,11 @@ pub mod roles;
 pub mod scope;
 pub mod signature;
 mod startup;
+mod state_file;
 pub mod upgrade;
 mod upgrade_commit;
 mod upgrade_health;
+mod upgrade_journal;
 mod upgrade_rollback;
 mod upgrade_stage;
 
@@ -312,15 +314,28 @@ pub fn register(
     composer: &mut Composer,
     settings: Settings,
 ) -> Result<Option<Extensions>, ExtensionError> {
-    register_with_runtime(composer, settings, RuntimeConfig::default())
+    register_with_runtime_inner(composer, settings, RuntimeConfig::default(), false)
 }
 
 /// Registers the extensions with fallback bundle roots, runtime `[bundles.<id>].settings`
 /// validation/delivery, and Protocol 2 pack [`Roles`] wiring.
+///
+/// Always registers one configured [`Modules`] host on `composer` even when initial installed
+/// bundle inventory is empty, so pre-configured bundle settings and lifecycle handlers remain
+/// active for fresh installations via `kernel.module.upgrade.v1`.
 pub fn register_with_runtime(
     composer: &mut Composer,
     settings: Settings,
     runtime: RuntimeConfig,
+) -> Result<Option<Extensions>, ExtensionError> {
+    register_with_runtime_inner(composer, settings, runtime, true)
+}
+
+fn register_with_runtime_inner(
+    composer: &mut Composer,
+    settings: Settings,
+    runtime: RuntimeConfig,
+    always_register: bool,
 ) -> Result<Option<Extensions>, ExtensionError> {
     let mut root_bufs = vec![settings.installed.clone()];
     for extra in &runtime.extra_installed {
@@ -339,7 +354,11 @@ pub fn register_with_runtime(
     for problem in &problems {
         tracing::warn!(%problem, "an installed bundle does not load; it is skipped");
     }
-    if installed.is_empty() && settings.compiled.is_empty() && problems.is_empty() {
+    if !always_register
+        && installed.is_empty()
+        && settings.compiled.is_empty()
+        && problems.is_empty()
+    {
         return Ok(None);
     }
     let boot_failures = repair::sanitize_boot_problems(&root_refs, &problems, (settings.now)());
@@ -388,12 +407,31 @@ pub fn register_with_runtime(
     for (bundle, rule) in modules.bundle_notification_rules() {
         composer.notify_for_bundle(bundle, rule);
     }
-    for root in &root_bufs {
-        upgrade::register_modules(root, &modules);
-    }
     let handlers: ModuleHandlers = modules.handlers();
     composer.modules(handlers, modules.clone());
     Ok(Some(Extensions { modules, problems }))
+}
+
+/// Constructs an empty [`Modules`] host (used when registering `kernel.module.upgrade.v1`
+/// before any bundles are installed on disk).
+pub fn empty_modules(
+    settings: Settings,
+    roles: Roles,
+    desired_trust: BTreeMap<String, installed::Trust>,
+    daemon: sw_core::DaemonSlot,
+) -> Result<Arc<Modules>, ExtensionError> {
+    let modules = Modules::new_with_runtime(
+        settings,
+        Vec::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        roles,
+        Vec::new(),
+        daemon,
+    )?;
+    modules.set_desired_trust(desired_trust);
+    Ok(modules)
 }
 
 /// The built-in bundle: the digest of the manifest generated from the registry's own

@@ -55,16 +55,6 @@ pub(crate) fn check_provider_start_config(
     Ok(())
 }
 
-/// Checks provider configuration and session compatibility when upgrading a bundle (usable even
-/// without `Modules`).
-pub(crate) fn check_provider_upgrade_compat(
-    providers: &Providers,
-    staged: &Installed,
-    target_ctx: &ContextId,
-) -> Result<(), EffectError> {
-    check_provider_start_config(providers, staged, target_ctx)
-}
-
 /// RAII guard tracking an in-flight provider bundle upgrade on [`Modules::upgrading_bundles`].
 /// While held, concurrent starts of `bundle` are refused with `SW_MODULE_STATE`.
 pub(crate) struct UpgradeGuard {

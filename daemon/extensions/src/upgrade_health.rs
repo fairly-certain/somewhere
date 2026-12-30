@@ -11,18 +11,17 @@ use sw_bundle::frame as protocol;
 use sw_kernel::{EffectError, OperationId};
 
 use crate::host::{self, Process, Supervision};
-use crate::installed::{self, INSTALL, Installed, MANIFEST, Trust};
-use crate::quarantine::{self, QuarantineEntry};
+use crate::installed::{self, Install, Installed, MANIFEST, Trust};
+use crate::quarantine::{self, Phase, QuarantineEntry};
 use crate::signature;
-use crate::upgrade::{PROMOTION_REFUSED, ROLLED_BACK, UpgradeSettings};
+use crate::upgrade::{ROLLED_BACK, UpgradeSettings};
 use crate::upgrade_commit::{
-    TargetDisposition, commit_target_tmp_dir, prepare_target_tmp_dir, rollback_target_dir,
-    unregister_attempt_claims, verified_unchanged_target,
+    Journal, TargetDisposition, install_generation, unregister_attempt_claims,
 };
 use crate::upgrade_rollback::verify_staged_previous_integrity;
 use crate::upgrade_stage::{
     StagingDir, copy_dir_contents, failed, recover_interrupted_previous, remove_entry_any,
-    rolled_back_error, sha256_hex, write_atomic,
+    rolled_back_error,
 };
 
 /// Structured outcome of a post-promotion auto-rollback and quarantine attempt.
@@ -84,29 +83,14 @@ pub(crate) fn check_hello_shape_and_digest(
     Ok(served)
 }
 
-/// Checks that `generation` is not durably quarantined for `bundle_dir`.
-///
-/// Fails closed with [`PROMOTION_REFUSED`] if quarantined or if `.quarantine.json` is
-/// symlinked, oversized, or corrupted.
+/// Checks `generation` is not quarantined using the unified [`quarantine::refuse`] gate.
+#[cfg(test)]
 pub(crate) fn refuse_if_quarantined(
     bundle_dir: &Path,
     bundle: &str,
     generation: &str,
 ) -> Result<(), EffectError> {
-    match quarantine::is_quarantined(bundle_dir, generation) {
-        Ok(Some(entry)) => Err(failed(
-            PROMOTION_REFUSED,
-            format!(
-                "refusing to promote quarantined generation {generation} of {bundle} (reason={}, crashes={}): {}",
-                entry.reason, entry.crashes, entry.detail
-            ),
-        )),
-        Ok(None) => Ok(()),
-        Err(err) => Err(failed(
-            PROMOTION_REFUSED,
-            format!("refusing upgrade for {bundle}: quarantine check failed: {err}"),
-        )),
-    }
+    quarantine::refuse(bundle_dir, bundle, generation, Phase::Promote)
 }
 
 /// Spawns a staged candidate under full host confinement and cleared environment, enforcing
@@ -244,23 +228,11 @@ pub fn verify_previous_rollback_trust(
         ));
     }
     copy_dir_contents(previous_dir, staging, false)?;
-    let install_path = staging.join(INSTALL);
-    let raw_install = std::fs::read_to_string(&install_path)
-        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json: {e}")))?;
-    let mut install_val: Value = serde_json::from_str(&raw_install)
-        .map_err(|e| failed(ROLLED_BACK, format!(".previous install.json invalid: {e}")))?;
-    if let Some(obj) = install_val.as_object_mut() {
-        obj.insert(
-            "trust".into(),
-            json!(match host_trust {
-                Trust::Trusted => "trusted",
-                Trust::Untrusted => "untrusted",
-            }),
-        );
-    }
-    let rewritten = serde_json::to_vec_pretty(&install_val)
-        .map_err(|e| failed(ROLLED_BACK, format!("serialize install.json: {e}")))?;
-    write_atomic(&install_path, &rewritten)?;
+    Install::read_from(staging)
+        .map_err(|e| failed(ROLLED_BACK, format!(".previous {e}")))?
+        .with_trust(host_trust)
+        .write(staging)
+        .map_err(|e| failed(ROLLED_BACK, e))?;
     let mut staged = installed::read(staging)
         .map_err(|e| failed(ROLLED_BACK, format!(".previous invalid: {e}")))?;
     if staged.manifest.id() != bundle {
@@ -332,61 +304,30 @@ pub async fn auto_rollback_unhealthy_generation(
     let prev_installed =
         verify_previous_rollback_trust(previous_dir, rb_staging, bundle, settings)?;
     let prev_gen = prev_installed.generation.to_string();
-    refuse_if_quarantined(bundle_dir, bundle, &prev_gen)?;
-    let prev_hex = installed::digest_dir_name(&prev_installed.generation);
-    let target_dir = bundle_dir.join(&prev_hex);
-    let tmp_dir = bundle_dir.join(format!(".{prev_hex}.tmp"));
-    let disposition = if verified_unchanged_target(&target_dir, rb_staging, &prev_installed) {
-        TargetDisposition::Unchanged
-    } else {
-        if let Err(err) = prepare_target_tmp_dir(rb_staging, &target_dir, &tmp_dir, &prev_installed)
-        {
-            remove_entry_any(&tmp_dir);
+    quarantine::refuse(bundle_dir, bundle, &prev_gen, Phase::Rollback)?;
+    let mut journal = Journal::new();
+    let (disposition, _installed) = match install_generation(
+        bundle_dir,
+        rb_staging,
+        &prev_installed,
+        None,
+        &mut journal,
+        |_| Ok(()),
+    ) {
+        Ok(ok) => ok,
+        Err(mut err) => {
+            let rollback_errors = journal.rollback();
+            if !rollback_errors.is_empty() {
+                err.message = format!(
+                    "{}; rollback_errors={}",
+                    err.message,
+                    rollback_errors.join("; ")
+                );
+            }
             return Err(err);
         }
-        let staged_check = match installed::read(&tmp_dir) {
-            Ok(inst) => inst,
-            Err(e) => {
-                remove_entry_any(&tmp_dir);
-                return Err(failed(ROLLED_BACK, format!("rollback target read: {e}")));
-            }
-        };
-        let actual_sha = match std::fs::read(&staged_check.executable) {
-            Ok(bytes) => sha256_hex(&bytes),
-            Err(e) => {
-                remove_entry_any(&tmp_dir);
-                return Err(failed(
-                    ROLLED_BACK,
-                    format!("read rollback target executable: {e}"),
-                ));
-            }
-        };
-        let actual_gen = match installed::generation(&staged_check.manifest.digest, &actual_sha) {
-            Ok(digest) => digest,
-            Err(e) => {
-                remove_entry_any(&tmp_dir);
-                return Err(failed(
-                    ROLLED_BACK,
-                    format!("rollback target generation: {e}"),
-                ));
-            }
-        };
-        if actual_gen != prev_installed.generation || actual_sha != prev_installed.executable_sha256
-        {
-            remove_entry_any(&tmp_dir);
-            return Err(failed(
-                ROLLED_BACK,
-                format!(
-                    "rollback target integrity mismatch: expected {prev_gen}, got {actual_gen}"
-                ),
-            ));
-        }
-        commit_target_tmp_dir(bundle_dir, &prev_hex, &tmp_dir, &target_dir)?
     };
-    if let Err(err) = write_atomic(&bundle_dir.join(installed::CURRENT), prev_hex.as_bytes()) {
-        rollback_target_dir(&target_dir, &disposition, None);
-        return Err(err);
-    }
+    journal.commit();
     if let TargetDisposition::ReplacedStashed(target_old) = disposition {
         remove_entry_any(&target_old);
     }
@@ -413,7 +354,7 @@ pub async fn auto_rollback_unhealthy_generation(
 )]
 pub(crate) async fn enforce_post_promotion_health(
     settings: &UpgradeSettings,
-    modules: Option<&Arc<crate::modules::Modules>>,
+    modules: &Arc<crate::modules::Modules>,
     bundle: &str,
     bundle_dir: &Path,
     previous_dir: &Path,
@@ -422,7 +363,6 @@ pub(crate) async fn enforce_post_promotion_health(
     claim_attempt_owner: Option<&str>,
     candidate_proc: &Arc<Process>,
     principal: Option<&str>,
-    broker: Option<(&dyn crate::Brokering, &str)>,
     work_root: &Path,
 ) -> Result<(), EffectError> {
     let Err(health_err) = verify_promoted_health(candidate_proc, settings.probe_timeout).await
@@ -431,11 +371,7 @@ pub(crate) async fn enforce_post_promotion_health(
     };
     candidate_proc.stop(&settings.kill_group).await;
     if let Some(principal) = principal {
-        if let Some(m) = modules {
-            m.close_broker_if_unused(principal);
-        } else if let Some((b, p)) = broker {
-            b.close(p);
-        }
+        modules.close_broker_if_unused(principal);
     }
     let rb_result = auto_rollback_unhealthy_generation(
         bundle_dir,
@@ -452,11 +388,7 @@ pub(crate) async fn enforce_post_promotion_health(
         unregister_attempt_claims(modules, owner);
     }
     let mut restore_errors = Vec::new();
-    if let Some(daemon) = settings
-        .daemon
-        .get()
-        .or_else(|| modules.and_then(|m| m.slot.get()))
-    {
+    if let Some(daemon) = settings.daemon.get().or_else(|| modules.slot.get()) {
         let old_views = current_installed
             .map(|i| i.manifest.view_decls())
             .unwrap_or_default();
@@ -509,6 +441,9 @@ pub(crate) fn quarantined_rollback_error(outcome: &RollbackOutcome) -> EffectErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::installed::INSTALL;
+    use crate::upgrade::PROMOTION_REFUSED;
+    use crate::upgrade_stage::sha256_hex;
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
@@ -598,17 +533,36 @@ mod tests {
         for d in [&state, &config, &work, &bundles] {
             std::fs::create_dir_all(d).expect("mkdir");
         }
+        let confine = crate::confine::Confine {
+            state: state.clone(),
+            socket: state.join("sw.sock"),
+            config: config.clone(),
+            runtime: None,
+            sockets: Vec::new(),
+        };
+        let modules = crate::empty_modules(
+            crate::Settings {
+                installed: bundles.clone(),
+                compiled: Vec::new(),
+                work: work.clone(),
+                now: Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
+                kill_group: Arc::new(|_| {}),
+                brokering: None,
+                confine: confine.clone(),
+                providers: Default::default(),
+                ceilings: crate::scope::Ceilings::default(),
+                claim_types: None,
+            },
+            crate::roles::Roles::default(),
+            BTreeMap::from([(bundle.into(), Trust::Trusted)]),
+            sw_core::DaemonSlot::default(),
+        )
+        .expect("empty_modules");
         UpgradeSettings {
             bundles_dir: bundles,
-            config_dir: config.clone(),
+            config_dir: config,
             work_dir: work,
-            confine: crate::confine::Confine {
-                state: state.clone(),
-                socket: state.join("sw.sock"),
-                config,
-                runtime: None,
-                sockets: Vec::new(),
-            },
+            confine,
             ceilings: crate::scope::Ceilings::default(),
             kill_group: Arc::new(|_| {}),
             now: Arc::new(|| jiff::Timestamp::UNIX_EPOCH),
@@ -618,7 +572,7 @@ mod tests {
             probe_timeout: Duration::from_secs(5),
             default_drain_timeout: Duration::from_secs(5),
             fetcher: Arc::new(NoopFetcher),
-            modules: None,
+            modules,
         }
     }
 
@@ -1274,7 +1228,7 @@ mod tests {
 
         let err = enforce_post_promotion_health(
             &settings,
-            None,
+            &settings.modules,
             "view-pack",
             &bundle_dir,
             &previous_dir,
@@ -1282,7 +1236,6 @@ mod tests {
             &v2_gen,
             None,
             &proc,
-            None,
             None,
             &settings.work_dir,
         )
@@ -1444,6 +1397,99 @@ mod tests {
             )
             .expect("matching capabilities allowed"),
             vec!["acme.echo.v1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn install_generation_journal_restores_current_and_target_on_rollback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = test_settings(dir.path(), "rb-journal-pack");
+        let bundle_dir = settings.bundles_dir.join("rb-journal-pack");
+        let staging = dir.path().join("staging");
+        let v1 = write_installed_dir(
+            &staging,
+            "rb-journal-pack",
+            "1.0.0",
+            "#!/bin/sh\necho v1\n",
+            None,
+        );
+        let v1_hex = installed::digest_dir_name(&v1.generation);
+        let target_dir = bundle_dir.join(&v1_hex);
+        std::fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+        let current_ptr = bundle_dir.join(installed::CURRENT);
+        std::fs::write(&current_ptr, "v2-previous-pointer").expect("seed .current");
+
+        // Unwind without calling journal.commit(): both .current and newly created <v1_hex> must
+        // be restored cleanly.
+        {
+            let mut journal = Journal::new();
+            let (_disp, _inst) = crate::upgrade_commit::install_generation(
+                &bundle_dir,
+                &staging,
+                &v1,
+                None,
+                &mut journal,
+                |_| Ok(()),
+            )
+            .expect("install_generation succeeds");
+            assert_eq!(
+                std::fs::read_to_string(&current_ptr).expect("current updated"),
+                v1_hex
+            );
+            assert!(target_dir.exists());
+            // Drop journal without commit() to simulate failure after .current was written.
+        }
+        assert_eq!(
+            std::fs::read_to_string(&current_ptr).expect("current restored"),
+            "v2-previous-pointer",
+            "Journal drop must restore .current on failure"
+        );
+        assert!(
+            !target_dir.exists(),
+            "Journal drop must remove newly created target dir on failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_rollback_failure_preserves_current_pointer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = test_settings(dir.path(), "rb-fail-pack");
+        let bundle_dir = settings.bundles_dir.join("rb-fail-pack");
+        let previous_dir = bundle_dir.join(crate::upgrade::PREVIOUS_DIR);
+        let _v1 = write_installed_dir(
+            &previous_dir,
+            "rb-fail-pack",
+            "1.0.0",
+            "#!/bin/sh\necho v1\n",
+            None,
+        );
+        // Corrupt the executable inside .previous so install_generation fails after verification.
+        std::fs::write(
+            previous_dir.join("bundle-exe"),
+            b"#!/bin/sh\necho tampered\n",
+        )
+        .expect("corrupt exe");
+        let current_ptr = bundle_dir.join(installed::CURRENT);
+        let v2_gen = format!("sha256:{}", "9".repeat(64));
+        std::fs::write(&current_ptr, "v2-active-pointer").expect("seed .current");
+
+        let err = auto_rollback_unhealthy_generation(
+            &bundle_dir,
+            &previous_dir,
+            "rb-fail-pack",
+            &v2_gen,
+            "crash",
+            1,
+            &settings,
+            &settings.work_dir,
+        )
+        .await
+        .expect_err("corrupted .previous must fail auto-rollback");
+        assert_eq!(err.reason, ROLLED_BACK);
+        assert_eq!(
+            std::fs::read_to_string(&current_ptr).expect("current preserved"),
+            "v2-active-pointer",
+            ".current must remain restored when auto-rollback fails"
         );
     }
 }
