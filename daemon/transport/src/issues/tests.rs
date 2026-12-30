@@ -404,7 +404,7 @@ fn bridge_outdated_humanizes_cleanly_for_modal_and_readiness() {
                 "instance": "modal",
                 "kind": "modal",
                 "health": "unavailable",
-                "detail": "SW_BRIDGE_OUTDATED: Modal bridge API v1 is too old; run modal deploy providers/compute/modal/bridge/app.py"
+                "detail": "SW_BRIDGE_OUTDATED: Modal bridge API v1 is too old; run modal deploy providers/modal/bridge/app.py from somewhere-providers"
             }
         })],
         readiness_rows: vec![json!({
@@ -424,12 +424,12 @@ fn bridge_outdated_humanizes_cleanly_for_modal_and_readiness() {
     assert_eq!(modal.title, "Modal bridge needs an upgrade");
     assert_eq!(
         modal.hint.as_deref(),
-        Some("modal deploy providers/compute/modal/bridge/app.py")
+        Some("modal deploy providers/modal/bridge/app.py")
     );
     assert!(
         modal
             .detail
-            .contains("modal deploy providers/compute/modal/bridge/app.py"),
+            .contains("modal deploy providers/modal/bridge/app.py"),
         "{modal:?}"
     );
     assert!(

@@ -618,6 +618,14 @@ pub(super) fn protocol() -> std::collections::BTreeMap<String, String> {
     .collect()
 }
 
+pub(super) type FederationSlot = Arc<std::sync::OnceLock<Arc<sw_federation::Federation>>>;
+
+pub(super) type MachineDurabilitySetup = (
+    sw_family_machines::DurabilityOptions,
+    sw_family_machines::StartupIntentReconcilerSlot,
+    FederationSlot,
+);
+
 /// Builds the machines family's [`sw_family_machines::DurabilityOptions`] and startup intent
 /// reconciler slot, opening the durable write-ahead `allocation-intents` store in `paths.state`
 /// and wiring the daemon clock.
@@ -629,18 +637,33 @@ pub(super) fn machine_durability_options(
     daily_spend: &Arc<sw_compute::DailySpendTracker>,
     inventory_freshness: sw_family_machines::InventoryFreshnessSlot,
     provider_access: Arc<dyn sw_family_machines::ProviderAccessPolicy>,
-) -> Result<
-    (
-        sw_family_machines::DurabilityOptions,
-        sw_family_machines::StartupIntentReconcilerSlot,
-    ),
-    SwdError,
-> {
+) -> Result<MachineDurabilitySetup, SwdError> {
     let intents = Arc::new(
         sw_family_machines::intent::IntentStore::open(paths.state.join("allocation-intents"))
             .map_err(|e| composition_error(e.to_string()))?,
     );
     let slot = Arc::new(std::sync::OnceLock::new());
+    let federation_slot: Arc<std::sync::OnceLock<Arc<sw_federation::Federation>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let liveness_fed = federation_slot.clone();
+    let owner_liveness: sw_family_machines::options::OwnerLivenessOracle =
+        Arc::new(move |owner_daemon, now| {
+            let Some(federation) = liveness_fed.get() else {
+                return sw_family_machines::reap::OwnerLiveness::Unknown;
+            };
+            let Some(link) = federation.links.link(owner_daemon) else {
+                return sw_family_machines::reap::OwnerLiveness::Unknown;
+            };
+            let last_hb = link.last().and_then(|a| a.heartbeat_at.or(Some(a.at)));
+            let draining = link.last().is_some_and(|a| a.meta.draining);
+            let reachable = !draining && link.is_reachable(now);
+            sw_family_machines::reap::OwnerLiveness::from_heartbeat(
+                last_hb,
+                reachable,
+                now,
+                sw_federation::DEFAULT_LIVENESS_THRESHOLD,
+            )
+        });
     let lifecycle_clock = clock.clone();
     Ok((
         sw_family_machines::DurabilityOptions {
@@ -653,9 +676,13 @@ pub(super) fn machine_durability_options(
             startup_reconciler: Some(slot.clone()),
             inventory_freshness: Some(inventory_freshness),
             provider_access: Some(provider_access),
+            // Layer-3 cross-daemon reaping stays fail-closed (designated_reaper=false, empty
+            // scopes & qualifications) until a host/provider is explicitly qualified.
+            owner_liveness: Some(owner_liveness),
             ..sw_family_machines::DurabilityOptions::default()
         },
         slot,
+        federation_slot,
     ))
 }
 

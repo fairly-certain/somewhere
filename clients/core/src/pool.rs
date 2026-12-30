@@ -150,7 +150,9 @@ pub(crate) fn exchange(
         body,
         extra,
     } = *request;
-    if let Err(e) = http::write_request_stream(&mut *stream, method, target, body, extra, keep_alive) {
+    if let Err(e) =
+        http::write_request_stream(&mut *stream, method, target, body, extra, keep_alive)
+    {
         // A write to a pooled connection fails when its peer is gone; it is stale whatever
         // the error, and only a GET or HEAD is ever written to one.
         return Err(if pooled {

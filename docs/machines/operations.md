@@ -143,10 +143,10 @@ to preview a running local machine from a phone, tablet, or colleague over trust
 installing a custom CA:
 - `tailscale-serve` (default, `--scope tailnet`): allocates an HTTPS port on your node's `*.ts.net`
   domain with zero DNS-01 credentials.
-- `dns01-wildcard` (Bundle Protocol 2 provider under `providers/ingress/dns01-wildcard`): serves
+- `dns01-wildcard` (Bundle Protocol 2 provider in `somewhere-providers`): serves
   clean custom-domain wildcard URLs (`https://<machine>.<domain>/` or `https://<service>-<machine>.<domain>/`)
   with automated ACME DNS-01 certificate issuance/renewal and `421` refusal on unknown hosts.
-- `cloudflare-tunnel` (Bundle Protocol 2 provider under `providers/ingress/cloudflare-tunnel`,
+- `cloudflare-tunnel` (Bundle Protocol 2 provider in `somewhere-providers`,
   `--scope public`): exposes temporary public HTTPS previews via `cloudflared` quick or named tunnels.
 
 Each share runs behind a dedicated `swd` loopback forwarder that enforces the share's TTL (1 minute

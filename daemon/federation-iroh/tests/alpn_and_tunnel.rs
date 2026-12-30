@@ -404,7 +404,9 @@ async fn iroh_peer_transport_delivers_ordered_presleep_wake_and_replication_with
         &[Role::Authority, Role::Catalogue],
     );
     receiver.record_peer("presleep-sender", &sender_peer).await;
-    sender.record_peer("presleep-receiver", &receiver_peer).await;
+    sender
+        .record_peer("presleep-receiver", &receiver_peer)
+        .await;
 
     let conn = sender
         .carrier()
@@ -424,9 +426,10 @@ async fn iroh_peer_transport_delivers_ordered_presleep_wake_and_replication_with
     assert_eq!(tx.identity().daemon_id, receiver_daemon_id);
 
     // Register outbound PeerTransport on sender; identity check verifies iroh:<endpoint_id>.
-    sender
-        .federation
-        .register_peer_transport(&receiver_daemon_id, Arc::clone(&tx) as Arc<dyn PeerTransport>);
+    sender.federation.register_peer_transport(
+        &receiver_daemon_id,
+        Arc::clone(&tx) as Arc<dyn PeerTransport>,
+    );
     assert!(sender.federation.has_transport_seam());
     let resolved = sender
         .federation
@@ -487,12 +490,7 @@ async fn iroh_peer_transport_delivers_ordered_presleep_wake_and_replication_with
     assert!(!hello.draining);
 
     let snap = client
-        .snapshot(
-            None,
-            0,
-            sw_federation::sync::BYTES,
-            Duration::from_secs(5),
-        )
+        .snapshot(None, 0, sw_federation::sync::BYTES, Duration::from_secs(5))
         .await
         .expect("TransportPeerClient::snapshot over iroh");
     assert_eq!(snap.origin.to_string(), receiver_daemon_id);

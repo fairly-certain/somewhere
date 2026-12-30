@@ -5,8 +5,10 @@
 //! 2. Valid parseable `metadata["sw.lease_until"]` (RFC 3339 or Unix epoch seconds) and
 //!    `now > lease_until`.
 //! 3. Valid `metadata["sw.owner_daemon"]` naming a daemon that is NOT healthy/live.
-//! 4. This daemon is the elected HRW primary for the resource's `account_scope`.
-//! 5. Fresh live verification (`max_age=0`) with no unhandled [`RecordedClockGap`] since verify.
+//! 4. This daemon is a designated Layer-3 reaper host and the provider instance satisfies
+//!    [`ProviderReapQualification`] (verified account identity, observable lease renewal,
+//!    and conditional mutation fencing).
+//! 5. Fresh live verification (`max_age=0`) with no unhandled [`sw_kernel_types::RecordedClockGap`] since verify.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,19 +21,26 @@ use sw_compute::{
     InstanceId, Inventory, InventoryQuery, LifecycleAction, OperationContext, ReapAction, Resource,
     ResourceGeneration, TransitionRequest, reason as prov,
 };
-use sw_kernel_types::{EffectCall, EffectError, RecordedClockGap};
+use sw_kernel_types::{EffectCall, EffectError};
 use sw_verb::schemars::JsonSchema;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
 use crate::RegisterError;
 use crate::handlers::{Instances, PostDelete, Served, refused};
 use crate::idle::ActivitySource;
+use crate::options::{DurabilityOptions, OwnerLivenessOracle};
 use crate::reason;
-use crate::row::{MachineRef, MachineRow, WireInstanceId};
+use crate::row::{MachineRef, WireInstanceId};
 use crate::verb::{Failure, ran};
 
 mod local;
+mod policy;
 pub(crate) use local::ReapWitness;
+use policy::meta_non_empty;
+pub use policy::{
+    OwnerLiveness, ProviderReapQualification, ReapCandidate, ReapDecision, ReapPolicyContext,
+    ReapSkipReason, evaluate_reap_candidate, parse_lease_until, parse_reap_action,
+};
 
 /// Durable audit capability name for cross-daemon expired-lease reaping.
 pub const REAP: &str = sw_names::MACHINE_REAP_V1;
@@ -49,191 +58,6 @@ pub const DEFAULT_OWNER_LIVENESS_GRACE: SignedDuration = SignedDuration::from_se
 pub const DEFAULT_LEASE_EXPIRY_GRACE: SignedDuration = SignedDuration::from_secs(60);
 
 const TIMEOUT: SignedDuration = SignedDuration::from_mins(15);
-
-/// Observed liveness of the daemon named by `metadata["sw.owner_daemon"]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum OwnerLiveness {
-    Healthy {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_heartbeat: Option<Timestamp>,
-    },
-    Dead {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_heartbeat: Option<Timestamp>,
-    },
-}
-
-impl OwnerLiveness {
-    /// Classifies an owner daemon's liveness from its last heartbeat, reachability, `now`, and `grace`.
-    pub fn from_heartbeat(
-        last_heartbeat: Option<Timestamp>,
-        reachable: bool,
-        now: Timestamp,
-        grace: SignedDuration,
-    ) -> Self {
-        if reachable && last_heartbeat.is_some_and(|hb| now.duration_since(hb) <= grace) {
-            Self::Healthy { last_heartbeat }
-        } else {
-            Self::Dead { last_heartbeat }
-        }
-    }
-
-    pub fn is_healthy(&self) -> bool {
-        matches!(self, Self::Healthy { .. })
-    }
-}
-
-/// Candidate machine evaluated against the cross-daemon reap eligibility policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReapCandidate {
-    pub machine: String,
-    pub provider_instance: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_scope: Option<String>,
-    #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified_live_at: Option<Timestamp>,
-}
-
-impl ReapCandidate {
-    pub fn from_row(
-        row: &MachineRow,
-        account_scope: Option<String>,
-        verified_live_at: Option<Timestamp>,
-    ) -> Self {
-        Self {
-            machine: row.machine.clone(),
-            provider_instance: row.provider_instance.clone(),
-            account_scope,
-            metadata: row.metadata.clone(),
-            verified_live_at,
-        }
-    }
-
-    pub fn resolved_account_scope(&self) -> Option<&str> {
-        meta_non_empty(&self.metadata, META_ACCOUNT_SCOPE).or_else(|| {
-            self.account_scope
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-    }
-}
-
-/// Evaluation inputs supplied by the calling daemon for [`evaluate_reap_candidate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReapPolicyContext {
-    pub self_daemon_id: String,
-    pub now: Timestamp,
-    pub elected_primary_daemon: Option<String>,
-    pub owner_liveness: OwnerLiveness,
-    pub clock_gaps_since_verify: Vec<RecordedClockGap>,
-    /// Coyote-time grace past `lease_until` before a candidate is considered expired.
-    pub lease_expiry_grace: SignedDuration,
-}
-
-/// Why a candidate was skipped instead of reaped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReapSkipReason {
-    Unmanaged,
-    MissingLeaseUntil,
-    InvalidLeaseUntil,
-    LeaseNotExpired,
-    MissingOwnerDaemon,
-    OwnerDaemonHealthy,
-    MissingAccountScope,
-    NotPrimaryForScope,
-    NotVerifiedLive,
-    ClockGapDetected,
-}
-
-/// Auditable output of [`evaluate_reap_candidate`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", content = "detail", rename_all = "snake_case")]
-pub enum ReapDecision {
-    Reap(ReapAction),
-    Skip(ReapSkipReason),
-}
-
-impl ReapDecision {
-    pub fn action(&self) -> Option<ReapAction> {
-        match self {
-            Self::Reap(action) => Some(*action),
-            Self::Skip(_) => None,
-        }
-    }
-}
-
-fn meta_non_empty<'a>(metadata: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    metadata
-        .get(key)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-}
-
-/// Parses `forge.lease_until` as either integer Unix epoch seconds or an RFC 3339 timestamp.
-pub fn parse_lease_until(raw: &str) -> Option<Timestamp> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(epoch_secs) = trimmed.parse::<i64>() {
-        return Timestamp::from_second(epoch_secs).ok();
-    }
-    trimmed.parse::<Timestamp>().ok()
-}
-
-/// Parses `metadata["sw.reap_action"]` (`"stop"` default, `"delete"` when `"delete"`).
-pub fn parse_reap_action(metadata: &BTreeMap<String, String>) -> ReapAction {
-    metadata
-        .get(META_REAP_ACTION)
-        .and_then(|raw| ReapAction::parse(raw))
-        .unwrap_or(ReapAction::Stop)
-}
-
-/// Pure, auditable evaluation of all five cross-daemon reap safety guards.
-pub fn evaluate_reap_candidate(candidate: &ReapCandidate, ctx: &ReapPolicyContext) -> ReapDecision {
-    if meta_non_empty(&candidate.metadata, META_MANAGED) != Some("true") {
-        return ReapDecision::Skip(ReapSkipReason::Unmanaged);
-    }
-    let Some(raw_lease) = meta_non_empty(&candidate.metadata, META_LEASE_UNTIL) else {
-        return ReapDecision::Skip(ReapSkipReason::MissingLeaseUntil);
-    };
-    let Some(lease_until) = parse_lease_until(raw_lease) else {
-        return ReapDecision::Skip(ReapSkipReason::InvalidLeaseUntil);
-    };
-    let grace = ctx.lease_expiry_grace.max(SignedDuration::ZERO);
-    let reap_after = lease_until.checked_add(grace).unwrap_or(Timestamp::MAX);
-    if ctx.now <= reap_after {
-        return ReapDecision::Skip(ReapSkipReason::LeaseNotExpired);
-    }
-    let Some(owner_daemon) = meta_non_empty(&candidate.metadata, META_OWNER_DAEMON) else {
-        return ReapDecision::Skip(ReapSkipReason::MissingOwnerDaemon);
-    };
-    if owner_daemon == ctx.self_daemon_id || ctx.owner_liveness.is_healthy() {
-        return ReapDecision::Skip(ReapSkipReason::OwnerDaemonHealthy);
-    }
-    if candidate.resolved_account_scope().is_none() {
-        return ReapDecision::Skip(ReapSkipReason::MissingAccountScope);
-    }
-    if ctx.elected_primary_daemon.as_deref() != Some(ctx.self_daemon_id.as_str()) {
-        return ReapDecision::Skip(ReapSkipReason::NotPrimaryForScope);
-    }
-    let Some(verified_at) = candidate.verified_live_at else {
-        return ReapDecision::Skip(ReapSkipReason::NotVerifiedLive);
-    };
-    if ctx
-        .clock_gaps_since_verify
-        .iter()
-        .any(|g| g.at >= verified_at)
-    {
-        return ReapDecision::Skip(ReapSkipReason::ClockGapDetected);
-    }
-    ReapDecision::Reap(parse_reap_action(&candidate.metadata))
-}
 
 /// Input arguments for `machine.reap.v1`.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -298,6 +122,10 @@ fn stop_req(machine: &str, generation: Option<ResourceGeneration>) -> Transition
 pub(crate) struct Reap {
     instances: Arc<Instances>,
     activity: Arc<dyn ActivitySource>,
+    designated_reaper: bool,
+    designated_reaper_scopes: std::collections::BTreeSet<String>,
+    qualifications: BTreeMap<InstanceId, ProviderReapQualification>,
+    owner_liveness: Option<OwnerLivenessOracle>,
 }
 
 impl Reap {
@@ -362,7 +190,7 @@ impl Verb for Reap {
     fn describe() -> Described {
         Described::new(
             "Verify an expired-lease orphan live and reap it (stop or delete) with a durable audit receipt.",
-            "Never directly: called by the elected HRW primary daemon when an owning peer misses heartbeats past its liveness grace and a managed machine's lease has expired.",
+            "Never directly: called by a designated Layer-3 reaper host for a qualified provider when an owning peer misses heartbeats past its liveness grace and a managed machine's lease has expired.",
         )
         .example(json!({
             "machine": "cloud/sandbox-1",
@@ -431,6 +259,69 @@ impl Verb for Reap {
             .clone()
             .ok_or_else(|| unknown(format!("the {id} instance keeps no inventory")))?;
         if !input.local_ttl {
+            if !self.designated_reaper
+                || (!self.designated_reaper_scopes.is_empty()
+                    && !self.designated_reaper_scopes.contains(&account_scope))
+            {
+                return Err(refused(
+                    prov::SW_PROVIDER_ACTION_UNSUPPORTED,
+                    format!(
+                        "refusing cross-daemon reap of {id}/{}: this daemon is not designated for account_scope {account_scope:?}",
+                        name.name
+                    ),
+                )
+                .into());
+            }
+            let qual = self.qualifications.get(&id).copied().unwrap_or_default();
+            if !qual.is_qualified() {
+                return Err(refused(
+                    prov::SW_PROVIDER_ACTION_UNSUPPORTED,
+                    format!(
+                        "refusing cross-daemon reap of {id}/{}: provider instance {id} is not Layer-3 qualified (verified_account_identity={}, observable_lease_renewal={}, conditional_mutation_fencing={})",
+                        name.name,
+                        qual.verified_account_identity,
+                        qual.observable_lease_renewal,
+                        qual.conditional_mutation_fencing,
+                    ),
+                )
+                .into());
+            }
+            if input.resource_generation.is_none() {
+                return Err(refused(
+                    prov::SW_PROVIDER_ACTION_UNSUPPORTED,
+                    format!(
+                        "refusing cross-daemon reap of {id}/{}: resource_generation is required for fenced mutation",
+                        name.name
+                    ),
+                )
+                .into());
+            }
+            let Some(liveness_oracle) = self.owner_liveness.as_ref() else {
+                return Err(refused(
+                    prov::SW_PROVIDER_ACTION_UNSUPPORTED,
+                    format!(
+                        "refusing cross-daemon reap of {id}/{}: owner_liveness oracle is not configured",
+                        name.name
+                    ),
+                )
+                .into());
+            };
+            let check_now = self
+                .instances
+                .daemon
+                .get()
+                .map_or(Timestamp::UNIX_EPOCH, |d| d.now());
+            let liveness = liveness_oracle(&owner_daemon, check_now);
+            if !liveness.is_confirmed_dead() {
+                return Err(refused(
+                    prov::SW_PROVIDER_TARGET_CHANGED,
+                    format!(
+                        "refusing cross-daemon reap of {id}/{}: owner {owner_daemon} is not confirmed dead ({liveness:?})",
+                        name.name
+                    ),
+                )
+                .into());
+            }
             if action == ReapAction::Stop && served.lifecycle.is_none() {
                 return Err(unknown(format!("the {id} instance transitions no machines")).into());
             }
@@ -535,6 +426,8 @@ impl Verb for Reap {
                         action,
                         owner_daemon: &owner_daemon,
                         account_scope: &account_scope,
+                        expected_generation: input.resource_generation,
+                        owner_liveness: self.owner_liveness.as_ref(),
                         now,
                         resource,
                         reverified_after_clock_gap,
@@ -548,6 +441,7 @@ impl Verb for Reap {
                     served,
                     witness,
                     self.activity.as_ref(),
+                    self.owner_liveness.as_ref(),
                     now,
                     |w| {
                         self.instances.stage_pending_context_aliases(
@@ -622,10 +516,15 @@ pub(crate) fn register(
     composer: &mut Composer,
     instances: &Arc<Instances>,
     activity: Arc<dyn ActivitySource>,
+    durability: &DurabilityOptions,
 ) -> Result<(), RegisterError> {
     let verb = Reap {
         instances: instances.clone(),
         activity,
+        designated_reaper: durability.designated_reaper,
+        designated_reaper_scopes: durability.designated_reaper_scopes.clone(),
+        qualifications: durability.provider_reap_qualifications.clone(),
+        owner_liveness: durability.owner_liveness.clone(),
     };
     let host = instances.host.as_str();
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
@@ -673,7 +572,9 @@ mod tests {
         ReapPolicyContext {
             self_daemon_id: "dmn_workstation".into(),
             now,
-            elected_primary_daemon: Some("dmn_workstation".into()),
+            designated_reaper: true,
+            designated_reaper_scopes: std::collections::BTreeSet::new(),
+            provider_qualification: ProviderReapQualification::qualified(),
             owner_liveness: OwnerLiveness::Dead {
                 last_heartbeat: Some(ts(100)),
             },
@@ -734,14 +635,74 @@ mod tests {
             ReapDecision::Skip(ReapSkipReason::OwnerDaemonHealthy)
         );
 
-        let non_primary = ReapPolicyContext {
-            elected_primary_daemon: Some("dmn_other".into()),
+        let non_designated = ReapPolicyContext {
+            designated_reaper: false,
             ..ctx(now)
         };
         assert_eq!(
-            evaluate_reap_candidate(&candidate(&expired, Some("delete")), &non_primary),
-            ReapDecision::Skip(ReapSkipReason::NotPrimaryForScope)
+            evaluate_reap_candidate(&candidate(&expired, Some("delete")), &non_designated),
+            ReapDecision::Skip(ReapSkipReason::NotDesignatedReaper)
         );
+
+        let wrong_scope = ReapPolicyContext {
+            designated_reaper_scopes: ["sha256:other-scope".to_owned()].into(),
+            ..ctx(now)
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&candidate(&expired, Some("delete")), &wrong_scope),
+            ReapDecision::Skip(ReapSkipReason::NotDesignatedReaper)
+        );
+
+        let right_scope = ReapPolicyContext {
+            designated_reaper_scopes: ["sha256:scope-a".to_owned()].into(),
+            ..ctx(now)
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&candidate(&expired, Some("delete")), &right_scope),
+            ReapDecision::Reap(ReapAction::Delete)
+        );
+
+        // Unheard peer (last_heartbeat: None) fails closed as Unknown, never Dead.
+        assert_eq!(
+            OwnerLiveness::from_heartbeat(None, false, now, DEFAULT_OWNER_LIVENESS_GRACE),
+            OwnerLiveness::Unknown
+        );
+        let unknown_owner = ReapPolicyContext {
+            owner_liveness: OwnerLiveness::Unknown,
+            ..ctx(now)
+        };
+        assert_eq!(
+            evaluate_reap_candidate(&candidate(&expired, Some("delete")), &unknown_owner),
+            ReapDecision::Skip(ReapSkipReason::OwnerLivenessUnknown)
+        );
+
+        for unqualified in [
+            ProviderReapQualification::default(),
+            ProviderReapQualification {
+                verified_account_identity: false,
+                observable_lease_renewal: true,
+                conditional_mutation_fencing: true,
+            },
+            ProviderReapQualification {
+                verified_account_identity: true,
+                observable_lease_renewal: false,
+                conditional_mutation_fencing: true,
+            },
+            ProviderReapQualification {
+                verified_account_identity: true,
+                observable_lease_renewal: true,
+                conditional_mutation_fencing: false,
+            },
+        ] {
+            let unqual_ctx = ReapPolicyContext {
+                provider_qualification: unqualified,
+                ..ctx(now)
+            };
+            assert_eq!(
+                evaluate_reap_candidate(&candidate(&expired, Some("delete")), &unqual_ctx),
+                ReapDecision::Skip(ReapSkipReason::ProviderNotQualified)
+            );
+        }
 
         let mut unverified = candidate(&expired, Some("delete"));
         unverified.verified_live_at = None;
@@ -751,7 +712,7 @@ mod tests {
         );
 
         let gap_ctx = ReapPolicyContext {
-            clock_gaps_since_verify: vec![RecordedClockGap {
+            clock_gaps_since_verify: vec![sw_kernel_types::RecordedClockGap {
                 at: ts(200),
                 gap: ClockGap::Slept(SignedDuration::from_secs(120)),
             }],

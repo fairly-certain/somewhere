@@ -21,11 +21,12 @@ use sw_compute::{
     ResourceId, TransitionReceipt, TransitionRequest,
 };
 use sw_core::{Composer, Daemon, DriverConfig, Follow, Open, Started, driver};
+use sw_family_machines::reap::ProviderReapQualification;
 use sw_family_machines::{
-    ContextOptions, DEFAULT_LEASE_EXPIRY_GRACE, DEFAULT_OWNER_LIVENESS_GRACE, FreshnessHandles,
+    ContextOptions, DEFAULT_LEASE_EXPIRY_GRACE, DEFAULT_OWNER_LIVENESS_GRACE, DurabilityOptions,
     META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED, META_OWNER_DAEMON, META_REAP_ACTION,
     OwnerLiveness, REAP, ReapCandidate, ReapDecision, ReapPolicyContext, ReapSkipReason, Settings,
-    evaluate_reap_candidate, register_with_freshness,
+    evaluate_reap_candidate, register_with_durability,
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
@@ -258,15 +259,27 @@ impl Allocator for ReapTestCloud {
 fn open_reap_daemon(
     provider: &Arc<ReapTestCloud>,
     start_ts: Timestamp,
-) -> (
-    tempfile::TempDir,
-    Daemon,
-    Arc<ManualClock>,
-    FreshnessHandles,
-) {
+) -> (tempfile::TempDir, Daemon, Arc<ManualClock>) {
+    open_reap_daemon_with(
+        provider,
+        start_ts,
+        true,
+        ProviderReapQualification::qualified(),
+        Some(Arc::new(|_, _| OwnerLiveness::Dead {
+            last_heartbeat: Some(Timestamp::UNIX_EPOCH),
+        })),
+    )
+}
+
+fn open_reap_daemon_with(
+    provider: &Arc<ReapTestCloud>,
+    start_ts: Timestamp,
+    designated_reaper: bool,
+    qualification: ProviderReapQualification,
+    owner_liveness: Option<sw_family_machines::options::OwnerLivenessOracle>,
+) -> (tempfile::TempDir, Daemon, Arc<ManualClock>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = Arc::new(ManualClock::new(start_ts));
-    let handles = FreshnessHandles::new();
     let factory = Factory {
         kind: ProviderKind::new("cloud").expect("kind"),
         schema: SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema"),
@@ -290,7 +303,7 @@ fn open_reap_daemon(
 
     let mut composer = Composer::new();
     composer.instance(inst);
-    register_with_freshness(
+    register_with_durability(
         &mut composer,
         &Settings {
             host: "workstation".into(),
@@ -306,7 +319,13 @@ fn open_reap_daemon(
             hostdir: None,
         },
         &ContextOptions::default(),
-        handles.clone(),
+        &DurabilityOptions {
+            designated_reaper,
+            provider_reap_qualifications: [(InstanceId::new("cloud").expect("id"), qualification)]
+                .into(),
+            owner_liveness,
+            ..DurabilityOptions::default()
+        },
     )
     .expect("register");
     let composition = composer.compose(1).expect("compose");
@@ -348,7 +367,7 @@ fn open_reap_daemon(
         },
     )
     .expect("open");
-    (dir, daemon, clock, handles)
+    (dir, daemon, clock)
 }
 
 async fn submit_and_wait(
@@ -432,7 +451,7 @@ async fn machine_reap_v1_verifies_live_deletes_records_audit_and_tombstones_stal
 
     // stale_delete=true proves DeletionTombstones suppresses stale cloud inventory after reap!
     let provider = ReapTestCloud::new(vec![expired_sbx, active_sbx, unmanaged_sbx], true);
-    let (_dir, daemon, _clock, handles) = open_reap_daemon(&provider, t0);
+    let (_dir, daemon, _clock) = open_reap_daemon(&provider, t0);
 
     // 1. Unmanaged sandbox is refused with zero destructive calls.
     let (_, unmanaged_state) = submit_and_wait(
@@ -444,7 +463,8 @@ async fn machine_reap_v1_verifies_live_deletes_records_audit_and_tombstones_stal
             "owner_daemon": "dmn_laptop",
             "lease_until": expired_lease,
             "reap_action": "delete",
-            "account_scope": scope
+            "account_scope": scope,
+            "resource_generation": 1
         }),
     )
     .await;
@@ -464,7 +484,8 @@ async fn machine_reap_v1_verifies_live_deletes_records_audit_and_tombstones_stal
             "owner_daemon": "dmn_laptop",
             "lease_until": active_lease,
             "reap_action": "delete",
-            "account_scope": scope
+            "account_scope": scope,
+            "resource_generation": 1
         }),
     )
     .await;
@@ -485,7 +506,8 @@ async fn machine_reap_v1_verifies_live_deletes_records_audit_and_tombstones_stal
             "owner_daemon": "dmn_laptop",
             "lease_until": expired_lease,
             "reap_action": "delete",
-            "account_scope": scope
+            "account_scope": scope,
+            "resource_generation": 1
         }),
     )
     .await;
@@ -525,7 +547,6 @@ async fn machine_reap_v1_verifies_live_deletes_records_audit_and_tombstones_stal
     assert_eq!(output["already_absent"], false);
 
     // Deletion tombstone suppresses stale cloud listing on immediate inventory.observe.v1!
-    assert!(handles.tombstones.is_suppressed("cloud", "sbx-orphan", t0));
     let (_, obs_state) = submit_and_wait(
         &daemon,
         "obs-after-reap",
@@ -581,7 +602,7 @@ async fn machine_reap_v1_re_verifies_after_clock_gap_and_refuses_renewed_lease()
         ]),
     );
     let provider = ReapTestCloud::new(vec![orphan], false);
-    let (_dir, daemon, clock, _handles) = open_reap_daemon(&provider, t0);
+    let (_dir, daemon, clock) = open_reap_daemon(&provider, t0);
 
     // During the first live verify, simulate a 3-minute host sleep (`clock.doze`) so the kernel
     // records a real `ClockGap::Slept`, while the sandbox's lease is renewed upstream.
@@ -597,7 +618,8 @@ async fn machine_reap_v1_re_verifies_after_clock_gap_and_refuses_renewed_lease()
             "owner_daemon": "dmn_laptop",
             "lease_until": expired_lease,
             "reap_action": "delete",
-            "account_scope": scope
+            "account_scope": scope,
+            "resource_generation": 1
         }),
     )
     .await;
@@ -650,7 +672,9 @@ fn evaluate_reap_candidate_policy_handles_row_conversion_and_guards() {
     let dead_ctx = ReapPolicyContext {
         self_daemon_id: "dmn_ws".into(),
         now: t0,
-        elected_primary_daemon: Some("dmn_ws".into()),
+        designated_reaper: true,
+        designated_reaper_scopes: std::collections::BTreeSet::new(),
+        provider_qualification: ProviderReapQualification::qualified(),
         owner_liveness: OwnerLiveness::from_heartbeat(
             Some(t0 - DEFAULT_OWNER_LIVENESS_GRACE - SignedDuration::from_secs(5)),
             false,
@@ -685,4 +709,135 @@ fn evaluate_reap_candidate_policy_handles_row_conversion_and_guards() {
         evaluate_reap_candidate(&candidate, &gap_ctx),
         ReapDecision::Skip(ReapSkipReason::ClockGapDetected)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_reap_v1_refuses_non_designated_and_unqualified_cross_daemon_reap() {
+    let t0: Timestamp = "2026-11-26T10:10:00Z".parse().expect("ts");
+    let expired_lease = "2026-11-26T10:05:00Z";
+    let scope = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let orphan = sandbox(
+        "sbx-unqual",
+        MachineState::Running,
+        BTreeMap::from([
+            (META_MANAGED.into(), "true".into()),
+            (META_OWNER_DAEMON.into(), "dmn_laptop".into()),
+            (META_ACCOUNT_SCOPE.into(), scope.into()),
+            (META_LEASE_UNTIL.into(), expired_lease.into()),
+            (META_REAP_ACTION.into(), "delete".into()),
+        ]),
+    );
+
+    for (label, designated, qual) in [
+        (
+            "non-designated",
+            false,
+            ProviderReapQualification::qualified(),
+        ),
+        (
+            "unqualified-default",
+            true,
+            ProviderReapQualification::default(),
+        ),
+        (
+            "missing-fencing",
+            true,
+            ProviderReapQualification {
+                verified_account_identity: true,
+                observable_lease_renewal: true,
+                conditional_mutation_fencing: false,
+            },
+        ),
+    ] {
+        let dead: Option<sw_family_machines::options::OwnerLivenessOracle> =
+            Some(Arc::new(|_, _| OwnerLiveness::Dead {
+                last_heartbeat: Some(Timestamp::UNIX_EPOCH),
+            }));
+        let provider = ReapTestCloud::new(vec![orphan.clone()], false);
+        let (_dir, daemon, _clock) = open_reap_daemon_with(&provider, t0, designated, qual, dead);
+        let (_, state) = submit_and_wait(
+            &daemon,
+            label,
+            REAP,
+            json!({
+                "machine": "cloud/sbx-unqual",
+                "owner_daemon": "dmn_laptop",
+                "lease_until": expired_lease,
+                "reap_action": "delete",
+                "account_scope": scope,
+                "resource_generation": 1
+            }),
+        )
+        .await;
+        assert!(
+            matches!(state, OperationState::Settled(Terminal::Failed(_))),
+            "{label} must fail closed, got {state:?}"
+        );
+        assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 0, "{label}");
+        daemon.stop();
+    }
+
+    // Missing resource_generation, missing owner_liveness oracle, and live owner must all fail closed.
+    for (label, oracle, args) in [
+        (
+            "missing-generation",
+            Some(Arc::new(|_: &str, _: Timestamp| OwnerLiveness::Dead {
+                last_heartbeat: Some(Timestamp::UNIX_EPOCH),
+            })
+                as sw_family_machines::options::OwnerLivenessOracle),
+            json!({
+                "machine": "cloud/sbx-unqual",
+                "owner_daemon": "dmn_laptop",
+                "lease_until": expired_lease,
+                "reap_action": "delete",
+                "account_scope": scope
+            }),
+        ),
+        (
+            "missing-oracle",
+            None,
+            json!({
+                "machine": "cloud/sbx-unqual",
+                "owner_daemon": "dmn_laptop",
+                "lease_until": expired_lease,
+                "reap_action": "delete",
+                "account_scope": scope,
+                "resource_generation": 1
+            }),
+        ),
+        (
+            "live-owner",
+            Some(
+                Arc::new(move |_: &str, _: Timestamp| OwnerLiveness::Healthy {
+                    last_heartbeat: Some(t0),
+                }) as sw_family_machines::options::OwnerLivenessOracle,
+            ),
+            json!({
+                "machine": "cloud/sbx-unqual",
+                "owner_daemon": "dmn_laptop",
+                "lease_until": expired_lease,
+                "reap_action": "delete",
+                "account_scope": scope,
+                "resource_generation": 1
+            }),
+        ),
+    ] {
+        let provider = ReapTestCloud::new(vec![orphan.clone()], false);
+        let (_dir, daemon, _clock) = open_reap_daemon_with(
+            &provider,
+            t0,
+            true,
+            ProviderReapQualification::qualified(),
+            oracle,
+        );
+        let (_, state) = submit_and_wait(&daemon, label, REAP, args).await;
+        assert!(
+            matches!(state, OperationState::Settled(Terminal::Failed(_))),
+            "{label} must fail closed, got {state:?}"
+        );
+        assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 0, "{label}");
+        daemon.stop();
+    }
 }

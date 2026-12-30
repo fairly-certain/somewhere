@@ -139,6 +139,14 @@ pub const KERNEL_DAEMON_REVOKE_V1: &str = "kernel.daemon.revoke.v1";
 pub const KERNEL_DELEGATION_GRANT_V1: &str = "kernel.delegation.grant.v1";
 /// Record a proxy: one Intent a daemon carries for a person to the daemon that owns what it acts on, or a composite's child it carries there.
 pub const KERNEL_DELEGATION_PROXY_V1: &str = "kernel.delegation.proxy.v1";
+/// Drain a module: refuse new Intents while its Operations in flight finish.
+pub const KERNEL_MODULE_DRAIN_V1: &str = "kernel.module.drain.v1";
+/// Start a bundle's module: resolve, start its host and register its capabilities.
+pub const KERNEL_MODULE_START_V1: &str = "kernel.module.start.v1";
+/// Stop a module: release its host once nothing in flight needs it.
+pub const KERNEL_MODULE_STOP_V1: &str = "kernel.module.stop.v1";
+/// Unload a module's registrations once nothing in flight retains them.
+pub const KERNEL_MODULE_UNINSTALL_V1: &str = "kernel.module.uninstall.v1";
 /// Upgrade or roll back an installed bundle generation with signature verification, conformance gating, in-flight drain, and health-probed hot-swap.
 pub const KERNEL_MODULE_UPGRADE_V1: &str = "kernel.module.upgrade.v1";
 /// Abandon an Operation in flight, stating what is left behind.
@@ -481,6 +489,10 @@ pub const ALL: &[&str] = &[
     KERNEL_DAEMON_REVOKE_V1,
     KERNEL_DELEGATION_GRANT_V1,
     KERNEL_DELEGATION_PROXY_V1,
+    KERNEL_MODULE_DRAIN_V1,
+    KERNEL_MODULE_START_V1,
+    KERNEL_MODULE_STOP_V1,
+    KERNEL_MODULE_UNINSTALL_V1,
     KERNEL_MODULE_UPGRADE_V1,
     KERNEL_OPERATION_ABANDON_V1,
     KERNEL_OPERATION_ANSWER_V1,

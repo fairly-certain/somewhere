@@ -545,7 +545,12 @@ mod tests {
         let wire = String::from_utf8(buf).unwrap();
         let (head, body) = wire.split_once("\r\n\r\n").unwrap();
         assert_eq!(body, "{\"ok\":true}");
-        assert_eq!(head.to_ascii_lowercase().matches("x-sw-client-key-id").count(), 1);
+        assert_eq!(
+            head.to_ascii_lowercase()
+                .matches("x-sw-client-key-id")
+                .count(),
+            1
+        );
         assert!(wire.contains("X-Sw-Client-Key-Id: p256:abc\r\n"));
         assert!(wire.contains("X-Signed-For: POST /v1/intents?x=1\r\n"));
         assert!(!head.contains("spoof"));

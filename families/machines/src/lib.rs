@@ -644,7 +644,7 @@ fn register_all(
         forward::register(composer, &instances, settings.forwarder.clone())?;
         url::register(composer, &instances, durability.preview_urls.as_ref())?;
         resize::register(composer, &instances, settings.resizer.clone())?;
-        reap::register(composer, &instances, lease_activity.clone())?;
+        reap::register(composer, &instances, lease_activity.clone(), durability)?;
     }
     if let Some(registrar) = settings.hostdir.as_ref() {
         enroll::register(composer, Some(&instances), registrar.clone())?;

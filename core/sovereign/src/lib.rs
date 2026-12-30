@@ -345,12 +345,13 @@ pub fn load_or_create_secret_key(path: &Path) -> Result<SecretKey, SovereignErro
             source,
         })?;
         let len = bytes.len();
-        let raw: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| SovereignError::InvalidSecretKeyLength {
-                path: path.to_path_buf(),
-                len,
-            })?;
+        let raw: [u8; 32] =
+            bytes
+                .try_into()
+                .map_err(|_| SovereignError::InvalidSecretKeyLength {
+                    path: path.to_path_buf(),
+                    len,
+                })?;
         return Ok(SecretKey::from_bytes(&raw));
     }
 
@@ -381,11 +382,16 @@ pub fn load_or_create_secret_key(path: &Path) -> Result<SecretKey, SovereignErro
         clippy::disallowed_methods,
         reason = "home(files): sovereign secret key uses 0600 create_new + fsync + rename without pulling sw-store/rusqlite into sw-sovereign"
     )]
-    let mut file = options.open(&tmp).map_err(|source| SovereignError::SecretKeyIo {
-        path: tmp.clone(),
-        source,
-    })?;
-    if let Err(source) = file.write_all(&key.to_bytes()).and_then(|()| file.sync_all()) {
+    let mut file = options
+        .open(&tmp)
+        .map_err(|source| SovereignError::SecretKeyIo {
+            path: tmp.clone(),
+            source,
+        })?;
+    if let Err(source) = file
+        .write_all(&key.to_bytes())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         if let Err(rm_err) = std::fs::remove_file(&tmp) {
             drop(rm_err);

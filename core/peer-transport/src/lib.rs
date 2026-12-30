@@ -102,7 +102,10 @@ impl fmt::Debug for PeerStream {
 /// Authenticated transport speaking peer routes to one remote daemon.
 pub trait PeerTransport: Send + Sync + fmt::Debug {
     /// Executes a request and returns its buffered status, headers, and body.
-    fn exchange<'a>(&'a self, req: PeerRequest) -> EffectFuture<'a, Result<PeerResponse, EffectError>>;
+    fn exchange<'a>(
+        &'a self,
+        req: PeerRequest,
+    ) -> EffectFuture<'a, Result<PeerResponse, EffectError>>;
 
     /// Executes a request and returns its status, headers, and unread streaming body.
     fn exchange_stream<'a>(
@@ -122,7 +125,10 @@ pub trait PeerTransport: Send + Sync + fmt::Debug {
 }
 
 impl<T: PeerTransport + ?Sized> PeerTransport for Arc<T> {
-    fn exchange<'a>(&'a self, req: PeerRequest) -> EffectFuture<'a, Result<PeerResponse, EffectError>> {
+    fn exchange<'a>(
+        &'a self,
+        req: PeerRequest,
+    ) -> EffectFuture<'a, Result<PeerResponse, EffectError>> {
         (**self).exchange(req)
     }
 

@@ -94,7 +94,10 @@ impl Replica {
                 refused(
                     Code::Failed,
                     reason::SW_REPLICA_SNAPSHOT,
-                    format!("{} sent negative generation for {}", self.origin, generation.id),
+                    format!(
+                        "{} sent negative generation for {}",
+                        self.origin, generation.id
+                    ),
                 )
             })?;
             let floor = staged
@@ -105,11 +108,7 @@ impl Replica {
                 .unwrap_or(0);
             if gen_u64 < floor {
                 self.position = Position::Unplaced;
-                return Err(self.stale(
-                    &format!("resource {}", generation.id),
-                    floor,
-                    gen_u64,
-                ));
+                return Err(self.stale(&format!("resource {}", generation.id), floor, gen_u64));
             }
             staged.generations.insert(generation.id.clone(), gen_u64);
         }

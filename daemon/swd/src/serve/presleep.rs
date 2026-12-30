@@ -390,33 +390,19 @@ mod tests {
 
     #[tokio::test]
     async fn drive_marks_draining_on_sleep_and_clears_it_on_wake() {
-        let (fed, own) = federation();
+        let (fed, _own) = federation();
         assert!(!fed.is_draining());
 
         run(&fed, vec![sleep()]).await;
         assert!(fed.is_draining());
-        let entry = fed
-            .crdt_state(&sw_federation::presleep::lifecycle_key(&own))
-            .expect("the draining delta is in the CRDT");
-        assert_eq!(entry.state, sw_federation::presleep::STATE_DRAINING);
-        assert_eq!(entry.provider_generation, fed.own_epoch());
 
         run(&fed, vec![SleepEvent::Wake]).await;
         assert!(!fed.is_draining());
-        let entry = fed
-            .crdt_state(&sw_federation::presleep::lifecycle_key(&own))
-            .expect("the wake delta is in the CRDT");
-        assert_eq!(entry.state, sw_federation::presleep::STATE_ACTIVE);
-    }
-
-    fn draining_state(fed: &Federation, own: &str) -> Option<String> {
-        fed.crdt_state(&sw_federation::presleep::lifecycle_key(own))
-            .map(|entry| entry.state)
     }
 
     #[tokio::test]
     async fn drive_acks_only_after_the_goodbye_marked_draining() {
-        let (fed, own) = federation();
+        let (fed, _own) = federation();
         let (tx, rx) = mpsc::channel(4);
         let (_stop_tx, stop) = watch::channel(false);
         let mut tasks = tokio::task::JoinSet::new();
@@ -433,10 +419,6 @@ mod tests {
         .expect("send");
         acked.await.expect("drive acks the goodbye");
         assert!(fed.is_draining());
-        assert_eq!(
-            draining_state(&fed, &own).as_deref(),
-            Some(sw_federation::presleep::STATE_DRAINING)
-        );
 
         let (ack, acked) = oneshot::channel();
         tx.send(SleepSignal {
@@ -483,7 +465,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let (fed, own) = federation();
+        let (fed, _own) = federation();
         let (tx, rx) = mpsc::channel(8);
         let (_stop_tx, stop) = watch::channel(false);
         let mut tasks = tokio::task::JoinSet::new();
@@ -493,23 +475,16 @@ mod tests {
         }
         let allowed = Mutex::new(Vec::new());
         let record = |id| {
-            allowed
-                .lock()
-                .expect("lock")
-                .push((id, fed.is_draining(), draining_state(&fed, &own)));
+            allowed.lock().expect("lock").push((id, fed.is_draining()));
         };
 
         macos::dispatch(macos::CAN_SYSTEM_SLEEP, 7, &tx, runtime.handle(), record);
-        assert_eq!(*allowed.lock().expect("lock"), vec![(7, false, None)]);
+        assert_eq!(*allowed.lock().expect("lock"), vec![(7, false)]);
 
         macos::dispatch(macos::SYSTEM_WILL_SLEEP, 8, &tx, runtime.handle(), record);
         assert_eq!(
             allowed.lock().expect("lock").last(),
-            Some(&(
-                8,
-                true,
-                Some(sw_federation::presleep::STATE_DRAINING.to_owned())
-            )),
+            Some(&(8, true)),
             "IOAllowPowerChange comes after the draining goodbye"
         );
 

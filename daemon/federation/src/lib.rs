@@ -31,10 +31,7 @@ pub mod catalogue;
 pub mod client;
 pub mod client_devices;
 mod client_intents;
-pub mod crdt;
 mod hints;
-pub mod hlc;
-pub mod hrw;
 pub mod lifecycle;
 mod link_state;
 pub mod links;
@@ -50,7 +47,6 @@ pub mod presleep;
 pub mod proxy;
 mod proxy_keyed;
 mod proxy_wire;
-pub mod reaper;
 pub mod replica;
 pub mod seat;
 mod server;
@@ -73,10 +69,10 @@ pub mod wire;
 
 pub use hints::HINTS;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use sw_core::{Composer, Daemon, DaemonSlot};
 use sw_kernel::{Code, DaemonId, EffectError};
 use tokio::sync::watch;
@@ -85,37 +81,20 @@ pub use blobs::{MAX_BLOB_BYTES, PeerBlobRelay, PeerBlobStore};
 pub use carrier::{CarrierRoutes, RevokeHook, carrier_routes, peer_app};
 pub use client::{PeerClient, PeerError};
 pub use client_devices::ClientDeviceStore;
-pub use lifecycle::{PeerLifecycleAnnouncement, PeerLifecycleStatus};
-pub use crdt::{
-    DeltaCrdt, MAX_TYPICAL_DIGEST_BYTES, RemoteResourceDelta, RemoteResourceKey,
-    RemoteResourceState, ScopeDigest, SyncDigest,
-};
-pub use hlc::{DEFAULT_MAX_DRIFT_MS, Hlc, HlcClock, HlcError, timestamp_to_ms};
-pub use hrw::{
-    DEFAULT_LIVENESS_THRESHOLD, HrwScore, NodeRole, PeerCandidate, WEIGHT_EPHEMERAL_CI,
-    WEIGHT_LAPTOP, WEIGHT_SERVER, WEIGHT_WORKSTATION, elect_primary, hrw_hash,
-    is_peer_eligible_for_placement, is_peer_live, rank_candidates, score_candidate,
-    should_poll_periodically,
-};
+pub use lifecycle::{PeerLifecycleAnnouncement, PeerLifecycleStatus, handle_heartbeat};
+pub use links::{DEFAULT_LIVENESS_THRESHOLD, is_peer_live};
 pub use listener::{Incoming, Listener, ListenerState, Waiting};
 pub use localapi::{Endpoint, LocalApi, LocalApiError};
-pub use peer_claim::{PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUpdateStatus};
-pub use peer_evidence::{EvidenceResolver, PeerEvidence, TailscaleEvidenceResolver, with_carrier_evidence};
+pub use peer_claim::{
+    NodeRole, PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUpdateStatus,
+};
 pub(crate) use peer_evidence::hello_failed;
-pub use transport_client::{
-    DynamicPeerClient, HelloAnswer, TailscaleTransport, TransportPeerClient, TransportTransfer,
+pub use peer_evidence::{
+    EvidenceResolver, PeerEvidence, TailscaleEvidenceResolver, with_carrier_evidence,
 };
-pub use transport_registry::PeerTransportResolver;
 pub use peers::{Peer, PeerIdentity, Role, Standing};
-pub use presleep::{
-    PEER_LIFECYCLE_SCOPE, PEER_SLEEP_KIND, PeerDrainMark, PresleepReport, WakeReport,
-};
+pub use presleep::{PeerDrainMark, PresleepReport, WakeReport};
 pub use proxy_keyed::LivePeerHealth;
-pub use reaper::{
-    CrossDaemonReaper, FailedReap, LiveResourceObservation, ReapAuditRecord, ReapConfig,
-    ReapExecutor, ReapFuture, ReapKind, ReapPlan, ReapSkipReason, ReapSweepReport, ReapTarget,
-    ReapedEntry, SkippedResource, is_owner_daemon_live,
-};
 pub use seat::{
     PeerScreenOfferRequest, PeerScreenStopRequest, PeerSeatAccessRequest, PeerSeatAnswer,
     PeerSeatBackend, PeerSeatCaller, PeerSeatOfferRequest, PeerSeatStopRequest,
@@ -126,6 +105,10 @@ pub use transfer_client::{
     CrossHostCopyReceipt, PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport,
     copy_peer_to_peer, relay_reader_to_peer,
 };
+pub use transport_client::{
+    DynamicPeerClient, HelloAnswer, TailscaleTransport, TransportPeerClient, TransportTransfer,
+};
+pub use transport_registry::PeerTransportResolver;
 pub use tunnel::{PeerPreviewAnswer, PeerPreviewBackend, PeerPreviewRequest, PeerTunnelHub};
 pub use tunnel_client::{
     INGRESS_HOP_HEADER, MAX_INGRESS_HOPS, normalize_peer_label, validate_hop_header,
@@ -181,13 +164,11 @@ impl Node {
     }
 }
 
-/// Local HRW role/scope advertisement, HLC clock, and Delta-State CRDT held by one daemon.
+/// Local role/scope advertisement and additive `PeerClaim` v2 metadata held by one daemon.
 #[derive(Debug, Default)]
 struct LocalSyncState {
     node_role: NodeRole,
     account_scopes: BTreeSet<String>,
-    hlc: Option<Hlc>,
-    crdt: DeltaCrdt,
     /// Optional explicit identity override for lightweight local transport tests without a
     /// full kernel daemon open.
     override_daemon_id: Option<DaemonId>,
@@ -314,7 +295,7 @@ impl Federation {
             .unwrap_or_default()
     }
 
-    /// Configures this daemon's advertised [`NodeRole`] for weighted HRW election.
+    /// Configures this daemon's advertised [`NodeRole`].
     pub fn set_node_role(&self, role: NodeRole) {
         if let Ok(mut state) = self.sync_state.lock() {
             state.node_role = role;
@@ -350,9 +331,6 @@ impl Federation {
         if let Ok(mut state) = self.sync_state.lock() {
             state.override_daemon_id = Some(daemon_id);
             state.override_now = Some(now);
-            if state.hlc.is_none() {
-                state.hlc = Some(Hlc::from_timestamp(now, daemon_id.to_string()));
-            }
         }
     }
 
@@ -372,145 +350,6 @@ impl Federation {
             .lock()
             .ok()
             .and_then(|s| s.override_daemon_id)
-    }
-
-    /// Returns this daemon's current [`Hlc`] if initialized or resolvable.
-    pub fn hlc_now(&self) -> Option<Hlc> {
-        let own = self.own_daemon_id()?;
-        let now = self.now();
-        let mut state = self.sync_state.lock().ok()?;
-        let hlc = state
-            .hlc
-            .get_or_insert_with(|| Hlc::from_timestamp(now, own.to_string()));
-        Some(hlc.clone())
-    }
-
-    /// Advances this daemon's local [`Hlc`] at `self.now()`.
-    pub fn tick_hlc(&self) -> Option<Hlc> {
-        let own = self.own_daemon_id()?;
-        let now_ms = hlc::timestamp_to_ms(self.now());
-        let mut state = self.sync_state.lock().ok()?;
-        let hlc = state.hlc.get_or_insert_with(|| Hlc::zero(own.to_string()));
-        Some(hlc.tick(now_ms))
-    }
-
-    /// Advances this daemon's local [`Hlc`] at `at.max(self.now())`, causally after
-    /// `causal_dep` whenever `causal_dep` is within [`DEFAULT_MAX_DRIFT_MS`].
-    pub fn tick_hlc_after(&self, at: Timestamp, causal_dep: Option<&Hlc>) -> Option<Hlc> {
-        let own = self.own_daemon_id()?;
-        let now_ms = hlc::timestamp_to_ms(at.max(self.now()));
-        let mut state = self.sync_state.lock().ok()?;
-        let hlc = state.hlc.get_or_insert_with(|| Hlc::zero(own.to_string()));
-        if let Some(dep) = causal_dep
-            && let Ok(merged) = hlc.receive(now_ms, dep)
-        {
-            return Some(merged);
-        }
-        Some(hlc.tick(now_ms))
-    }
-
-    /// Merges a remote peer's [`Hlc`] into this daemon's clock with bounded drift safety.
-    pub fn receive_hlc(&self, remote: &Hlc) -> Result<Option<Hlc>, HlcError> {
-        let Some(own) = self.own_daemon_id() else {
-            return Ok(None);
-        };
-        let now_ms = hlc::timestamp_to_ms(self.now());
-        let Ok(mut state) = self.sync_state.lock() else {
-            return Ok(None);
-        };
-        let hlc = state.hlc.get_or_insert_with(|| Hlc::zero(own.to_string()));
-        hlc.receive(now_ms, remote).map(Some)
-    }
-
-    /// Merges one [`RemoteResourceDelta`] into this daemon's [`DeltaCrdt`].
-    pub fn crdt_merge(&self, delta: &RemoteResourceDelta) -> bool {
-        self.crdt_merge_all(std::slice::from_ref(delta)) > 0
-    }
-
-    /// Merges a batch of deltas into this daemon's [`DeltaCrdt`], then folds any peer
-    /// lifecycle (pre-sleep goodbye or wake) it carried into the links.
-    pub fn crdt_merge_all(&self, deltas: &[RemoteResourceDelta]) -> usize {
-        let applied = self
-            .sync_state
-            .lock()
-            .map(|mut s| s.crdt.merge_all(deltas))
-            .unwrap_or(0);
-        self.observe_lifecycle(deltas);
-        applied
-    }
-
-    /// Computes this daemon's compact `< 1 KB` [`SyncDigest`].
-    pub fn crdt_digest(&self) -> SyncDigest {
-        self.sync_state
-            .lock()
-            .map(|s| s.crdt.digest())
-            .unwrap_or_default()
-    }
-
-    /// Computes ONLY the deltas missing or newer than `peer_digest`.
-    pub fn crdt_deltas_since(&self, peer_digest: &SyncDigest) -> Vec<RemoteResourceDelta> {
-        self.sync_state
-            .lock()
-            .map(|s| s.crdt.deltas_since(peer_digest))
-            .unwrap_or_default()
-    }
-
-    /// Computes missing/newer deltas relative to `peer_digest` plus any `reconcile_scopes`.
-    pub fn crdt_deltas_for(
-        &self,
-        peer_digest: &SyncDigest,
-        reconcile_scopes: &[String],
-    ) -> Vec<RemoteResourceDelta> {
-        self.sync_state
-            .lock()
-            .map(|s| s.crdt.deltas_for(peer_digest, reconcile_scopes))
-            .unwrap_or_default()
-    }
-
-    /// Reads one resource's converged CRDT state.
-    pub fn crdt_state(&self, key: &RemoteResourceKey) -> Option<RemoteResourceState> {
-        self.sync_state
-            .lock()
-            .ok()
-            .and_then(|s| s.crdt.get(key).cloned())
-    }
-
-    /// Returns a cloned snapshot of all tracked CRDT resource states.
-    pub fn crdt_snapshot(&self) -> BTreeMap<RemoteResourceKey, RemoteResourceState> {
-        self.sync_state
-            .lock()
-            .map(|s| s.crdt.entries().clone())
-            .unwrap_or_default()
-    }
-
-    /// Builds the full HRW candidate set (self + all enrolled non-revoked peers) at `now`.
-    pub fn live_candidates(&self, now: Timestamp, threshold: SignedDuration) -> Vec<PeerCandidate> {
-        let mut candidates = hrw::candidates_from_links(&self.links, now, threshold);
-        if let Some(self_id) = self.own_daemon_id() {
-            candidates.push(
-                PeerCandidate::new(self_id, self.node_role(), self.account_scopes())
-                    .with_draining(self.is_draining()),
-            );
-        }
-        candidates
-    }
-
-    /// Elects the single deterministic primary poller for `scope` at `now`.
-    pub fn elect_scope_primary(&self, scope: &str, now: Timestamp) -> Option<DaemonId> {
-        let candidates = self.live_candidates(now, DEFAULT_LIVENESS_THRESHOLD);
-        hrw::elect_primary(scope, &candidates)
-    }
-
-    /// Returns whether this daemon should periodically poll `scope` at `now`.
-    pub fn should_poll_scope(&self, scope: &str, now: Timestamp, explicit_fresh: bool) -> bool {
-        if explicit_fresh {
-            return true;
-        }
-        let Some(self_id) = self.own_daemon_id() else {
-            return true;
-        };
-        let candidates = self.live_candidates(now, DEFAULT_LIVENESS_THRESHOLD);
-        hrw::should_poll_periodically(&self_id, scope, &candidates, explicit_fresh)
     }
 
     /// Cached heartbeat timestamp of this daemon, refreshed only when `daemon.feed().newest()`
@@ -577,8 +416,7 @@ impl Federation {
     }
 
     /// This daemon's claim: its ID, epoch and build, the URL its listener serves, when
-    /// its heartbeat last ran, plus additive HRW/HLC metadata (`node_role`,
-    /// `account_scopes`, `hlc`).
+    /// its heartbeat last ran, plus additive metadata (`node_role`, `account_scopes`).
     pub async fn claim(&self) -> Result<peers::Claim, EffectError> {
         let (daemon_id, epoch, build, heartbeat_at) = if let Ok(daemon) = self.daemon() {
             let info = daemon.info();
@@ -609,13 +447,13 @@ impl Federation {
             heartbeat_at,
             node_role: self.node_role(),
             account_scopes: self.account_scopes(),
-            hlc: self.hlc_now(),
             release: v2.release,
             protocols: v2.protocols,
             contexts: v2.contexts,
             bundles: v2.bundles,
             update_status: v2.update_status,
             draining: self.is_draining(),
+            lifecycle_seq: self.lifecycle_seq(),
         })
     }
 }

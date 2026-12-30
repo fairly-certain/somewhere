@@ -395,6 +395,7 @@ pub(super) struct MachineDurability {
     pub(super) durability: sw_family_machines::DurabilityOptions,
     pub(super) startup_intents_slot: sw_family_machines::StartupIntentReconcilerSlot,
     pub(super) freshness_slot: sw_family_machines::InventoryFreshnessSlot,
+    pub(super) federation_slot: Arc<std::sync::OnceLock<Arc<sw_federation::Federation>>>,
 }
 
 /// Opens machine durability options wired with a fresh inventory-freshness slot and boundary policy.
@@ -422,15 +423,16 @@ pub(super) fn compose_machine_durability(
         Arc::new(std::sync::OnceLock::new());
     let policy =
         Arc::new(crate::context_guards::ProviderBoundaryPolicy::from_composer(composer, config));
-    let (mut durability, startup_intents_slot) = super::bootstrap::machine_durability_options(
-        paths,
-        config,
-        clock,
-        &preview_slot,
-        &daily_spend,
-        freshness_slot.clone(),
-        policy,
-    )?;
+    let (mut durability, startup_intents_slot, federation_slot) =
+        super::bootstrap::machine_durability_options(
+            paths,
+            config,
+            clock,
+            &preview_slot,
+            &daily_spend,
+            freshness_slot.clone(),
+            policy,
+        )?;
     durability.machine_activity_path = Some(paths.state.join("machine-activity.json"));
     durability.sweep_contexts = super::catalogue::sweep_contexts_for_config(config);
     Ok(MachineDurability {
@@ -439,6 +441,7 @@ pub(super) fn compose_machine_durability(
         durability,
         startup_intents_slot,
         freshness_slot,
+        federation_slot,
     })
 }
 

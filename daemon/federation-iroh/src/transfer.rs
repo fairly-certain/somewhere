@@ -12,7 +12,9 @@ use sw_federation::client::CLAIM_HEADER;
 use sw_federation::transfer::reason as transfer_reason;
 use sw_federation::{PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport};
 use sw_kernel::{Code, EffectError, EffectFuture, Reason};
-use sw_peer_transport::{PeerIdentity, PeerRequest, PeerResponse, PeerStream, PeerTransport, RawIo};
+use sw_peer_transport::{
+    PeerIdentity, PeerRequest, PeerResponse, PeerStream, PeerTransport, RawIo,
+};
 
 use crate::client::{ClientStreamError, open_http_stream, open_upgrade_stream, send_http_request};
 use crate::{APP_ERR_REVOKED, IROH_CARRIER, iroh_node_id};

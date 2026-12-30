@@ -206,13 +206,13 @@ impl Enroll {
                     heartbeat_at: hello.claim.heartbeat_at,
                     node_role: hello.node_role,
                     account_scopes: hello.account_scopes.clone(),
-                    hlc: hello.hlc.clone(),
                     release: hello.v2.release,
                     protocols: hello.v2.protocols,
                     contexts: hello.v2.contexts,
                     bundles: hello.v2.bundles,
                     update_status: hello.v2.update_status,
                     draining: hello.draining,
+                    lifecycle_seq: hello.lifecycle_seq,
                 };
                 if claim.daemon == own {
                     return Err(failed(

@@ -1,7 +1,7 @@
 //! Wire conversion helpers between kernel types and the generated contract replication types
 //! (`sw_contract::{ReplicationPage, ReplicationSnapshot, ReplicationFrame, ReplicatedEntry,
 //! ReplicatedArtifact, ResourceGeneration, Tombstone, ReplicaViewState}`), plus additive
-//! peer hello/heartbeat/CRDT wire payloads.
+//! peer hello/heartbeat wire payloads.
 
 use std::num::NonZeroU64;
 
@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use sw_kernel::replica::ViewState;
 use sw_kernel::{CapabilityName, Code, EffectError, Entry, Seq};
 
-use crate::crdt::{RemoteResourceDelta, SyncDigest};
-use crate::hlc::Hlc;
-use crate::hrw::NodeRole;
+use crate::peer_claim::NodeRole;
 use crate::peers::failed;
 
 /// Converts a `u64` counter to the contract's `i64` representation, saturating at `i64::MAX`.
@@ -52,7 +50,10 @@ where
 }
 
 /// Constructs a contract [`sw_contract::ResourceGeneration`].
-pub fn resource_generation(id: impl Into<String>, generation: u64) -> sw_contract::ResourceGeneration {
+pub fn resource_generation(
+    id: impl Into<String>,
+    generation: u64,
+) -> sw_contract::ResourceGeneration {
     sw_contract::ResourceGeneration {
         id: id.into(),
         generation: i64_of(generation),
@@ -172,24 +173,26 @@ pub mod row {
     }
 }
 
-/// Additive HRW/HLC metadata carried on peer hello and heartbeat wire payloads.
+/// Additive metadata carried on peer hello and heartbeat wire payloads.
 ///
-/// Older peers omit every field; defaults preserve 100% backward compatibility.
+/// Older peers omit every field; defaults preserve backward compatibility, and unknown legacy
+/// fields (such as `hlc` from N-1 peers) are ignored during deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PeerHelloMeta {
     #[serde(default, skip_serializing_if = "NodeRole::is_default")]
     pub node_role: NodeRole,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hlc: Option<Hlc>,
     /// Whether the peer said a pre-sleep goodbye this epoch; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
+    /// Current ordered lifecycle announcement sequence for the peer's epoch, when emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_seq: Option<u64>,
 }
 
-/// Peer heartbeat payload carrying identity, role tier, advertised non-secret
-/// `account_scopes`, and optional HLC.
+/// Peer heartbeat payload carrying identity, role tier, and advertised non-secret
+/// `account_scopes`. Unknown legacy fields (such as `hlc` from N-1 peers) are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerHeartbeat {
     pub daemon: String,
@@ -205,48 +208,10 @@ pub struct PeerHeartbeat {
     pub node_role: NodeRole,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hlc: Option<Hlc>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
-}
-
-/// Compact reconnect / delta-only CRDT sync request.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CrdtSyncRequest {
-    #[serde(default)]
-    pub digest: SyncDigest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hlc: Option<Hlc>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deltas: Vec<RemoteResourceDelta>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reconcile_scopes: Vec<String>,
-}
-
-/// Compact reconnect / delta-only CRDT sync response.
-///
-/// When `matched == true`, `deltas` is empty (zero resource payloads shipped).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CrdtSyncResponse {
-    #[serde(default)]
-    pub digest: SyncDigest,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hlc: Option<Hlc>,
-    #[serde(default)]
-    pub matched: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deltas: Vec<RemoteResourceDelta>,
-}
-
-/// Measured statistics from one peer-to-peer CRDT digest/delta exchange.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CrdtExchangeStats {
-    pub digest_wire_bytes: usize,
-    pub deltas_sent: usize,
-    pub deltas_received: usize,
-    pub payload_wire_bytes: usize,
-    pub converged: bool,
+    pub lifecycle_seq: Option<u64>,
 }
 
 #[cfg(test)]
@@ -263,25 +228,32 @@ mod tests {
         let decoded: PeerHeartbeat = serde_json::from_value(legacy).expect("legacy decode");
         assert_eq!(decoded.node_role, NodeRole::Workstation);
         assert!(decoded.account_scopes.is_empty());
-        assert_eq!(decoded.hlc, None);
 
         // Default/empty additive fields are omitted on serialization.
         let encoded = serde_json::to_value(&decoded).expect("encode");
         assert!(encoded.get("node_role").is_none());
         assert!(encoded.get("account_scopes").is_none());
-        assert!(encoded.get("hlc").is_none());
         assert!(!decoded.draining);
         assert!(encoded.get("draining").is_none());
+        assert_eq!(decoded.lifecycle_seq, None);
+        assert!(encoded.get("lifecycle_seq").is_none());
+
+        // Unknown legacy `hlc` field from an N-1 peer is tolerated and ignored.
+        let with_legacy_hlc = serde_json::json!({
+            "daemon": "dmn_01M6FYH37WM416B4G08RYAJBBG",
+            "epoch": 2,
+            "build": "dev",
+            "hlc": {"wall_ms": 1794000000000u64, "logical": 3, "daemon_id": "dmn_01M6FYH37WM416B4G08RYAJBBG"}
+        });
+        assert_eq!(
+            serde_json::from_value::<PeerHeartbeat>(with_legacy_hlc).expect("legacy hlc decode"),
+            decoded
+        );
 
         // Non-default fields round-trip cleanly.
         let full = PeerHeartbeat {
             node_role: NodeRole::Laptop,
             account_scopes: vec!["sha256:abc123".into()],
-            hlc: Some(Hlc::new(
-                1_794_000_000_000,
-                3,
-                "dmn_01M6FYH37WM416B4G08RYAJBBG",
-            )),
             ..decoded
         };
         let wire = serde_json::to_value(&full).expect("encode full");
@@ -289,10 +261,12 @@ mod tests {
         assert_eq!(wire["account_scopes"], serde_json::json!(["sha256:abc123"]));
         let draining = PeerHeartbeat {
             draining: true,
+            lifecycle_seq: Some(4),
             ..full.clone()
         };
         let draining_wire = serde_json::to_value(&draining).expect("encode draining");
         assert_eq!(draining_wire["draining"], true);
+        assert_eq!(draining_wire["lifecycle_seq"], 4);
         assert_eq!(
             serde_json::from_value::<PeerHeartbeat>(draining_wire).expect("decode draining"),
             draining

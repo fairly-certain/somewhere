@@ -72,7 +72,23 @@ pub struct DurabilityOptions {
     pub inventory_freshness: Option<InventoryFreshnessSlot>,
     /// Optional provider context-access policy matching the `machines` View orphan-reclaim rules.
     pub provider_access: Option<Arc<dyn ProviderAccessPolicy>>,
+    /// Whether this daemon is a designated Layer-3 host eligible for foreign cross-daemon reaping.
+    pub designated_reaper: bool,
+    /// Optional non-secret account scopes this daemon is designated to reap.
+    /// When non-empty, a candidate's `account_scope` MUST appear in this set.
+    pub designated_reaper_scopes: std::collections::BTreeSet<String>,
+    /// Per-instance Layer-3 provider qualification flags for foreign cross-daemon reaping.
+    /// Absent instances default to unqualified (all flags `false`, fail-closed).
+    pub provider_reap_qualifications:
+        std::collections::BTreeMap<InstanceId, crate::reap::ProviderReapQualification>,
+    /// Optional peer-liveness oracle consulted by both `machine.idle-sweep.v1` and direct
+    /// `machine.reap.v1` cross-daemon execution. When absent, foreign reaping fails closed.
+    pub owner_liveness: Option<OwnerLivenessOracle>,
 }
+
+/// Callback reporting whether a remote owner daemon is healthy or dead at a given timestamp.
+pub type OwnerLivenessOracle =
+    Arc<dyn Fn(&str, jiff::Timestamp) -> crate::reap::OwnerLiveness + Send + Sync>;
 
 impl std::fmt::Debug for DurabilityOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,6 +108,13 @@ impl std::fmt::Debug for DurabilityOptions {
             .field("startup_reconciler", &self.startup_reconciler.is_some())
             .field("inventory_freshness", &self.inventory_freshness.is_some())
             .field("provider_access", &self.provider_access.is_some())
+            .field("designated_reaper", &self.designated_reaper)
+            .field("designated_reaper_scopes", &self.designated_reaper_scopes)
+            .field(
+                "provider_reap_qualifications",
+                &self.provider_reap_qualifications,
+            )
+            .field("owner_liveness", &self.owner_liveness.is_some())
             .finish()
     }
 }

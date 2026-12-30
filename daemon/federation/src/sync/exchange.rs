@@ -180,7 +180,12 @@ pub(crate) async fn exchange(
             Ask::Snapshot { seq, offset } => {
                 let fetched = if let Some(client) = &custom_client {
                     client
-                        .snapshot(seq, offset, super::BYTES, crate::client::REPLICATION_TIMEOUT)
+                        .snapshot(
+                            seq,
+                            offset,
+                            super::BYTES,
+                            crate::client::REPLICATION_TIMEOUT,
+                        )
                         .await
                         .map_err(|err| {
                             if err.reason == reason::SW_REPLICA_RESNAPSHOT {
@@ -319,8 +324,8 @@ pub(crate) async fn replicate(
             meta: crate::wire::PeerHelloMeta {
                 node_role: peer.node_role,
                 account_scopes: peer.account_scopes.clone(),
-                hlc: None,
                 draining: false,
+                lifecycle_seq: None,
             },
         },
         exchanged.sync_state,

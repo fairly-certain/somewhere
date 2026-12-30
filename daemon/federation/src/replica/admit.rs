@@ -27,14 +27,20 @@ impl DecodedFrame {
             refused(
                 Code::Failed,
                 reason::SW_REPLICA_ENTRY,
-                format!("invalid frame operation {:?}: {e}", frame.operation.as_str()),
+                format!(
+                    "invalid frame operation {:?}: {e}",
+                    frame.operation.as_str()
+                ),
             )
         })?;
         let capability = CapabilityName::new(frame.capability.as_str()).map_err(|e| {
             refused(
                 Code::Failed,
                 reason::SW_REPLICA_ENTRY,
-                format!("invalid frame capability {:?}: {e}", frame.capability.as_str()),
+                format!(
+                    "invalid frame capability {:?}: {e}",
+                    frame.capability.as_str()
+                ),
             )
         })?;
         let resource = match &frame.resource {

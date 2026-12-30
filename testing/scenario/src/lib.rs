@@ -73,6 +73,7 @@ pub mod documents;
 pub mod exports;
 pub mod fleet;
 pub mod generations;
+pub mod history;
 pub mod install;
 pub mod interaction;
 pub mod invariants;

@@ -435,6 +435,10 @@ mod tests {
             lease_activity: Some(activity.clone()),
             freshness_activity: None,
             clock_guard: Arc::new(guard),
+            designated_reaper: false,
+            designated_reaper_scopes: std::collections::BTreeSet::new(),
+            reap_qualifications: BTreeMap::new(),
+            owner_liveness: None,
         };
 
         // 1. Before expiry: NOT deleted.
@@ -541,6 +545,10 @@ mod tests {
             lease_activity: Some(activity.clone()),
             freshness_activity: None,
             clock_guard: Arc::new(ClockJumpGuard::new()),
+            designated_reaper: false,
+            designated_reaper_scopes: std::collections::BTreeSet::new(),
+            reap_qualifications: BTreeMap::new(),
+            owner_liveness: None,
         };
 
         let exec_at = clock.advance(SignedDuration::from_mins(50));
@@ -615,6 +623,10 @@ mod tests {
             lease_activity: None,
             freshness_activity: None,
             clock_guard: guard,
+            designated_reaper: false,
+            designated_reaper_scopes: std::collections::BTreeSet::new(),
+            reap_qualifications: BTreeMap::new(),
+            owner_liveness: None,
         };
         let considered = sweep.consider_with_gaps(
             &[row],

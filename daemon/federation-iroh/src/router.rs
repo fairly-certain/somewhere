@@ -378,7 +378,9 @@ impl IrohCarrierRouter {
                         let refusal = Refusal::new(
                             Code::Failed,
                             Reason::new("SW_TUNNEL_QUOTA_EXCEEDED"),
-                            format!("peer tunnel concurrent stream quota ({max_per_peer}) exceeded"),
+                            format!(
+                                "peer tunnel concurrent stream quota ({max_per_peer}) exceeded"
+                            ),
                         );
                         sw_transport::errors::raw(StatusCode::TOO_MANY_REQUESTS, &refusal)
                     },

@@ -78,22 +78,23 @@ pub struct Hello {
     pub claim: wire::PeerClaim,
     pub identity: PeerIdentity,
     pub remote: SocketAddr,
-    pub node_role: crate::hrw::NodeRole,
+    pub node_role: crate::peer_claim::NodeRole,
     pub account_scopes: Vec<String>,
-    pub hlc: Option<crate::hlc::Hlc>,
     pub v2: crate::peer_claim::PeerClaimV2,
     /// Whether the peer said a pre-sleep goodbye this epoch (absent from N-1 peers).
     pub draining: bool,
+    /// Current ordered lifecycle announcement sequence for the peer's epoch (absent from N-1 peers).
+    pub lifecycle_seq: Option<u64>,
 }
 
 impl Hello {
-    /// Additive HRW/HLC metadata carried by this hello response.
+    /// Additive metadata carried by this hello response.
     pub fn meta(&self) -> crate::wire::PeerHelloMeta {
         crate::wire::PeerHelloMeta {
             node_role: self.node_role,
             account_scopes: self.account_scopes.clone(),
-            hlc: self.hlc.clone(),
             draining: self.draining,
+            lifecycle_seq: self.lifecycle_seq,
         }
     }
 }
@@ -152,8 +153,8 @@ impl PeerClient {
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .dns_resolver(Arc::new(Tailnet { api: api.clone() }));
         if !roots.is_empty() {
-            builder = builder
-                .tls_certs_merge(reqwest::Certificate::from_pem_bundle(roots).map_err(bad)?);
+            builder =
+                builder.tls_certs_merge(reqwest::Certificate::from_pem_bundle(roots).map_err(bad)?);
         }
         let http = builder.build().map_err(bad)?;
         Ok(Self { api, http, port })
@@ -235,9 +236,9 @@ impl PeerClient {
             remote: answer.remote,
             node_role,
             account_scopes: meta.account_scopes,
-            hlc: meta.hlc,
             v2,
             draining: meta.draining,
+            lifecycle_seq: meta.lifecycle_seq,
         })
     }
 
@@ -275,8 +276,8 @@ impl PeerClient {
         Ok(Answer { body, identity })
     }
 
-    /// Reads the compact peer heartbeat metadata (including `node_role`, `account_scopes`,
-    /// and `hlc`) from `address`.
+    /// Reads the compact peer heartbeat metadata (including `node_role` and
+    /// `account_scopes`) from `address`.
     pub async fn heartbeat(
         &self,
         address: &str,
@@ -285,51 +286,6 @@ impl PeerClient {
     ) -> Result<Answer<crate::wire::PeerHeartbeat>, PeerError> {
         let answer = self
             .get(address, "/v1/peers/heartbeat", claim, limit)
-            .await?;
-        Ok(Answer {
-            body: answer.decode()?,
-            identity: answer.identity,
-        })
-    }
-
-    /// Reads the compact `< 1 KB` CRDT [`crate::crdt::SyncDigest`] from `address`.
-    pub async fn crdt_digest(
-        &self,
-        address: &str,
-        claim: &str,
-        limit: Duration,
-    ) -> Result<Answer<crate::crdt::SyncDigest>, PeerError> {
-        let answer = self
-            .get(address, "/v1/peers/crdt/digest", Some(claim), limit)
-            .await?;
-        Ok(Answer {
-            body: answer.decode()?,
-            identity: answer.identity,
-        })
-    }
-
-    /// Exchanges compact CRDT digests and delta-only payloads with `address`.
-    pub async fn crdt_sync(
-        &self,
-        address: &str,
-        claim: &str,
-        request: &crate::wire::CrdtSyncRequest,
-        limit: Duration,
-    ) -> Result<Answer<crate::wire::CrdtSyncResponse>, PeerError> {
-        let body = serde_json::to_vec(request).map_err(|e| PeerError::Decode {
-            address: address.to_owned(),
-            message: e.to_string(),
-        })?;
-        let answer = self
-            .send(
-                reqwest::Method::POST,
-                address,
-                "/v1/peers/crdt/sync",
-                Some(claim),
-                &[],
-                Some(body),
-                limit,
-            )
             .await?;
         Ok(Answer {
             body: answer.decode()?,

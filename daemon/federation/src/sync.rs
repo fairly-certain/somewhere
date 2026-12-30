@@ -14,18 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jiff::Timestamp;
-use sw_kernel::EffectError;
 use sw_kernel::ViewDecl;
 use sw_kernel::replica::ReplicaFold;
 
 use crate::catalogue;
 use crate::link_state::SyncState;
-use crate::peers::Peer;
 use crate::replica::{Ask, Replica};
 use crate::store;
 pub(crate) use crate::sync_endpoints::address_of;
-use crate::sync_endpoints::{check_peer_identity, unreachable};
-use crate::{Federation, Node};
 
 mod exchange;
 pub(crate) use exchange::replicate;
@@ -435,35 +431,6 @@ pub struct Exchanged {
     pub sync_state: SyncState,
 }
 
-pub use crate::crdt::{
-    exchange_crdt_over_http, fetch_heartbeat_over_http, handle_crdt_digest, handle_crdt_sync,
-    handle_heartbeat, local_sync_router,
-};
-
-/// Runs a complete two-way compact digest + delta-only CRDT sync over `PeerClient` (tailnet).
-pub async fn sync_crdt_with_peer(
-    federation: &Federation,
-    node: &Node,
-    peer: &Peer,
-) -> Result<crate::wire::CrdtExchangeStats, EffectError> {
-    let address = address_of(peer)?;
-    let me = federation.daemon()?.info().id.to_string();
-    crate::crdt::exchange_crdt_with(federation, |req| {
-        let address = address.clone();
-        let me = me.clone();
-        async move {
-            let answer = node
-                .client
-                .crdt_sync(&address, &me, &req, crate::client::REPLICATION_TIMEOUT)
-                .await
-                .map_err(|e| unreachable(peer, e))?;
-            check_peer_identity(&address, peer, &answer.identity)?;
-            Ok(answer.body)
-        }
-    })
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -518,9 +485,8 @@ mod tests {
             .map(|n| json!({"name": n, "status": "running"}))
             .collect();
         let cap = CapabilityName::new(READ).unwrap();
-        let make_frame = |entry: Entry| {
-            wire::frame_from_entry(origin, 2, &cap, None, None, &entry).unwrap()
-        };
+        let make_frame =
+            |entry: Entry| wire::frame_from_entry(origin, 2, &cap, None, None, &entry).unwrap();
         vec![
             make_frame(make_entry(
                 seq,

@@ -223,9 +223,9 @@ pub(super) fn humanize_provider(
         };
         let (detail, hint) = if is_modal {
             (
-                "The deployed Modal bridge is older than this daemon expects. Redeploy it with `modal deploy providers/compute/modal/bridge/app.py`."
+                "The deployed Modal bridge is older than this daemon expects. Redeploy it from the somewhere-providers repository (`modal deploy providers/modal/bridge/app.py`) or upgrade the signed Blood bundle."
                     .into(),
-                Some("modal deploy providers/compute/modal/bridge/app.py".into()),
+                Some("modal deploy providers/modal/bridge/app.py".into()),
             )
         } else {
             let cleaned = strip_wrapper_prefixes(raw_detail);

@@ -292,7 +292,9 @@ impl SimLog {
             artifacts: Vec::new(),
         };
         boot.epoch = wire::nonzero_u64(
-            self.frames.first().map_or(self.live_epoch, |f| f.epoch.get()),
+            self.frames
+                .first()
+                .map_or(self.live_epoch, |f| f.epoch.get()),
             "epoch",
         )
         .expect("epoch");

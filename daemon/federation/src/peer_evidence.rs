@@ -758,8 +758,23 @@ mod tests {
             crate::seat::SW_UNSUPPORTED,
             "{body}"
         );
-        let (status, _) = call(&base, get.clone(), "/v1/peers/crdt/digest", 2).await;
-        assert_eq!(status, StatusCode::OK.as_u16());
+        let lifecycle_body = serde_json::json!({
+            "daemon_id": daemon_id(2),
+            "epoch": 1,
+            "sequence": 1,
+            "status": "active",
+            "at": "2026-11-08T10:00:00Z"
+        })
+        .to_string();
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/peers/lifecycle"))
+            .header(CLAIM_HEADER, daemon_id(2))
+            .header("content-type", "application/json")
+            .body(lifecycle_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
 
         // An iroh carrier's evidence of C: enrolled, but without the authority role.
         let base = serve(&world, Some(iroh("abc"))).await;
@@ -784,7 +799,18 @@ mod tests {
         assert_eq!(body["error"]["reason"], "SW_TAILNET_NOT_JOINED", "{body}");
         let (status, _) = call(&base, get.clone(), "/v1/peers/seat/status", 2).await;
         assert_ne!(status, StatusCode::NOT_IMPLEMENTED.as_u16());
-        let (status, _) = call(&base, get, "/v1/peers/crdt/digest", 2).await;
-        assert_eq!(status, StatusCode::FORBIDDEN.as_u16());
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/peers/lifecycle"))
+            .header(CLAIM_HEADER, daemon_id(2))
+            .header("content-type", "application/json")
+            .body(lifecycle_body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.bytes().await.unwrap_or_default();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_ne!(status, StatusCode::OK.as_u16());
+        assert_eq!(body["error"]["reason"], "SW_TAILNET_NOT_JOINED", "{body}");
     }
 }

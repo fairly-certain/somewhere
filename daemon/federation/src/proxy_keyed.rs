@@ -189,12 +189,12 @@ mod tests {
             remote: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), 7443),
             node_role: Default::default(),
             account_scopes: Vec::new(),
-            hlc: None,
             v2: crate::PeerClaimV2 {
                 release,
                 ..Default::default()
             },
             draining: false,
+            lifecycle_seq: None,
         }
     }
 

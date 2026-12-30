@@ -517,7 +517,12 @@ impl Federation {
             let answer = self
                 .node()?
                 .client
-                .seat_get(&address, &claim, "/v1/peers/seat/status", SEAT_STATUS_TIMEOUT)
+                .seat_get(
+                    &address,
+                    &claim,
+                    "/v1/peers/seat/status",
+                    SEAT_STATUS_TIMEOUT,
+                )
                 .await
                 .map_err(|e| peer_error_to_effect(owner, e))?;
             verify_peer_identity(owner, &peer, &answer.identity.node)?;

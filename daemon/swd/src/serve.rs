@@ -581,6 +581,7 @@ fn compose(
         // The catalogue Views, which a replica folds whether or not this daemon runs machines.
         catalogue::views()?,
     ));
+    let _ = md.federation_slot.set(federation.clone());
     crate::convergence::peer_release::attach(&convergence, &federation, paths, config, &pressure);
     let preview_urls = bundles::attach_federation_hooks(
         &forwards,
@@ -1276,12 +1277,11 @@ mod next_actions {
     }
 
     /// The folders that hold the daemon's crates.
-    const GROUPS: [&str; 7] = [
+    const GROUPS: [&str; 6] = [
         "core",
         "daemon",
         "families",
         "providers/compute",
-        "providers/network",
         "sdk",
         "testing",
     ];

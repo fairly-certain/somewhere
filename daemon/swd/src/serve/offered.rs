@@ -438,8 +438,10 @@ fn each_instance_offers_what_it_offered_before_k1_phase_4() {
         if name == "apple" {
             then.extend(P2_APPLE_ALLOCATE.iter().map(|c| (*c).to_owned()));
         }
+        // Every daemon registers the module lifecycle host (K2_MODULES) at boot so
+        // fresh installations can run `kernel.module.upgrade.v1` -> `kernel.module.start.v1`.
+        then.extend(K2_MODULES.iter().map(|c| (*c).to_owned()));
         if name == "docker" || name == "all" {
-            then.extend(K2_MODULES.iter().map(|c| (*c).to_owned()));
             then.extend(K4_CLASS.iter().map(|c| (*c).to_owned()));
         }
         let then = &then;

@@ -400,8 +400,7 @@ impl PeerApi for PeerRoutes {
         };
         let extended = strip_nulls(answer);
         if !has_additive {
-            return match serde_json::from_value::<wire::PeerClaim>(extended)
-                .map_err(contract_error)
+            return match serde_json::from_value::<wire::PeerClaim>(extended).map_err(contract_error)
             {
                 Ok(claim) => PeerHelloResponse::Status200(Box::new(claim)),
                 Err(e) => refused(&e, Map::new()),

@@ -33,10 +33,13 @@ use sw_compute::{
     TransitionReceipt, TransitionRequest, Verb,
 };
 use sw_core::{Composer, Composition};
+use sw_family_machines::reap::ProviderReapQualification;
 use sw_family_machines::stages::{
     Deleted, LifecycleKind, LifecycleRequest, Provisioner, Stage, StageLookup, StageReport,
 };
-use sw_family_machines::{Program, Settings, register};
+use sw_family_machines::{
+    ContextOptions, DurabilityOptions, Program, Settings, register_with_durability,
+};
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
     CapabilityDecl, CapabilityName, ChildOutcome, CoverageStatus, Disposition, EffectFuture,
@@ -971,7 +974,7 @@ impl Worlds {
             provisioner: self.fc.clone(),
             ready: Some(Arc::new(ProgramStep)),
         };
-        register(
+        register_with_durability(
             composer,
             &Settings {
                 host: "gate".into(),
@@ -985,6 +988,21 @@ impl Worlds {
                 forwarder: None,
                 resizer: None,
                 hostdir: None,
+            },
+            &ContextOptions::default(),
+            &DurabilityOptions {
+                designated_reaper: true,
+                provider_reap_qualifications: [(
+                    InstanceId::new("local").expect("id"),
+                    ProviderReapQualification::qualified(),
+                )]
+                .into(),
+                owner_liveness: Some(Arc::new(|_, _| {
+                    sw_family_machines::reap::OwnerLiveness::Dead {
+                        last_heartbeat: Some(Timestamp::UNIX_EPOCH),
+                    }
+                })),
+                ..DurabilityOptions::default()
             },
         )
         .expect("the family registers");

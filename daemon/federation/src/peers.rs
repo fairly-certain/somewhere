@@ -20,10 +20,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sw_kernel::{Code, EffectError, Reason};
 
-use crate::hlc::Hlc;
-pub use crate::hrw::NodeRole;
 pub use crate::peer_claim::{
-    PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUpdateStatus,
+    NodeRole, PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUpdateStatus,
 };
 
 /// The reasons the rules give.
@@ -107,8 +105,8 @@ pub fn nodes_match(a: &str, b: &str) -> bool {
 }
 
 /// What a daemon says about itself: the contract's `PeerClaim` as the rules read it,
-/// extended additively with `node_role`, `account_scopes`, and `hlc` (all defaulted and
-/// omitted when unset/default for 100% backward compatibility with older peers).
+/// extended additively with `node_role` and `account_scopes` (all defaulted and
+/// omitted when unset/default for backward compatibility with older peers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
     pub daemon: String,
@@ -125,8 +123,6 @@ pub struct Claim {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hlc: Option<Hlc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<PeerRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocols: Option<PeerProtocols>,
@@ -139,6 +135,9 @@ pub struct Claim {
     /// Whether the daemon said a pre-sleep goodbye this epoch; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
+    /// Current ordered lifecycle announcement sequence for this epoch, when emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_seq: Option<u64>,
 }
 
 /// A duplicate-identity claim: the ID claimed, the identity that holds it, the one that
@@ -632,13 +631,13 @@ mod tests {
             heartbeat_at: None,
             node_role: NodeRole::default(),
             account_scopes: Vec::new(),
-            hlc: None,
             release: None,
             protocols: None,
             contexts: Vec::new(),
             bundles: Vec::new(),
             update_status: None,
             draining: false,
+            lifecycle_seq: None,
         }
     }
 
@@ -1017,11 +1016,9 @@ mod tests {
             serde_json::from_value(legacy_claim).expect("legacy claim decodes");
         assert_eq!(decoded_claim.node_role, NodeRole::Workstation);
         assert!(decoded_claim.account_scopes.is_empty());
-        assert_eq!(decoded_claim.hlc, None);
         let wire_claim = serde_json::to_value(&decoded_claim).expect("encode claim");
         assert!(wire_claim.get("node_role").is_none());
         assert!(wire_claim.get("account_scopes").is_none());
-        assert!(wire_claim.get("hlc").is_none());
 
         let legacy_peer = serde_json::json!({
             "daemon": B,

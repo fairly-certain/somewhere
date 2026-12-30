@@ -34,10 +34,13 @@ use sw_compute::{
     TransitionReceipt, TransitionRequest,
 };
 use sw_core::{Composer, Composition, Daemon, DriverConfig, Open, Started, driver};
+use sw_family_machines::reap::ProviderReapQualification;
 use sw_family_machines::stages::{
     Deleted, LifecycleRequest, Provisioner, Stage, StageLookup, StageReport,
 };
-use sw_family_machines::{MemoryResizer, Program, Settings, register};
+use sw_family_machines::{
+    ContextOptions, DurabilityOptions, MemoryResizer, Program, Settings, register_with_durability,
+};
 use sw_kernel::{
     CapabilityName, ChildOutcome, Disposition, EffectFuture, Intent, IntentKey, KernelConfig,
     OperationId, OperationState, Principal, ProviderClass, RngIds, Submitted, Terminal,
@@ -319,6 +322,7 @@ fn compose(worlds: &Worlds, record: &Arc<Record>) -> Composition {
     plain.inventory = Some(worlds.plain.clone());
     plain.allocator = Some(worlds.plain.clone());
     plain.lifecycle = Some(Arc::new(Adopts(worlds.plain.clone(), record.clone())));
+    let local_id = local.id.clone();
     let fc_id = fc.id.clone();
     composer.instance(local);
     composer.instance(fc);
@@ -328,7 +332,17 @@ fn compose(worlds: &Worlds, record: &Arc<Record>) -> Composition {
         provisioner: Arc::new(Program2(worlds.fc.clone(), record.clone())),
         ready: Some(Arc::new(ProgramStep)),
     };
-    register(
+    let durability = DurabilityOptions {
+        designated_reaper: true,
+        provider_reap_qualifications: [(local_id, ProviderReapQualification::qualified())].into(),
+        owner_liveness: Some(Arc::new(|_: &str, _: jiff::Timestamp| {
+            sw_family_machines::reap::OwnerLiveness::Dead {
+                last_heartbeat: Some(jiff::Timestamp::UNIX_EPOCH),
+            }
+        })),
+        ..DurabilityOptions::default()
+    };
+    register_with_durability(
         &mut composer,
         &Settings {
             host: "gate".into(),
@@ -343,6 +357,8 @@ fn compose(worlds: &Worlds, record: &Arc<Record>) -> Composition {
             resizer: Some(Arc::new(FakeResizer(record.clone()))),
             hostdir: None,
         },
+        &ContextOptions::default(),
+        &durability,
     )
     .expect("the family registers");
     composer.fold(sw_kernel::ViewDecl {
@@ -1080,7 +1096,8 @@ async fn every_registered_verb_keeps_its_class() {
                     "owner_daemon": "dmn_owner",
                     "lease_until": "2026-11-07T08:00:00Z",
                     "reap_action": "delete",
-                    "account_scope": "sha256:scope-a"
+                    "account_scope": "sha256:scope-a",
+                    "resource_generation": 1
                 }))
                 .varies(
                     "/done/output/changed",

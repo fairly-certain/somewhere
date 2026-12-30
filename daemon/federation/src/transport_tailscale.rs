@@ -7,7 +7,9 @@ use std::time::Duration;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use bytes::Bytes;
 use sw_kernel::{Code, EffectError, EffectFuture, Reason};
-use sw_peer_transport::{PeerIdentity, PeerRequest, PeerResponse, PeerStream, PeerTransport, RawIo};
+use sw_peer_transport::{
+    PeerIdentity, PeerRequest, PeerResponse, PeerStream, PeerTransport, RawIo,
+};
 
 use crate::client::{CLAIM_HEADER, PeerClient, REPLICATION_TIMEOUT};
 use crate::peers;

@@ -14,13 +14,13 @@ use sw_kernel::{DaemonIdentity, EffectError};
 use crate::peers::{Peer, PeerIdentity, Quarantine};
 use crate::tunnel::PeerPreviewBackend;
 use crate::{
-    Federation, PeerRoutes, crdt, lifecycle, peer_context, peer_evidence, seat, transfer, tunnel,
+    Federation, PeerRoutes, lifecycle, peer_context, peer_evidence, seat, transfer, tunnel,
 };
 
 /// Structurally separated route trees served by a carrier listener.
 ///
 /// `peers` and `clients` are intentionally distinct fields so peer-only routes
-/// (replication, CRDT sync, lifecycle announcements, tunnels, transfers) can never
+/// (replication, heartbeats, lifecycle announcements, tunnels, transfers) can never
 /// be merged accidentally onto a client-facing router.
 #[derive(Debug)]
 pub struct CarrierRoutes {
@@ -79,7 +79,6 @@ pub fn carrier_routes(
     let resolver: Arc<dyn peer_evidence::EvidenceResolver> =
         Arc::new(peer_evidence::TailscaleEvidenceResolver(federation.clone()));
     let peers = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
-        .merge(crdt::peer_sync_router(federation.clone()))
         .merge(lifecycle::peer_lifecycle_router(federation.clone()))
         .merge(tunnel::peer_tunnel_router(federation.clone()))
         .merge(seat::peer_seat_router(federation.clone()))

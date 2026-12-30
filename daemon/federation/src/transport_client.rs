@@ -15,8 +15,8 @@ use sw_kernel::{Code, EffectError, Reason};
 use sw_peer_transport::{PeerRequest, PeerResponse, PeerStream, PeerTransport, RawIo};
 
 use crate::client::{CLAIM_HEADER, PeerError, query_value};
-use crate::peers;
 use crate::lifecycle::PeerLifecycleAnnouncement;
+use crate::peers;
 use crate::tunnel::TUNNEL_PROTOCOL;
 use crate::tunnel_client::INGRESS_HOP_HEADER;
 
@@ -26,11 +26,11 @@ pub use crate::transport_tailscale::{TailscaleTransport, TransportTransfer};
 #[derive(Debug, Clone)]
 pub struct HelloAnswer {
     pub claim: wire::PeerClaim,
-    pub node_role: crate::hrw::NodeRole,
+    pub node_role: crate::peer_claim::NodeRole,
     pub account_scopes: Vec<String>,
-    pub hlc: Option<crate::hlc::Hlc>,
     pub v2: crate::peer_claim::PeerClaimV2,
     pub draining: bool,
+    pub lifecycle_seq: Option<u64>,
 }
 
 /// Transport-neutral peer client speaking every peer route over any [`PeerTransport`].
@@ -142,9 +142,9 @@ impl<T: PeerTransport> TransportPeerClient<T> {
             claim,
             node_role,
             account_scopes: meta.account_scopes,
-            hlc: meta.hlc,
             v2,
             draining: meta.draining,
+            lifecycle_seq: meta.lifecycle_seq,
         })
     }
 
@@ -280,7 +280,10 @@ impl<T: PeerTransport> TransportPeerClient<T> {
             return Err(effect_err(
                 Code::Failed,
                 peers::reason::SW_PEER_UNREACHABLE,
-                format!("peer blob stream failed with HTTP {}", stream.status.as_u16()),
+                format!(
+                    "peer blob stream failed with HTTP {}",
+                    stream.status.as_u16()
+                ),
                 false,
             ));
         }

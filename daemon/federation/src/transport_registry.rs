@@ -50,10 +50,7 @@ impl TransportRegistry {
     }
 
     pub(crate) fn has_custom(&self) -> bool {
-        let has_reg = self
-            .registered
-            .read()
-            .is_ok_and(|map| !map.is_empty());
+        let has_reg = self.registered.read().is_ok_and(|map| !map.is_empty());
         let has_res = self.resolver.read().is_ok_and(|slot| slot.is_some());
         has_reg || has_res
     }
@@ -198,10 +195,9 @@ pub(crate) async fn greet_peer(
         let meta = crate::wire::PeerHelloMeta {
             node_role: hello.node_role,
             account_scopes: hello.account_scopes,
-            hlc: hello.hlc,
             draining: hello.draining,
+            lifecycle_seq: hello.lifecycle_seq,
         };
-        let _ = meta.hlc.as_ref().map(|h| federation.receive_hlc(h));
         return Ok(crate::links::Answer {
             at: federation.now(),
             epoch: hello.claim.epoch.get(),
@@ -233,7 +229,6 @@ pub(crate) async fn greet_peer(
         ));
     }
     let meta = hello.meta();
-    let _ = meta.hlc.as_ref().map(|h| federation.receive_hlc(h));
     Ok(crate::links::Answer {
         at: federation.now(),
         epoch: hello.claim.epoch.get(),

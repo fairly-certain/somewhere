@@ -1921,7 +1921,9 @@ async fn compute_allowance_lease_stamping_and_reap_lifecycle() {
     let before = ReapPolicyContext {
         self_daemon_id: "dmn_primary".into(),
         now: "2026-11-27T10:10:00Z".parse().expect("ts"),
-        elected_primary_daemon: Some("dmn_primary".into()),
+        designated_reaper: true,
+        designated_reaper_scopes: std::collections::BTreeSet::new(),
+        provider_qualification: sw_family_machines::reap::ProviderReapQualification::qualified(),
         owner_liveness: OwnerLiveness::Dead {
             last_heartbeat: Some("2026-11-27T10:00:00Z".parse().expect("ts")),
         },
@@ -1946,7 +1948,7 @@ async fn compute_allowance_lease_stamping_and_reap_lifecycle() {
         ReapDecision::Skip(ReapSkipReason::OwnerDaemonHealthy)
     );
 
-    // Past lease_until (10:20Z), owner dead, elected HRW primary, live-verified: reaped!
+    // Past lease_until (10:20Z), owner dead, designated Layer-3 reaper on qualified provider: reaped!
     let expired_dead = ReapPolicyContext {
         now: "2026-11-27T10:20:00Z".parse().expect("ts"),
         ..before

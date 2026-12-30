@@ -626,9 +626,9 @@ impl Replica {
         }
         if !is_backfill {
             if let Some(tombstone) = &frame.tombstone
-                && self
-                    .proxied
-                    .tombstone(frame.operation, |seq: Seq| wire::tombstone_deleted(tombstone, seq))
+                && self.proxied.tombstone(frame.operation, |seq: Seq| {
+                    wire::tombstone_deleted(tombstone, seq)
+                })
             {
                 self.dirty.proxied.insert(frame.operation);
             }
@@ -713,8 +713,9 @@ impl Replica {
             self.dirty.dropped_artifact_ops.insert(operation);
         }
         if !is_backfill && let Some(tombstone) = &frame.tombstone {
-            self.artifacts
-                .tombstone(operation, |seq: Seq| wire::tombstone_deleted(tombstone, seq));
+            self.artifacts.tombstone(operation, |seq: Seq| {
+                wire::tombstone_deleted(tombstone, seq)
+            });
             self.dirty
                 .artifact_tombstones
                 .push((operation, tombstone.clone()));

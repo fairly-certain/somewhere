@@ -16,9 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jiff::{SignedDuration, Timestamp};
-use sw_contract::{
-    ReplicationFrame, ReplicationPage, ReplicationSnapshot, ResourceGeneration,
-};
+use sw_contract::{ReplicationFrame, ReplicationPage, ReplicationSnapshot, ResourceGeneration};
 use sw_core::Daemon;
 use sw_kernel::replica::ViewState;
 use sw_kernel::{Body, CapabilityName, Code, EffectError, Entry, LogReader, OperationId, Seq};

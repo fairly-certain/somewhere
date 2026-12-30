@@ -85,11 +85,7 @@ pub(super) fn write_delta(
                         origin,
                         operation.to_string(),
                         serde_json::to_string(
-                            &entries
-                                .iter()
-                                .cloned()
-                                .map(StoredRow)
-                                .collect::<Vec<_>>(),
+                            &entries.iter().cloned().map(StoredRow).collect::<Vec<_>>(),
                         )
                         .map_err(encode)?,
                     ),
@@ -132,14 +128,8 @@ pub(super) fn write_delta(
             (
                 origin,
                 operation.to_string(),
-                serde_json::to_string(
-                    &entries
-                        .iter()
-                        .cloned()
-                        .map(StoredRow)
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(encode)?,
+                serde_json::to_string(&entries.iter().cloned().map(StoredRow).collect::<Vec<_>>())
+                    .map_err(encode)?,
             ),
         )?;
     }
@@ -219,11 +209,7 @@ pub(super) fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), S
                         origin,
                         operation.to_string(),
                         serde_json::to_string(
-                            &entries
-                                .iter()
-                                .cloned()
-                                .map(StoredRow)
-                                .collect::<Vec<_>>(),
+                            &entries.iter().cloned().map(StoredRow).collect::<Vec<_>>(),
                         )
                         .map_err(encode)?,
                     ),
@@ -289,14 +275,8 @@ pub(super) fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), S
             (
                 origin,
                 operation.to_string(),
-                serde_json::to_string(
-                    &entries
-                        .iter()
-                        .cloned()
-                        .map(StoredRow)
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(encode)?,
+                serde_json::to_string(&entries.iter().cloned().map(StoredRow).collect::<Vec<_>>())
+                    .map_err(encode)?,
             ),
         )?;
     }

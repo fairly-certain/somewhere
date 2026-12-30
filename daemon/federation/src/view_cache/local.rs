@@ -32,10 +32,7 @@ impl LocalCache {
         }
     }
 
-    pub(super) fn cached_peers(
-        &self,
-        newest: Option<Cursor>,
-    ) -> Option<(u64, Arc<Vec<Peer>>)> {
+    pub(super) fn cached_peers(&self, newest: Option<Cursor>) -> Option<(u64, Arc<Vec<Peer>>)> {
         let local = self.0.lock().ok()?;
         let (at, generation, peers) = local.peers.as_ref()?;
         (*at == newest).then(|| (*generation, Arc::clone(peers)))

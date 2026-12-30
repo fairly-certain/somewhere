@@ -722,8 +722,15 @@ mod tests {
                 o.extend(a.clone());
             }
             let entry = sw_kernel::Entry::from_json(val).unwrap();
-            wire::frame_from_entry(origin, 1, &CapabilityName::new(cap).unwrap(), None, None, &entry)
-                .unwrap()
+            wire::frame_from_entry(
+                origin,
+                1,
+                &CapabilityName::new(cap).unwrap(),
+                None,
+                None,
+                &entry,
+            )
+            .unwrap()
         };
         let digest = format!("sha256:{}", "0".repeat(64));
         let frames = vec![
@@ -869,8 +876,15 @@ mod tests {
                 o.extend(a.clone());
             }
             let entry = sw_kernel::Entry::from_json(val).unwrap();
-            wire::frame_from_entry(origin, 1, &CapabilityName::new(cap).unwrap(), None, None, &entry)
-                .unwrap()
+            wire::frame_from_entry(
+                origin,
+                1,
+                &CapabilityName::new(cap).unwrap(),
+                None,
+                None,
+                &entry,
+            )
+            .unwrap()
         };
         let digest = format!("sha256:{}", "0".repeat(64));
         let frames = vec![

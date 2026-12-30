@@ -43,6 +43,24 @@ use crate::link_state::BACKOFF_CAP;
 pub use crate::link_state::{Answer, Link, SyncState};
 use crate::link_state::{CATCHUP_PAUSE, IDLE_JITTER_MS, INTERVAL, status_tag};
 
+/// Default peer liveness threshold, aligned with `Health::STALE` (45 seconds).
+pub const DEFAULT_LIVENESS_THRESHOLD: SignedDuration = sw_kernel::Health::STALE;
+
+/// Returns true when a peer is reachable and its newest heartbeat is within `threshold` of
+/// `now`. Slight forward skew on the remote timestamp yields a negative age and counts as
+/// live.
+pub fn is_peer_live(
+    last_heartbeat: Option<Timestamp>,
+    reachable: bool,
+    now: Timestamp,
+    threshold: SignedDuration,
+) -> bool {
+    if !reachable {
+        return false;
+    }
+    last_heartbeat.is_some_and(|hb| now.duration_since(hb) <= threshold)
+}
+
 /// Jitter on the greeting schedule.
 const JITTER_MS: u64 = 5_000;
 /// How many greetings run at once.
@@ -606,18 +624,18 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
                         &peer,
                         GREETING_TIMEOUT,
                     )
-                        .await
-                        .map(|a| (a, SyncState::Current))
-                        .map_err(|e| {
-                            (
-                                Some(
-                                    crate::peers::reason::SW_PEER_UNREACHABLE
-                                        .as_str()
-                                        .to_owned(),
-                                ),
-                                e,
-                            )
-                        }),
+                    .await
+                    .map(|a| (a, SyncState::Current))
+                    .map_err(|e| {
+                        (
+                            Some(
+                                crate::peers::reason::SW_PEER_UNREACHABLE
+                                    .as_str()
+                                    .to_owned(),
+                            ),
+                            e,
+                        )
+                    }),
                 };
                 let now = federation.now();
                 federation.links.record_outcome(&peer.daemon, now, outcome);
@@ -734,7 +752,7 @@ mod tests {
             enrolled_at: at(0),
             revoked_at: None,
             quarantined: None,
-            node_role: crate::hrw::NodeRole::default(),
+            node_role: crate::peer_claim::NodeRole::default(),
             account_scopes: Vec::new(),
             release: None,
             protocols: None,
@@ -783,7 +801,7 @@ mod tests {
             enrolled_at: at(0),
             revoked_at: None,
             quarantined: None,
-            node_role: crate::hrw::NodeRole::default(),
+            node_role: crate::peer_claim::NodeRole::default(),
             account_scopes: Vec::new(),
             release: None,
             protocols: None,
@@ -828,7 +846,7 @@ mod tests {
             enrolled_at: at(0),
             revoked_at: None,
             quarantined: None,
-            node_role: crate::hrw::NodeRole::default(),
+            node_role: crate::peer_claim::NodeRole::default(),
             account_scopes: Vec::new(),
             release: None,
             protocols: None,
@@ -867,7 +885,7 @@ mod tests {
             enrolled_at: at(0),
             revoked_at: None,
             quarantined: None,
-            node_role: crate::hrw::NodeRole::default(),
+            node_role: crate::peer_claim::NodeRole::default(),
             account_scopes: Vec::new(),
             release: None,
             protocols: None,
@@ -931,7 +949,7 @@ mod tests {
             enrolled_at: at(0),
             revoked_at: None,
             quarantined: None,
-            node_role: crate::hrw::NodeRole::default(),
+            node_role: crate::peer_claim::NodeRole::default(),
             account_scopes: Vec::new(),
             release: None,
             protocols: None,
@@ -943,7 +961,7 @@ mod tests {
         let _ = links.due(at(0));
         links.record(&peer.daemon, at(10), Ok(answer(10)));
         assert_eq!(links.due_count_for_test(at(11)), 0);
-        links.set_peer_draining(&peer.daemon, 2, None, at(10), None);
+        links.set_peer_draining(&peer.daemon, 2, at(10), None);
 
         // An inbound exchange neither refreshes the heartbeat nor clears the drain: it makes
         // the next greeting due at once, whose answer decides.
@@ -972,7 +990,7 @@ mod tests {
             enrolled_at: at(0),
             revoked_at: None,
             quarantined: None,
-            node_role: crate::hrw::NodeRole::default(),
+            node_role: crate::peer_claim::NodeRole::default(),
             account_scopes: Vec::new(),
             release: None,
             protocols: None,

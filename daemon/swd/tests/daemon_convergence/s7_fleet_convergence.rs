@@ -1,5 +1,5 @@
 //! Stage 7 end-to-end integration tests:
-//! 1. Multi-peer `PeerClaim` v2 + `NodeRole::Server` HRW weighting + `updates` View replication
+//! 1. Multi-peer `PeerClaim` v2 + `NodeRole::Server` + `updates` View replication
 //!    across peers + `PeerBlobStore` / `PeerBlobRelay` verified & tampered-digest rejection.
 //! 2. Single cross-device UI approval (`POST /ui/api/decisions/{id}/answer`) converging
 //!    `fleet.converge.v1` across all 5 progressive waves, full-jitter backoff via `ManualClock`,
@@ -35,14 +35,13 @@ use sw_federation::blobs::{
     MAX_BLOB_BYTES, PeerBlobRelay, PeerBlobStore, compute_digest, reason as blob_reason,
 };
 use sw_federation::{
-    NodeRole, PeerBundle, PeerCandidate, PeerClaimV2, PeerProtocols, PeerRelease, PeerRoutes,
-    PeerUpdateStatus, WEIGHT_LAPTOP, WEIGHT_SERVER, WEIGHT_WORKSTATION, elect_primary,
+    NodeRole, PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerRoutes, PeerUpdateStatus,
 };
 use sw_kernel::policy::{Effect, Layer, Policy, Question, Saved, evaluate};
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{
-    CapabilityName, DaemonId, DecisionId, EffectFuture, Intent, IntentKey, KernelConfig,
-    OperationState, Principal, Reason, RngIds, Terminal, TerminalKind, ViewRequest,
+    CapabilityName, DecisionId, EffectFuture, Intent, IntentKey, KernelConfig, OperationState,
+    Principal, Reason, RngIds, Terminal, TerminalKind, ViewRequest,
 };
 use sw_names as names;
 use sw_transport::{Owner, Transport, UI_TOKEN_HEADER, app, ui_app};
@@ -519,7 +518,7 @@ async fn post_json(
 }
 
 #[tokio::test]
-async fn s7_1_peer_claim_v2_hrw_server_updates_replication_and_blob_relay() {
+async fn s7_1_peer_claim_v2_server_updates_replication_and_blob_relay() {
     let dir = tempfile::tempdir().expect("tempdir");
     let clock = Arc::new(ManualClock::new(t0()));
     let (_, _, _, hooks_a) = new_hooks(None);
@@ -574,45 +573,6 @@ async fn s7_1_peer_claim_v2_hrw_server_updates_replication_and_blob_relay() {
             updated_at: Some(t0()),
         }),
     });
-
-    // HRW election: NodeRole::Server outranks Workstation & Laptop (400 vs 200 vs 100).
-    const {
-        assert!(WEIGHT_SERVER > WEIGHT_WORKSTATION && WEIGHT_WORKSTATION > WEIGHT_LAPTOP);
-    }
-    let d_server = DaemonId::from_parts(t0(), 1);
-    let d_ws = DaemonId::from_parts(t0(), 2);
-    let d_laptop = DaemonId::from_parts(t0(), 3);
-    let winner = elect_primary(
-        "sha256:s7scope",
-        &[
-            PeerCandidate {
-                daemon_id: d_laptop,
-                role: NodeRole::Laptop,
-                account_scopes: vec!["sha256:s7scope".into()],
-                healthy: true,
-                weight_override: None,
-                draining: false,
-            },
-            PeerCandidate {
-                daemon_id: d_ws,
-                role: NodeRole::Workstation,
-                account_scopes: vec!["sha256:s7scope".into()],
-                healthy: true,
-                weight_override: None,
-                draining: false,
-            },
-            PeerCandidate {
-                daemon_id: d_server,
-                role: NodeRole::Server,
-                account_scopes: vec!["sha256:s7scope".into()],
-                healthy: true,
-                weight_override: None,
-                draining: false,
-            },
-        ],
-    )
-    .expect("elected primary");
-    assert_eq!(winner, d_server);
 
     // GET /v1/peers/hello serves v2 fields; unenrolled GET /v1/peers/blobs/{digest} is refused.
     let peer_app = sw_transport::peer_routes::peer_router(PeerRoutes::new(auth.federation.clone()));

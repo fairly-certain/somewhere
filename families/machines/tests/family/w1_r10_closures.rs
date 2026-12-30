@@ -531,6 +531,17 @@ fn open_r10_daemon(
         &ContextOptions::default(),
         &DurabilityOptions {
             machine_contexts_path: Some(contexts_path),
+            designated_reaper: true,
+            provider_reap_qualifications: [(
+                InstanceId::new("local").expect("id"),
+                sw_family_machines::reap::ProviderReapQualification::qualified(),
+            )]
+            .into(),
+            owner_liveness: Some(Arc::new(|_, _| {
+                sw_family_machines::reap::OwnerLiveness::Dead {
+                    last_heartbeat: Some(Timestamp::UNIX_EPOCH),
+                }
+            })),
             ..DurabilityOptions::default()
         },
     )
@@ -928,7 +939,8 @@ async fn corrupt_machine_contexts_fails_delete_and_reap_before_deleting_vm() {
             "owner_daemon": owner_daemon,
             "lease_until": "2026-11-28T10:30:00Z",
             "reap_action": "delete",
-            "account_scope": "acct_corrupt"
+            "account_scope": "acct_corrupt",
+            "resource_generation": 1
         }),
         ContextId::default(),
     )

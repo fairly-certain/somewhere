@@ -357,6 +357,17 @@ fn open_r6_daemon(
         &ContextOptions::default(),
         &DurabilityOptions {
             machine_contexts_path: Some(contexts_path),
+            designated_reaper: true,
+            provider_reap_qualifications: [(
+                InstanceId::new("local").expect("id"),
+                sw_family_machines::reap::ProviderReapQualification::qualified(),
+            )]
+            .into(),
+            owner_liveness: Some(Arc::new(|_, _| {
+                sw_family_machines::reap::OwnerLiveness::Dead {
+                    last_heartbeat: Some(jiff::Timestamp::UNIX_EPOCH),
+                }
+            })),
             ..DurabilityOptions::default()
         },
     )
@@ -613,7 +624,8 @@ async fn reap_delete_clears_adopted_context_and_unwritable_store_fails_delete_cl
             "owner_daemon": owner_daemon,
             "lease_until": "2026-11-28T10:30:00Z",
             "reap_action": "delete",
-            "account_scope": scope
+            "account_scope": scope,
+            "resource_generation": 1
         }),
         default_ctx.clone(),
     )
@@ -863,7 +875,8 @@ async fn reap_delete_atomically_purges_all_aliases_on_same_daemon_and_reopen_ret
                 "owner_daemon": owner_daemon,
                 "lease_until": "2026-11-28T10:30:00Z",
                 "reap_action": "delete",
-                "account_scope": scope
+                "account_scope": scope,
+                "resource_generation": 1
             }),
             default_ctx.clone(),
         )
@@ -888,7 +901,8 @@ async fn reap_delete_atomically_purges_all_aliases_on_same_daemon_and_reopen_ret
                 "owner_daemon": owner_daemon,
                 "lease_until": "2026-11-28T10:30:00Z",
                 "reap_action": "delete",
-                "account_scope": scope
+                "account_scope": scope,
+                "resource_generation": 1
             }),
             default_ctx.clone(),
         )
@@ -1004,7 +1018,8 @@ async fn reap_delete_atomically_purges_all_aliases_on_same_daemon_and_reopen_ret
                 "owner_daemon": owner_daemon,
                 "lease_until": "2026-11-28T10:30:00Z",
                 "reap_action": "delete",
-                "account_scope": scope
+                "account_scope": scope,
+                "resource_generation": 1
             }),
             default_ctx.clone(),
         )
@@ -1041,7 +1056,8 @@ async fn reap_delete_atomically_purges_all_aliases_on_same_daemon_and_reopen_ret
                 "owner_daemon": owner_daemon,
                 "lease_until": "2026-11-28T10:30:00Z",
                 "reap_action": "delete",
-                "account_scope": scope
+                "account_scope": scope,
+                "resource_generation": 1
             }),
             default_ctx,
         )

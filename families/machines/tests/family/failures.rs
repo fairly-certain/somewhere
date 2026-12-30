@@ -1729,7 +1729,8 @@ async fn with_the_daemon(
             "owner_daemon": "dmn_laptop",
             "lease_until": "2026-11-07T08:00:00Z",
             "reap_action": "delete",
-            "account_scope": "sha256:scope-a"
+            "account_scope": "sha256:scope-a",
+            "resource_generation": 1
         }),
     )
     .await;
@@ -1756,7 +1757,8 @@ async fn with_the_daemon(
             "owner_daemon": "dmn_laptop",
             "lease_until": "2026-11-07T08:00:00Z",
             "reap_action": "delete",
-            "account_scope": "sha256:scope-a"
+            "account_scope": "sha256:scope-a",
+            "resource_generation": 1
         }),
     )
     .await;

@@ -4,8 +4,67 @@
 //! All fields are optional/defaulted and omitted when empty/unset so N-1 and N+1 peers
 //! interoperate cleanly.
 
+use std::fmt;
+use std::str::FromStr;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+
+/// Host role tier advertised by a federated daemon on peer claims and heartbeats.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRole {
+    Server,
+    #[default]
+    Workstation,
+    Laptop,
+    EphemeralCi,
+}
+
+impl NodeRole {
+    /// Canonical snake_case wire representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NodeRole::Server => "server",
+            NodeRole::Workstation => "workstation",
+            NodeRole::Laptop => "laptop",
+            NodeRole::EphemeralCi => "ephemeral_ci",
+        }
+    }
+
+    /// Whether this role equals [`NodeRole::default`], used by `skip_serializing_if` for
+    /// backward-compatible wire omissions.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl fmt::Display for NodeRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing a [`NodeRole`] string.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown node role {0:?}: expected server, workstation, laptop, or ephemeral_ci")]
+pub struct ParseNodeRoleError(pub String);
+
+impl FromStr for NodeRole {
+    type Err = ParseNodeRoleError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "server" => Ok(NodeRole::Server),
+            "workstation" => Ok(NodeRole::Workstation),
+            "laptop" => Ok(NodeRole::Laptop),
+            "ephemeral_ci" => Ok(NodeRole::EphemeralCi),
+            other => Err(ParseNodeRoleError(other.to_owned())),
+        }
+    }
+}
 
 /// Running host release metadata advertised on `PeerClaim` v2 and `Peer`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,17 +177,17 @@ pub(crate) fn from_wire_claim(claim: &sw_contract::PeerClaim) -> PeerClaimV2 {
     }
 }
 
-/// Resolves wire [`sw_contract::NodeRole`] to [`crate::hrw::NodeRole`].
-pub(crate) fn node_role_from_wire(role: sw_contract::NodeRole) -> crate::hrw::NodeRole {
+/// Resolves wire [`sw_contract::NodeRole`] to [`NodeRole`].
+pub(crate) fn node_role_from_wire(role: sw_contract::NodeRole) -> NodeRole {
     match role {
-        sw_contract::NodeRole::Server => crate::hrw::NodeRole::Server,
-        sw_contract::NodeRole::Workstation => crate::hrw::NodeRole::Workstation,
-        sw_contract::NodeRole::Laptop => crate::hrw::NodeRole::Laptop,
-        sw_contract::NodeRole::EphemeralCi => crate::hrw::NodeRole::EphemeralCi,
+        sw_contract::NodeRole::Server => NodeRole::Server,
+        sw_contract::NodeRole::Workstation => NodeRole::Workstation,
+        sw_contract::NodeRole::Laptop => NodeRole::Laptop,
+        sw_contract::NodeRole::EphemeralCi => NodeRole::EphemeralCi,
     }
 }
 
-/// Formats `claim` into the wire `PeerClaim` JSON object plus additive HRW/HLC fields.
+/// Formats `claim` into the wire `PeerClaim` JSON object plus additive peer fields.
 pub(crate) fn build_hello_response(
     claim: &crate::peers::Claim,
     protocol_name: &str,
@@ -170,13 +229,14 @@ pub(crate) fn build_hello_response(
                 serde_json::json!(claim.account_scopes),
             );
         }
-        if let Some(hlc) = &claim.hlc {
-            obj.insert("hlc".into(), serde_json::json!(hlc));
-        }
         if claim.draining {
             obj.insert("draining".into(), serde_json::json!(true));
         }
+        if let Some(seq) = claim.lifecycle_seq {
+            obj.insert("lifecycle_seq".into(), serde_json::json!(seq));
+        }
     }
-    let has_additive = !claim.account_scopes.is_empty() || claim.hlc.is_some() || claim.draining;
+    let has_additive =
+        !claim.account_scopes.is_empty() || claim.draining || claim.lifecycle_seq.is_some();
     Ok((answer, has_additive))
 }

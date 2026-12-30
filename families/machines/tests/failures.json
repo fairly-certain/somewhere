@@ -2164,13 +2164,13 @@
     {
       "case": "reap, unmanaged machine refused",
       "capability": "machine.reap.v1",
-      "arguments": {"account_scope":"sha256:scope-a","lease_until":"2026-11-07T08:00:00Z","machine":"test/int-2","owner_daemon":"dmn_laptop","reap_action":"delete"},
+      "arguments": {"account_scope":"sha256:scope-a","lease_until":"2026-11-07T08:00:00Z","machine":"test/int-2","owner_daemon":"dmn_laptop","reap_action":"delete","resource_generation":1},
       "error": {"code":"failed","message":"refusing to reap unmanaged machine test/int-2: sw.managed must be \"true\"","reason":"SW_PROVIDER_ACTION_UNSUPPORTED","retryable":false}
     },
     {
       "case": "reap, expired managed orphan deleted",
       "capability": "machine.reap.v1", "call_provider": "local",
-      "arguments": {"account_scope":"sha256:scope-a","lease_until":"2026-11-07T08:00:00Z","machine":"test/orphan-1","owner_daemon":"dmn_laptop","reap_action":"delete"},
+      "arguments": {"account_scope":"sha256:scope-a","lease_until":"2026-11-07T08:00:00Z","machine":"test/orphan-1","owner_daemon":"dmn_laptop","reap_action":"delete","resource_generation":1},
       "receipt": {
         "provider": "local", "summary": "Reaped test/orphan-1 on local (delete) for expired lease owned by dmn_laptop.", "resource_generation": null, "native_sha256": "sha256:9fe7cca127b18f34bd1ee9ad28e4f03612daa56d22915aa4d30fe79c1441fe02",
         "output": {"keys":["account_scope","already_absent","changed","lease_until","machine","owner_daemon","provider_instance","reap_action","reaped_by"],"sha256":"sha256:e47ec90f4024e72be0149fa6bf596ee04960250979a94a4b407b2cd733c6ebc0"}

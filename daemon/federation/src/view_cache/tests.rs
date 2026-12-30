@@ -266,7 +266,7 @@ pub(super) fn peer_with_roles(daemon: &str, roles: Vec<Role>, enrolled_at: Times
         enrolled_at,
         revoked_at: None,
         quarantined: None,
-        node_role: crate::hrw::NodeRole::default(),
+        node_role: crate::peer_claim::NodeRole::default(),
         account_scopes: Vec::new(),
         release: None,
         protocols: None,

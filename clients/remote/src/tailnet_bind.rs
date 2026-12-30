@@ -186,7 +186,9 @@ mod tests {
             Ok(Box::new(CaptureStream {
                 signer: self.signer.clone(),
                 written: Arc::clone(&self.written),
-                response: io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()),
+                response: io::Cursor::new(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                ),
             }))
         }
         fn endpoint(&self) -> String {

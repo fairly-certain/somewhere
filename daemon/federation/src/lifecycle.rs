@@ -20,7 +20,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -71,17 +71,47 @@ async fn handle_peer_lifecycle(
         Err(err) => return refusal_response(err),
     };
     match fed.apply_lifecycle_announcement(&peer.daemon, &announcement) {
-        Ok(applied) => (StatusCode::OK, Json(serde_json::json!({ "applied": applied })))
+        Ok(applied) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "applied": applied })),
+        )
             .into_response(),
         Err(err) => refusal_response(err),
     }
 }
 
-/// Peer-only router exposing `POST /v1/peers/lifecycle`.
+/// Builds this daemon's compact [`crate::wire::PeerHeartbeat`] for `/v1/peers/heartbeat`.
+pub async fn handle_heartbeat(
+    federation: &Federation,
+) -> Result<crate::wire::PeerHeartbeat, EffectError> {
+    let claim = federation.claim().await?;
+    Ok(crate::wire::PeerHeartbeat {
+        daemon: claim.daemon,
+        epoch: claim.epoch,
+        build: claim.build,
+        display_name: claim.display_name,
+        endpoints: claim.endpoints,
+        heartbeat_at: claim.heartbeat_at,
+        node_role: claim.node_role,
+        account_scopes: claim.account_scopes,
+        draining: claim.draining,
+        lifecycle_seq: claim.lifecycle_seq,
+    })
+}
+
+async fn peer_heartbeat(State(fed): State<Arc<Federation>>) -> Response {
+    match handle_heartbeat(&fed).await {
+        Ok(hb) => (StatusCode::OK, Json(hb)).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Peer-only router exposing `GET /v1/peers/heartbeat` and `POST /v1/peers/lifecycle`.
 ///
 /// Must only ever be mounted under [`crate::carrier::CarrierRoutes::peers`].
 pub(crate) fn peer_lifecycle_router(federation: Arc<Federation>) -> Router {
     Router::new()
+        .route("/v1/peers/heartbeat", get(peer_heartbeat))
         .route("/v1/peers/lifecycle", post(handle_peer_lifecycle))
         .with_state(federation)
 }
@@ -183,7 +213,6 @@ impl Federation {
                 .unwrap_or_default(),
             epoch: self.own_epoch(),
             draining: self.is_draining(),
-            hlc: None,
             peers_notified: notified,
             peers_failed: failed,
         }
@@ -212,29 +241,17 @@ impl Federation {
         out
     }
 
-    /// Pushes a pre-sleep or wake announcement to every reachable peer, preferring any
-    /// registered or resolver-supplied [`PeerTransport`] and falling back to Tailscale.
+    /// Pushes an ordered pre-sleep or wake announcement to every reachable peer over
+    /// `POST /v1/peers/lifecycle`, preferring any registered or resolver-supplied
+    /// [`PeerTransport`] and falling back to [`crate::transport_client::TailscaleTransport`].
     pub(crate) async fn push_lifecycle(
         &self,
-        delta: Option<&crate::crdt::RemoteResourceDelta>,
+        announcement: Option<&PeerLifecycleAnnouncement>,
     ) -> (usize, usize) {
-        let (Some(delta), Some(own)) = (delta, self.own_daemon_id()) else {
+        let Some(announcement) = announcement else {
             return (0, 0);
         };
-        let own = own.to_string();
-        let status = if delta.state.state == crate::presleep::STATE_DRAINING {
-            PeerLifecycleStatus::Draining
-        } else {
-            PeerLifecycleStatus::Active
-        };
-        let reason = delta.state.metadata.get("reason").map(String::as_str);
-        let announcement = self.next_lifecycle_announcement(status, reason);
-        let request = crate::wire::CrdtSyncRequest {
-            digest: self.crdt_digest(),
-            hlc: Some(delta.state.hlc.clone()),
-            deltas: vec![delta.clone()],
-            reconcile_scopes: Vec::new(),
-        };
+        let own = announcement.daemon_id.clone();
         let node = self.node().ok().cloned();
         type Target = (Option<String>, Option<Arc<dyn PeerTransport>>);
         let mut targets: Vec<Target> = Vec::new();
@@ -246,43 +263,29 @@ impl Federation {
         }
         let mut pushes = tokio::task::JoinSet::new();
         for (address, custom) in targets {
-            let (own, request, announcement, node) = (
-                own.clone(),
-                request.clone(),
-                announcement.clone(),
-                node.clone(),
-            );
+            let (own, announcement, node) = (own.clone(), announcement.clone(), node.clone());
             pushes.spawn(async move {
                 let send = async move {
-                    if let (Some(tx), Some(ann)) = (custom, announcement.as_ref()) {
+                    if let Some(tx) = custom {
                         return TransportPeerClient::new(tx)
                             .with_claim(own)
-                            .announce_presleep(ann, PRESLEEP_PUSH_TIMEOUT)
+                            .announce_presleep(&announcement, PRESLEEP_PUSH_TIMEOUT)
                             .await
                             .is_ok();
                     }
                     let (Some(node), Some(address)) = (node, address) else {
                         return false;
                     };
-                    if let Some(ann) = announcement {
-                        let transport = crate::transport_client::TailscaleTransport::new(
-                            node.client.clone(),
-                            address.clone(),
-                            None,
-                            Some(own.clone()),
-                        )
-                        .with_timeout(PRESLEEP_PUSH_TIMEOUT);
-                        if TransportPeerClient::new(transport)
-                            .with_claim(own.clone())
-                            .announce_presleep(&ann, PRESLEEP_PUSH_TIMEOUT)
-                            .await
-                            .is_ok()
-                        {
-                            return true;
-                        }
-                    }
-                    node.client
-                        .crdt_sync(&address, &own, &request, PRESLEEP_PUSH_TIMEOUT)
+                    let transport = crate::transport_client::TailscaleTransport::new(
+                        node.client.clone(),
+                        address,
+                        None,
+                        Some(own.clone()),
+                    )
+                    .with_timeout(PRESLEEP_PUSH_TIMEOUT);
+                    TransportPeerClient::new(transport)
+                        .with_claim(own)
+                        .announce_presleep(&announcement, PRESLEEP_PUSH_TIMEOUT)
                         .await
                         .is_ok()
                 };
@@ -318,8 +321,7 @@ mod tests {
 
     use super::*;
     use crate::capabilities::peers_now;
-    use crate::hrw::{DEFAULT_LIVENESS_THRESHOLD, is_peer_live};
-    use crate::links::Answer;
+    use crate::links::{Answer, DEFAULT_LIVENESS_THRESHOLD, is_peer_live};
     use crate::listener::Listener;
     use crate::peers::Peer;
     use crate::wire::PeerHelloMeta;
@@ -358,7 +360,10 @@ mod tests {
             reason: None,
             at: ts(102),
         };
-        assert!(fed.apply_lifecycle_announcement(&peer_b, &active_2).unwrap());
+        assert!(
+            fed.apply_lifecycle_announcement(&peer_b, &active_2)
+                .unwrap()
+        );
         assert!(!fed.is_peer_draining(&peer_b));
         let v1 = fed.links.status_version();
 
@@ -376,7 +381,10 @@ mod tests {
         assert_eq!(fed.links.status_version(), v1);
 
         // Duplicate replay of exact (1, 2) is ignored.
-        assert!(!fed.apply_lifecycle_announcement(&peer_b, &active_2).unwrap());
+        assert!(
+            !fed.apply_lifecycle_announcement(&peer_b, &active_2)
+                .unwrap()
+        );
         assert_eq!(fed.links.status_version(), v1);
 
         // Sleep -> wake -> sleep convergence.
@@ -437,7 +445,10 @@ mod tests {
             reason: Some("sleep".into()),
             at: ts(9_999),
         };
-        assert!(fed.apply_lifecycle_announcement(&peer_b, &future_e1).unwrap());
+        assert!(
+            fed.apply_lifecycle_announcement(&peer_b, &future_e1)
+                .unwrap()
+        );
         assert!(fed.is_peer_draining(&peer_b));
 
         // Epoch 2 seq 1 with a heavily skewed-backwards clock supersedes epoch 1.
@@ -449,7 +460,10 @@ mod tests {
             reason: None,
             at: ts(1),
         };
-        assert!(fed.apply_lifecycle_announcement(&peer_b, &restart_e2).unwrap());
+        assert!(
+            fed.apply_lifecycle_announcement(&peer_b, &restart_e2)
+                .unwrap()
+        );
         assert!(!fed.is_peer_draining(&peer_b));
         assert_eq!(fed.links.drains.highest_ordered(&peer_b), Some((2, 1)));
 
@@ -489,16 +503,138 @@ mod tests {
     }
 
     #[test]
-    fn ordered_lifecycle_and_legacy_crdt_share_one_atomic_epoch_floor() {
-        use crate::hlc::Hlc;
+    fn lost_wake_announcement_reconciles_on_newer_same_epoch_hello_or_heartbeat() {
+        let fed = standalone_fed(1, ts(100));
+        let peer_b = id(2);
+        let peer_b_str = peer_b.to_string();
+        let row: Peer = serde_json::from_value(json!({
+            "daemon": peer_b_str,
+            "epoch": 2,
+            "node": "nB",
+            "roles": ["authority"],
+            "enrolled_at": ts(0).to_string()
+        }))
+        .unwrap();
+        fed.links.know(&row, ts(0));
 
+        // Peer B was reachable before sending its pre-sleep goodbye.
+        fed.links.record(
+            &peer_b_str,
+            ts(100),
+            Ok(Answer {
+                at: ts(100),
+                epoch: 2,
+                build: "dev".into(),
+                api: Some((7, 7)),
+                heartbeat_at: Some(ts(100)),
+                meta: PeerHelloMeta::default(),
+            }),
+        );
+
+        // Ordered goodbye Draining(epoch=2, seq=1).
+        let drain = PeerLifecycleAnnouncement {
+            daemon_id: peer_b_str.clone(),
+            epoch: 2,
+            sequence: 1,
+            status: PeerLifecycleStatus::Draining,
+            reason: Some("sleep".into()),
+            at: ts(101),
+        };
+        assert!(
+            fed.apply_lifecycle_announcement(&peer_b_str, &drain)
+                .unwrap()
+        );
+        assert!(fed.is_peer_draining(&peer_b_str));
+        assert_eq!(fed.links.drains.highest_ordered(&peer_b_str), Some((2, 1)));
+
+        // Active(epoch=2, seq=2) is dropped in transit; a stale in-flight hello with
+        // (epoch=2, seq=1, draining=false) MUST be ignored and MUST NOT clear draining.
+        let v_before = fed.links.status_version();
+        let stale_hello = Answer {
+            at: ts(105),
+            epoch: 2,
+            build: "dev".into(),
+            api: Some((7, 7)),
+            heartbeat_at: Some(ts(105)),
+            meta: PeerHelloMeta {
+                draining: false,
+                lifecycle_seq: Some(1),
+                ..PeerHelloMeta::default()
+            },
+        };
+        fed.links.record(&peer_b_str, ts(105), Ok(stale_hello));
+        assert!(fed.is_peer_draining(&peer_b_str));
+        assert_eq!(fed.links.drains.highest_ordered(&peer_b_str), Some((2, 1)));
+        assert_eq!(fed.links.status_version(), v_before);
+
+        // An N-1 hello without lifecycle_seq whose timestamp is not after mark.since (101)
+        // is also ignored.
+        let stale_legacy = Answer {
+            at: ts(101),
+            epoch: 2,
+            build: "dev".into(),
+            api: Some((7, 7)),
+            heartbeat_at: Some(ts(101)),
+            meta: PeerHelloMeta::default(),
+        };
+        fed.links.record(&peer_b_str, ts(101), Ok(stale_legacy));
+        assert!(fed.is_peer_draining(&peer_b_str));
+
+        // Live hello/heartbeat (epoch=2, seq=2, draining=false) reconciles cleanly:
+        // advances the atomic ordered watermark to (2, 2) and clears draining.
+        let live_hello = Answer {
+            at: ts(110),
+            epoch: 2,
+            build: "dev".into(),
+            api: Some((7, 7)),
+            heartbeat_at: Some(ts(100)),
+            meta: PeerHelloMeta {
+                draining: false,
+                lifecycle_seq: Some(2),
+                ..PeerHelloMeta::default()
+            },
+        };
+        fed.links.record(&peer_b_str, ts(110), Ok(live_hello));
+        assert!(!fed.is_peer_draining(&peer_b_str));
+        assert_eq!(fed.links.drains.highest_ordered(&peer_b_str), Some((2, 2)));
+        assert!(fed.links.status_version() > v_before);
+
+        // N-1 fallback: after Draining(epoch=2, seq=3) at ts(120), a same-epoch live answer
+        // without lifecycle_seq and at > mark.since clears draining.
+        let drain_3 = PeerLifecycleAnnouncement {
+            daemon_id: peer_b_str.clone(),
+            epoch: 2,
+            sequence: 3,
+            status: PeerLifecycleStatus::Draining,
+            reason: Some("sleep-2".into()),
+            at: ts(120),
+        };
+        assert!(
+            fed.apply_lifecycle_announcement(&peer_b_str, &drain_3)
+                .unwrap()
+        );
+        assert!(fed.is_peer_draining(&peer_b_str));
+        let legacy_wake = Answer {
+            at: ts(121),
+            epoch: 2,
+            build: "dev".into(),
+            api: Some((7, 7)),
+            heartbeat_at: None,
+            meta: PeerHelloMeta::default(),
+        };
+        fed.links.record(&peer_b_str, ts(121), Ok(legacy_wake));
+        assert!(!fed.is_peer_draining(&peer_b_str));
+        assert_eq!(fed.links.drains.highest_ordered(&peer_b_str), Some((2, 3)));
+    }
+
+    #[test]
+    fn ordered_lifecycle_and_live_answer_share_one_atomic_epoch_floor() {
         let fed = standalone_fed(1, ts(100));
         let peer_b = id(2).to_string();
 
-        // A legacy CRDT drain at epoch 5 sets the unified epoch floor to 5.
-        let crdt_hlc = Hlc::new(1_794_000_000_000, 1, &peer_b);
+        // An unordered drain (e.g. from a hello/heartbeat) at epoch 5 sets the epoch floor to 5.
         fed.links
-            .set_peer_draining(&peer_b, 5, Some(crdt_hlc.clone()), ts(100), Some("crdt".into()));
+            .set_peer_draining(&peer_b, 5, ts(100), Some("hello".into()));
         assert!(fed.is_peer_draining(&peer_b));
 
         // An older-epoch ordered Active (epoch 4) MUST NOT clear epoch 5.
@@ -510,7 +646,10 @@ mod tests {
             reason: None,
             at: ts(999),
         };
-        assert!(!fed.apply_lifecycle_announcement(&peer_b, &stale_e4).unwrap());
+        assert!(
+            !fed.apply_lifecycle_announcement(&peer_b, &stale_e4)
+                .unwrap()
+        );
         assert!(fed.is_peer_draining(&peer_b));
 
         // A newer ordered Active (epoch 6, seq 1) clears epoch 5 atomically.
@@ -525,10 +664,9 @@ mod tests {
         assert!(fed.apply_lifecycle_announcement(&peer_b, &wake_e6).unwrap());
         assert!(!fed.is_peer_draining(&peer_b));
 
-        // Now a legacy CRDT Draining at epoch 6 (or lower) MUST NOT override the ordered epoch 6.
-        let late_crdt_e6 = Hlc::new(1_794_999_999_000, 99, &peer_b);
+        // A late unordered Draining at epoch 6 (or lower) MUST NOT override ordered epoch 6.
         fed.links
-            .set_peer_draining(&peer_b, 6, Some(late_crdt_e6), ts(9_999), Some("late".into()));
+            .set_peer_draining(&peer_b, 6, ts(9_999), Some("late".into()));
         assert!(!fed.is_peer_draining(&peer_b));
 
         // Concurrent interleaved sleep/wake calls under one lock never leave an older
@@ -657,8 +795,7 @@ mod tests {
             let url = format!("{}{}", self.base, req.path_and_query);
             let http = self.http.clone();
             Box::pin(async move {
-                let method =
-                    reqwest::Method::from_bytes(req.method.as_str().as_bytes()).unwrap();
+                let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes()).unwrap();
                 let mut builder = http.request(method, &url);
                 for (k, v) in &req.headers {
                     if let Ok(s) = v.to_str() {
@@ -692,10 +829,7 @@ mod tests {
             })
         }
 
-        fn open_raw<'a>(
-            &'a self,
-            _: PeerRequest,
-        ) -> EffectFuture<'a, Result<RawIo, EffectError>> {
+        fn open_raw<'a>(&'a self, _: PeerRequest) -> EffectFuture<'a, Result<RawIo, EffectError>> {
             Box::pin(async move {
                 Err(peers::failed(
                     Code::Failed,

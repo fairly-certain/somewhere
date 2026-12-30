@@ -12,12 +12,14 @@ use sw_compute::{
 use sw_kernel_types::EffectError;
 
 use super::{
-    DEFAULT_LEASE_EXPIRY_GRACE, META_ACCOUNT_SCOPE, META_LEASE_UNTIL, META_MANAGED,
-    META_OWNER_DAEMON, meta_non_empty, parse_lease_until, parse_reap_action, stop_req,
+    META_ACCOUNT_SCOPE, META_OWNER_DAEMON, meta_non_empty, parse_reap_action,
+    policy::{ForeignLiveCheck, verify_foreign_live_guards},
+    stop_req,
 };
 use crate::handlers::{Served, refused, resource_aliases};
 use crate::idle::ActivitySource;
 use crate::idle::lease::resolve_lease_expiry;
+use crate::options::OwnerLivenessOracle;
 use crate::provisioning::Provisioning;
 use crate::reason;
 
@@ -110,6 +112,14 @@ impl ReapWitness {
     pub(crate) fn is_local_ttl(&self) -> bool {
         self.local_ttl
     }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "diagnostic accessor on sealed ReapWitness")
+    )]
+    pub(crate) fn expected_generation(&self) -> sw_compute::ResourceGeneration {
+        self.resource.generation
+    }
 }
 
 /// Inputs for [`certify_local_ttl`].
@@ -135,6 +145,8 @@ pub(super) struct CrossDaemonWitnessInput<'a> {
     pub(super) action: ReapAction,
     pub(super) owner_daemon: &'a str,
     pub(super) account_scope: &'a str,
+    pub(super) expected_generation: Option<u64>,
+    pub(super) owner_liveness: Option<&'a OwnerLivenessOracle>,
     pub(super) now: Timestamp,
     pub(super) resource: Resource,
     pub(super) reverified_after_clock_gap: bool,
@@ -237,57 +249,6 @@ pub(super) fn verify_local_ttl_guards(
     })
 }
 
-/// Live guard validation for cross-daemon expired-lease orphan reaping.
-pub(super) fn verify_cross_daemon_live_guards(
-    has_daemon: bool,
-    resource: &Resource,
-    qualified: &str,
-    owner_daemon: &str,
-    account_scope: &str,
-    now: Timestamp,
-) -> Result<Timestamp, EffectError> {
-    let unsupported = |msg| refused(prov::SW_PROVIDER_ACTION_UNSUPPORTED, msg);
-    let changed = |msg| refused(prov::SW_PROVIDER_TARGET_CHANGED, msg);
-    if meta_non_empty(&resource.metadata, META_MANAGED) != Some("true") {
-        return Err(unsupported(format!(
-            "refusing to reap unmanaged machine {qualified}: {META_MANAGED} must be \"true\""
-        )));
-    }
-    let Some(live_lease) = resource
-        .metadata
-        .get(META_LEASE_UNTIL)
-        .and_then(|v| parse_lease_until(v))
-    else {
-        return Err(unsupported(format!(
-            "refusing to reap {qualified}: missing or invalid {META_LEASE_UNTIL} metadata"
-        )));
-    };
-    let reap_after = live_lease
-        .checked_add(DEFAULT_LEASE_EXPIRY_GRACE)
-        .unwrap_or(Timestamp::MAX);
-    if has_daemon && now <= reap_after {
-        return Err(changed(format!(
-            "refusing to reap {qualified}: live lease_until ({live_lease}) plus {}s grace has not expired at {now}",
-            DEFAULT_LEASE_EXPIRY_GRACE.as_secs()
-        )));
-    }
-    if let Some(live_owner) = meta_non_empty(&resource.metadata, META_OWNER_DAEMON)
-        && live_owner != owner_daemon
-    {
-        return Err(changed(format!(
-            "refusing to reap {qualified}: live owner_daemon is {live_owner}, not {owner_daemon}"
-        )));
-    }
-    if let Some(live_scope) = meta_non_empty(&resource.metadata, META_ACCOUNT_SCOPE)
-        && live_scope != account_scope
-    {
-        return Err(changed(format!(
-            "refusing to reap {qualified}: live account_scope is {live_scope}, not {account_scope}"
-        )));
-    }
-    Ok(live_lease)
-}
-
 fn verify_target_matches(
     machine: &str,
     qualified: &str,
@@ -343,14 +304,17 @@ pub(super) fn certify_cross_daemon(
     input: CrossDaemonWitnessInput<'_>,
 ) -> Result<ReapWitness, EffectError> {
     verify_target_matches(input.machine, input.qualified, &input.resource)?;
-    let effective_expiry = verify_cross_daemon_live_guards(
-        input.has_daemon,
-        &input.resource,
-        input.qualified,
-        input.owner_daemon,
-        input.account_scope,
-        input.now,
-    )?;
+    let effective_expiry = verify_foreign_live_guards(ForeignLiveCheck {
+        has_daemon: input.has_daemon,
+        resource: &input.resource,
+        qualified: input.qualified,
+        owner_daemon: input.owner_daemon,
+        account_scope: input.account_scope,
+        expected_generation: input.expected_generation,
+        expected_action: None,
+        owner_liveness: input.owner_liveness,
+        now: input.now,
+    })?;
     Ok(ReapWitness {
         instance: input.instance,
         machine: input.machine.to_owned(),
@@ -391,6 +355,7 @@ pub(super) async fn execute_reap_with_witness<F>(
     served: &Served,
     witness: ReapWitness,
     activity: &dyn ActivitySource,
+    owner_liveness: Option<&OwnerLivenessOracle>,
     now: Timestamp,
     before_delete: F,
 ) -> Result<ReapExecution, EffectError>
@@ -401,6 +366,8 @@ where
     let machine = witness.machine.clone();
     let qualified = witness.qualified.clone();
     let action = witness.action;
+    let owner_daemon = witness.owner_daemon.clone();
+    let account_scope = witness.account_scope.clone();
     let reaped_by = witness.reaped_by.clone();
     let local_ttl = witness.local_ttl;
     let guard_now = now.max(witness.certified_at);
@@ -471,17 +438,32 @@ where
                                 ),
                             ));
                         }
-                        let run_guard = |res: &Resource| {
-                            verify_local_ttl_guards(LocalTtlCheck {
-                                resource: res,
-                                instance: id.as_str(),
-                                qualified: &qualified,
-                                reaped_by: &reaped_by,
-                                requested_action: Some(ReapAction::Delete),
-                                expected_generation: None,
-                                now: guard_now,
-                                activity,
-                            })
+                        let recheck_post_stop = |res: &Resource| -> Result<(), EffectError> {
+                            if local_ttl {
+                                verify_local_ttl_guards(LocalTtlCheck {
+                                    resource: res,
+                                    instance: id.as_str(),
+                                    qualified: &qualified,
+                                    reaped_by: &reaped_by,
+                                    requested_action: Some(ReapAction::Delete),
+                                    expected_generation: Some(res.generation.0),
+                                    now: guard_now,
+                                    activity,
+                                })?;
+                            } else {
+                                verify_foreign_live_guards(ForeignLiveCheck {
+                                    has_daemon: true,
+                                    resource: res,
+                                    qualified: &qualified,
+                                    owner_daemon: &owner_daemon,
+                                    account_scope: &account_scope,
+                                    expected_generation: Some(res.generation.0),
+                                    expected_action: Some(ReapAction::Delete),
+                                    owner_liveness,
+                                    now: guard_now,
+                                })?;
+                            }
+                            Ok(())
                         };
                         match verbs.listed(&machine).await? {
                             None => {
@@ -501,24 +483,22 @@ where
                                     ),
                                 ));
                             }
-                            Some(l) if l.generation.0 > stopped.resource.generation.0 => {
+                            Some(l) if l.generation.0 != stopped.resource.generation.0 => {
                                 return Err(refused(
                                     prov::SW_PROVIDER_TARGET_CHANGED,
                                     format!(
-                                        "refusing delete of {machine}: listed generation {} advanced past post-stop generation {}",
+                                        "refusing delete of {machine}: listed generation {} moved from post-stop generation {}",
                                         l.generation.0, stopped.resource.generation.0
                                     ),
                                 ));
                             }
                             Some(l) => {
-                                if local_ttl {
-                                    run_guard(&l)?;
-                                }
+                                recheck_post_stop(&l)?;
                                 let fell_back = l.state != MachineState::Stopped
                                     && stopped.resource.state == MachineState::Stopped;
                                 let target = if fell_back { stopped.resource } else { l };
-                                if fell_back && local_ttl {
-                                    run_guard(&target)?;
+                                if fell_back {
+                                    recheck_post_stop(&target)?;
                                 }
                                 target
                             }
@@ -553,6 +533,14 @@ where
                     }
                 }
                 Provisioning::Program(program) => {
+                    if !local_ttl {
+                        return Err(refused(
+                            prov::SW_PROVIDER_ACTION_UNSUPPORTED,
+                            format!(
+                                "refusing cross-daemon foreign delete of {qualified}: program provisioner lacks generation-fenced deletion"
+                            ),
+                        ));
+                    }
                     let d = program.delete(op, &machine, true).await?;
                     Ok(ReapExecution {
                         changed: d.deleted,
@@ -575,6 +563,7 @@ mod tests {
     use sw_compute::{LifecycleAction, Platform, ResourceGeneration, ResourceId};
 
     use super::*;
+    use crate::{META_LEASE_UNTIL, META_MANAGED};
     #[derive(Debug)]
     struct EmptyActivity;
 
@@ -729,6 +718,8 @@ mod tests {
                 action: ReapAction::Stop,
                 owner_daemon: "dmn_laptop",
                 account_scope: "sha256:scope-a",
+                expected_generation: Some(3),
+                owner_liveness: None,
                 now: inside,
                 resource: test_resource(MachineState::Running, meta.clone()),
                 reverified_after_clock_gap: false,
@@ -736,10 +727,52 @@ mod tests {
             .is_err()
         );
 
-        // Past grace mints a valid cross-daemon witness.
+        // Missing expected_generation is rejected fail-closed.
         let past = lease
             .checked_add(SignedDuration::from_secs(61))
             .expect("ts");
+        let missing_gen = certify_cross_daemon(CrossDaemonWitnessInput {
+            has_daemon: true,
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            action: ReapAction::Stop,
+            owner_daemon: "dmn_laptop",
+            account_scope: "sha256:scope-a",
+            expected_generation: None,
+            owner_liveness: None,
+            now: past,
+            resource: test_resource(MachineState::Running, meta.clone()),
+            reverified_after_clock_gap: false,
+        })
+        .expect_err("missing expected_generation must not mint witness");
+        assert_eq!(
+            missing_gen.reason.as_str(),
+            prov::SW_PROVIDER_ACTION_UNSUPPORTED.as_str()
+        );
+
+        // Stale expected_generation is rejected fail-closed.
+        let stale = certify_cross_daemon(CrossDaemonWitnessInput {
+            has_daemon: true,
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            action: ReapAction::Stop,
+            owner_daemon: "dmn_laptop",
+            account_scope: "sha256:scope-a",
+            expected_generation: Some(2),
+            owner_liveness: None,
+            now: past,
+            resource: test_resource(MachineState::Running, meta.clone()),
+            reverified_after_clock_gap: false,
+        })
+        .expect_err("stale expected_generation must not mint witness");
+        assert_eq!(
+            stale.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+
+        // Past grace with matching generation mints a valid cross-daemon witness.
         let w = certify_cross_daemon(CrossDaemonWitnessInput {
             has_daemon: true,
             instance: id,
@@ -748,6 +781,8 @@ mod tests {
             action: ReapAction::Stop,
             owner_daemon: "dmn_laptop",
             account_scope: "sha256:scope-a",
+            expected_generation: Some(3),
+            owner_liveness: None,
             now: past,
             resource: test_resource(MachineState::Running, meta),
             reverified_after_clock_gap: false,
@@ -758,6 +793,7 @@ mod tests {
         assert_eq!(w.effective_expiry(), lease);
         assert_eq!(w.owner_daemon(), "dmn_laptop");
         assert_eq!(w.account_scope(), "sha256:scope-a");
+        assert_eq!(w.expected_generation(), ResourceGeneration(3));
         assert!(!w.is_local_ttl());
         assert!(!w.reverified_after_clock_gap());
     }
@@ -979,6 +1015,7 @@ mod tests {
             &stub_served(stop_provider),
             stop_witness,
             &activity,
+            None,
             ts(200),
             |_| {
                 before_delete_called = true;
@@ -1028,6 +1065,7 @@ mod tests {
             &stub_served(del_provider),
             del_witness,
             &activity,
+            None,
             Timestamp::UNIX_EPOCH,
             |_| Ok(()),
         )
@@ -1042,5 +1080,115 @@ mod tests {
         );
         assert_eq!(*del_events.stopped.lock().expect("lock"), vec!["sbx-1"]);
         assert!(del_events.deleted.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn foreign_post_stop_revalidation_refuses_lease_renewal_and_owner_change() {
+        let activity = EmptyActivity;
+        let id = InstanceId::new("cloud").expect("id");
+        let op = test_op();
+        let dead: OwnerLivenessOracle =
+            std::sync::Arc::new(|_, _| crate::reap::OwnerLiveness::Dead {
+                last_heartbeat: Some(ts(50)),
+            });
+        let base_meta = BTreeMap::from([
+            (META_MANAGED.into(), "true".into()),
+            (META_OWNER_DAEMON.into(), "dmn_laptop".into()),
+            (META_ACCOUNT_SCOPE.into(), "sha256:scope-a".into()),
+            ("sw.lease_until".into(), ts(100).to_string()),
+            ("sw.reap_action".into(), "delete".into()),
+        ]);
+
+        // 1. Foreign lease renewed at the same generation after stop must abort delete.
+        let mut renewed_meta = base_meta.clone();
+        renewed_meta.insert("sw.lease_until".into(), ts(500).to_string());
+        let events1 = std::sync::Arc::new(StubEvents::default());
+        let provider1 = std::sync::Arc::new(StubProvider {
+            events: events1.clone(),
+            post_stop_resource: std::sync::Mutex::new(Some(test_resource(
+                MachineState::Stopped,
+                renewed_meta,
+            ))),
+        });
+        let w1 = certify_cross_daemon(CrossDaemonWitnessInput {
+            has_daemon: true,
+            instance: id.clone(),
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            action: ReapAction::Delete,
+            owner_daemon: "dmn_laptop",
+            account_scope: "sha256:scope-a",
+            expected_generation: Some(3),
+            owner_liveness: Some(&dead),
+            now: ts(200),
+            resource: test_resource(MachineState::Running, base_meta.clone()),
+            reverified_after_clock_gap: false,
+        })
+        .expect("witness 1");
+        let err1 = match execute_reap_with_witness(
+            &op,
+            &stub_served(provider1),
+            w1,
+            &activity,
+            Some(&dead),
+            ts(200),
+            |_| Ok(()),
+        )
+        .await
+        {
+            Ok(_) => panic!("post-stop foreign lease renewal must block deletion"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err1.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+        assert!(events1.deleted.lock().expect("lock").is_empty());
+
+        // 2. Foreign ownership change at the same generation after stop must abort delete.
+        let mut takeover_meta = base_meta.clone();
+        takeover_meta.insert(META_OWNER_DAEMON.into(), "dmn_new_owner".into());
+        let events2 = std::sync::Arc::new(StubEvents::default());
+        let provider2 = std::sync::Arc::new(StubProvider {
+            events: events2.clone(),
+            post_stop_resource: std::sync::Mutex::new(Some(test_resource(
+                MachineState::Stopped,
+                takeover_meta,
+            ))),
+        });
+        let w2 = certify_cross_daemon(CrossDaemonWitnessInput {
+            has_daemon: true,
+            instance: id,
+            machine: "sbx-1",
+            qualified: "cloud/sbx-1",
+            action: ReapAction::Delete,
+            owner_daemon: "dmn_laptop",
+            account_scope: "sha256:scope-a",
+            expected_generation: Some(3),
+            owner_liveness: Some(&dead),
+            now: ts(200),
+            resource: test_resource(MachineState::Running, base_meta),
+            reverified_after_clock_gap: false,
+        })
+        .expect("witness 2");
+        let err2 = match execute_reap_with_witness(
+            &op,
+            &stub_served(provider2),
+            w2,
+            &activity,
+            Some(&dead),
+            ts(200),
+            |_| Ok(()),
+        )
+        .await
+        {
+            Ok(_) => panic!("post-stop ownership change must block deletion"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err2.reason.as_str(),
+            prov::SW_PROVIDER_TARGET_CHANGED.as_str()
+        );
+        assert!(events2.deleted.lock().expect("lock").is_empty());
     }
 }

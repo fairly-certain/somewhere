@@ -335,7 +335,10 @@ pub fn pq_crypto_provider(pq_only: bool) -> Arc<CryptoProvider> {
 pub async fn build_mobile_endpoint(config: &RemoteClientConfig) -> Result<Endpoint, RemoteError> {
     config.validate_alpn()?;
     let spec = EndpointSpec {
-        secret_key: config.secret_key.clone().unwrap_or_else(SecretKey::generate),
+        secret_key: config
+            .secret_key
+            .clone()
+            .unwrap_or_else(SecretKey::generate),
         relay: config.relay_policy.to_sovereign_policy(),
         admission_token: config.relay_admission_token.clone(),
         bind_addrs: config.bind_addrs.clone(),
@@ -463,7 +466,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        for bad in [b"sw-peers/1".as_slice(), b"sw-hello/1".as_slice(), b"".as_slice()] {
+        for bad in [
+            b"sw-peers/1".as_slice(),
+            b"sw-hello/1".as_slice(),
+            b"".as_slice(),
+        ] {
             let mut cfg = RemoteClientConfig::loopback(target.clone());
             cfg.alpn = bad.to_vec();
             assert!(matches!(cfg.validate_alpn(), Err(RemoteError::Connect(_))));
