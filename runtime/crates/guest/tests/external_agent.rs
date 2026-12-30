@@ -16,6 +16,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use sw_machined_guest::{
@@ -25,6 +26,11 @@ use tempfile::TempDir;
 
 const EXTERNAL_AGENT_ENV: &str = "SOMEWHERE_GUESTD_BINARY";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serialises child spawns and executable script writes inside this test binary so a
+/// sibling thread cannot fork while another thread holds a writable FD to an executable
+/// script (avoiding Linux `ETXTBSY` / exit 127).
+static SPAWN_IO_LOCK: Mutex<()> = Mutex::new(());
 
 struct ExternalAgent {
     _dir: TempDir,
@@ -47,10 +53,15 @@ impl ExternalAgent {
             binary_path.display()
         );
 
-        let ver_out = Command::new(binary_path)
-            .arg("--version")
-            .output()
-            .expect("run sw-guestd --version");
+        let ver_out = {
+            let _guard = SPAWN_IO_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Command::new(binary_path)
+                .arg("--version")
+                .output()
+                .expect("run sw-guestd --version")
+        };
         assert!(
             ver_out.status.success(),
             "sw-guestd --version failed ({}): {}",
@@ -76,14 +87,19 @@ impl ExternalAgent {
             .expect("create short tempdir for agent socket");
         let socket = dir.path().join("a.sock");
 
-        let mut child = Command::new(binary_path)
-            .args(["--listen-unix"])
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn sw-guestd --listen-unix");
+        let mut child = {
+            let _guard = SPAWN_IO_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Command::new(binary_path)
+                .args(["--listen-unix"])
+                .arg(&socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn sw-guestd --listen-unix")
+        };
 
         let mut ready = false;
         for _ in 0..5_000_000u64 {
@@ -122,11 +138,16 @@ impl ExternalAgent {
 impl Drop for ExternalAgent {
     fn drop(&mut self) {
         let pid = self.child.id().to_string();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        {
+            let _guard = SPAWN_IO_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.wait();
     }
 }
@@ -137,7 +158,12 @@ fn current_username() -> String {
     {
         return user;
     }
-    let out = Command::new("id").arg("-un").output().expect("run id -un");
+    let out = {
+        let _guard = SPAWN_IO_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Command::new("id").arg("-un").output().expect("run id -un")
+    };
     assert!(out.status.success(), "id -un failed");
     String::from_utf8(out.stdout)
         .expect("utf8 username")
@@ -169,6 +195,9 @@ impl Drop for KillGroupGuard {
         for &pgid in &self.pgids {
             if pgid > 1 {
                 let target = format!("-{pgid}");
+                let _guard = SPAWN_IO_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = Command::new("kill")
                     .args(["-KILL", &target])
                     .stdout(Stdio::null())
@@ -204,8 +233,13 @@ printf '%s\\000%s\\000%s\\000' \"$PWD\" \"$SELECTED_VALUE\" \"$1\"\n\
 printf '%s\\n' \"${REMOVED-unset}\" >&2\n\
 cat\n\
 exit 7\n";
-    fs::write(&program, script).expect("write script");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod script");
+    {
+        let _guard = SPAWN_IO_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fs::write(&program, script).expect("write script");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod script");
+    }
 
     let argument = "spaces 'quotes' $(touch SHOULD_NOT_EXIST) ; literal";
     let value = "a selected value\nwith another line";
@@ -311,12 +345,17 @@ fn cancellation_kills_foreground_group_and_preserves_detached_work() {
         return;
     };
     let user = current_username();
-    let has_setsid = Command::new("setsid")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let has_setsid = {
+        let _guard = SPAWN_IO_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Command::new("setsid")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
 
     for detached in [false, true] {
         if detached && !has_setsid {
