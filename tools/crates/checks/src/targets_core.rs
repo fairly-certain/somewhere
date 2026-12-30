@@ -94,6 +94,13 @@ pub(crate) fn core_and_family_targets() -> Vec<(&'static str, Target)> {
             },
         ),
         (
+            "sw-ident",
+            Target {
+                make: &["rust-boundary"],
+                ..empty_target()
+            },
+        ),
+        (
             "sw-claims",
             Target {
                 make: &["rust-boundary"],
@@ -467,6 +474,13 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
         ("sw-config", empty_target()),
         (
             "sw-contract-gen",
+            Target {
+                make: &["rust-contract-check"],
+                ..empty_target()
+            },
+        ),
+        (
+            "sw-contract-guard",
             Target {
                 make: &["rust-contract-check"],
                 ..empty_target()
