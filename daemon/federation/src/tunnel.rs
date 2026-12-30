@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -109,84 +109,37 @@ fn refusal_response(err: EffectError) -> Response {
     errors::raw(errors::status_of(&refusal), &refusal)
 }
 
+#[derive(Debug, Deserialize)]
 struct TunnelQuery {
     machine: String,
     port: u16,
+    #[serde(default)]
     instance: Option<String>,
+    #[serde(default)]
     generation: Option<String>,
 }
 
-fn parse_tunnel_query(query: &str) -> Result<TunnelQuery, Refusal> {
-    let mut machine = None;
-    let mut port = None;
-    let mut instance = None;
-    let mut generation = None;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded = percent_decode(v);
-        match k {
-            "machine" if !decoded.is_empty() => machine = Some(decoded),
-            "port" => port = decoded.parse::<u16>().ok().filter(|p| *p > 0),
-            "instance" if !decoded.is_empty() => instance = Some(decoded),
-            "generation" if !decoded.is_empty() => generation = Some(decoded),
-            _ => {}
-        }
-    }
-    let Some(machine) = machine else {
+fn validate_tunnel_query(q: TunnelQuery) -> Result<TunnelQuery, Refusal> {
+    if q.machine.trim().is_empty() {
         return Err(Refusal::new(
             Code::Failed,
             Reason::new("SW_REQUEST_QUERY"),
             "tunnel query must include machine and port",
         ));
-    };
-    let Some(port) = port else {
+    }
+    if q.port == 0 {
         return Err(Refusal::new(
             Code::Failed,
             Reason::new("SW_REQUEST_QUERY"),
             "tunnel query must include a valid port (1..=65535)",
         ));
-    };
+    }
     Ok(TunnelQuery {
-        machine,
-        port,
-        instance,
-        generation,
+        machine: q.machine,
+        port: q.port,
+        instance: q.instance.filter(|s| !s.is_empty()),
+        generation: q.generation.filter(|s| !s.is_empty()),
     })
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn is_forge_tcp_upgrade(headers: &HeaderMap) -> bool {
@@ -257,13 +210,20 @@ async fn handle_peer_tunnel(
         );
         return errors::raw(StatusCode::UPGRADE_REQUIRED, &refusal);
     }
-    let query = req.uri().query().unwrap_or("");
+    let parsed = match Query::<TunnelQuery>::try_from_uri(req.uri()) {
+        Ok(Query(q)) => validate_tunnel_query(q),
+        Err(err) => Err(Refusal::new(
+            Code::Failed,
+            Reason::new("SW_REQUEST_QUERY"),
+            format!("invalid tunnel query: {err}"),
+        )),
+    };
     let TunnelQuery {
         machine,
         port,
         instance,
         generation,
-    } = match parse_tunnel_query(query) {
+    } = match parsed {
         Ok(parsed) => parsed,
         Err(refusal) => return errors::raw(StatusCode::BAD_REQUEST, &refusal),
     };
@@ -424,10 +384,17 @@ impl Federation {
         unknown: Reason,
     ) -> Result<(Peer, String, String), EffectError> {
         let daemon = self.daemon()?;
-        let _ = self.node()?;
+        let has_custom = self.peer_transport_for(owner).await.is_some();
+        if !has_custom {
+            let _ = self.node()?;
+        }
         let view = crate::capabilities::peers_now(self).await;
         let peer = enrolled_target(view, owner, unknown)?;
-        let address = crate::sync::address_of(&peer)?;
+        let address = if has_custom {
+            crate::sync::address_of(&peer).unwrap_or_default()
+        } else {
+            crate::sync::address_of(&peer)?
+        };
         Ok((peer, address, daemon.info().id.to_string()))
     }
 
@@ -503,6 +470,13 @@ impl PeerTunnelHub {
         if let Ok(mut guard) = self.stop.lock() {
             *guard = Some(stop);
         }
+    }
+
+    /// Relays an inbound loopback TCP stream to an already-opened [`sw_peer_transport::RawIo`].
+    pub async fn relay_stream(inbound: TcpStream, upstream: sw_peer_transport::RawIo) {
+        let mut inbound = inbound;
+        let mut upstream = upstream;
+        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
     }
 
     /// Spawns a tunnel task owned by this hub's `JoinSet`, reaping finished entries first.
@@ -595,7 +569,7 @@ impl PeerTunnelHub {
                         }
                     }
                 };
-                let (mut inbound, _) = match accepted {
+                let (inbound, _) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
                         tracing::debug!(%machine, port, %err, "peer-tunnel.accept");
@@ -611,9 +585,8 @@ impl PeerTunnelHub {
                         .open_peer_tunnel(&owner_c, &machine_c, port, instance_c.as_deref())
                         .await
                     {
-                        Ok(mut upstream) => {
-                            let _ =
-                                tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await;
+                        Ok(upstream) => {
+                            PeerTunnelHub::relay_stream(inbound, upstream).await;
                         }
                         Err(err) => {
                             tracing::debug!(
@@ -674,17 +647,23 @@ mod tests {
 
     #[test]
     fn parses_tunnel_query_and_percent_decodes_machine() {
-        let q = parse_tunnel_query(
-            "machine=firecracker%2Fint-9327&port=30000&instance=local&generation=res_1%3A4",
-        )
-        .expect("valid query");
+        let uri: axum::http::Uri =
+            "/v1/peers/tunnel?machine=firecracker%2Fint-9327&port=30000&instance=local&generation=res_1%3A4"
+                .parse()
+                .expect("valid uri");
+        let Query(raw) = Query::<TunnelQuery>::try_from_uri(&uri).expect("valid query");
+        let q = validate_tunnel_query(raw).expect("valid validated query");
         assert_eq!(q.machine, "firecracker/int-9327");
         assert_eq!(q.port, 30000);
         assert_eq!(q.instance.as_deref(), Some("local"));
         assert_eq!(q.generation.as_deref(), Some("res_1:4"));
 
-        assert!(parse_tunnel_query("machine=int-1&port=0").is_err());
-        assert!(parse_tunnel_query("port=30000").is_err());
+        let zero_port: axum::http::Uri = "/v1/peers/tunnel?machine=int-1&port=0".parse().unwrap();
+        let Query(zp) = Query::<TunnelQuery>::try_from_uri(&zero_port).unwrap();
+        assert!(validate_tunnel_query(zp).is_err());
+
+        let missing_machine: axum::http::Uri = "/v1/peers/tunnel?port=30000".parse().unwrap();
+        assert!(Query::<TunnelQuery>::try_from_uri(&missing_machine).is_err());
     }
 
     #[test]

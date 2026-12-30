@@ -143,6 +143,9 @@ impl SeatCapabilities {
 }
 
 /// Public n0 relay and discovery domains refused by every sovereign relay descriptor.
+///
+/// Mirrors `sw_sovereign::FORBIDDEN_PUBLIC_N0_SUFFIXES` directly because `sw-client-core`
+/// must stay runtime-free and free of `iroh`/`sw-sovereign`.
 pub const FORBIDDEN_PUBLIC_N0_SUFFIXES: [&str; 3] = ["iroh.network", "iroh.link", "n0.computer"];
 
 /// Whether `host` is a public n0 relay or discovery domain (`*.iroh.network`, `*.iroh.link`,

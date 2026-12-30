@@ -176,17 +176,12 @@ fn refused<R: Refused>(error: &EffectError, extra: Map<String, Value>) -> R {
     }
 }
 
-/// `value` as the wire type `T`, or the failure that the answer does not fit the contract.
-fn fits<T: serde::de::DeserializeOwned>(value: impl serde::Serialize) -> Result<T, EffectError> {
-    serde_json::to_value(value)
-        .and_then(serde_json::from_value)
-        .map_err(|e| {
-            peers::failed(
-                Code::Failed,
-                sw_kernel::Reason::new("SW_DAEMON_ERROR"),
-                format!("the answer does not fit the contract: {e}"),
-            )
-        })
+fn contract_error(e: serde_json::Error) -> EffectError {
+    peers::failed(
+        Code::Failed,
+        sw_kernel::Reason::new("SW_DAEMON_ERROR"),
+        format!("the answer does not fit the contract: {e}"),
+    )
 }
 
 /// A query's integer, which the contract bounds at zero.
@@ -297,11 +292,16 @@ impl PeerApi for PeerRoutes {
             )
             .await
         {
-            Ok((operation, existing)) => match fits::<wire::Operation>(operation) {
-                Ok(op) if existing => PeerSubmitIntentResponse::Status200(Box::new(op)),
-                Ok(op) => PeerSubmitIntentResponse::Status202(Box::new(op)),
-                Err(e) => refused(&e, Map::new()),
-            },
+            Ok((operation, existing)) => {
+                match serde_json::to_value(operation)
+                    .and_then(serde_json::from_value::<wire::Operation>)
+                    .map_err(contract_error)
+                {
+                    Ok(op) if existing => PeerSubmitIntentResponse::Status200(Box::new(op)),
+                    Ok(op) => PeerSubmitIntentResponse::Status202(Box::new(op)),
+                    Err(e) => refused(&e, Map::new()),
+                }
+            }
             Err(r) => refused(&from_refusal(&r), Map::new()),
         }
     }
@@ -332,10 +332,15 @@ impl PeerApi for PeerRoutes {
             )
             .await
         {
-            Ok(Some(operation)) => match fits::<wire::Operation>(operation) {
-                Ok(op) => PeerGetIntentResponse::Status200(Box::new(op)),
-                Err(e) => refused(&e, Map::new()),
-            },
+            Ok(Some(operation)) => {
+                match serde_json::to_value(operation)
+                    .and_then(serde_json::from_value::<wire::Operation>)
+                    .map_err(contract_error)
+                {
+                    Ok(op) => PeerGetIntentResponse::Status200(Box::new(op)),
+                    Err(e) => refused(&e, Map::new()),
+                }
+            }
             Ok(None) => refused(
                 &peers::failed(
                     Code::Failed,
@@ -395,7 +400,9 @@ impl PeerApi for PeerRoutes {
         };
         let extended = strip_nulls(answer);
         if !has_additive {
-            return match fits::<wire::PeerClaim>(extended) {
+            return match serde_json::from_value::<wire::PeerClaim>(extended)
+                .map_err(contract_error)
+            {
                 Ok(claim) => PeerHelloResponse::Status200(Box::new(claim)),
                 Err(e) => refused(&e, Map::new()),
             };
@@ -427,8 +434,7 @@ impl PeerApi for PeerRoutes {
         let page = federation
             .served
             .page_for_peer(daemon, &peer, &permit, count(query.after, 0), bytes)
-            .await
-            .and_then(fits::<wire::ReplicationPage>);
+            .await;
         match page {
             Ok(page) => PeerReplicateResponse::Status200(Box::new(page)),
             Err(e) => refused(&e, Map::new()),
@@ -464,8 +470,7 @@ impl PeerApi for PeerRoutes {
                 count(query.offset, 0),
                 bytes,
             )
-            .await
-            .and_then(fits::<wire::ReplicationSnapshot>);
+            .await;
         match page {
             Ok(page) => PeerSnapshotResponse::Status200(Box::new(page)),
             Err(e) => refused(&e, Map::new()),

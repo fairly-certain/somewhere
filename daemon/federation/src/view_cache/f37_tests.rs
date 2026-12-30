@@ -15,7 +15,7 @@ use crate::view_cache::tests::{
     HEARTBEAT, ME, READ, at, daemon_id, inventory_frames, machine_rows, machines_decl, make_entry,
     make_frame, op_id, peer_with_roles, snapshot_for,
 };
-use crate::wire::Page;
+use crate::wire;
 
 /// F37: An idle authority across 20 heartbeat intervals triggers zero redundant View folds
 /// and zero redundant SQLite store writes while advancing heartbeat/cursor liveness, and
@@ -57,13 +57,13 @@ async fn idle_authority_heartbeats_trigger_zero_view_folds_and_zero_store_writes
         );
         replicas.apply_page_for_test(
             &origin,
-            &Page {
-                origin: origin.clone(),
-                epoch: 2,
+            &sw_contract::ReplicationPage {
+                origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+                epoch: wire::nonzero_u64(2, "epoch").unwrap(),
                 build: "dev".into(),
-                after: seq - 1,
-                through: seq,
-                last: seq,
+                after: wire::i64_of(seq - 1),
+                through: wire::i64_of(seq),
+                last: wire::i64_of(seq),
                 frames: vec![beat],
                 artifacts: Vec::new(),
             },
@@ -76,13 +76,13 @@ async fn idle_authority_heartbeats_trigger_zero_view_folds_and_zero_store_writes
         // Also simulate an unchanged empty page at the same cursor.
         replicas.apply_page_for_test(
             &origin,
-            &Page {
-                origin: origin.clone(),
-                epoch: 2,
+            &sw_contract::ReplicationPage {
+                origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+                epoch: wire::nonzero_u64(2, "epoch").unwrap(),
                 build: "dev".into(),
-                after: seq,
-                through: seq,
-                last: seq,
+                after: wire::i64_of(seq),
+                through: wire::i64_of(seq),
+                last: wire::i64_of(seq),
                 frames: Vec::new(),
                 artifacts: Vec::new(),
             },
@@ -113,13 +113,13 @@ async fn idle_authority_heartbeats_trigger_zero_view_folds_and_zero_store_writes
     let frames = inventory_frames(&origin, &op_id(50_000), seq + 1, change_ts, updated);
     replicas.apply_page_for_test(
         &origin,
-        &Page {
-            origin: origin.clone(),
-            epoch: 2,
+        &sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
-            after: seq,
-            through: seq + 4,
-            last: seq + 4,
+            after: wire::i64_of(seq),
+            through: wire::i64_of(seq + 4),
+            last: wire::i64_of(seq + 4),
             frames,
             artifacts: Vec::new(),
         },

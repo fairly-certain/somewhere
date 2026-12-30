@@ -13,9 +13,10 @@ use sw_federation::peers::Role;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use sw_federation_iroh::{
-    ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1, APP_ERR_REVOKED, QuicTunnelRequest,
-    SovereignEndpointConfig, build_sovereign_endpoint, open_http_stream, open_quic_tunnel,
+    ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1, APP_ERR_REVOKED, IrohPeerTransport,
+    SovereignEndpointConfig, build_sovereign_endpoint, open_http_stream,
 };
+use sw_peer_transport::PeerTransport;
 
 #[derive(Debug, Default)]
 struct NoopHooks;
@@ -47,20 +48,17 @@ async fn revoking_peer_daemon_terminates_active_quic_tunnel_within_100ms_and_blo
         .await
         .expect("connect sw-peers/1");
 
-    // Open an active bidirectional tunnel stream transferring bytes live.
-    let mut tunnel = open_quic_tunnel(
-        &conn,
-        &QuicTunnelRequest {
-            claimed_daemon: peer_daemon_id.clone(),
-            machine: "dev-vm".into(),
-            port: 8080,
-            instance: None,
-            generation: None,
-            hop_count: 1,
-        },
-    )
-    .await
-    .expect("open live tunnel");
+    // Open an active bidirectional tunnel stream transferring bytes live via Upgrade: sw-tcp.
+    let tx = IrohPeerTransport::new(conn.clone(), &peer_daemon_id);
+    let mut tunnel = tx
+        .open_raw(common::tunnel_upgrade_request(
+            "dev-vm",
+            8080,
+            &peer_daemon_id,
+            1,
+        ))
+        .await
+        .expect("open live tunnel via Upgrade: sw-tcp");
     tunnel.write_all(b"ECHO\n").await.expect("start echo");
     tunnel
         .write_all(b"ping-before-revoke")

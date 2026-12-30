@@ -1,26 +1,20 @@
 //! RFC 9266-style Tailnet dual evidence: every HTTP/1.1 request written over a
-//! [`crate::DirectHttpsConnector`] TLS 1.3 stream carries a controller signature over the
-//! request line and the session's `EXPORTER-sw-tailnet-client-v1` keying material, so a
-//! Tailnet address alone never authorises a controller, and a signature lifted from one TLS
-//! session is useless on another.
+//! [`crate::DirectHttpsConnector`] TLS 1.3 stream or [`crate::IrohStreamConnector`] QUIC
+//! stream carries a controller signature over the request line and the session's
+//! `EXPORTER-sw-tailnet-client-v1` keying material, so a Tailnet address alone never
+//! authorises a controller, and a signature lifted from one session is useless on another.
 //!
-//! The binder sits under `sw-client-core`'s HTTP writer: it buffers each request head until
-//! its blank line, inserts the four `X-Sw-Client-*` headers, and passes the
-//! `Content-Length` body through untouched.
+//! [`TailnetRequestSigner`] plugs directly into `sw-client-core`'s
+//! [`RequestSigner`] seam without buffering or re-parsing HTTP request heads on the wire.
 
-use std::io;
 use std::sync::Arc;
 
 use sw_client_core::HostClock;
-use sw_client_core::seat_auth::{
-    ControllerKey, HEADER_CLIENT_BIND_SIG, HEADER_CLIENT_KEY_ID, HEADER_CLIENT_SPKI,
-    HEADER_CLIENT_TIMESTAMP, TailnetBindHeaders,
-};
+use sw_client_core::http::RequestSigner;
+use sw_client_core::seat_auth::{ControllerKey, TailnetBindHeaders};
 
-/// The longest request head the binder buffers.
-const MAX_HEAD_BYTES: usize = 64 * 1024;
-
-/// The controller key and clock a [`crate::DirectHttpsConnector`] binds requests with.
+/// The controller key and clock a [`crate::DirectHttpsConnector`] or
+/// [`crate::IrohClientBridge`] binds requests with.
 #[derive(Clone)]
 pub struct TailnetBinding {
     pub key: ControllerKey,
@@ -35,133 +29,38 @@ impl std::fmt::Debug for TailnetBinding {
     }
 }
 
-/// Rewrites outgoing HTTP/1.1 request heads on one TLS session.
-pub(crate) struct RequestBinder {
+/// [`RequestSigner`] emitting the four `X-Sw-Client-*` headers bound to one session's
+/// 32-byte RFC 5705 / RFC 9266 exporter value.
+#[derive(Debug, Clone)]
+pub(crate) struct TailnetRequestSigner {
     binding: TailnetBinding,
     exporter: [u8; 32],
-    head: Vec<u8>,
-    body_remaining: u64,
 }
 
-impl RequestBinder {
+impl TailnetRequestSigner {
     pub(crate) fn new(binding: TailnetBinding, exporter: [u8; 32]) -> Self {
-        Self {
-            binding,
-            exporter,
-            head: Vec::new(),
-            body_remaining: 0,
-        }
+        Self { binding, exporter }
     }
+}
 
-    /// Takes bytes the HTTP client wrote and returns the bytes to put on the wire.
-    pub(crate) fn feed(&mut self, buf: &[u8]) -> io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(buf.len() + 512);
-        let mut rest = buf;
-        while !rest.is_empty() {
-            if self.body_remaining > 0 {
-                let n = usize::try_from(self.body_remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(rest.len());
-                let (body, tail) = rest.split_at(n);
-                out.extend_from_slice(body);
-                self.body_remaining -= n as u64;
-                rest = tail;
-                continue;
-            }
-            let before = self.head.len();
-            let scan_from = before.saturating_sub(3);
-            self.head.extend_from_slice(rest);
-            let found = self
-                .head
-                .get(scan_from..)
-                .and_then(|tail| tail.windows(4).position(|w| w == b"\r\n\r\n"));
-            match found {
-                Some(pos) => {
-                    let end = scan_from + pos + 4;
-                    let consumed = end - before;
-                    self.head.truncate(end);
-                    let head = std::mem::take(&mut self.head);
-                    out.extend_from_slice(&self.bind_head(&head)?);
-                    rest = rest.get(consumed..).unwrap_or_default();
-                }
-                None => {
-                    if self.head.len() > MAX_HEAD_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "HTTP request head exceeds the Tailnet binder's limit",
-                        ));
-                    }
-                    rest = &[];
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Inserts the binding headers into one complete request head.
-    fn bind_head(&mut self, head: &[u8]) -> io::Result<Vec<u8>> {
-        let text = std::str::from_utf8(head)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "request head is not UTF-8"))?;
-        let mut lines = text.split("\r\n");
-        let request_line = lines.next().unwrap_or_default();
-        let mut parts = request_line.split(' ');
-        let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("malformed request line {request_line:?}"),
-            ));
-        };
-        let mut kept = Vec::new();
-        let mut content_length = 0u64;
-        for line in lines.filter(|l| !l.is_empty()) {
-            let Some((name, value)) = line.split_once(':') else {
-                kept.push(line);
-                continue;
-            };
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("Transfer-Encoding") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the Tailnet binder sends only Content-Length bodies",
-                ));
-            }
-            if name.eq_ignore_ascii_case("Content-Length") {
-                content_length = value.trim().parse().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length")
-                })?;
-            }
-            let ours = [
-                HEADER_CLIENT_KEY_ID,
-                HEADER_CLIENT_SPKI,
-                HEADER_CLIENT_TIMESTAMP,
-                HEADER_CLIENT_BIND_SIG,
-            ]
-            .iter()
-            .any(|h| name.eq_ignore_ascii_case(h));
-            if !ours {
-                kept.push(line);
-            }
-        }
+impl RequestSigner for TailnetRequestSigner {
+    fn sign(
+        &self,
+        method: &str,
+        target: &str,
+        _headers: &[(String, String)],
+    ) -> std::io::Result<Vec<(String, String)>> {
         let now_s = self.binding.clock.now_ms().div_euclid(1000);
         let headers =
             TailnetBindHeaders::sign(&self.binding.key, method, target, now_s, &self.exporter)
-                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
-        let mut out = String::with_capacity(head.len() + 512);
-        out.push_str(request_line);
-        out.push_str("\r\n");
-        for line in kept {
-            out.push_str(line);
-            out.push_str("\r\n");
-        }
-        for (name, value) in headers.to_headers() {
-            out.push_str(name);
-            out.push_str(": ");
-            out.push_str(&value);
-            out.push_str("\r\n");
-        }
-        out.push_str("\r\n");
-        self.body_remaining = content_length;
-        Ok(out.into_bytes())
+                .map_err(|err| {
+                    std::io::Error::other(format!("failed to sign Tailnet request headers: {err}"))
+                })?;
+        Ok(headers
+            .to_headers()
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect())
     }
 }
 
@@ -209,7 +108,12 @@ fn der_tlv(input: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sw_client_core::seat_auth::SoftwareP256Identity;
+    use std::io::{self, Read, Write};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use sw_client_core::http::{HttpError, request_via};
+    use sw_client_core::seat_auth::{P256Signer, SeatAuthError, SoftwareP256Identity};
+    use sw_client_core::transport::{ClientStream, Interrupter, StreamConnector};
 
     struct FixedClock(i64);
     impl HostClock for FixedClock {
@@ -219,13 +123,13 @@ mod tests {
         fn sleep_ms(&self, _ms: u64) {}
     }
 
-    fn binder() -> (RequestBinder, ControllerKey) {
+    fn signer() -> (TailnetRequestSigner, ControllerKey) {
         let key = ControllerKey::new(Arc::new(SoftwareP256Identity::generate().unwrap())).unwrap();
         let binding = TailnetBinding {
             key: key.clone(),
             clock: Arc::new(FixedClock(1_796_832_000_500)),
         };
-        (RequestBinder::new(binding, [9u8; 32]), key)
+        (TailnetRequestSigner::new(binding, [9u8; 32]), key)
     }
 
     fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
@@ -235,23 +139,89 @@ mod tests {
             .map(|(_, v)| v)
     }
 
-    #[test]
-    fn binds_every_request_and_passes_bodies_through_byte_by_byte() {
-        let (mut b, key) = binder();
-        let first = b"POST /v1/devices/seat/grant HTTP/1.1\r\nHost: forged\r\nX-Sw-Client-Key-Id: spoof\r\nContent-Length: 5\r\n\r\nhello";
-        let second = b"GET /v1/devices/seat/list?x=1 HTTP/1.1\r\nHost: forged\r\n\r\n";
-        let mut wire = Vec::new();
-        for byte in first.iter().chain(second.iter()) {
-            wire.extend(b.feed(std::slice::from_ref(byte)).unwrap());
+    struct CaptureStream {
+        signer: TailnetRequestSigner,
+        written: Arc<Mutex<Vec<u8>>>,
+        response: io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for CaptureStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.response.read(buf)
         }
-        let text = String::from_utf8(wire).unwrap();
-        let (req1, rest) = text.split_once("\r\n\r\n").unwrap();
-        assert!(rest.starts_with("helloGET /v1/devices/seat/list?x=1 HTTP/1.1"));
-        let req2 = rest.strip_prefix("hello").unwrap();
-        for (head, method, path) in [
-            (req1, "POST", "/v1/devices/seat/grant"),
-            (req2, "GET", "/v1/devices/seat/list?x=1"),
+    }
+
+    impl Write for CaptureStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientStream for CaptureStream {
+        fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn interrupter(&self) -> io::Result<Interrupter> {
+            Ok(Interrupter::new(|| {}))
+        }
+        fn request_signer(&self) -> Option<&dyn RequestSigner> {
+            Some(&self.signer)
+        }
+    }
+
+    struct CaptureConnector {
+        signer: TailnetRequestSigner,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl StreamConnector for CaptureConnector {
+        fn connect(&self, _timeout: Duration) -> io::Result<Box<dyn ClientStream>> {
+            Ok(Box::new(CaptureStream {
+                signer: self.signer.clone(),
+                written: Arc::clone(&self.written),
+                response: io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()),
+            }))
+        }
+        fn endpoint(&self) -> String {
+            "capture://test".into()
+        }
+    }
+
+    #[test]
+    fn signs_requests_via_request_signer_and_overrides_spoofed_headers() {
+        let (signer, key) = signer();
+        for (method, path, body) in [
+            ("POST", "/v1/devices/seat/grant", Some(b"hello".as_slice())),
+            ("GET", "/v1/devices/seat/list?x=1", None),
         ] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let connector = CaptureConnector {
+                signer: signer.clone(),
+                written: Arc::clone(&written),
+            };
+            let resp = request_via(
+                &connector,
+                method,
+                path,
+                body,
+                &[("X-Sw-Client-Key-Id", "spoof")],
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+
+            let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            let (head, sent_body) = text.split_once("\r\n\r\n").unwrap();
+            assert_eq!(sent_body.as_bytes(), body.unwrap_or(b""));
+            assert_eq!(head.matches("X-Sw-Client-Key-Id").count(), 1);
             assert_eq!(header(head, "X-Sw-Client-Key-Id"), Some(key.key_id()));
             assert_eq!(header(head, "X-Sw-Client-Timestamp"), Some("1796832000"));
             let h = TailnetBindHeaders {
@@ -263,18 +233,59 @@ mod tests {
             h.verify(method, path, &[9u8; 32]).unwrap();
             assert!(h.verify(method, path, &[8u8; 32]).is_err());
         }
-        assert_eq!(req1.matches("X-Sw-Client-Key-Id").count(), 1);
+    }
+
+    struct FailingP256Signer {
+        spki: Vec<u8>,
+    }
+
+    impl P256Signer for FailingP256Signer {
+        fn spki_der(&self) -> Result<Vec<u8>, SeatAuthError> {
+            Ok(self.spki.clone())
+        }
+        fn sign_prehash_or_msg(&self, _message: &[u8]) -> Result<Vec<u8>, SeatAuthError> {
+            Err(SeatAuthError::Signer {
+                detail: "keystore locked".into(),
+            })
+        }
     }
 
     #[test]
-    fn refuses_chunked_bodies_and_runaway_heads() {
-        let (mut b, _) = binder();
-        assert!(
-            b.feed(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
-                .is_err()
+    fn failing_signer_aborts_request_without_writing_wire_bytes() {
+        let base = SoftwareP256Identity::generate().unwrap();
+        let key = ControllerKey::new(Arc::new(FailingP256Signer {
+            spki: base.spki_der().unwrap(),
+        }))
+        .unwrap();
+        let signer = TailnetRequestSigner::new(
+            TailnetBinding {
+                key,
+                clock: Arc::new(FixedClock(1_796_832_000_500)),
+            },
+            [9u8; 32],
         );
-        let (mut b, _) = binder();
-        assert!(b.feed(&vec![b'a'; MAX_HEAD_BYTES + 1]).is_err());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let connector = CaptureConnector {
+            signer,
+            written: Arc::clone(&written),
+        };
+        let err = request_via(
+            &connector,
+            "POST",
+            "/v1/devices/seat/grant",
+            Some(b"hello"),
+            &[],
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, HttpError::Lost(ref io_err) if io_err.to_string().contains("keystore locked")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "failing signer must not write any bytes to the wire"
+        );
     }
 
     #[test]

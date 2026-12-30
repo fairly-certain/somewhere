@@ -12,13 +12,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{
-    Builder, Endpoint, NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt,
-};
-use iroh::{EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh::endpoint::Endpoint;
+use iroh::{EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use rustls::crypto::CryptoProvider;
-use rustls::crypto::aws_lc_rs::{self, kx_group};
-use sw_client_core::seat_auth::{RelayDescriptor, SeatAuthError, is_public_n0_relay_host};
+use sw_client_core::seat_auth::{RelayDescriptor, SeatAuthError};
+use sw_sovereign::{EndpointSpec, RelayPolicy, SovereignError};
 
 use crate::ALPN_SW_CLIENT_V1;
 use crate::lifecycle::DEFAULT_NETWORK_CHANGE_DEBOUNCE;
@@ -91,31 +89,54 @@ impl RemoteRelayPolicy {
         allow_insecure_loopback: bool,
         admission_token: Option<&str>,
     ) -> Result<RelayMode, RemoteError> {
+        self.to_sovereign_policy()
+            .into_relay_mode(
+                allow_public_n0_override,
+                allow_insecure_loopback,
+                admission_token,
+            )
+            .map_err(sovereign_error_to_remote)
+    }
+
+    fn to_sovereign_policy(&self) -> RelayPolicy {
         match self {
-            Self::Disabled => Ok(RelayMode::Disabled),
+            Self::Disabled => RelayPolicy::Disabled,
             Self::Custom(urls) => {
-                if urls.is_empty() {
-                    return Err(RemoteError::EmptyCustomRelays);
-                }
-                for url in urls {
-                    validate_relay_url(url, allow_public_n0_override, allow_insecure_loopback)?;
-                }
-                let map = RelayMap::from_iter(urls.iter().cloned());
-                Ok(RelayMode::Custom(match admission_token {
-                    Some(token) => map.with_auth_token(token),
-                    None => map,
-                }))
+                RelayPolicy::Custom(urls.iter().map(ToString::to_string).collect())
             }
         }
     }
 }
 
 /// Returns `true` if `host` belongs to a public n0 relay or discovery domain
-/// (`*.relay.iroh.network`, `*.iroh.network`, `*.iroh.link`, `*.n0.computer`): the one
-/// blocklist `sw-client-core`'s [`RelayDescriptor::validate`] enforces too.
+/// (`*.iroh.network`, `*.iroh.link`, `*.n0.computer`), delegating to
+/// [`sw_sovereign::is_public_n0_domain`].
 #[must_use]
 pub fn is_public_n0_domain(host: &str) -> bool {
-    is_public_n0_relay_host(host)
+    sw_sovereign::is_public_n0_domain(host)
+}
+
+fn sovereign_error_to_remote(err: SovereignError) -> RemoteError {
+    match err {
+        SovereignError::EmptyCustomRelays => RemoteError::EmptyCustomRelays,
+        SovereignError::InvalidRelayUrl { url, message } => {
+            RemoteError::InvalidRelayUrl { url, message }
+        }
+        SovereignError::PublicN0RelayForbidden { url, host } => {
+            RemoteError::PublicN0RelayForbidden { url, host }
+        }
+        SovereignError::InvalidAdmissionToken => RemoteError::InvalidRelayUrl {
+            url: String::new(),
+            message: err.to_string(),
+        },
+        SovereignError::InvalidBindAddr { addr, message } => {
+            RemoteError::InvalidBindAddr { addr, message }
+        }
+        SovereignError::Bind(msg) => RemoteError::Bind(msg),
+        SovereignError::SecretKeyIo { .. } | SovereignError::InvalidSecretKeyLength { .. } => {
+            RemoteError::Bind(err.to_string())
+        }
+    }
 }
 
 fn seat_auth_relay_error(err: SeatAuthError, relay: &RelayDescriptor) -> RemoteError {
@@ -128,43 +149,6 @@ fn seat_auth_relay_error(err: SeatAuthError, relay: &RelayDescriptor) -> RemoteE
             message: other.to_string(),
         },
     }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-fn validate_relay_url(
-    url: &RelayUrl,
-    allow_public_n0_override: bool,
-    allow_insecure_loopback: bool,
-) -> Result<(), RemoteError> {
-    let scheme = url.scheme();
-    let host = url.host_str().ok_or_else(|| RemoteError::InvalidRelayUrl {
-        url: url.to_string(),
-        message: "relay URL must include a host".into(),
-    })?;
-    match scheme {
-        "https" => {}
-        "http" if allow_insecure_loopback && is_loopback_host(host) => {}
-        other => {
-            return Err(RemoteError::InvalidRelayUrl {
-                url: url.to_string(),
-                message: format!("relay URL must use https (got {other:?})"),
-            });
-        }
-    }
-    if !allow_public_n0_override && is_public_n0_domain(host) {
-        return Err(RemoteError::PublicN0RelayForbidden {
-            url: url.to_string(),
-            host: host.to_owned(),
-        });
-    }
-    Ok(())
 }
 
 /// Configuration for building a mobile sovereign `iroh 1.6.0` WAN bridge.
@@ -280,6 +264,17 @@ impl RemoteClientConfig {
         }
     }
 
+    /// Validates that `self.alpn` is strictly [`ALPN_SW_CLIENT_V1`].
+    pub fn validate_alpn(&self) -> Result<(), RemoteError> {
+        if self.alpn != ALPN_SW_CLIENT_V1 {
+            return Err(RemoteError::Connect(format!(
+                "refused outgoing ALPN {:?}: sw-client-remote permits only sw-client/1",
+                String::from_utf8_lossy(&self.alpn)
+            )));
+        }
+        Ok(())
+    }
+
     /// Loopback-bound mobile client configuration (`127.0.0.1:0`, `RemoteRelayPolicy::Disabled`)
     /// for deterministic local tests.
     #[must_use]
@@ -322,77 +317,38 @@ pub enum RemoteError {
     Core(#[from] Box<sw_client_core::CoreError>),
 }
 
+#[derive(Debug)]
+struct EmptyHooks;
+
+impl iroh::endpoint::EndpointHooks for EmptyHooks {}
+
 /// Builds the `rustls` `aws-lc-rs` [`CryptoProvider`] with hybrid post-quantum
-/// **`X25519MLKEM768` first** in `kx_groups`.
+/// **`X25519MLKEM768` first** in `kx_groups`, delegating to [`sw_sovereign::pq_crypto_provider`].
 #[must_use]
 pub fn pq_crypto_provider(pq_only: bool) -> Arc<CryptoProvider> {
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = if pq_only {
-        vec![kx_group::X25519MLKEM768]
-    } else {
-        vec![
-            kx_group::X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ]
-    };
-    Arc::new(provider)
+    sw_sovereign::pq_crypto_provider(pq_only)
 }
 
-/// Constructs and binds a sovereign mobile `iroh 1.6.0` [`Endpoint`] strictly from
-/// [`Builder::empty`], enforcing zero n0 discovery/relays, `portmapper` disabled,
+/// Constructs and binds a sovereign mobile `iroh 1.6.0` [`Endpoint`] through
+/// [`sw_sovereign::build_endpoint`], enforcing zero n0 discovery/relays, `portmapper` disabled,
 /// `max_tls_tickets(0)` (no 0-RTT), and `X25519MLKEM768` first on `aws-lc-rs`.
 pub async fn build_mobile_endpoint(config: &RemoteClientConfig) -> Result<Endpoint, RemoteError> {
-    let relay_mode = config.relay_policy.into_relay_mode_with_token(
-        config.allow_public_n0_override,
-        config.allow_insecure_loopback_relay,
-        config.relay_admission_token.as_deref(),
-    )?;
-    let has_custom_relay = matches!(config.relay_policy, RemoteRelayPolicy::Custom(_));
-
-    let mut transport_builder = QuicTransportConfig::builder()
-        .max_concurrent_bidi_streams(VarInt::from_u32(config.max_concurrent_bidi_streams))
-        .max_concurrent_uni_streams(VarInt::from_u32(0));
-    if let Some(keep_alive) = config.keep_alive_interval {
-        transport_builder = transport_builder.keep_alive_interval(keep_alive);
-    }
-    let transport_config = transport_builder.build();
-
-    let mut net_report = NetReportConfig::default();
-    net_report.captive_portal_check = false;
-    net_report.https_probes = has_custom_relay;
-
-    // Start strictly from Builder::empty() — never presets::N0 or N0DisableRelay.
-    // 0-RTT is disabled via max_tls_tickets(0).
-    let mut builder = Builder::empty()
-        .clear_address_lookup()
-        .portmapper_config(PortmapperConfig::Disabled)
-        .net_report_config(net_report)
-        .max_tls_tickets(0)
-        .crypto_provider(pq_crypto_provider(config.require_pq_only))
-        .relay_mode(relay_mode)
-        .transport_config(transport_config);
-
-    if let Some(secret_key) = config.secret_key.clone() {
-        builder = builder.secret_key(secret_key);
-    }
-    if !config.bind_addrs.is_empty() {
-        builder = builder.clear_ip_transports();
-        for addr in &config.bind_addrs {
-            builder = builder
-                .bind_addr(*addr)
-                .map_err(|e| RemoteError::InvalidBindAddr {
-                    addr: *addr,
-                    message: e.to_string(),
-                })?;
-        }
-    }
-
-    builder
-        .bind()
+    config.validate_alpn()?;
+    let spec = EndpointSpec {
+        secret_key: config.secret_key.clone().unwrap_or_else(SecretKey::generate),
+        relay: config.relay_policy.to_sovereign_policy(),
+        admission_token: config.relay_admission_token.clone(),
+        bind_addrs: config.bind_addrs.clone(),
+        max_bidi_streams: config.max_concurrent_bidi_streams,
+        keep_alive: config.keep_alive_interval,
+        require_pq_only: config.require_pq_only,
+        allow_public_n0: config.allow_public_n0_override,
+        allow_insecure_loopback: config.allow_insecure_loopback_relay,
+        alpns: Vec::new(),
+    };
+    sw_sovereign::build_endpoint(spec, None::<EmptyHooks>)
         .await
-        .map_err(|e| RemoteError::Bind(e.to_string()))
+        .map_err(sovereign_error_to_remote)
 }
 
 #[cfg(test)]
@@ -497,6 +453,34 @@ mod tests {
         assert_eq!(
             pq_only.kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn rejects_non_client_alpns() {
+        let target = EndpointAddr::new(SecretKey::from_bytes(&[9u8; 32]).public());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        for bad in [b"sw-peers/1".as_slice(), b"sw-hello/1".as_slice(), b"".as_slice()] {
+            let mut cfg = RemoteClientConfig::loopback(target.clone());
+            cfg.alpn = bad.to_vec();
+            assert!(matches!(cfg.validate_alpn(), Err(RemoteError::Connect(_))));
+            let err = rt
+                .block_on(build_mobile_endpoint(&cfg))
+                .expect_err("must refuse non-client ALPN");
+            assert!(matches!(err, RemoteError::Connect(_)));
+        }
+        let ok = RemoteClientConfig::loopback(target);
+        assert!(ok.validate_alpn().is_ok());
+    }
+
+    #[test]
+    fn n0_blocklist_matches_sw_sovereign() {
+        assert_eq!(
+            sw_client_core::seat_auth::FORBIDDEN_PUBLIC_N0_SUFFIXES.as_slice(),
+            sw_sovereign::FORBIDDEN_PUBLIC_N0_SUFFIXES
         );
     }
 }

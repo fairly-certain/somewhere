@@ -39,8 +39,7 @@ mod workspace;
 pub use bootstrap::Paths;
 use bootstrap::{
     Tailnet, build_runtime, composition_error, compute_allowance_policy, install_logging,
-    join_driver, out, owner_principal, place_export, protocol, rebuild_catalogue,
-    spawn_memory_monitor,
+    join_driver, out, owner_principal, place_export, protocol, spawn_memory_monitor,
 };
 pub use options::{CompositionOptions, Shipped};
 
@@ -683,25 +682,17 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     if reclaim::try_run_offline_mode(flags, extras, &clock, &config, &paths, running)? {
         return Ok(Exit::Stopped);
     }
-    // A catalogue rebuild runs while the daemon is stopped, since it takes the store's lock:
-    // it serves no socket and reaches the authorities through the host's tailscaled.
-    let rebuilding = flags.rebuild_catalogue;
     let mut bound_here = false;
-    let activated = if rebuilding {
-        None
-    } else {
-        activation::activated()?
-    };
+    let activated = activation::activated()?;
     let running = crate::readiness::Running {
         activated: activated.is_some(),
         ..running
     };
     let listener = match activated {
-        _ if rebuilding => None,
-        Some(listener) => Some(listener),
+        Some(listener) => listener,
         None if flags.foreground => {
             bound_here = true;
-            Some(listen::bind(&paths.socket)?)
+            listen::bind(&paths.socket)?
         }
         None => {
             return Err(SwdError::Activation(
@@ -720,7 +711,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     // Under --tailnet the listener follows the host's tailscaled from the start, so the
     // peer routes serve once the node runs, whether or not it runs yet.
     let (tailnet_stop, tailnet_stopped) = tokio::sync::watch::channel(false);
-    let (tailnet, incoming) = if flags.tailnet || rebuilding {
+    let (tailnet, incoming) = if flags.tailnet {
         let (tailnet, incoming) = Tailnet::join(
             extras,
             flags,
@@ -729,7 +720,7 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
             &runtime,
             tailnet_stopped.clone(),
         )?;
-        (tailnet, (!rebuilding).then_some(incoming))
+        (tailnet, Some(incoming))
     } else {
         (Tailnet::off(), None)
     };
@@ -808,12 +799,6 @@ pub fn run(flags: &Flags, extras: &dyn Extras) -> Result<Exit, SwdError> {
     )?;
     // Return peak startup replay fragmentation to the OS before serving requests.
     crate::memory::trim_heap();
-    let Some(listener) = listener else {
-        let exit = runtime.block_on(rebuild_catalogue(started, &federation))?;
-        let _ = tailnet_stop.send(true);
-        tracing::info!(exit = ?exit, "daemon.exit");
-        return Ok(exit);
-    };
     let owner = bootstrap::socket_owner(&paths, extras)?;
     let memory = crate::memory::MemoryMonitor::new(crate::memory::DEFAULT_SOFT_RSS_MIB << 20);
     let readiness = crate::readiness::live(&paths.store, &memory, &extensions, &started.daemon);

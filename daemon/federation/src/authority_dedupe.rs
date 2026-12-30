@@ -21,11 +21,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sw_contract::{ReplicatedArtifact, ReplicationSnapshot, Tombstone};
 use sw_kernel::{Body, Code, EffectError, Entry, LogReader, OperationId};
 
 use crate::authority::{Held, Part, size};
 use crate::peers::failed;
-use crate::wire::{Artifact, SnapshotPage, Tombstone};
+use crate::wire;
 
 const MAX_CONFIRMED_PER_CATALOGUE: usize = 4096;
 const MAX_PENDING_PER_CATALOGUE: usize = 32;
@@ -187,7 +188,7 @@ pub(crate) fn artifacts_by_ref(
     reader: &LogReader,
     entry: &Entry,
     page_refs: &BTreeSet<String>,
-) -> Result<Vec<Artifact>, EffectError> {
+) -> Result<Vec<ReplicatedArtifact>, EffectError> {
     let Body::Result(result) = &entry.body else {
         return Ok(Vec::new());
     };
@@ -199,8 +200,8 @@ pub(crate) fn artifacts_by_ref(
             continue;
         }
         if let Some(body) = reader.artifact(reference.reference).map_err(store_err)? {
-            out.push(Artifact {
-                reference: ref_str,
+            out.push(ReplicatedArtifact {
+                ref_: ref_str,
                 body,
             });
         }
@@ -215,7 +216,7 @@ pub(crate) fn artifacts_by_digest(
     entry: &Entry,
     live_confirmed: &BTreeMap<OperationId, BTreeSet<String>>,
     page_live_ops: &BTreeMap<OperationId, BTreeSet<String>>,
-) -> Result<(Vec<Artifact>, Vec<String>), EffectError> {
+) -> Result<(Vec<ReplicatedArtifact>, Vec<String>), EffectError> {
     let Body::Result(result) = &entry.body else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -232,8 +233,8 @@ pub(crate) fn artifacts_by_digest(
         if let Some(body) = reader.artifact(reference.reference).map_err(store_err)? {
             local_shipped.insert(digest.clone());
             referenced.push(digest);
-            shipped.push(Artifact {
-                reference: reference.reference.to_string(),
+            shipped.push(ReplicatedArtifact {
+                ref_: reference.reference.to_string(),
                 body,
             });
         }
@@ -287,6 +288,7 @@ pub(crate) fn tombstone_and_invalidation(
                     .iter()
                     .map(|l| l.cursor.seq.get())
                     .filter(|s| *s >= from && *s <= through)
+                    .map(wire::i64_of)
                     .collect();
                 let surviving: BTreeSet<String> = op_entries
                     .iter()
@@ -303,8 +305,8 @@ pub(crate) fn tombstone_and_invalidation(
                     .collect();
                 Ok((
                     Some(Tombstone {
-                        from,
-                        through,
+                        from: wire::nonzero_u64(from, "tombstone from")?,
+                        through: wire::nonzero_u64(through, "tombstone through")?,
                         kept,
                     }),
                     Some((operation, surviving)),
@@ -326,12 +328,12 @@ pub(crate) fn snapshot_page(
     build: String,
     offset: u64,
     budget: usize,
-) -> Result<SnapshotPage, EffectError> {
-    let mut page = SnapshotPage {
-        origin,
-        epoch: held.epoch,
+) -> Result<ReplicationSnapshot, EffectError> {
+    let mut page = ReplicationSnapshot {
+        origin: wire::parse_contract_id(&origin, "origin")?,
+        epoch: wire::nonzero_u64(held.epoch, "snapshot epoch")?,
         build,
-        seq: held.seq,
+        seq: wire::i64_of(held.seq),
         offset,
         next: 0,
         total: held.parts.len() as u64,
@@ -350,7 +352,8 @@ pub(crate) fn snapshot_page(
         let (n, shipped) = match part {
             Part::View(state) => (size(state), Vec::new()),
             Part::Frame(frame) => {
-                let shipped = artifacts_by_ref(reader, &frame.entry, &page_refs)?;
+                let entry = wire::entry_from_wire(&frame.entry)?;
+                let shipped = artifacts_by_ref(reader, &entry, &page_refs)?;
                 (
                     size(frame) + shipped.iter().map(size).sum::<usize>(),
                     shipped,
@@ -363,11 +366,11 @@ pub(crate) fn snapshot_page(
         }
         used += n;
         match part {
-            Part::View(state) => page.views.push((**state).clone()),
+            Part::View(state) => page.views.push(wire::view_state_to_wire(state)?),
             Part::Frame(frame) => page.frames.push((**frame).clone()),
         }
         for artifact in shipped {
-            if page_refs.insert(artifact.reference.clone()) {
+            if page_refs.insert(artifact.ref_.clone()) {
                 page.artifacts.push(artifact);
             }
         }

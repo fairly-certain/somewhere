@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sw_federation::replica::{Proxied, Replica};
-use sw_federation::wire::{Frame, Page, SnapshotPage};
+use sw_federation::wire;
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{CapabilityName, ContextId, DaemonId, Entry, OperationId, RegistryBuilder};
 
@@ -31,7 +31,7 @@ fn proxied_pair(
     seq_start: u64,
     key: &str,
     ctx: &str,
-) -> (OperationId, Vec<Frame>) {
+) -> (OperationId, Vec<sw_contract::ReplicationFrame>) {
     let op = OperationId::from_parts(ts(), op_n);
     let cap = CapabilityName::new("machine.start.v1").expect("valid cap");
     let digest = format!("sha256:{}", "0".repeat(64));
@@ -73,15 +73,9 @@ fn proxied_pair(
             "parent": null
         }),
     );
-    let to_frame = |e: Entry| Frame {
-        origin: origin.to_string(),
-        epoch: 1,
-        seq: e.seq.get(),
-        operation: op,
-        capability: cap.clone(),
-        entry: e,
-        resource: None,
-        tombstone: None,
+    let origin_str = origin.to_string();
+    let to_frame = |e: Entry| {
+        wire::frame_from_entry(&origin_str, 1, &cap, None, None, &e).expect("wire frame")
     };
     (op, vec![to_frame(accepted), to_frame(intent)])
 }
@@ -91,9 +85,9 @@ fn replica_preserves_accepted_context_and_isolates_proxied_keys_by_context() {
     let origin = DaemonId::from_parts(ts(), 1);
     let me = DaemonId::from_parts(ts(), 2);
     let mut replica = Replica::new(&origin.to_string(), ReplicaFold::new(std::iter::empty()));
-    let empty_snap = SnapshotPage {
-        origin: origin.to_string(),
-        epoch: 1,
+    let empty_snap = sw_contract::ReplicationSnapshot {
+        origin: wire::parse_contract_id(&origin.to_string(), "origin").expect("origin"),
+        epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
         build: "test".into(),
         seq: 0,
         offset: 0,
@@ -120,9 +114,9 @@ fn replica_preserves_accepted_context_and_isolates_proxied_keys_by_context() {
     let mut frames = work_frames;
     frames.extend(personal_frames);
 
-    let page = Page {
-        origin: origin.to_string(),
-        epoch: 1,
+    let page = sw_contract::ReplicationPage {
+        origin: wire::parse_contract_id(&origin.to_string(), "origin").expect("origin"),
+        epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
         build: "test".into(),
         after: 0,
         through: 4,

@@ -8,12 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = { workspace = true, features = ["http1", "json", "tokio"] }
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
 # The macOS app's LocalAPI takes its same-user proof as HTTP basic authentication.
 base64.workspace = true
+bytes.workspace = true
 sw-contract = { path = "../../core/contract" }
 sw-core = { path = "../../core/driver" }
 sw-kernel = { path = "../../core/kernel" }
+sw-peer-transport = { path = "../../core/peer-transport" }
 # The replicas' store, swd.replicas.db, through the shared SQLite layer.
 sw-store = { path = "../../core/store" }
 sw-transport = { path = "../../daemon/transport" }

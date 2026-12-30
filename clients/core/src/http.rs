@@ -4,7 +4,7 @@
 //! a [`crate::session::Session`] keeps its unary requests' connections alive (see
 //! [`crate::pool`]), and an event stream always has a connection of its own.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -97,33 +97,89 @@ pub(crate) fn dial(
     Ok(stream)
 }
 
-/// Writes one request. `keep_alive` asks the daemon to keep the connection for another.
-pub(crate) fn write_request<W: Write + ?Sized>(
-    stream: &mut W,
+/// Signs an outgoing HTTP/1.1 request head, returning headers to append (replacing any
+/// existing header with the same ASCII case-insensitive name).
+pub trait RequestSigner: Send + Sync {
+    fn sign(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+    ) -> io::Result<Vec<(String, String)>>;
+}
+
+/// Formats one HTTP/1.1 request into wire bytes, optionally applying `signer`.
+pub(crate) fn format_request(
     method: &str,
     target: &str,
     body: Option<&[u8]>,
     extra: &[(&str, &str)],
     keep_alive: bool,
-) -> io::Result<()> {
+    signer: Option<&dyn RequestSigner>,
+) -> io::Result<Vec<u8>> {
     let connection = if keep_alive { "keep-alive" } else { "close" };
-    let mut head = format!(
-        "{method} {target} HTTP/1.1\r\nHost: forged\r\n{API_HEADER}: 1\r\nConnection: {connection}\r\n"
-    );
+    let mut headers = Vec::with_capacity(extra.len() + 5);
+    headers.push(("Host".to_string(), "forged".to_string()));
+    headers.push((API_HEADER.to_string(), "1".to_string()));
+    headers.push(("Connection".to_string(), connection.to_string()));
     for (name, value) in extra {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        headers.push(((*name).to_string(), (*value).to_string()));
     }
     if let Some(body) = body {
-        head.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        ));
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        headers.push(("Content-Length".to_string(), body.len().to_string()));
+    }
+    if let Some(signer) = signer {
+        let signed = signer.sign(method, target, &headers)?;
+        for (name, value) in signed {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+            headers.push((name, value));
+        }
+    }
+    let mut head = format!("{method} {target} HTTP/1.1\r\n");
+    for (name, value) in &headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
     }
     head.push_str("\r\n");
     let mut bytes = head.into_bytes();
     if let Some(body) = body {
         bytes.extend_from_slice(body);
     }
+    Ok(bytes)
+}
+
+/// Writes one request. `keep_alive` asks the daemon to keep the connection for another.
+#[cfg(test)]
+pub(crate) fn write_request<W: std::io::Write + ?Sized>(
+    stream: &mut W,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    extra: &[(&str, &str)],
+    keep_alive: bool,
+    signer: Option<&dyn RequestSigner>,
+) -> io::Result<()> {
+    let bytes = format_request(method, target, body, extra, keep_alive, signer)?;
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
+/// Writes one request over a [`ClientStream`], applying its [`ClientStream::request_signer`].
+pub(crate) fn write_request_stream(
+    stream: &mut dyn ClientStream,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    extra: &[(&str, &str)],
+    keep_alive: bool,
+) -> io::Result<()> {
+    let bytes = {
+        let signer = stream.request_signer();
+        format_request(method, target, body, extra, keep_alive, signer)?
+    };
     stream.write_all(&bytes)?;
     stream.flush()
 }
@@ -221,7 +277,8 @@ pub fn stream_via(
     let mut headers = Vec::with_capacity(extra.len() + 1);
     headers.push(("Accept", "text/event-stream"));
     headers.extend_from_slice(extra);
-    write_request(&mut *stream, "GET", target, None, &headers, false).map_err(HttpError::Lost)?;
+    write_request_stream(&mut *stream, "GET", target, None, &headers, false)
+        .map_err(HttpError::Lost)?;
     let interrupt = stream.interrupter().map_err(HttpError::Lost)?;
     let mut reader = BufReader::new(stream);
     let (status, headers) = read_response_head(&mut reader)?;
@@ -437,5 +494,77 @@ mod tests {
     fn escape_keeps_unreserved_characters() {
         assert_eq!(escape("dmn_01:4:4197+2"), "dmn_01%3A4%3A4197%2B2");
         assert_eq!(escape("phone-1.start~x"), "phone-1.start~x");
+    }
+
+    struct StubSigner;
+
+    impl RequestSigner for StubSigner {
+        fn sign(
+            &self,
+            method: &str,
+            target: &str,
+            headers: &[(String, String)],
+        ) -> io::Result<Vec<(String, String)>> {
+            let has_api = headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(API_HEADER) && v == "1");
+            assert!(has_api);
+            Ok(vec![
+                ("X-Sw-Client-Key-Id".to_string(), "p256:abc".to_string()),
+                ("X-Signed-For".to_string(), format!("{method} {target}")),
+            ])
+        }
+    }
+
+    struct FailingSigner;
+
+    impl RequestSigner for FailingSigner {
+        fn sign(
+            &self,
+            _method: &str,
+            _target: &str,
+            _headers: &[(String, String)],
+        ) -> io::Result<Vec<(String, String)>> {
+            Err(io::Error::other("signer unavailable"))
+        }
+    }
+
+    #[test]
+    fn write_request_applies_signer_and_replaces_existing_headers() {
+        let mut buf = Vec::new();
+        write_request(
+            &mut buf,
+            "POST",
+            "/v1/intents?x=1",
+            Some(b"{\"ok\":true}"),
+            &[("x-sw-client-key-id", "spoof")],
+            true,
+            Some(&StubSigner),
+        )
+        .unwrap();
+        let wire = String::from_utf8(buf).unwrap();
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "{\"ok\":true}");
+        assert_eq!(head.to_ascii_lowercase().matches("x-sw-client-key-id").count(), 1);
+        assert!(wire.contains("X-Sw-Client-Key-Id: p256:abc\r\n"));
+        assert!(wire.contains("X-Signed-For: POST /v1/intents?x=1\r\n"));
+        assert!(!head.contains("spoof"));
+    }
+
+    #[test]
+    fn write_request_propagates_signer_error_without_writing_bytes() {
+        let mut buf = Vec::new();
+        let err = write_request(
+            &mut buf,
+            "GET",
+            "/v1/daemon",
+            None,
+            &[],
+            false,
+            Some(&FailingSigner),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("signer unavailable"));
+        assert!(buf.is_empty());
     }
 }

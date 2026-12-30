@@ -488,6 +488,47 @@ pub fn http_get(path: &str, headers: &[(&str, &str)]) -> Request<Bytes> {
     builder.body(Bytes::new()).expect("valid request")
 }
 
+/// Builds a [`sw_peer_transport::PeerRequest`] for `GET /v1/peers/tunnel` with
+/// `Upgrade: sw-tcp` and `X-Somewhere-Ingress-Hop` set to `hop_count`.
+pub fn tunnel_upgrade_request(
+    machine: &str,
+    port: u16,
+    claimed_daemon: &str,
+    hop_count: u8,
+) -> sw_peer_transport::PeerRequest {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "Sw-Daemon",
+        axum::http::HeaderValue::from_str(claimed_daemon).expect("valid claimed daemon"),
+    );
+    headers.insert(
+        sw_federation::INGRESS_HOP_HEADER,
+        axum::http::HeaderValue::from_str(&hop_count.to_string()).expect("valid hop header"),
+    );
+    sw_peer_transport::PeerRequest {
+        method: Method::GET,
+        path_and_query: format!(
+            "/v1/peers/tunnel?machine={}&port={port}",
+            percent_encode(machine)
+        ),
+        headers,
+        body: Bytes::new(),
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn parse_json(body: &Bytes) -> Value {
     serde_json::from_slice(body).unwrap_or_else(|e| {
         panic!(

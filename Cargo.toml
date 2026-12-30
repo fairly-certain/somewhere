@@ -49,6 +49,8 @@ members = [
     "core/hostfile",
     "core/ingress-types",
     "core/intent-types",
+    "core/peer-transport",
+    "core/sovereign",
     "core/vpn-types",
     "daemon/extensions",
     "families/access",
@@ -127,6 +129,7 @@ form_urlencoded = "=1.2.3" # sw-transport: the query of a sw:// resource URI in 
 futures-util = { version = "=0.3.34", default-features = false } # forge-transport: stream::unfold turns a stream's pull loop into the response body's Stream; already in the graph through axum
 glob = "=0.3.4" # repo tools: glob pattern matching for dep-info and cache discovery; already in Cargo.lock
 hmac = "=0.13.0" # forge-family-accounts: HMAC-SHA256 for the Signature Version 4 key of the one AWS STS call; RustCrypto, on the digest 0.11 line sha2 0.11 uses
+http = "=1.5.0" # sw-peer-transport: carrier-neutral HTTP request/response types without pulling axum or reqwest; already in Cargo.lock
 http-body-util = "=0.1.5" # forged: the bodies of hyper's client connections to sw-machined's socket, read up to a limit
 hyper = { version = "=1.13.1", default-features = false } # forged: the HTTP/1 client connection to sw-machined's private socket; axum serves on the same hyper; each member names its features
 hyper-util = { version = "=0.1.21", default-features = false } # forged: hyper's tokio IO adapter for a Unix stream

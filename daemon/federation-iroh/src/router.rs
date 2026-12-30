@@ -1,22 +1,25 @@
-//! 3-ALPN QUIC accept loop and per-stream HTTP/1.1 + multiplexed tunnel dispatcher.
+//! 3-ALPN QUIC accept loop and unified HTTP/1.1 (+ `Upgrade: sw-tcp`) stream dispatcher.
 //!
 //! Security invariants enforced on every accepted connection and stream:
-//! 1. Full 1-RTT TLS 1.3 handshake required — [`iroh::endpoint::Accepting::into_0rtt`] is
-//!    never called, and any stream reporting [`iroh::endpoint::RecvStream::is_0rtt`] is
-//!    immediately reset/stopped before reading a single byte.
+//! 1. Full 1-RTT TLS 1.3 handshake required — any stream reporting
+//!    [`iroh::endpoint::RecvStream::is_0rtt`] is immediately reset/stopped before reading a
+//!    single byte, and no request is dispatched until `handshake_completed()` succeeds.
 //! 2. Per-stream AND per-HTTP-request re-authorization against live `peers_now_cached`
 //!    (`sw-hello/1`, `sw-peers/1`) or uncached [`ClientDevices`] (`sw-client/1`).
 //! 3. `sw-hello/1` serves ONLY `GET /v1/peers/hello` (every other route returns `403`).
-//! 4. `sw-client/1` serves ONLY `remote_client_app` (never `/v1/peers/*`, host-local KVM routes
-//!    under `/v1/devices/{share,stop,focus,permission,presleep}`, `/v1/host/tailscale/*`,
-//!    `/v1/client-devices/*`, or `/v1/views/client_devices`).
-//! 5. Every active connection is registered in [`ConnectionRegistry`]; revocation immediately
+//! 4. `PeerRoutes` (`peer_router`, served on `sw-hello/1` and `sw-peers/1`) and `ClientRoutes`
+//!    (`remote_client_router`, served on `sw-client/1`) remain strictly separate [`Router`]s
+//!    and are never merged.
+//! 5. Per-peer concurrent stream quotas ([`PeerStreamQuotas`]) are enforced on every
+//!    `sw-peers/1` bi-stream before dispatching to `peer_router` (including upgraded
+//!    `/v1/peers/tunnel` streams).
+//! 6. Every active connection is registered in [`ConnectionRegistry`]; revocation immediately
 //!    cancels active HTTP/SSE/tunnel streams and calls `conn.close()`.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -36,15 +39,14 @@ use tokio::task::JoinSet;
 
 use crate::auth::CarrierAuthorizer;
 use crate::io::QuicBiStream;
-use crate::p256_client::{P256ClientMode, serve_p256_client_http_stream};
+use crate::p256_client::{P256ClientMode, serve_p256_request};
+use crate::quotas::PeerStreamQuotas;
 use crate::registry::{ConnectionRegistry, ConnectionSubject};
-use crate::tunnel::{PeerStreamQuotas, TUNNEL_STREAM_MAGIC, handle_quic_tunnel_stream};
 use crate::{
     ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1, APP_ERR_PROTOCOL, APP_ERR_REVOKED,
     APP_ERR_UNAUTHORIZED, APP_ERR_ZERO_RTT_REJECTED,
 };
 
-const STREAM_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SYNTHETIC_REMOTE_ADDR: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
@@ -73,8 +75,8 @@ impl std::fmt::Debug for IrohCarrierRouter {
 }
 
 impl IrohCarrierRouter {
-    /// Builds a carrier router over `peer_router` (`sw_federation::peer_app`) and optional
-    /// `remote_client_router` (`sw_transport::remote_client_app`).
+    /// Builds a carrier router over strictly separate `peer_router` (`sw_federation::peer_app`)
+    /// and optional `remote_client_router` (`sw_transport::remote_client_app`).
     #[must_use]
     pub fn new(
         authorizer: Arc<CarrierAuthorizer>,
@@ -311,6 +313,7 @@ impl IrohCarrierRouter {
         (mut send, mut recv): (SendStream, RecvStream),
         cancel_rx: watch::Receiver<bool>,
     ) {
+        let connect_addr = remote_addr.unwrap_or(SYNTHETIC_REMOTE_ADDR);
         if alpn == ALPN_SW_HELLO_V1 {
             if let Err(refusal) = self
                 .authorizer
@@ -321,13 +324,37 @@ impl IrohCarrierRouter {
                 let _ = recv.stop(refusal.quic_code);
                 return;
             }
-            serve_hello_http_stream(
+            let authorizer = Arc::clone(&self.authorizer);
+            let peer_router = self.peer_router;
+            serve_http_over(
                 QuicBiStream::new(send, recv),
-                remote_id,
-                remote_addr,
-                self.authorizer,
-                self.peer_router,
+                false,
+                false,
                 cancel_rx,
+                move |mut req| {
+                    let authorizer = Arc::clone(&authorizer);
+                    let peer_router = peer_router.clone();
+                    async move {
+                        if req.method() != Method::GET || req.uri().path() != "/v1/peers/hello" {
+                            let refusal = Refusal::new(
+                                Code::DecisionDenied,
+                                Reason::new("SW_PEER_HELLO_ONLY"),
+                                "sw-hello/1 serves only GET /v1/peers/hello",
+                            );
+                            return sw_transport::errors::raw(StatusCode::FORBIDDEN, &refusal);
+                        }
+                        let evidence = match authorizer
+                            .authorize_hello_stream(remote_id, remote_addr)
+                            .await
+                        {
+                            Ok(ev) => ev,
+                            Err(refusal) => return refusal.into_http_response(),
+                        };
+                        req.extensions_mut().insert(ConnectInfo(connect_addr));
+                        req.extensions_mut().insert(evidence);
+                        call_axum(peer_router, req).await
+                    }
+                },
             )
             .await;
         } else if alpn == ALPN_SW_PEERS_V1 {
@@ -340,38 +367,55 @@ impl IrohCarrierRouter {
                 let _ = recv.stop(refusal.quic_code);
                 return;
             }
-            let mut prefix = [0u8; 4];
-            let read_res =
-                tokio::time::timeout(STREAM_PEEK_TIMEOUT, recv.read_exact(&mut prefix)).await;
-            match read_res {
-                Ok(Ok(())) if &prefix == TUNNEL_STREAM_MAGIC => {
-                    handle_quic_tunnel_stream(
-                        send,
-                        recv,
-                        remote_id,
-                        remote_addr,
-                        self.authorizer,
-                        self.quotas,
-                        cancel_rx,
-                    )
-                    .await;
-                }
-                Ok(Ok(())) => {
-                    serve_peer_http_stream(
-                        QuicBiStream::with_prefix(send, recv, prefix.to_vec()),
-                        remote_id,
-                        remote_addr,
-                        self.authorizer,
-                        self.peer_router,
-                        cancel_rx,
-                    )
-                    .await;
-                }
-                _ => {
-                    let _ = send.reset(APP_ERR_PROTOCOL);
-                    let _ = recv.stop(APP_ERR_PROTOCOL);
-                }
-            }
+            let Some(permit) = self.quotas.try_acquire(remote_id) else {
+                let max_per_peer = self.quotas.max_per_peer();
+                serve_http_over(
+                    QuicBiStream::new(send, recv),
+                    false,
+                    false,
+                    cancel_rx,
+                    move |_| async move {
+                        let refusal = Refusal::new(
+                            Code::Failed,
+                            Reason::new("SW_TUNNEL_QUOTA_EXCEEDED"),
+                            format!("peer tunnel concurrent stream quota ({max_per_peer}) exceeded"),
+                        );
+                        sw_transport::errors::raw(StatusCode::TOO_MANY_REQUESTS, &refusal)
+                    },
+                )
+                .await;
+                return;
+            };
+            let authorizer = Arc::clone(&self.authorizer);
+            let peer_router = self.peer_router;
+            serve_http_over(
+                QuicBiStream::new(send, recv).with_permit(permit),
+                true,
+                true,
+                cancel_rx,
+                move |mut req| {
+                    let authorizer = Arc::clone(&authorizer);
+                    let peer_router = peer_router.clone();
+                    async move {
+                        let claimed = req
+                            .headers()
+                            .get("Sw-Daemon")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let (_, evidence) = match authorizer
+                            .authorize_peer_stream(remote_id, claimed.as_deref(), remote_addr)
+                            .await
+                        {
+                            Ok(pair) => pair,
+                            Err(refusal) => return refusal.into_http_response(),
+                        };
+                        req.extensions_mut().insert(ConnectInfo(connect_addr));
+                        req.extensions_mut().insert(evidence);
+                        call_axum(peer_router, req).await
+                    }
+                },
+            )
+            .await;
         } else if alpn == ALPN_SW_CLIENT_V1 {
             let Some(remote_client_router) = self.remote_client_router.clone() else {
                 let _ = send.reset(APP_ERR_UNAUTHORIZED);
@@ -386,13 +430,18 @@ impl IrohCarrierRouter {
                 if self.p256_fallback(&refusal)
                     && let Some(mode) = self.p256_clients.clone()
                 {
-                    serve_p256_client_http_stream(
+                    serve_http_over(
                         QuicBiStream::new(send, recv),
-                        remote_addr,
-                        exporter,
-                        mode,
-                        remote_client_router,
+                        true,
+                        false,
                         cancel_rx,
+                        move |req| {
+                            let mode = mode.clone();
+                            let router = remote_client_router.clone();
+                            async move {
+                                serve_p256_request(req, exporter, remote_addr, &mode, router).await
+                            }
+                        },
                     )
                     .await;
                     return;
@@ -401,13 +450,28 @@ impl IrohCarrierRouter {
                 let _ = recv.stop(refusal.quic_code);
                 return;
             }
-            serve_client_http_stream(
+            let authorizer = Arc::clone(&self.authorizer);
+            serve_http_over(
                 QuicBiStream::new(send, recv),
-                remote_id,
-                remote_addr,
-                self.authorizer,
-                remote_client_router,
+                true,
+                false,
                 cancel_rx,
+                move |mut req| {
+                    let authorizer = Arc::clone(&authorizer);
+                    let remote_client_router = remote_client_router.clone();
+                    async move {
+                        let (_, evidence) = match authorizer
+                            .authorize_client_stream(remote_id, remote_addr)
+                            .await
+                        {
+                            Ok(pair) => pair,
+                            Err(refusal) => return refusal.into_http_response(),
+                        };
+                        req.extensions_mut().insert(ConnectInfo(connect_addr));
+                        req.extensions_mut().insert(evidence);
+                        call_axum(remote_client_router, req).await
+                    }
+                },
             )
             .await;
         } else {
@@ -435,127 +499,38 @@ pub(crate) async fn call_axum(router: Router, request: Request<Body>) -> Respons
     }
 }
 
-async fn serve_hello_http_stream(
+/// Serves HTTP/1.1 requests over a single `iroh` QUIC bidirectional stream through `handler`,
+/// preserving per-ALPN `keep_alive` and `with_upgrades` settings and cancelling immediately when
+/// `cancel_rx` turns `true`.
+pub(crate) async fn serve_http_over<F, Fut>(
     io: QuicBiStream,
-    remote_id: EndpointId,
-    remote_addr: Option<SocketAddr>,
-    authorizer: Arc<CarrierAuthorizer>,
-    peer_router: Router,
+    keep_alive: bool,
+    with_upgrades: bool,
     mut cancel_rx: watch::Receiver<bool>,
-) {
-    let connect_addr = remote_addr.unwrap_or(SYNTHETIC_REMOTE_ADDR);
+    handler: F,
+) where
+    F: Fn(Request<Body>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
     let svc = service_fn(move |req: Request<HyperIncoming>| {
-        let authorizer = Arc::clone(&authorizer);
-        let peer_router = peer_router.clone();
-        async move {
-            if req.method() != Method::GET || req.uri().path() != "/v1/peers/hello" {
-                let refusal = Refusal::new(
-                    Code::DecisionDenied,
-                    Reason::new("SW_PEER_HELLO_ONLY"),
-                    "sw-hello/1 serves only GET /v1/peers/hello",
-                );
-                return Ok::<Response, Infallible>(sw_transport::errors::raw(
-                    StatusCode::FORBIDDEN,
-                    &refusal,
-                ));
-            }
-            let evidence = match authorizer
-                .authorize_hello_stream(remote_id, remote_addr)
-                .await
-            {
-                Ok(ev) => ev,
-                Err(refusal) => return Ok(refusal.into_http_response()),
-            };
-            let mut req = req.map(Body::new);
-            req.extensions_mut().insert(ConnectInfo(connect_addr));
-            req.extensions_mut().insert(evidence);
-            Ok(call_axum(peer_router, req).await)
-        }
+        let handler = handler.clone();
+        async move { Ok::<Response, Infallible>(handler(req.map(Body::new)).await) }
     });
-
-    let conn = http1::Builder::new()
-        .keep_alive(false)
-        .serve_connection(TokioIo::new(io), svc);
-    tokio::select! {
-        _ = conn => {}
-        _ = cancel_rx.wait_for(|c| *c) => {}
-    }
-}
-
-async fn serve_peer_http_stream(
-    io: QuicBiStream,
-    remote_id: EndpointId,
-    remote_addr: Option<SocketAddr>,
-    authorizer: Arc<CarrierAuthorizer>,
-    peer_router: Router,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let connect_addr = remote_addr.unwrap_or(SYNTHETIC_REMOTE_ADDR);
-    let svc = service_fn(move |req: Request<HyperIncoming>| {
-        let authorizer = Arc::clone(&authorizer);
-        let peer_router = peer_router.clone();
-        async move {
-            let claimed = req
-                .headers()
-                .get("Sw-Daemon")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let (_, evidence) = match authorizer
-                .authorize_peer_stream(remote_id, claimed.as_deref(), remote_addr)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(refusal) => return Ok::<Response, Infallible>(refusal.into_http_response()),
-            };
-            let mut req = req.map(Body::new);
-            req.extensions_mut().insert(ConnectInfo(connect_addr));
-            req.extensions_mut().insert(evidence);
-            Ok(call_axum(peer_router, req).await)
+    let mut builder = http1::Builder::new();
+    builder.keep_alive(keep_alive);
+    if with_upgrades {
+        let conn = builder
+            .serve_connection(TokioIo::new(io), svc)
+            .with_upgrades();
+        tokio::select! {
+            _ = conn => {}
+            _ = cancel_rx.wait_for(|c| *c) => {}
         }
-    });
-
-    let conn = http1::Builder::new()
-        .keep_alive(true)
-        .serve_connection(TokioIo::new(io), svc)
-        .with_upgrades();
-    tokio::select! {
-        _ = conn => {}
-        _ = cancel_rx.wait_for(|c| *c) => {}
-    }
-}
-
-async fn serve_client_http_stream(
-    io: QuicBiStream,
-    remote_id: EndpointId,
-    remote_addr: Option<SocketAddr>,
-    authorizer: Arc<CarrierAuthorizer>,
-    remote_client_router: Router,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let connect_addr = remote_addr.unwrap_or(SYNTHETIC_REMOTE_ADDR);
-    let svc = service_fn(move |req: Request<HyperIncoming>| {
-        let authorizer = Arc::clone(&authorizer);
-        let remote_client_router = remote_client_router.clone();
-        async move {
-            let (_, evidence) = match authorizer
-                .authorize_client_stream(remote_id, remote_addr)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(refusal) => return Ok::<Response, Infallible>(refusal.into_http_response()),
-            };
-            let mut req = req.map(Body::new);
-            req.extensions_mut().insert(ConnectInfo(connect_addr));
-            req.extensions_mut().insert(evidence);
-            Ok(call_axum(remote_client_router, req).await)
+    } else {
+        let conn = builder.serve_connection(TokioIo::new(io), svc);
+        tokio::select! {
+            _ = conn => {}
+            _ = cancel_rx.wait_for(|c| *c) => {}
         }
-    });
-
-    let conn = http1::Builder::new()
-        .keep_alive(true)
-        .serve_connection(TokioIo::new(io), svc);
-    tokio::select! {
-        _ = conn => {}
-        _ = cancel_rx.wait_for(|c| *c) => {}
     }
 }

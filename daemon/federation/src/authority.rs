@@ -16,6 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jiff::{SignedDuration, Timestamp};
+use sw_contract::{
+    ReplicationFrame, ReplicationPage, ReplicationSnapshot, ResourceGeneration,
+};
 use sw_core::Daemon;
 use sw_kernel::replica::ViewState;
 use sw_kernel::{Body, CapabilityName, Code, EffectError, Entry, LogReader, OperationId, Seq};
@@ -28,7 +31,7 @@ use crate::authority_dedupe::{
 use crate::catalogue;
 use crate::peers::failed;
 use crate::replica::reason;
-use crate::wire::{Frame, Page, ResourceGeneration, SnapshotPage};
+use crate::wire;
 
 /// A page's byte budget when the catalogue names none.
 pub const DEFAULT_BYTES: usize = 256 << 10;
@@ -42,7 +45,7 @@ const HELD_FOR: SignedDuration = SignedDuration::from_secs(120);
 #[derive(Debug, Clone)]
 pub(crate) enum Part {
     View(Box<ViewState>),
-    Frame(Box<Frame>),
+    Frame(Box<ReplicationFrame>),
 }
 
 /// A snapshot held for one catalogue while it takes its pages.
@@ -177,7 +180,7 @@ impl Served {
         permit: &Permit,
         after: u64,
         bytes: usize,
-    ) -> Result<Page, EffectError> {
+    ) -> Result<ReplicationPage, EffectError> {
         self.page_inner(daemon, None, permit, after, bytes).await
     }
 
@@ -190,7 +193,7 @@ impl Served {
         permit: &Permit,
         after: u64,
         bytes: usize,
-    ) -> Result<Page, EffectError> {
+    ) -> Result<ReplicationPage, EffectError> {
         self.page_inner(daemon, Some(catalogue), permit, after, bytes)
             .await
     }
@@ -204,7 +207,7 @@ impl Served {
         permit: &Permit,
         after: u64,
         bytes: usize,
-    ) -> Result<Page, EffectError> {
+    ) -> Result<ReplicationPage, EffectError> {
         let dedupe = peer
             .protocols
             .as_ref()
@@ -221,7 +224,7 @@ impl Served {
         permit: &Permit,
         after: u64,
         bytes: usize,
-    ) -> Result<Page, EffectError> {
+    ) -> Result<ReplicationPage, EffectError> {
         if let Ok(mut all) = self.held.lock()
             && !all.is_empty()
         {
@@ -258,7 +261,7 @@ impl Served {
             self.dedupe.lock().map_err(store)?.record_page(
                 cat,
                 generation,
-                page.through,
+                wire::u64_of(page.through),
                 net_shipped,
                 &invalidated,
             );
@@ -276,7 +279,7 @@ impl Served {
         seq: Option<u64>,
         offset: u64,
         bytes: usize,
-    ) -> Result<SnapshotPage, EffectError> {
+    ) -> Result<ReplicationSnapshot, EffectError> {
         if offset == 0 {
             if let Ok(mut all) = self.held.lock() {
                 let now = daemon.now();
@@ -309,16 +312,14 @@ impl Served {
                 let Some(capability) = capabilities.get(&entry.operation).cloned() else {
                     continue;
                 };
-                parts.push(Part::Frame(Box::new(Frame {
-                    origin: origin.clone(),
+                parts.push(Part::Frame(Box::new(wire::frame_from_entry(
+                    &origin,
                     epoch,
-                    seq: entry.seq.get(),
-                    operation: entry.operation,
-                    capability,
-                    resource: None,
-                    tombstone: None,
-                    entry,
-                })));
+                    &capability,
+                    None,
+                    None,
+                    &entry,
+                )?)));
             }
             let held = Arc::new(Held {
                 seq: snapshot.cursor.seq.get(),
@@ -326,7 +327,7 @@ impl Served {
                 generations: snapshot
                     .generations
                     .into_iter()
-                    .map(|(id, generation)| ResourceGeneration { id, generation })
+                    .map(|(id, generation)| wire::resource_generation(id, generation))
                     .collect(),
                 parts,
                 taken: daemon.now(),
@@ -484,7 +485,7 @@ fn known(
 }
 
 type PageResult = (
-    Page,
+    ReplicationPage,
     BTreeMap<OperationId, BTreeSet<String>>,
     Vec<(OperationId, BTreeSet<String>)>,
 );
@@ -512,13 +513,13 @@ fn read_page(
             "the cursor {after} is older than the retained range, which starts at {first}"
         )));
     }
-    let mut page = Page {
-        origin: origin.clone(),
-        epoch,
+    let mut page = ReplicationPage {
+        origin: wire::parse_contract_id(&origin, "origin")?,
+        epoch: wire::nonzero_u64(epoch, "page epoch")?,
         build,
-        after,
-        through: after,
-        last,
+        after: wire::i64_of(after),
+        through: wire::i64_of(after),
+        last: wire::i64_of(last),
         frames: Vec::new(),
         artifacts: Vec::new(),
     };
@@ -534,9 +535,10 @@ fn read_page(
     let mut invalidated: Vec<(OperationId, BTreeSet<String>)> = Vec::new();
     let mut heartbeat_frame_index: Option<(usize, usize)> = None;
     let (mut read, mut used) = (0usize, 0usize);
+    let mut through = after;
     while read < MAX_ROWS {
         let rows = reader
-            .after(Seq::new(page.through), CHUNK.min(MAX_ROWS - read))
+            .after(Seq::new(through), CHUNK.min(MAX_ROWS - read))
             .map_err(store)?;
         if rows.is_empty() {
             break;
@@ -545,7 +547,8 @@ fn read_page(
         for logged in rows {
             let seq = logged.cursor.seq.get();
             let Ok(entry) = logged.entry else {
-                page.through = seq;
+                through = seq;
+                page.through = wire::i64_of(seq);
                 continue;
             };
             let operation = entry.operation;
@@ -556,11 +559,13 @@ fn read_page(
                 }
             };
             let Some(op) = found else {
-                page.through = seq;
+                through = seq;
+                page.through = wire::i64_of(seq);
                 continue;
             };
             if !op.carried && !permit.capabilities.contains(&op.capability) {
-                page.through = seq;
+                through = seq;
+                page.through = wire::i64_of(seq);
                 continue;
             }
             // For non-carried heartbeats the replica only reads `Body::Result` timestamps;
@@ -568,13 +573,14 @@ fn read_page(
             // down to the newest result frame to cut idle replication churn (F37).
             let is_plain_heartbeat = !op.carried && op.capability.as_str() == sw_kernel::HEARTBEAT;
             if is_plain_heartbeat && !matches!(entry.body, Body::Result(_)) {
-                page.through = seq;
+                through = seq;
+                page.through = wire::i64_of(seq);
                 continue;
             }
             let resource = match (&entry.body, op.target) {
                 (Body::Settled(settled), Some(id)) => settled
                     .resource_generation
-                    .map(|generation| ResourceGeneration { id, generation }),
+                    .map(|generation| wire::resource_generation(id, generation)),
                 _ => None,
             };
             let (tombstone, op_invalidation) =
@@ -587,16 +593,14 @@ fn read_page(
             if op.dynamic_only && !backfilled.contains(&operation) {
                 for (open_epoch, open) in &op.opening {
                     if open.seq.get() <= after {
-                        prefix_frames.push(Frame {
-                            origin: origin.clone(),
-                            epoch: *open_epoch,
-                            seq: open.seq.get(),
-                            operation,
-                            capability: op.capability.clone(),
-                            resource: None,
-                            tombstone: None,
-                            entry: open.clone(),
-                        });
+                        prefix_frames.push(wire::frame_from_entry(
+                            &origin,
+                            *open_epoch,
+                            &op.capability,
+                            None,
+                            None,
+                            open,
+                        )?);
                     }
                 }
             }
@@ -605,16 +609,14 @@ fn read_page(
             } else {
                 (artifacts_by_ref(reader, &entry, &page_refs)?, Vec::new())
             };
-            let frame = Frame {
-                origin: origin.clone(),
-                epoch: logged.cursor.epoch.get(),
-                seq,
-                operation,
-                capability: op.capability,
+            let frame = wire::frame_from_entry(
+                &origin,
+                logged.cursor.epoch.get(),
+                &op.capability,
                 resource,
                 tombstone,
-                entry,
-            };
+                &entry,
+            )?;
             let frame_bytes = size(&frame);
             let n = prefix_frames.iter().map(size).sum::<usize>()
                 + frame_bytes
@@ -628,7 +630,8 @@ fn read_page(
                 used = next_used;
                 heartbeat_frame_index = Some((page.frames.len(), frame_bytes));
                 page.frames.push(frame);
-                page.through = seq;
+                through = seq;
+                page.through = wire::i64_of(seq);
                 continue;
             }
             if !page.frames.is_empty() && used + n > budget {
@@ -644,7 +647,7 @@ fn read_page(
             }
             page.frames.push(frame);
             for artifact in shipped {
-                if page_refs.insert(artifact.reference.clone()) {
+                if page_refs.insert(artifact.ref_.clone()) {
                     page.artifacts.push(artifact);
                 }
             }
@@ -660,7 +663,8 @@ fn read_page(
                     invalidated.push((inv_op, surviving));
                 }
             }
-            page.through = seq;
+            through = seq;
+            page.through = wire::i64_of(seq);
         }
     }
     Ok((page, page_live_ops, invalidated))

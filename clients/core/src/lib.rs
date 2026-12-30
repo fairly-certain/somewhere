@@ -67,6 +67,7 @@ pub use crate::fleet_convergence::{
     SandboxConvergenceNode, SnoozeRow, UpdatesConvergenceSnapshot, approve_intent_body,
     deny_intent_body, snooze_intent_body,
 };
+pub use crate::http::RequestSigner;
 pub use crate::intents::is_valid_intent_key;
 pub use crate::operations::{InteractionPrompt, extract_interaction_prompt};
 pub use crate::output::{OutputEnd, OutputListener, OutputQuery, RawOutput};

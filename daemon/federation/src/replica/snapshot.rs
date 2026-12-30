@@ -2,34 +2,43 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sw_contract::ReplicationSnapshot;
 use sw_kernel::replica::{ReplicaFold, Restored};
 use sw_kernel::{Body, Code, EffectError};
 
 use super::{
-    AuthorityEpoch, EntryEpoch, Position, Proxied, Replica, ReplicaArtifacts, Staged, artifacts,
-    reason, refused,
+    AuthorityEpoch, DecodedFrame, EntryEpoch, Position, Proxied, Replica, ReplicaArtifacts, Staged,
+    artifacts, reason, refused,
 };
-use crate::wire::SnapshotPage;
+use crate::wire;
 
 impl Replica {
     /// Folds one page of a bounded snapshot, and answers whether the snapshot is whole and
     /// replaced the replica.
     pub fn snapshot(
         &mut self,
-        page: SnapshotPage,
+        page: ReplicationSnapshot,
         empty: &ReplicaFold,
         me: &str,
         heartbeat: &str,
     ) -> Result<bool, EffectError> {
         self.check(&page.origin, me)?;
-        let page_epoch = AuthorityEpoch(page.epoch);
+        let page_seq = u64::try_from(page.seq).map_err(|_| {
+            self.position = Position::Unplaced;
+            refused(
+                Code::Failed,
+                reason::SW_REPLICA_SNAPSHOT,
+                format!("{} sent negative snapshot seq {}", self.origin, page.seq),
+            )
+        })?;
+        let page_epoch = AuthorityEpoch(page.epoch.get());
         if page_epoch < self.authority_epoch {
             self.position = Position::Unplaced;
             return Err(self.stale("a snapshot", self.authority_epoch.get(), page_epoch.get()));
         }
-        if page.seq < self.high_water_seq {
+        if page_seq < self.high_water_seq {
             self.position = Position::Unplaced;
-            return Err(self.stale("a snapshot sequence", self.high_water_seq, page.seq));
+            return Err(self.stale("a snapshot sequence", self.high_water_seq, page_seq));
         }
         if page.next != 0 && (page.next <= page.offset || page.next > page.total) {
             self.position = Position::Unplaced;
@@ -39,14 +48,14 @@ impl Replica {
                 Code::Failed,
                 reason::SW_REPLICA_SNAPSHOT,
                 format!(
-                    "a snapshot page of {} at {} named invalid next offset {} (offset {}, total {}); the next exchange starts again",
-                    self.origin, page.seq, page.next, page.offset, page.total
+                    "a snapshot page of {} at {page_seq} named invalid next offset {} (offset {}, total {}); the next exchange starts again",
+                    self.origin, page.next, page.offset, page.total
                 ),
             ));
         }
         let mut staged = match std::mem::replace(&mut self.position, Position::Unplaced) {
             _ if page.offset == 0 => Box::new(Staged {
-                seq: page.seq,
+                seq: page_seq,
                 epoch: page_epoch,
                 total: page.total,
                 next: 0,
@@ -59,7 +68,7 @@ impl Replica {
                 contexts: BTreeSet::new(),
             }),
             Position::Snapshotting(staged)
-                if staged.seq == page.seq
+                if staged.seq == page_seq
                     && staged.epoch == page_epoch
                     && staged.total == page.total
                     && staged.next == page.offset =>
@@ -73,39 +82,56 @@ impl Replica {
                     Code::Failed,
                     reason::SW_REPLICA_SNAPSHOT,
                     format!(
-                        "a snapshot page of {} at {} from {} does not follow the pages received; the next exchange starts again",
-                        self.origin, page.seq, page.offset
+                        "a snapshot page of {} at {page_seq} from {} does not follow the pages received; the next exchange starts again",
+                        self.origin, page.offset
                     ),
                 ));
             }
         };
         for generation in &page.generations {
+            let gen_u64 = u64::try_from(generation.generation).map_err(|_| {
+                self.position = Position::Unplaced;
+                refused(
+                    Code::Failed,
+                    reason::SW_REPLICA_SNAPSHOT,
+                    format!("{} sent negative generation for {}", self.origin, generation.id),
+                )
+            })?;
             let floor = staged
                 .generations
                 .get(&generation.id)
                 .copied()
                 .or_else(|| self.generations.get(&generation.id).copied())
                 .unwrap_or(0);
-            if generation.generation < floor {
+            if gen_u64 < floor {
                 self.position = Position::Unplaced;
                 return Err(self.stale(
                     &format!("resource {}", generation.id),
                     floor,
-                    generation.generation,
+                    gen_u64,
                 ));
             }
-            staged
-                .generations
-                .insert(generation.id.clone(), generation.generation);
+            staged.generations.insert(generation.id.clone(), gen_u64);
         }
-        for state in page.views {
+        for wire_state in page.views {
+            let state = wire::view_state_from_wire(&wire_state).inspect_err(|_| {
+                self.position = Position::Unplaced;
+            })?;
             if staged.fold.restore(state.clone()) == Restored::Unfolded {
                 tracing::warn!(origin = %self.origin, view = %state.view, "federation.replica: a View this build folds with another fold starts from the entries after the snapshot");
             }
         }
+        let decoded_frames: Vec<DecodedFrame> = page
+            .frames
+            .iter()
+            .map(DecodedFrame::from_wire)
+            .collect::<Result<_, _>>()
+            .inspect_err(|_| {
+                self.position = Position::Unplaced;
+            })?;
         let page_artifacts =
-            artifacts::PageArtifactIndex::build_owned(&page.frames, &page.artifacts);
-        for frame in page.frames {
+            artifacts::PageArtifactIndex::build_owned(&decoded_frames, &page.artifacts);
+        for frame in decoded_frames {
             self.check(&frame.origin, me)?;
             if frame.entry.seq.get() != frame.seq || frame.entry.operation != frame.operation {
                 self.position = Position::Unplaced;

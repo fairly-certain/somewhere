@@ -13,7 +13,21 @@ use sw_kernel::{DaemonIdentity, EffectError};
 
 use crate::peers::{Peer, PeerIdentity, Quarantine};
 use crate::tunnel::PeerPreviewBackend;
-use crate::{Federation, PeerRoutes, crdt, peer_context, peer_evidence, seat, transfer, tunnel};
+use crate::{
+    Federation, PeerRoutes, crdt, lifecycle, peer_context, peer_evidence, seat, transfer, tunnel,
+};
+
+/// Structurally separated route trees served by a carrier listener.
+///
+/// `peers` and `clients` are intentionally distinct fields so peer-only routes
+/// (replication, CRDT sync, lifecycle announcements, tunnels, transfers) can never
+/// be merged accidentally onto a client-facing router.
+#[derive(Debug)]
+pub struct CarrierRoutes {
+    pub peers: Router,
+    pub clients: Option<Router>,
+    pub hello: Option<Router>,
+}
 
 /// Callback invoked synchronously as soon as a peer daemon is revoked (`sw daemon revoke`).
 pub type RevokeHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -57,6 +71,37 @@ impl RevokeHooks {
     }
 }
 
+/// Builds the structurally separated [`CarrierRoutes`] for any authenticated carrier.
+pub fn carrier_routes(
+    federation: Arc<Federation>,
+    clients: Option<crate::tailnet_clients::TailnetClientApp>,
+) -> CarrierRoutes {
+    let resolver: Arc<dyn peer_evidence::EvidenceResolver> =
+        Arc::new(peer_evidence::TailscaleEvidenceResolver(federation.clone()));
+    let peers = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
+        .merge(crdt::peer_sync_router(federation.clone()))
+        .merge(lifecycle::peer_lifecycle_router(federation.clone()))
+        .merge(tunnel::peer_tunnel_router(federation.clone()))
+        .merge(seat::peer_seat_router(federation.clone()))
+        .merge(transfer::peer_transfer_router(federation))
+        .layer(axum::middleware::from_fn(peer_context::with_peer_context))
+        .layer(axum::middleware::from_fn_with_state(
+            resolver.clone(),
+            peer_evidence::with_carrier_evidence,
+        ));
+    let clients = clients.map(|c| {
+        crate::tailnet_clients::client_router(c).layer(axum::middleware::from_fn_with_state(
+            resolver,
+            peer_evidence::with_carrier_evidence,
+        ))
+    });
+    CarrierRoutes {
+        peers,
+        clients,
+        hello: None,
+    }
+}
+
 /// Builds the full contract peer HTTP [`Router`] for any authenticated carrier.
 ///
 /// Requests carrying a pre-injected [`crate::PeerEvidence`] extension keep that carrier's
@@ -67,27 +112,16 @@ pub fn peer_app(federation: Arc<Federation>) -> Router {
 }
 
 /// [`peer_app`], with the tailnet listener's client devices served as its fallback (G3) under
-/// the same `whois` evidence layer.
+/// the same `whois` evidence layer without merging `PeerRoutes` and `ClientRoutes`.
 pub(crate) fn peer_app_with_clients(
     federation: Arc<Federation>,
     clients: Option<crate::tailnet_clients::TailnetClientApp>,
 ) -> Router {
-    let fed_for_evidence = federation.clone();
-    let routes = sw_transport::peer_routes::peer_router(PeerRoutes::new(federation.clone()))
-        .merge(crdt::peer_sync_router(federation.clone()))
-        .merge(tunnel::peer_tunnel_router(federation.clone()))
-        .merge(seat::peer_seat_router(federation.clone()))
-        .merge(transfer::peer_transfer_router(federation));
-    let routes = match clients {
-        Some(clients) => routes.fallback_service(crate::tailnet_clients::client_router(clients)),
-        None => routes.fallback(crate::unknown_route),
-    };
-    routes
-        .layer(axum::middleware::from_fn(peer_context::with_peer_context))
-        .layer(axum::middleware::from_fn_with_state(
-            fed_for_evidence,
-            peer_evidence::inject_tailscale_evidence,
-        ))
+    let split = carrier_routes(federation, clients);
+    match split.clients {
+        Some(client_router) => split.peers.fallback_service(client_router),
+        None => split.peers.fallback(crate::unknown_route),
+    }
 }
 
 impl Federation {

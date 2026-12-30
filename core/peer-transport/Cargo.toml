@@ -1,0 +1,18 @@
+[package]
+name = "sw-peer-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Transport-neutral authenticated peer HTTP and raw stream trait shared across Tailscale, sovereign Iroh QUIC, and in-process test transports."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+# HTTP request/response types for peer exchanges without pulling axum or reqwest.
+http.workspace = true
+sw-kernel-types = { path = "../kernel-types" }
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

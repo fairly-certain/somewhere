@@ -35,6 +35,7 @@ pub mod crdt;
 mod hints;
 pub mod hlc;
 pub mod hrw;
+pub mod lifecycle;
 mod link_state;
 pub mod links;
 mod links_row;
@@ -50,7 +51,6 @@ pub mod proxy;
 mod proxy_keyed;
 mod proxy_wire;
 pub mod reaper;
-pub mod rebuild;
 pub mod replica;
 pub mod seat;
 mod server;
@@ -63,6 +63,9 @@ pub mod transfer;
 pub mod transfer_client;
 pub mod transfer_tailscale;
 mod transfer_types;
+pub mod transport_client;
+mod transport_registry;
+mod transport_tailscale;
 pub mod tunnel;
 mod tunnel_client;
 mod view_cache;
@@ -79,9 +82,10 @@ use sw_kernel::{Code, DaemonId, EffectError};
 use tokio::sync::watch;
 
 pub use blobs::{MAX_BLOB_BYTES, PeerBlobRelay, PeerBlobStore};
-pub use carrier::{RevokeHook, peer_app};
+pub use carrier::{CarrierRoutes, RevokeHook, carrier_routes, peer_app};
 pub use client::{PeerClient, PeerError};
 pub use client_devices::ClientDeviceStore;
+pub use lifecycle::{PeerLifecycleAnnouncement, PeerLifecycleStatus};
 pub use crdt::{
     DeltaCrdt, MAX_TYPICAL_DIGEST_BYTES, RemoteResourceDelta, RemoteResourceKey,
     RemoteResourceState, ScopeDigest, SyncDigest,
@@ -96,8 +100,12 @@ pub use hrw::{
 pub use listener::{Incoming, Listener, ListenerState, Waiting};
 pub use localapi::{Endpoint, LocalApi, LocalApiError};
 pub use peer_claim::{PeerBundle, PeerClaimV2, PeerProtocols, PeerRelease, PeerUpdateStatus};
-pub use peer_evidence::PeerEvidence;
+pub use peer_evidence::{EvidenceResolver, PeerEvidence, TailscaleEvidenceResolver, with_carrier_evidence};
 pub(crate) use peer_evidence::hello_failed;
+pub use transport_client::{
+    DynamicPeerClient, HelloAnswer, TailscaleTransport, TransportPeerClient, TransportTransfer,
+};
+pub use transport_registry::PeerTransportResolver;
 pub use peers::{Peer, PeerIdentity, Role, Standing};
 pub use presleep::{
     PEER_LIFECYCLE_SCOPE, PEER_SLEEP_KIND, PeerDrainMark, PresleepReport, WakeReport,
@@ -173,15 +181,6 @@ impl Node {
     }
 }
 
-/// Lightweight cursor-keyed cache for `peers` View reads and this daemon's own heartbeat
-/// timestamp, avoiding repeated kernel driver round-trips while the local log has not moved.
-#[derive(Debug, Default)]
-struct PeersCache {
-    peers: Option<(Option<sw_kernel::Cursor>, u64, Arc<Vec<Peer>>)>,
-    peers_gen: u64,
-    heartbeat: Option<(Option<sw_kernel::Cursor>, Option<Timestamp>)>,
-}
-
 /// Local HRW role/scope advertisement, HLC clock, and Delta-State CRDT held by one daemon.
 #[derive(Debug, Default)]
 struct LocalSyncState {
@@ -217,7 +216,6 @@ pub struct Federation {
     pub(crate) view_cache: view_cache::CatalogueCache,
     /// Active local loopback listeners tunneling to remote peers' VMs over Tailscale.
     pub tunnels: Arc<tunnel::PeerTunnelHub>,
-    peers_cache: std::sync::Mutex<PeersCache>,
     sync_state: std::sync::Mutex<LocalSyncState>,
     /// The standalone epoch a pre-sleep goodbye scopes itself to ([`presleep`]).
     lifecycle: presleep::Lifecycle,
@@ -225,6 +223,7 @@ pub struct Federation {
     seat_backend: std::sync::OnceLock<Arc<dyn seat::PeerSeatBackend>>,
     transfer_backend: std::sync::OnceLock<Arc<dyn transfer::PeerTransferBackend>>,
     pub(crate) transfer_sessions: transfer::PeerTransferSessions,
+    transports: transport_registry::TransportRegistry,
     revocation_hooks: carrier::RevokeHooks,
     tailnet_clients: std::sync::OnceLock<tailnet_clients::TailnetClientApp>,
 }
@@ -252,13 +251,13 @@ impl Federation {
             notices: notices::Notices::default(),
             view_cache: view_cache::CatalogueCache::default(),
             tunnels: Arc::new(tunnel::PeerTunnelHub::new()),
-            peers_cache: std::sync::Mutex::default(),
             sync_state: std::sync::Mutex::default(),
             lifecycle: presleep::Lifecycle::default(),
             preview_backend: std::sync::OnceLock::new(),
             seat_backend: std::sync::OnceLock::new(),
             transfer_backend: std::sync::OnceLock::new(),
             transfer_sessions: transfer::PeerTransferSessions::default(),
+            transports: transport_registry::TransportRegistry::default(),
             revocation_hooks: carrier::RevokeHooks::default(),
             tailnet_clients: std::sync::OnceLock::new(),
         }
@@ -515,19 +514,14 @@ impl Federation {
     }
 
     /// Cached heartbeat timestamp of this daemon, refreshed only when `daemon.feed().newest()`
-    /// advances.
+    /// advances (stored in the unified [`view_cache::CatalogueCache`]).
     pub(crate) async fn own_heartbeat_at(&self, daemon: &Daemon) -> Option<Timestamp> {
         let newest = daemon.feed().newest();
-        if let Ok(cache) = self.peers_cache.lock()
-            && let Some((at, hb)) = cache.heartbeat
-            && at == newest
-        {
+        if let Some(hb) = self.view_cache.cached_heartbeat(newest) {
             return hb;
         }
         let hb = sw_transport::heartbeat_at(daemon).await;
-        if let Ok(mut cache) = self.peers_cache.lock() {
-            cache.heartbeat = Some((newest, hb));
-        }
+        self.view_cache.store_heartbeat(newest, hb);
         hb
     }
 
@@ -535,9 +529,7 @@ impl Federation {
         &self,
         newest: Option<sw_kernel::Cursor>,
     ) -> Option<(u64, Arc<Vec<Peer>>)> {
-        let cache = self.peers_cache.lock().ok()?;
-        let (at, generation, peers) = cache.peers.as_ref()?;
-        (*at == newest).then(|| (*generation, Arc::clone(peers)))
+        self.view_cache.cached_peers(newest)
     }
 
     pub(crate) fn store_peers(
@@ -545,30 +537,11 @@ impl Federation {
         newest: Option<sw_kernel::Cursor>,
         peers: Vec<Peer>,
     ) -> (u64, Arc<Vec<Peer>>) {
-        let Ok(mut cache) = self.peers_cache.lock() else {
-            return (0, Arc::new(peers));
-        };
-        let unchanged = cache
-            .peers
-            .as_ref()
-            .is_some_and(|(_, _, prev)| prev.as_ref() == &peers);
-        if !unchanged || cache.peers_gen == 0 {
-            cache.peers_gen = cache.peers_gen.wrapping_add(1);
-        }
-        let generation = cache.peers_gen;
-        let arc = if unchanged && let Some((_, _, prev)) = &cache.peers {
-            Arc::clone(prev)
-        } else {
-            Arc::new(peers)
-        };
-        cache.peers = Some((newest, generation, Arc::clone(&arc)));
-        (generation, arc)
+        self.view_cache.store_peers(newest, peers)
     }
 
     pub(crate) fn invalidate_peers_cache(&self) {
-        if let Ok(mut cache) = self.peers_cache.lock() {
-            cache.peers = None;
-        }
+        self.view_cache.invalidate_peers();
     }
 
     pub fn listener(&self) -> &Listener {

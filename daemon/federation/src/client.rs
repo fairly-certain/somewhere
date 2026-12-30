@@ -133,7 +133,6 @@ impl reqwest::dns::Resolve for Tailnet {
 pub struct PeerClient {
     pub(crate) api: LocalApi,
     pub(crate) http: reqwest::Client,
-    pub(crate) http_upgrade: reqwest::Client,
     port: u16,
 }
 
@@ -142,38 +141,22 @@ impl PeerClient {
     /// `roots` beside the system's, PEM certificates.
     pub fn new(api: LocalApi, port: u16, roots: &[u8]) -> Result<Self, PeerError> {
         let bad = |e: reqwest::Error| PeerError::Address(format!("the peer client: {e}"));
-        let build = |http1_only: bool| -> Result<reqwest::Client, PeerError> {
-            let mut builder = reqwest::Client::builder()
-                .https_only(true)
-                .min_tls_version(reqwest::tls::Version::TLS_1_3)
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .tcp_keepalive(Duration::from_secs(15))
-                .pool_max_idle_per_host(if http1_only {
-                    1
-                } else {
-                    POOL_MAX_IDLE_PER_HOST
-                })
-                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-                .dns_resolver(Arc::new(Tailnet { api: api.clone() }));
-            if http1_only {
-                builder = builder.http1_only();
-            }
-            if !roots.is_empty() {
-                builder = builder
-                    .tls_certs_merge(reqwest::Certificate::from_pem_bundle(roots).map_err(bad)?);
-            }
-            builder.build().map_err(bad)
-        };
-        let http = build(false)?;
-        let http_upgrade = build(true)?;
-        Ok(Self {
-            api,
-            http,
-            http_upgrade,
-            port,
-        })
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(15))
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .dns_resolver(Arc::new(Tailnet { api: api.clone() }));
+        if !roots.is_empty() {
+            builder = builder
+                .tls_certs_merge(reqwest::Certificate::from_pem_bundle(roots).map_err(bad)?);
+        }
+        let http = builder.build().map_err(bad)?;
+        Ok(Self { api, http, port })
     }
 
     /// The URL of `address`'s hello.
@@ -362,7 +345,7 @@ impl PeerClient {
         claim: &str,
         after: u64,
         bytes: usize,
-    ) -> Result<Answer<crate::wire::Page>, PeerError> {
+    ) -> Result<Answer<wire::ReplicationPage>, PeerError> {
         let path = format!("/v1/peers/replicate?after={after}&bytes={bytes}");
         let answer = self
             .get(address, &path, Some(claim), REPLICATION_TIMEOUT)
@@ -382,7 +365,7 @@ impl PeerClient {
         seq: Option<u64>,
         offset: u64,
         bytes: usize,
-    ) -> Result<Answer<crate::wire::SnapshotPage>, PeerError> {
+    ) -> Result<Answer<wire::ReplicationSnapshot>, PeerError> {
         let mut path = format!("/v1/peers/snapshot?offset={offset}&bytes={bytes}");
         if let Some(seq) = seq {
             path.push_str(&format!("&seq={seq}"));

@@ -1,17 +1,19 @@
-//! Tailscale HTTPS [`PeerTransferTransport`] built directly on [`PeerClient`] with per-exchange
-//! `tailscaled` `whois` verification and `Sw-Daemon` identity claiming.
+//! Tailscale HTTPS [`PeerTransferTransport`] delegating directly to [`TailscaleTransport`].
 
 use std::time::Duration;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::Method;
+use bytes::Bytes;
 use sw_kernel::{Code, EffectError, EffectFuture};
+use sw_peer_transport::PeerRequest;
 
 use crate::Federation;
-use crate::client::{CLAIM_HEADER, PeerClient};
+use crate::client::PeerClient;
 use crate::transfer::reason as transfer_reason;
 use crate::transfer_client::{
     PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport,
 };
+use crate::transport_client::TailscaleTransport;
 
 const PEER_TRANSFER_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound on non-range responses (open/commit/error JSON) buffered into memory.
@@ -37,10 +39,7 @@ fn requested_range_length(method: &Method, path_and_query: &str) -> Option<u64> 
 /// Authenticated Tailscale HTTPS transport speaking `/v1/peers/transfers/*` to one peer daemon.
 #[derive(Debug, Clone)]
 pub struct TailscalePeerTransferTransport {
-    client: PeerClient,
-    address: String,
-    expected_node: Option<String>,
-    claim_daemon: String,
+    transport: TailscaleTransport,
 }
 
 impl TailscalePeerTransferTransport {
@@ -53,11 +52,14 @@ impl TailscalePeerTransferTransport {
         claim_daemon: String,
     ) -> Self {
         Self {
-            client,
-            address,
-            expected_node,
-            claim_daemon,
+            transport: TailscaleTransport::new(client, address, expected_node, Some(claim_daemon))
+                .with_timeout(PEER_TRANSFER_EXCHANGE_TIMEOUT),
         }
+    }
+
+    /// Returns the underlying [`TailscaleTransport`].
+    pub fn transport(&self) -> &TailscaleTransport {
+        &self.transport
     }
 }
 
@@ -66,137 +68,61 @@ impl PeerTransferTransport for TailscalePeerTransferTransport {
         &'a self,
         req: PeerTransferHttpRequest,
     ) -> EffectFuture<'a, Result<PeerTransferHttpResponse, EffectError>> {
-        let client = self.client.clone();
-        let address = self.address.clone();
-        let expected_node = self.expected_node.clone();
-        let claim = self.claim_daemon.clone();
+        let range_limit = requested_range_length(&req.method, &req.path_and_query);
+        let max_bytes = range_limit
+            .map(|limit| {
+                usize::try_from(limit)
+                    .unwrap_or(usize::MAX)
+                    .max(MAX_ERROR_RESPONSE_BYTES)
+            })
+            .unwrap_or(MAX_CONTROL_RESPONSE_BYTES);
         Box::pin(async move {
-            let base = client.base(&address).await.map_err(|e| EffectError {
-                code: Code::Failed,
-                reason: transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                message: format!("resolve peer transfer address: {e}"),
-                chain: Vec::new(),
-                retryable: true,
-            })?;
-            let url = format!("{base}{}", req.path_and_query);
-            let range_limit = requested_range_length(&req.method, &req.path_and_query);
-            let method =
-                reqwest::Method::from_bytes(req.method.as_str().as_bytes()).map_err(|e| {
-                    EffectError {
-                        code: Code::Failed,
-                        reason: transfer_reason::SW_TRANSFER_UNSUPPORTED,
-                        message: format!("invalid peer transfer method: {e}"),
-                        chain: Vec::new(),
-                        retryable: false,
-                    }
-                })?;
-            let mut builder = client
-                .http
-                .request(method, &url)
-                .timeout(PEER_TRANSFER_EXCHANGE_TIMEOUT)
-                .header(CLAIM_HEADER, claim);
-            for (k, v) in &req.headers {
-                if let Ok(s) = v.to_str() {
-                    builder = builder.header(k.as_str(), s);
-                }
-            }
-            if !req.body.is_empty() {
-                builder = builder.body(req.body);
-            }
-            let mut resp = builder.send().await.map_err(|e| EffectError {
-                code: Code::Failed,
-                reason: transfer_reason::SW_TRANSFER_REVOKED,
-                message: format!("peer transfer request failed: {e}"),
-                chain: Vec::new(),
-                retryable: true,
-            })?;
-            let remote = resp.remote_addr().ok_or_else(|| EffectError {
-                code: Code::Failed,
-                reason: transfer_reason::SW_TRANSFER_REVOKED,
-                message: "peer transfer connection had no remote address".into(),
-                chain: Vec::new(),
-                retryable: false,
-            })?;
-            let who = client
-                .api
-                .whois(remote)
-                .await
-                .map_err(|e| EffectError {
-                    code: Code::Failed,
-                    reason: transfer_reason::SW_TRANSFER_REVOKED,
-                    message: format!("peer transfer whois failed: {e}"),
-                    chain: Vec::new(),
-                    retryable: false,
-                })?
-                .identity();
-            if let Some(exp) = expected_node.as_deref()
-                && !crate::peers::nodes_match(&who.node, exp)
-            {
-                return Err(EffectError {
-                    code: Code::Failed,
-                    reason: transfer_reason::SW_TRANSFER_REVOKED,
-                    message: "peer transfer tailnet node identity mismatch".into(),
-                    chain: Vec::new(),
-                    retryable: false,
-                });
-            }
-            let status = StatusCode::from_u16(resp.status().as_u16()).map_err(|e| EffectError {
-                code: Code::Failed,
-                reason: transfer_reason::SW_TRANSFER_INTEGRITY,
-                message: format!("invalid peer HTTP status: {e}"),
-                chain: Vec::new(),
-                retryable: false,
-            })?;
-            let mut headers = HeaderMap::new();
-            for (k, v) in resp.headers() {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_str().as_bytes()),
-                    HeaderValue::from_bytes(v.as_bytes()),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-            let max_bytes = match (status.is_success(), range_limit) {
-                (true, Some(limit)) => usize::try_from(limit).unwrap_or(usize::MAX),
-                (false, Some(_)) => MAX_ERROR_RESPONSE_BYTES,
-                _ => MAX_CONTROL_RESPONSE_BYTES,
-            };
-            if let Some(len) = resp.content_length()
-                && len > max_bytes as u64
+            let resp = self
+                .transport
+                .exchange_bounded(
+                    PeerRequest {
+                        method: req.method,
+                        path_and_query: req.path_and_query,
+                        headers: req.headers,
+                        body: Bytes::from(req.body),
+                    },
+                    max_bytes,
+                    PEER_TRANSFER_EXCHANGE_TIMEOUT,
+                    transfer_reason::SW_TRANSFER_REVOKED,
+                )
+                .await?;
+            if resp.status.is_success()
+                && let Some(limit) = range_limit
+                && resp.body.len() > usize::try_from(limit).unwrap_or(usize::MAX)
             {
                 return Err(EffectError {
                     code: Code::Failed,
                     reason: transfer_reason::SW_TRANSFER_INTEGRITY,
-                    message: format!("peer transfer response size {len} exceeds bound {max_bytes}"),
+                    message: format!(
+                        "peer transfer response body exceeded requested range {limit} bytes"
+                    ),
                     chain: Vec::new(),
                     retryable: false,
                 });
             }
-            let mut body = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| EffectError {
-                code: Code::Failed,
-                reason: transfer_reason::SW_TRANSFER_REVOKED,
-                message: format!("peer transfer stream interrupted: {e}"),
-                chain: Vec::new(),
-                retryable: true,
-            })? {
-                if body.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(EffectError {
-                        code: Code::Failed,
-                        reason: transfer_reason::SW_TRANSFER_INTEGRITY,
-                        message: format!(
-                            "peer transfer response body exceeded bound {max_bytes} bytes"
-                        ),
-                        chain: Vec::new(),
-                        retryable: false,
-                    });
-                }
-                body.extend_from_slice(&chunk);
+            if !resp.status.is_success()
+                && range_limit.is_some()
+                && resp.body.len() > MAX_ERROR_RESPONSE_BYTES
+            {
+                return Err(EffectError {
+                    code: Code::Failed,
+                    reason: transfer_reason::SW_TRANSFER_INTEGRITY,
+                    message: format!(
+                        "peer transfer error body exceeded bound {MAX_ERROR_RESPONSE_BYTES} bytes"
+                    ),
+                    chain: Vec::new(),
+                    retryable: false,
+                });
             }
             Ok(PeerTransferHttpResponse {
-                status,
-                headers,
-                body,
+                status: resp.status,
+                headers: resp.headers,
+                body: resp.body.to_vec(),
             })
         })
     }

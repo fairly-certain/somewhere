@@ -35,7 +35,7 @@ use sw_gates::scorecard::{
     Better, KnownFailures, RUN_FULL, RUN_QUICK, findings_for, known_failures_beside,
     load_known_failures, quantile, record_latency,
 };
-use sw_gates::wait::wait_for_every;
+use sw_gates::wait::{wait_for_every, wait_until};
 use sw_names::{INVENTORY_OBSERVE_V1, MACHINE_START_V1, MACHINE_STOP_V1};
 use sw_tools_core::process::{CommandSpec, run_captured_outcome};
 use sw_tools_core::time::monotonic_elapsed;
@@ -1764,52 +1764,35 @@ fn test_p7_the_catalogue_views_and_its_rebuild() {
     }
 
     f.catalogue.kill();
-    #[derive(Deserialize)]
-    struct RebuildAuthority {
-        origin: String,
-        verified: bool,
-        #[serde(default)]
-        failure: String,
-    }
-    #[derive(Deserialize)]
-    struct RebuildReport {
-        seconds: f64,
-        authorities: Vec<RebuildAuthority>,
-    }
+    let replicas_db = f.catalogue.store.with_extension("replicas.db");
     let mut rebuilds = Vec::with_capacity(3);
     for _ in 0..3 {
-        let out = f.catalogue.run_stopped(&["--rebuild-catalogue"]);
-        if !out.success() {
-            panic!(
-                "swd --rebuild-catalogue: {}\n{}",
-                out.err_message().unwrap_or_default(),
-                out.combined()
-            );
+        for suffix in ["", "-wal", "-shm"] {
+            let path = format!("{}{suffix}", replicas_db.display());
+            let _ = std::fs::remove_file(path);
         }
-        let report: RebuildReport = serde_json::from_str(&out.stdout)
-            .unwrap_or_else(|e| panic!("the rebuild's report: {e}\n{}", out.stdout));
-        let mut verified = 0usize;
-        for a in &report.authorities {
-            if a.verified {
-                verified += 1;
-            } else {
-                eprintln!("P7 | e: {} was not verified: {}", a.origin, a.failure);
-            }
-        }
-        assert_eq!(
-            verified, daemons,
-            "the rebuild verified {verified} of {daemons} authorities"
+        let started = monotonic_elapsed();
+        f.catalogue.restart();
+        wait_until(
+            Duration::from_secs(60),
+            || {
+                let (rows, omitted, _, _, _) =
+                    read_view(&f.catalogue, "/v1/views/machines", 1 << 20, true);
+                rows == daemons * resources && omitted == 0
+            },
+            "startup resnapshot reached all machine rows",
         );
-        rebuilds.push(Duration::from_secs_f64(report.seconds.max(0.0)));
+        rebuilds.push(monotonic_elapsed().saturating_sub(started));
+        f.catalogue.kill();
     }
     p7_report(
         run,
         "p7.core.catalogue_rebuild",
-        "e: rebuild of the catalogue",
+        "e: automatic startup resnapshot of the catalogue",
         &rebuilds,
         Duration::ZERO,
         &format!(
-            "{daemons} authorities x {resources} machines, every one verified, the report's own seconds, with the daemon stopped"
+            "{daemons} authorities x {resources} machines, automatically resnapshotted on startup after removing replicas.db"
         ),
         &mut failures,
     );

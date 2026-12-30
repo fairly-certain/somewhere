@@ -25,7 +25,7 @@ use sw_federation::transfer::{
 };
 use sw_federation::{PeerTransferHttpRequest, PeerTransferTransport as _, copy_peer_to_peer};
 use sw_federation_iroh::{
-    ALPN_SW_PEERS_V1, APP_ERR_REVOKED, IrohPeerTransferTransport, SovereignEndpointConfig,
+    ALPN_SW_PEERS_V1, APP_ERR_REVOKED, IrohPeerTransport, SovereignEndpointConfig,
     build_sovereign_endpoint,
 };
 use sw_kernel::{Code, EffectError, EffectFuture};
@@ -245,8 +245,8 @@ async fn iroh_peer_transfer_streams_linux_to_mac_and_revokes_mid_transfer() {
         .await
         .expect("connect mac sw-peers/1");
 
-    let linux_tx = IrohPeerTransferTransport::new(linux_conn.clone(), &peer_daemon_id);
-    let mac_tx = IrohPeerTransferTransport::new(mac_conn.clone(), &peer_daemon_id);
+    let linux_tx = IrohPeerTransport::new(linux_conn.clone(), &peer_daemon_id);
+    let mac_tx = IrohPeerTransport::new(mac_conn.clone(), &peer_daemon_id);
 
     // 1. Multi-chunk Linux-to-Mac container copy over sovereign Iroh QUIC!
     let receipt = copy_peer_to_peer(

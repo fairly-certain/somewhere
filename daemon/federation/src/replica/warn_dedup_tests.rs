@@ -34,27 +34,26 @@ fn entry(seq: u64, op: &str, kind: &str, members: Value) -> Entry {
     Entry::from_json(value).unwrap()
 }
 
-fn frame(epoch: u64, capability: &str, entry: Entry) -> Frame {
-    Frame {
-        origin: B.into(),
+fn frame(epoch: u64, capability: &str, entry: Entry) -> ReplicationFrame {
+    wire::frame_from_entry(
+        B,
         epoch,
-        seq: entry.seq.get(),
-        operation: entry.operation,
-        capability: CapabilityName::new(capability).unwrap(),
-        resource: None,
-        tombstone: None,
-        entry,
-    }
+        &CapabilityName::new(capability).unwrap(),
+        None,
+        None,
+        &entry,
+    )
+    .unwrap()
 }
 
-fn page(after: u64, through: u64, last: u64, frames: Vec<Frame>) -> Page {
-    Page {
-        origin: B.into(),
-        epoch: 2,
+fn page(after: u64, through: u64, last: u64, frames: Vec<ReplicationFrame>) -> ReplicationPage {
+    ReplicationPage {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
-        after,
-        through,
-        last,
+        after: wire::i64_of(after),
+        through: wire::i64_of(through),
+        last: wire::i64_of(last),
         frames,
         artifacts: Vec::new(),
     }
@@ -118,9 +117,9 @@ fn unreadable_operation_warns_once_per_origin_and_operation_then_logs_debug() {
 
     tracing::subscriber::with_default(subscriber, || {
         let mut r = Replica::new(B, decls());
-        let empty = SnapshotPage {
-            origin: B.into(),
-            epoch: 2,
+        let empty = ReplicationSnapshot {
+            origin: wire::parse_contract_id(B, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             seq: 1,
             offset: 0,

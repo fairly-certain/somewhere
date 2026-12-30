@@ -330,10 +330,12 @@ fn phone_evidence() -> PeerEvidence {
 /// Serves the daemon peer routes, as `serve_gated` composes them, on a loopback port, with
 /// every request carrying `evidence` as its carrier proved it.
 async fn serve_peer_routes(fed: Arc<Federation>, evidence: PeerEvidence) -> SocketAddr {
-    let app = sw_transport::peer_routes::peer_router(crate::PeerRoutes::new(fed.clone()))
+    let resolver: Arc<dyn crate::peer_evidence::EvidenceResolver> =
+        Arc::new(crate::peer_evidence::TailscaleEvidenceResolver(fed.clone()));
+    let app = sw_transport::peer_routes::peer_router(crate::PeerRoutes::new(fed))
         .layer(axum::middleware::from_fn_with_state(
-            fed,
-            crate::peer_evidence::inject_tailscale_evidence,
+            resolver,
+            crate::peer_evidence::with_carrier_evidence,
         ))
         .layer(axum::middleware::from_fn(
             move |mut request: Request, next: Next| {

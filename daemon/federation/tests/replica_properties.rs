@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use sw_federation::replica::{Ask, Position, Replica, reason};
 use sw_federation::store;
-use sw_federation::wire::{Frame, Page, ResourceGeneration, SnapshotPage};
+use sw_federation::wire;
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{CapabilityName, Entry, FoldSpec, OperationId, RegistryBuilder, ViewDecl};
 
@@ -99,7 +99,7 @@ struct SimLog {
     seq: u64,
     op_counter: u128,
     time_secs: i64,
-    frames: Vec<Frame>,
+    frames: Vec<sw_contract::ReplicationFrame>,
     expected_machines: BTreeSet<String>,
     expected_heartbeat: Option<Timestamp>,
     generations: std::collections::BTreeMap<String, u64>,
@@ -140,16 +140,17 @@ impl SimLog {
                     json!({"state": "succeeded", "artifacts": []}),
                 );
                 self.expected_heartbeat = Some(entry.at);
-                self.frames.push(Frame {
-                    origin: ORIGIN.into(),
-                    epoch: self.live_epoch,
-                    seq: self.seq,
-                    operation: op,
-                    capability: CapabilityName::new(HEARTBEAT).expect("valid heartbeat capability"),
-                    resource: None,
-                    tombstone: None,
-                    entry,
-                });
+                self.frames.push(
+                    wire::frame_from_entry(
+                        ORIGIN,
+                        self.live_epoch,
+                        &CapabilityName::new(HEARTBEAT).expect("valid heartbeat capability"),
+                        None,
+                        None,
+                        &entry,
+                    )
+                    .expect("hb frame"),
+                );
             }
             AuthorityStep::Observe(slots) => {
                 let mut names: BTreeSet<String> =
@@ -189,16 +190,17 @@ impl SimLog {
                 for (kind, members) in specs {
                     self.seq += 1;
                     let entry = make_entry(self.seq, op, kind, self.time_secs, members);
-                    self.frames.push(Frame {
-                        origin: ORIGIN.into(),
-                        epoch: self.live_epoch,
-                        seq: self.seq,
-                        operation: op,
-                        capability: CapabilityName::new(READ).expect("valid read capability"),
-                        resource: None,
-                        tombstone: None,
-                        entry,
-                    });
+                    self.frames.push(
+                        wire::frame_from_entry(
+                            ORIGIN,
+                            self.live_epoch,
+                            &CapabilityName::new(READ).expect("valid read capability"),
+                            None,
+                            None,
+                            &entry,
+                        )
+                        .expect("obs frame"),
+                    );
                 }
                 self.expected_machines = names;
             }
@@ -217,33 +219,36 @@ impl SimLog {
                     self.time_secs,
                     json!({"by": "prop@test", "text": "gen"}),
                 );
-                self.frames.push(Frame {
-                    origin: ORIGIN.into(),
-                    epoch: self.live_epoch,
-                    seq: self.seq,
-                    operation: op,
-                    capability: CapabilityName::new(READ).expect("valid read capability"),
-                    resource: Some(ResourceGeneration {
-                        id,
-                        generation: next_gen,
-                    }),
-                    tombstone: None,
-                    entry,
-                });
+                self.frames.push(
+                    wire::frame_from_entry(
+                        ORIGIN,
+                        self.live_epoch,
+                        &CapabilityName::new(READ).expect("valid read capability"),
+                        Some(wire::resource_generation(id, next_gen)),
+                        None,
+                        &entry,
+                    )
+                    .expect("gen frame"),
+                );
             }
         }
     }
 
-    fn build_page(&self, after: u64, max_frames: usize, reverse_heartbeat: bool) -> Page {
-        let mut frames: Vec<Frame> = self
+    fn build_page(
+        &self,
+        after: u64,
+        max_frames: usize,
+        reverse_heartbeat: bool,
+    ) -> sw_contract::ReplicationPage {
+        let mut frames: Vec<sw_contract::ReplicationFrame> = self
             .frames
             .iter()
-            .filter(|f| f.seq > after)
+            .filter(|f| f.seq.get() > after)
             .take(max_frames.max(1))
             .cloned()
             .collect();
-        let through = if frames.len() < self.frames.iter().filter(|f| f.seq > after).count() {
-            frames.last().map_or(self.seq, |f| f.seq)
+        let through = if frames.len() < self.frames.iter().filter(|f| f.seq.get() > after).count() {
+            frames.last().map_or(self.seq, |f| f.seq.get())
         } else {
             self.seq
         };
@@ -258,24 +263,24 @@ impl SimLog {
             let hb = frames.remove(hb_pos);
             frames.insert(0, hb);
         }
-        Page {
-            origin: ORIGIN.into(),
-            epoch: self.live_epoch,
+        sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+            epoch: wire::nonzero_u64(self.live_epoch, "epoch").expect("epoch"),
             build: "proptest".into(),
-            after,
-            through,
-            last: self.seq,
+            after: wire::i64_of(after),
+            through: wire::i64_of(through),
+            last: wire::i64_of(self.seq),
             frames,
             artifacts: Vec::new(),
         }
     }
 
-    fn build_snapshot(&self, empty: &ReplicaFold) -> SnapshotPage {
+    fn build_snapshot(&self, empty: &ReplicaFold) -> sw_contract::ReplicationSnapshot {
         let mut authority = Replica::new(ORIGIN, empty.emptied());
         // Drive an ephemeral clean replica through the entire log to capture the canonical View.
-        let mut boot = SnapshotPage {
-            origin: ORIGIN.into(),
-            epoch: 1,
+        let mut boot = sw_contract::ReplicationSnapshot {
+            origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+            epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
             build: "proptest".into(),
             seq: 0,
             offset: 0,
@@ -286,15 +291,19 @@ impl SimLog {
             frames: Vec::new(),
             artifacts: Vec::new(),
         };
-        boot.epoch = self.frames.first().map_or(self.live_epoch, |f| f.epoch);
+        boot.epoch = wire::nonzero_u64(
+            self.frames.first().map_or(self.live_epoch, |f| f.epoch.get()),
+            "epoch",
+        )
+        .expect("epoch");
         let _ = authority.snapshot(boot, empty, ME, HEARTBEAT);
-        let full_page = Page {
-            origin: ORIGIN.into(),
-            epoch: self.live_epoch,
+        let full_page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+            epoch: wire::nonzero_u64(self.live_epoch, "epoch").expect("epoch"),
             build: "proptest".into(),
             after: 0,
-            through: self.seq,
-            last: self.seq,
+            through: wire::i64_of(self.seq),
+            last: wire::i64_of(self.seq),
             frames: self.frames.clone(),
             artifacts: Vec::new(),
         };
@@ -307,23 +316,26 @@ impl SimLog {
             .cloned()
             .into_iter()
             .collect();
-        SnapshotPage {
-            origin: ORIGIN.into(),
-            epoch: self.live_epoch,
+        let views = authority
+            .fold()
+            .states()
+            .iter()
+            .map(|s| wire::view_state_to_wire(s).expect("wire view"))
+            .collect();
+        sw_contract::ReplicationSnapshot {
+            origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+            epoch: wire::nonzero_u64(self.live_epoch, "epoch").expect("epoch"),
             build: "proptest".into(),
-            seq: self.seq,
+            seq: wire::i64_of(self.seq),
             offset: 0,
             next: 0,
             total: 1,
             generations: self
                 .generations
                 .iter()
-                .map(|(id, &generation)| ResourceGeneration {
-                    id: id.clone(),
-                    generation,
-                })
+                .map(|(id, &generation)| wire::resource_generation(id.clone(), generation))
                 .collect(),
-            views: authority.fold().states(),
+            views,
             frames: newest_hb,
             artifacts: Vec::new(),
         }
@@ -358,9 +370,9 @@ proptest! {
 
         // Start replica at seq 0 via an initial empty snapshot at initial_epoch.
         let mut replica = Replica::new(ORIGIN, empty.clone());
-        let init_snap = SnapshotPage {
-            origin: ORIGIN.into(),
-            epoch: initial_epoch,
+        let init_snap = sw_contract::ReplicationSnapshot {
+            origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+            epoch: wire::nonzero_u64(initial_epoch, "epoch").expect("epoch"),
             build: "proptest".into(),
             seq: 0,
             offset: 0,
@@ -455,7 +467,7 @@ proptest! {
             // 0: Live page epoch rollback
             0 => {
                 let mut p = log.build_page(log.seq, 4, false);
-                p.epoch = before_epoch - 1;
+                p.epoch = wire::nonzero_u64(before_epoch - 1, "epoch").expect("epoch");
                 replica
                     .receive(&p, &reg, ME, HEARTBEAT)
                     .expect_err("live page epoch rollback must fail")
@@ -463,29 +475,29 @@ proptest! {
             // 1: Historical forward frame epoch rollback below cursor_epoch
             1 => {
                 let op = make_op_id(999);
-                let bad_frame = Frame {
-                    origin: ORIGIN.into(),
-                    epoch: before_cursor_epoch.expect("seeded cursor_epoch") - 1,
-                    seq: log.seq + 1,
-                    operation: op,
-                    capability: CapabilityName::new(READ).expect("valid read capability"),
-                    resource: None,
-                    tombstone: None,
-                    entry: make_entry(
-                        log.seq + 1,
-                        op,
-                        "note",
-                        999,
-                        json!({"by": "prop@test", "text": "x"}),
-                    ),
-                };
-                let p = Page {
-                    origin: ORIGIN.into(),
-                    epoch: before_epoch,
+                let bad_entry = make_entry(
+                    log.seq + 1,
+                    op,
+                    "note",
+                    999,
+                    json!({"by": "prop@test", "text": "x"}),
+                );
+                let bad_frame = wire::frame_from_entry(
+                    ORIGIN,
+                    before_cursor_epoch.expect("seeded cursor_epoch") - 1,
+                    &CapabilityName::new(READ).expect("valid read capability"),
+                    None,
+                    None,
+                    &bad_entry,
+                )
+                .expect("bad frame");
+                let p = sw_contract::ReplicationPage {
+                    origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+                    epoch: wire::nonzero_u64(before_epoch, "epoch").expect("epoch"),
                     build: "proptest".into(),
-                    after: log.seq,
-                    through: log.seq + 1,
-                    last: log.seq + 1,
+                    after: wire::i64_of(log.seq),
+                    through: wire::i64_of(log.seq + 1),
+                    last: wire::i64_of(log.seq + 1),
                     frames: vec![bad_frame],
                     artifacts: Vec::new(),
                 };
@@ -496,29 +508,29 @@ proptest! {
             // 2: Future frame epoch strictly above page.epoch
             2 => {
                 let op = make_op_id(999);
-                let bad_frame = Frame {
-                    origin: ORIGIN.into(),
-                    epoch: before_epoch + 1,
-                    seq: log.seq + 1,
-                    operation: op,
-                    capability: CapabilityName::new(READ).expect("valid read capability"),
-                    resource: None,
-                    tombstone: None,
-                    entry: make_entry(
-                        log.seq + 1,
-                        op,
-                        "note",
-                        999,
-                        json!({"by": "prop@test", "text": "x"}),
-                    ),
-                };
-                let p = Page {
-                    origin: ORIGIN.into(),
-                    epoch: before_epoch,
+                let bad_entry = make_entry(
+                    log.seq + 1,
+                    op,
+                    "note",
+                    999,
+                    json!({"by": "prop@test", "text": "x"}),
+                );
+                let bad_frame = wire::frame_from_entry(
+                    ORIGIN,
+                    before_epoch + 1,
+                    &CapabilityName::new(READ).expect("valid read capability"),
+                    None,
+                    None,
+                    &bad_entry,
+                )
+                .expect("bad frame");
+                let p = sw_contract::ReplicationPage {
+                    origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+                    epoch: wire::nonzero_u64(before_epoch, "epoch").expect("epoch"),
                     build: "proptest".into(),
-                    after: log.seq,
-                    through: log.seq + 1,
-                    last: log.seq + 1,
+                    after: wire::i64_of(log.seq),
+                    through: wire::i64_of(log.seq + 1),
+                    last: wire::i64_of(log.seq + 1),
                     frames: vec![bad_frame],
                     artifacts: Vec::new(),
                 };
@@ -529,32 +541,29 @@ proptest! {
             // 3: Resource generation rollback in a forward frame
             3 => {
                 let op = make_op_id(999);
-                let bad_frame = Frame {
-                    origin: ORIGIN.into(),
-                    epoch: before_epoch,
-                    seq: log.seq + 1,
-                    operation: op,
-                    capability: CapabilityName::new(READ).expect("valid read capability"),
-                    resource: Some(ResourceGeneration {
-                        id: "local/vm-1".into(),
-                        generation: 1, // held is 2
-                    }),
-                    tombstone: None,
-                    entry: make_entry(
-                        log.seq + 1,
-                        op,
-                        "note",
-                        999,
-                        json!({"by": "prop@test", "text": "x"}),
-                    ),
-                };
-                let p = Page {
-                    origin: ORIGIN.into(),
-                    epoch: before_epoch,
+                let bad_entry = make_entry(
+                    log.seq + 1,
+                    op,
+                    "note",
+                    999,
+                    json!({"by": "prop@test", "text": "x"}),
+                );
+                let bad_frame = wire::frame_from_entry(
+                    ORIGIN,
+                    before_epoch,
+                    &CapabilityName::new(READ).expect("valid read capability"),
+                    Some(wire::resource_generation("local/vm-1", 1)), // held is 2
+                    None,
+                    &bad_entry,
+                )
+                .expect("bad frame");
+                let p = sw_contract::ReplicationPage {
+                    origin: wire::parse_contract_id(ORIGIN, "origin").expect("origin"),
+                    epoch: wire::nonzero_u64(before_epoch, "epoch").expect("epoch"),
                     build: "proptest".into(),
-                    after: log.seq,
-                    through: log.seq + 1,
-                    last: log.seq + 1,
+                    after: wire::i64_of(log.seq),
+                    through: wire::i64_of(log.seq + 1),
+                    last: wire::i64_of(log.seq + 1),
                     frames: vec![bad_frame],
                     artifacts: Vec::new(),
                 };
@@ -565,7 +574,7 @@ proptest! {
             // 4: Snapshot epoch rollback
             4 => {
                 let mut bad_snap = log.build_snapshot(&empty);
-                bad_snap.epoch = before_epoch - 1;
+                bad_snap.epoch = wire::nonzero_u64(before_epoch - 1, "epoch").expect("epoch");
                 replica
                     .snapshot(bad_snap, &empty, ME, HEARTBEAT)
                     .expect_err("snapshot epoch rollback must fail")
@@ -573,7 +582,7 @@ proptest! {
             // 5: Snapshot sequence rollback
             _ => {
                 let mut bad_snap = log.build_snapshot(&empty);
-                bad_snap.seq = before_hw - 1;
+                bad_snap.seq = wire::i64_of(before_hw - 1);
                 replica
                     .snapshot(bad_snap, &empty, ME, HEARTBEAT)
                     .expect_err("snapshot sequence rollback must fail")

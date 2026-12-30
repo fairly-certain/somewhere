@@ -269,11 +269,14 @@ fn build_replica_view(
     (rows, coverage, valid_until)
 }
 
+mod local;
+
 /// Per-replica and merged View cache for a catalogue daemon.
 #[derive(Debug, Default)]
 pub(crate) struct CatalogueCache {
     per_replica: Mutex<BTreeMap<(String, String), CachedReplica>>,
     merged: Mutex<BTreeMap<String, Arc<CachedMerged>>>,
+    local: local::LocalCache,
     replica_builds: AtomicU64,
     merge_builds: AtomicU64,
 }
@@ -615,6 +618,33 @@ impl CatalogueCache {
                     && now.duration_since(entry.last_read) < IDLE_TTL
             });
         }
+    }
+
+    pub(crate) fn cached_heartbeat(&self, newest: Option<Cursor>) -> Option<Option<Timestamp>> {
+        self.local.cached_heartbeat(newest)
+    }
+
+    pub(crate) fn store_heartbeat(&self, newest: Option<Cursor>, hb: Option<Timestamp>) {
+        self.local.store_heartbeat(newest, hb);
+    }
+
+    pub(crate) fn cached_peers(
+        &self,
+        newest: Option<Cursor>,
+    ) -> Option<(u64, Arc<Vec<crate::peers::Peer>>)> {
+        self.local.cached_peers(newest)
+    }
+
+    pub(crate) fn store_peers(
+        &self,
+        newest: Option<Cursor>,
+        peers: Vec<crate::peers::Peer>,
+    ) -> (u64, Arc<Vec<crate::peers::Peer>>) {
+        self.local.store_peers(newest, peers)
+    }
+
+    pub(crate) fn invalidate_peers(&self) {
+        self.local.invalidate_peers();
     }
 
     /// Diagnostic counters `(replica_builds, merge_builds)` for deterministic tests.

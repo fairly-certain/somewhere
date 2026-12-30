@@ -13,9 +13,9 @@ use tokio::task::JoinSet;
 use crate::auth::{CarrierAuthorizer, PeerOwnerGrants};
 use crate::endpoint::{EndpointConfigError, SovereignEndpointConfig, build_sovereign_endpoint};
 use crate::p256_client::P256ClientMode;
+use crate::quotas::{DEFAULT_MAX_STREAMS_PER_PEER, PeerStreamQuotas};
 use crate::registry::ConnectionRegistry;
 use crate::router::IrohCarrierRouter;
-use crate::tunnel::{DEFAULT_MAX_STREAMS_PER_PEER, PeerStreamQuotas};
 
 /// Running sovereign `iroh` carrier instance serving `sw-hello/1`, `sw-peers/1`, and
 /// `sw-client/1`.

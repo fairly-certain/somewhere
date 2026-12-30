@@ -1,4 +1,4 @@
-//! Bootstrap, tailnet join, restore export placement, registry printing and rebuild helpers
+//! Bootstrap, tailnet join, restore export placement, and registry printing helpers
 //! for `crate::serve`.
 
 use std::io::Write as _;
@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use sw_core::driver::Started;
 use sw_core::{Composition, Exit};
 use sw_federation::{Federation, Incoming, Listener, LocalApi, Node, PeerClient};
-use sw_kernel::{IntentKey, OperationIntent, Principal};
+use sw_kernel::Principal;
 
 use crate::SwdError;
 use crate::config::{self, Config};
@@ -602,40 +601,6 @@ pub(super) async fn join_driver(
         .await
         .ok_or_else(|| SwdError::Failed("the driver: join task missing".into()))?
         .map_err(|e| SwdError::Failed(format!("the driver: {e}")))
-}
-
-/// `forged --rebuild-catalogue`: rebuilds every enrolled authority's replica through the
-/// host's `tailscaled`, prints the report with the recovery time, and gives way, so the next
-/// start resumes the log with the replicas rebuilt.
-pub(super) async fn rebuild_catalogue(
-    started: Started,
-    federation: &Arc<Federation>,
-) -> Result<Exit, SwdError> {
-    let Started { daemon, thread, .. } = started;
-    let report = sw_federation::rebuild::rebuild(federation).await;
-    tracing::info!(
-        seconds = report.seconds,
-        authorities = report.authorities.len(),
-        "federation.rebuild"
-    );
-    out(&serde_json::to_value(&report).map_err(|e| SwdError::Failed(e.to_string()))?)?;
-    let info = daemon.info().clone();
-    let key = IntentKey::new(format!("give-way-rebuild-{}", info.epoch.get()))
-        .map_err(|e| SwdError::Failed(e.to_string()))?;
-    if let Err(error) = daemon
-        .deliver(
-            info.lifetime,
-            OperationIntent::GiveWay { key },
-            Principal::Daemon(info.id),
-        )
-        .await
-    {
-        tracing::warn!(%error, "the rebuild's give-way was refused; stopping");
-        daemon.stop();
-    }
-    join_driver(thread)
-        .await?
-        .map_err(|_| SwdError::Failed("the driver thread panicked".into()))
 }
 
 /// The protocol adapters' revisions the lifetime pins: the MCP export's and the journal

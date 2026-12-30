@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ReadError, RecvStream, SendStream, VarInt, WriteError};
+use sw_client_core::http::RequestSigner;
 use sw_client_core::transport::{
     ClientStream, ForeignStream, ForeignStreamConnector, Interrupter, StreamConnector, StreamError,
 };
@@ -31,7 +32,7 @@ use tokio::sync::watch;
 use crate::APP_ERR_REVOKED;
 use crate::direct::{ForeignStreamAdapter, io_to_stream_error};
 use crate::endpoint::{BridgeInner, RemoteError, RevocationLatch, revoked_reason_from_conn_error};
-use crate::tailnet_bind::{RequestBinder, TailnetBinding};
+use crate::tailnet_bind::{TailnetBinding, TailnetRequestSigner};
 
 /// Runs an async future synchronously on `handle`, safely using `block_in_place` if invoked
 /// from a multi-threaded Tokio worker thread.
@@ -81,7 +82,7 @@ impl IrohStreamConnector {
     pub fn connect_stream(&self, timeout: Duration) -> io::Result<IrohClientStream> {
         let (conn, send, recv) =
             block_on_handle(&self.handle, self.inner.open_bi(timeout)).map_err(remote_to_io)?;
-        let binder = match &self.binding {
+        let signer = match &self.binding {
             None => None,
             Some(binding) => {
                 let mut exporter = [0u8; 32];
@@ -96,7 +97,7 @@ impl IrohStreamConnector {
                         format!("the QUIC connection exports no keying material to bind: {e:?}"),
                     )
                 })?;
-                Some(RequestBinder::new(binding.clone(), exporter))
+                Some(TailnetRequestSigner::new(binding.clone(), exporter))
             }
         };
         let mut stream = IrohClientStream::new(
@@ -106,7 +107,7 @@ impl IrohStreamConnector {
             recv,
             Arc::clone(self.inner.revocation()),
         );
-        stream.binder = binder;
+        stream.signer = signer;
         Ok(stream)
     }
 }
@@ -162,7 +163,7 @@ pub struct IrohClientStream {
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
     revocation: Arc<RevocationLatch>,
-    binder: Option<RequestBinder>,
+    signer: Option<TailnetRequestSigner>,
 }
 
 impl std::fmt::Debug for IrohClientStream {
@@ -171,7 +172,7 @@ impl std::fmt::Debug for IrohClientStream {
             .field("remote_id", &self.conn.remote_id().to_string())
             .field("stable_id", &self.conn.stable_id())
             .field("interrupted", &self.interrupted.load(Ordering::SeqCst))
-            .field("bound", &self.binder.is_some())
+            .field("bound", &self.signer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -196,7 +197,7 @@ impl IrohClientStream {
             cancel_tx,
             cancel_rx,
             revocation,
-            binder: None,
+            signer: None,
         }
     }
 
@@ -350,32 +351,6 @@ impl Write for IrohClientStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        let Some(binder) = self.binder.as_mut() else {
-            return self.write_raw(buf);
-        };
-        let wire = binder.feed(buf)?;
-        let mut rest = wire.as_slice();
-        while !rest.is_empty() {
-            let n = self.write_raw(rest)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "QUIC stream accepted no bytes",
-                ));
-            }
-            rest = rest.get(n..).unwrap_or_default();
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.flush_raw()
-    }
-}
-
-impl IrohClientStream {
-    /// Writes `buf` as it is onto the QUIC send stream.
-    fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.interrupted.load(Ordering::SeqCst) {
             self.abort_quic_streams();
             return Err(io::Error::new(
@@ -425,7 +400,7 @@ impl IrohClientStream {
         }
     }
 
-    fn flush_raw(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         if self.interrupted.load(Ordering::SeqCst) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -487,6 +462,10 @@ impl ClientStream for IrohClientStream {
             return false;
         }
         true
+    }
+
+    fn request_signer(&self) -> Option<&dyn RequestSigner> {
+        self.signer.as_ref().map(|s| s as &dyn RequestSigner)
     }
 }
 

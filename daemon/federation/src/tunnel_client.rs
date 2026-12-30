@@ -3,17 +3,15 @@
 use std::time::Duration;
 
 use axum::http::HeaderMap;
-use sw_contract as wire;
 use sw_kernel::{Budget, Code, EffectError, Reason, Refusal, ViewRequest};
+use sw_peer_transport::RawIo;
 
 use crate::Federation;
-use crate::client::{
-    Answer, CLAIM_HEADER, NoNode, PeerClient, PeerError, caused_by, chain, query_value,
-};
-use crate::peers::{self, Peer, reason};
+use crate::client::{Answer, PeerClient, PeerError};
+use crate::peers::{self, Peer};
+use crate::transport_client::{TailscaleTransport, TransportPeerClient};
 use crate::tunnel::{
     PeerPreviewAnswer, PeerPreviewEnvelope, PeerPreviewRequest, TUNNEL_CONNECT_TIMEOUT,
-    TUNNEL_PROTOCOL, peer_error_to_effect,
 };
 
 /// Loop-prevention hop counter header sent on `GET /v1/peers/tunnel`.
@@ -99,7 +97,7 @@ impl Federation {
         machine: &str,
         port: u16,
         instance: Option<&str>,
-    ) -> Result<reqwest::Upgraded, EffectError> {
+    ) -> Result<RawIo, EffectError> {
         self.open_peer_tunnel_checked(owner, machine, port, instance, None)
             .await
     }
@@ -113,33 +111,28 @@ impl Federation {
         port: u16,
         instance: Option<&str>,
         generation: Option<&str>,
-    ) -> Result<reqwest::Upgraded, EffectError> {
+    ) -> Result<RawIo, EffectError> {
         let (peer, address, claim) = self.enrolled_peer_target(owner).await?;
-        let node = self.node()?;
-        let answer = node
-            .client
-            .upgrade_tunnel(
-                &address,
-                &claim,
-                machine,
-                port,
-                instance,
-                generation,
-                TUNNEL_CONNECT_TIMEOUT,
-            )
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        if answer.identity.node != peer.node {
-            return Err(peers::failed(
-                Code::AuthorityUnavailable,
-                reason::SW_PEER_IDENTITY,
-                format!(
-                    "{owner} was answered by tailscale:{}, not enrolled tailscale:{}",
-                    answer.identity.node, peer.node
-                ),
-            ));
+        if let Some(tx) = self.peer_transport_for(owner).await {
+            crate::transport_registry::verify_transport_identity(&peer, tx.identity())?;
+            return TransportPeerClient::new(tx)
+                .with_claim(claim)
+                .open_tunnel(machine, port, instance, generation, TUNNEL_CONNECT_TIMEOUT)
+                .await;
         }
-        Ok(answer.body)
+        let node = self.node()?;
+        let transport = TailscaleTransport::new(
+            node.client.clone(),
+            address,
+            Some(peer.node.clone()),
+            Some(claim.clone()),
+        )
+        .with_daemon_id(owner)
+        .with_timeout(TUNNEL_CONNECT_TIMEOUT);
+        TransportPeerClient::new(transport)
+            .with_claim(claim)
+            .open_tunnel(machine, port, instance, generation, TUNNEL_CONNECT_TIMEOUT)
+            .await
     }
 
     /// Resolves a DNS label (or daemon ID) against currently enrolled, non-quarantined peers,
@@ -329,7 +322,7 @@ impl PeerClient {
     }
 
     /// Opens an authenticated HTTP/1.1 `Upgrade: sw-tcp` tunnel to a remote peer's running
-    /// machine guest port via `GET /v1/peers/tunnel`.
+    /// machine guest port via `GET /v1/peers/tunnel` over [`TailscaleTransport`].
     #[allow(clippy::too_many_arguments)]
     pub async fn upgrade_tunnel(
         &self,
@@ -340,98 +333,19 @@ impl PeerClient {
         instance: Option<&str>,
         generation: Option<&str>,
         limit: Duration,
-    ) -> Result<Answer<reqwest::Upgraded>, PeerError> {
-        let mut path = format!(
-            "/v1/peers/tunnel?machine={}&port={port}",
-            query_value(machine)
-        );
-        if let Some(inst) = instance.filter(|s| !s.trim().is_empty()) {
-            path.push_str(&format!("&instance={}", query_value(inst)));
-        }
-        if let Some(gen_id) = generation.filter(|s| !s.trim().is_empty()) {
-            path.push_str(&format!("&generation={}", query_value(gen_id)));
-        }
-        let url = format!("{}{path}", self.base(address).await?);
-        let response = self
-            .http_upgrade
-            .get(&url)
-            .timeout(limit)
-            .header(CLAIM_HEADER, claim)
-            .header(INGRESS_HOP_HEADER, "1")
-            .header(reqwest::header::CONNECTION, "upgrade")
-            .header(reqwest::header::UPGRADE, TUNNEL_PROTOCOL)
-            .send()
+    ) -> Result<RawIo, PeerError> {
+        let transport = TailscaleTransport::new(
+            self.clone(),
+            address.to_owned(),
+            None,
+            Some(claim.to_owned()),
+        )
+        .with_timeout(limit);
+        TransportPeerClient::new(transport)
+            .with_claim(claim)
+            .open_tunnel(machine, port, instance, generation, limit)
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    PeerError::Timeout {
-                        address: url.clone(),
-                        limit,
-                    }
-                } else if caused_by::<NoNode>(&e) {
-                    PeerError::NotANode {
-                        address: url.clone(),
-                    }
-                } else {
-                    PeerError::Unreachable {
-                        address: url.clone(),
-                        message: chain(&e),
-                    }
-                }
-            })?;
-        let remote = response
-            .remote_addr()
-            .ok_or_else(|| PeerError::Unreachable {
-                address: url.clone(),
-                message: "the connection gave no remote address".into(),
-            })?;
-        let status = response.status().as_u16();
-        if status != 101 {
-            let body = response.bytes().await.unwrap_or_default();
-            let refused: Option<wire::ErrorResponse> = serde_json::from_slice(&body).ok();
-            let (code, reason, message) = refused
-                .map(|r| {
-                    (
-                        r.error.code.to_string(),
-                        r.error.reason.unwrap_or_default(),
-                        r.error.message,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        String::new(),
-                        String::new(),
-                        String::from_utf8_lossy(&body).into_owned(),
-                    )
-                });
-            return Err(PeerError::Refused {
-                address: url,
-                status,
-                code,
-                reason,
-                message,
-            });
-        }
-        let identity = self
-            .api
-            .whois(remote)
-            .await
-            .map_err(|source| PeerError::Identity {
-                address: url.clone(),
-                source,
-            })?
-            .identity();
-        let upgraded = response
-            .upgrade()
-            .await
-            .map_err(|e| PeerError::Unreachable {
-                address: url,
-                message: format!("HTTP/1.1 tunnel upgrade failed: {e}"),
-            })?;
-        Ok(Answer {
-            body: upgraded,
-            identity,
-        })
+            .map_err(|err| crate::transport_client::peer_error_from_effect(address, err))
     }
 }
 

@@ -22,6 +22,10 @@ sw-hostfile = []
 sw-ingress-types = ["sw-compute", "sw-kernel-types"]
 # Runtime-free shared typed Intent argument structs shared between families and clients.
 sw-intent-types = ["sw-ident"]
+# Carrier-neutral peer HTTP and raw-stream transport seam shared by sw-federation and sw-federation-iroh.
+sw-peer-transport = ["sw-kernel-types"]
+# Opt-in sovereign iroh endpoint builder, PQ crypto provider, and single n0 relay blocklist (never in swd default tree).
+sw-sovereign = []
 # Runtime-free shared VPN vocabulary, ledger, CIDR, and netd wire types (shared by sw-family-vpn and sw-vpn-host).
 sw-vpn-types = ["sw-compute", "sw-digest", "sw-kernel-types"]
 # sw-broker parses what a guest sends, so it reaches no workspace crate: no kernel, no
@@ -69,7 +73,7 @@ sw-core = ["sw-compose", "sw-compute", "sw-kernel", "sw-provider-fake"]
 sw-client-core = ["sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names", "sw-store"]
 # Async sovereign iroh WAN bridge for mobile and non-Tailscale clients (Track F / W4-04):
 # sits outside [runtime_free] and feeds sw-client-core's synchronous StreamConnector seam.
-sw-client-remote = ["sw-client-core", "sw-ident"]
+sw-client-remote = ["sw-client-core", "sw-ident", "sw-sovereign"]
 # Rust multicall CLI (`somewhere` / `sw`) built directly on sw-client-core with zero forge-core edges (Rule 5b).
 sw-client-cli-core = ["sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-hostfile", "sw-ident", "sw-intent-types", "sw-names"]
 sw-client-cli-workspace = ["sw-client-cli-core", "sw-client-core", "sw-config", "sw-contract", "sw-digest", "sw-ident", "sw-intent-types", "sw-names"]
@@ -121,10 +125,10 @@ sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-d
 # edges). sw-store: the replicas' own store, forged.replicas.db, which the sync task alone
 # writes in synchronous=NORMAL transactions, off the kernel's one log writer (rust-r2.md, "Built
 # in R2 commit 18").
-sw-federation = ["sw-contract", "sw-core", "sw-kernel", "sw-store", "sw-transport"]
+sw-federation = ["sw-contract", "sw-core", "sw-kernel", "sw-peer-transport", "sw-store", "sw-transport"]
 # Opt-in sovereign iroh 1.6 carrier (Track E / W4-03): linked only by swd behind the `iroh`
 # feature, never by sw-federation, sw-client-core or somewhere-desktop.
-sw-federation-iroh = ["sw-client-core", "sw-client-remote", "sw-contract", "sw-core", "sw-federation", "sw-kernel", "sw-store", "sw-transport"]
+sw-federation-iroh = ["sw-client-core", "sw-client-remote", "sw-contract", "sw-core", "sw-federation", "sw-kernel", "sw-peer-transport", "sw-sovereign", "sw-store", "sw-transport"]
 # sw-power-loss is a development edge only: the identity through a power loss.
 sw-kernel = ["sw-digest", "sw-kernel-types", "sw-policy", "sw-power-loss", "sw-store"]
 # The kernel's pure vocabulary, contract, effect, lease and declaration types: runtime-free

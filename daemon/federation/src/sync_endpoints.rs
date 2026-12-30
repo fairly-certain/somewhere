@@ -157,7 +157,7 @@ pub(crate) async fn fetch_page_with_fallback(
     me: &str,
     after: u64,
     endpoints: &mut PeerEndpoints,
-) -> Result<crate::client::Answer<crate::wire::Page>, PeerError> {
+) -> Result<crate::client::Answer<sw_contract::ReplicationPage>, PeerError> {
     let primary = endpoints.active().to_owned();
     match node.client.page(&primary, me, after, BYTES).await {
         Ok(answer) => Ok(answer),
@@ -186,7 +186,7 @@ pub(crate) async fn fetch_snapshot_with_fallback(
     seq: Option<u64>,
     offset: u64,
     endpoints: &mut PeerEndpoints,
-) -> Result<crate::client::Answer<crate::wire::SnapshotPage>, PeerError> {
+) -> Result<crate::client::Answer<sw_contract::ReplicationSnapshot>, PeerError> {
     let primary = endpoints.active().to_owned();
     match node.client.snapshot(&primary, me, seq, offset, BYTES).await {
         Ok(answer) => Ok(answer),

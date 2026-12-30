@@ -2,14 +2,89 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sw_kernel::{Body, Code, EffectError, OperationId};
+use sw_contract::{ReplicationFrame, ReplicationPage, Tombstone};
+use sw_kernel::{Body, CapabilityName, Code, EffectError, Entry, OperationId};
 
 use super::{AuthorityEpoch, EntryEpoch, Replica, reason, refused};
-use crate::wire::Frame;
+use crate::wire;
+
+/// Decoded kernel-native representation of a contract [`ReplicationFrame`].
+#[derive(Debug, Clone)]
+pub(super) struct DecodedFrame {
+    pub(super) origin: String,
+    pub(super) epoch: u64,
+    pub(super) seq: u64,
+    pub(super) operation: OperationId,
+    pub(super) capability: CapabilityName,
+    pub(super) resource: Option<(String, u64)>,
+    pub(super) tombstone: Option<Tombstone>,
+    pub(super) entry: Entry,
+}
+
+impl DecodedFrame {
+    pub(super) fn from_wire(frame: &ReplicationFrame) -> Result<Self, EffectError> {
+        let operation: OperationId = frame.operation.parse().map_err(|e| {
+            refused(
+                Code::Failed,
+                reason::SW_REPLICA_ENTRY,
+                format!("invalid frame operation {:?}: {e}", frame.operation.as_str()),
+            )
+        })?;
+        let capability = CapabilityName::new(frame.capability.as_str()).map_err(|e| {
+            refused(
+                Code::Failed,
+                reason::SW_REPLICA_ENTRY,
+                format!("invalid frame capability {:?}: {e}", frame.capability.as_str()),
+            )
+        })?;
+        let resource = match &frame.resource {
+            Some(r) => {
+                let gen_u64 = u64::try_from(r.generation).map_err(|_| {
+                    refused(
+                        Code::Failed,
+                        reason::SW_REPLICA_ENTRY,
+                        format!("negative resource generation for {}", r.id),
+                    )
+                })?;
+                Some((r.id.clone(), gen_u64))
+            }
+            None => None,
+        };
+        let entry = wire::entry_from_wire(&frame.entry)?;
+        Ok(Self {
+            origin: frame.origin.to_string(),
+            epoch: frame.epoch.get(),
+            seq: frame.seq.get(),
+            operation,
+            capability,
+            resource,
+            tombstone: frame.tombstone.clone(),
+            entry,
+        })
+    }
+}
+
+/// Validates and extracts `(after, through, last)` from a contract [`ReplicationPage`].
+pub(super) fn parse_page_bounds(
+    origin: &str,
+    page: &ReplicationPage,
+) -> Result<(u64, u64, u64), EffectError> {
+    let neg = |field: &str, val: i64| {
+        refused(
+            Code::Failed,
+            reason::SW_REPLICA_ENTRY,
+            format!("{origin} sent negative page.{field} {val}"),
+        )
+    };
+    let after = u64::try_from(page.after).map_err(|_| neg("after", page.after))?;
+    let through = u64::try_from(page.through).map_err(|_| neg("through", page.through))?;
+    let last = u64::try_from(page.last).map_err(|_| neg("last", page.last))?;
+    Ok((after, through, last))
+}
 
 pub(super) struct AdmittedPage<'a> {
-    pub(super) backfill: Vec<&'a Frame>,
-    pub(super) forward: Vec<&'a Frame>,
+    pub(super) backfill: Vec<&'a DecodedFrame>,
+    pub(super) forward: Vec<&'a DecodedFrame>,
     pub(super) next_cursor_epoch: Option<EntryEpoch>,
     pub(super) duplicates: usize,
 }
@@ -20,7 +95,7 @@ impl Replica {
     /// duplicate count.
     pub(super) fn admit<'a>(
         &self,
-        frames: &'a [Frame],
+        frames: &'a [DecodedFrame],
         after: u64,
         page_epoch: AuthorityEpoch,
         me: &str,
@@ -124,20 +199,20 @@ impl Replica {
             }
             running_cursor_epoch =
                 Some(running_cursor_epoch.map_or(frame_epoch, |e| e.max(frame_epoch)));
-            if let Some(resource) = &frame.resource {
+            if let Some((resource_id, resource_gen)) = &frame.resource {
                 let held = generations
-                    .get(resource.id.as_str())
+                    .get(resource_id.as_str())
                     .copied()
-                    .or_else(|| self.generations.get(&resource.id).copied())
+                    .or_else(|| self.generations.get(resource_id).copied())
                     .unwrap_or(0);
-                if resource.generation < held {
+                if *resource_gen < held {
                     return Err(self.stale(
-                        &format!("resource {}", resource.id),
+                        &format!("resource {resource_id}"),
                         held,
-                        resource.generation,
+                        *resource_gen,
                     ));
                 }
-                generations.insert(&resource.id, resource.generation);
+                generations.insert(resource_id.as_str(), *resource_gen);
             }
         }
         Ok(AdmittedPage {

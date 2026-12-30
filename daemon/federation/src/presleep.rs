@@ -152,16 +152,31 @@ fn max_stamp(a: (u64, Option<Hlc>), b: (u64, Option<Hlc>)) -> (u64, Option<Hlc>)
     }
 }
 
-/// One peer's drain: its current mark, and the newest stamp a wake or live answer cleared,
-/// below which no goodbye marks it again.
+/// One peer's drain: its current mark, the newest stamp a wake or live answer cleared, and
+/// the highest ordered `(epoch, sequence)` announcement accepted under the same lock.
 #[derive(Debug, Clone, Default)]
 struct Drain {
     mark: Option<PeerDrainMark>,
     cleared: Option<(u64, Option<Hlc>)>,
+    ordered: Option<(u64, u64)>,
 }
 
 impl Drain {
+    fn max_epoch_floor(&self) -> Option<u64> {
+        let mut floor = self.mark.as_ref().map(|m| m.epoch);
+        if let Some((e, _)) = self.cleared {
+            floor = Some(floor.map_or(e, |cur| cur.max(e)));
+        }
+        if let Some((e, _)) = self.ordered {
+            floor = Some(floor.map_or(e, |cur| cur.max(e)));
+        }
+        floor
+    }
+
     fn set(&mut self, mark: PeerDrainMark) -> bool {
+        if self.ordered.is_some_and(|(ord_e, _)| mark.epoch <= ord_e) {
+            return false;
+        }
         let stamp = (mark.epoch, mark.hlc.as_ref());
         if let Some((epoch, hlc)) = &self.cleared
             && matches!(
@@ -181,6 +196,9 @@ impl Drain {
     }
 
     fn clear(&mut self, epoch: u64, hlc: Option<&Hlc>, force: bool) -> bool {
+        if self.ordered.is_some_and(|(ord_e, _)| epoch <= ord_e) {
+            return false;
+        }
         let mut stamp = (epoch, hlc.cloned());
         let removed = match &self.mark {
             Some(m) => {
@@ -204,10 +222,55 @@ impl Drain {
         removed
     }
 
+    /// Atomically checks both the unified epoch floor and the strict `(epoch, sequence)`
+    /// watermark, then updates the drain mark and watermark in one lock acquisition.
+    fn apply_ordered(
+        &mut self,
+        ann: &crate::lifecycle::PeerLifecycleAnnouncement,
+    ) -> (bool, bool) {
+        if self.max_epoch_floor().is_some_and(|floor| ann.epoch < floor) {
+            return (false, false);
+        }
+        if self
+            .ordered
+            .is_some_and(|prev| (ann.epoch, ann.sequence) <= prev)
+        {
+            return (false, false);
+        }
+        self.ordered = Some((ann.epoch, ann.sequence));
+        match ann.status {
+            crate::lifecycle::PeerLifecycleStatus::Draining => {
+                let mark = PeerDrainMark {
+                    epoch: ann.epoch,
+                    hlc: None,
+                    since: ann.at,
+                    reason: ann.reason.clone(),
+                };
+                let changed = self.mark.as_ref() != Some(&mark);
+                self.mark = Some(mark);
+                (true, changed)
+            }
+            crate::lifecycle::PeerLifecycleStatus::Active => {
+                let removed = self.mark.take().is_some();
+                self.cleared = Some(match self.cleared.take() {
+                    Some(cleared) => max_stamp(cleared, (ann.epoch, None)),
+                    None => (ann.epoch, None),
+                });
+                (true, removed)
+            }
+        }
+    }
+
     /// Folds a live answer in: a draining answer marks; a newer non-draining one clears. An
     /// answer in flight when the goodbye was said (same epoch, no newer HLC, its heartbeat
     /// not after the goodbye) leaves the mark.
     fn observe(&mut self, answer: &Answer) -> bool {
+        if self
+            .ordered
+            .is_some_and(|(ord_e, _)| answer.epoch <= ord_e)
+        {
+            return false;
+        }
         if answer.meta.draining {
             return self.set(PeerDrainMark {
                 epoch: answer.epoch,
@@ -242,22 +305,40 @@ impl DrainMarks {
             .unwrap_or(false)
     }
 
+    fn apply_ordered(
+        &self,
+        daemon: &str,
+        ann: &crate::lifecycle::PeerLifecycleAnnouncement,
+    ) -> (bool, bool) {
+        self.0
+            .lock()
+            .map(|mut drains| drains.entry(daemon.to_owned()).or_default().apply_ordered(ann))
+            .unwrap_or((false, false))
+    }
+
     fn mark(&self, daemon: &str) -> Option<PeerDrainMark> {
         self.0.lock().ok()?.get(daemon)?.mark.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn highest_ordered(&self, daemon: &str) -> Option<(u64, u64)> {
+        self.0.lock().ok()?.get(daemon)?.ordered
     }
 }
 
 /// This daemon's lifecycle settings: the epoch a standalone daemon (one without an open
-/// kernel handle) claims.
+/// kernel handle) claims, plus the monotonic outbound announcement sequence counter.
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
     standalone_epoch: AtomicU64,
+    next_sequence: AtomicU64,
 }
 
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             standalone_epoch: AtomicU64::new(1),
+            next_sequence: AtomicU64::new(0),
         }
     }
 }
@@ -265,6 +346,12 @@ impl Default for Lifecycle {
 impl Lifecycle {
     pub(crate) fn epoch(&self) -> u64 {
         self.standalone_epoch.load(AtomicOrdering::Acquire)
+    }
+
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.next_sequence
+            .fetch_add(1, AtomicOrdering::AcqRel)
+            .saturating_add(1)
     }
 }
 
@@ -294,6 +381,28 @@ impl Links {
         if self.drains.update(daemon, |d| d.set(mark)) {
             self.bump_status();
         }
+    }
+
+    /// Atomically checks epoch/sequence monotonicity and updates `daemon`'s drain mark under
+    /// the single [`DrainMarks`] mutex. Returns `true` if the announcement was accepted.
+    pub(crate) fn apply_lifecycle_announcement(
+        &self,
+        ann: &crate::lifecycle::PeerLifecycleAnnouncement,
+    ) -> bool {
+        let answered = self
+            .link(&ann.daemon_id)
+            .and_then(|link| link.last().map(|a| a.epoch));
+        if answered.is_some_and(|answered| answered > ann.epoch) {
+            return false;
+        }
+        let (accepted, status_changed) = self.drains.apply_ordered(&ann.daemon_id, ann);
+        if status_changed {
+            self.bump_status();
+        }
+        if accepted && ann.status == crate::lifecycle::PeerLifecycleStatus::Active {
+            self.trigger(&ann.daemon_id);
+        }
+        accepted
     }
 
     /// Clears `daemon`'s drain when `(epoch, hlc)` is at least as new as its mark: a higher
@@ -445,13 +554,9 @@ impl Federation {
     /// the entry to every enrolled peer within [`PRESLEEP_PUSH_TIMEOUT`] each.
     pub async fn notify_wake(&self) -> WakeReport {
         let delta = self.mark_awake();
-        for (daemon, _) in self.presleep_targets() {
-            self.links.trigger(&daemon);
-        }
+        self.trigger_all_presleep_targets();
         let pushed = self.push_lifecycle(delta.as_ref()).await;
-        for (daemon, _) in self.presleep_targets() {
-            self.links.trigger(&daemon);
-        }
+        self.trigger_all_presleep_targets();
         let report = self.presleep_report(delta, pushed);
         WakeReport {
             daemon: report.daemon,
@@ -490,42 +595,12 @@ impl Federation {
         }
     }
 
-    /// Every active enrolled peer this daemon reaches, with the address it reaches it at.
-    fn presleep_targets(&self) -> Vec<(String, String)> {
-        self.links
-            .all()
-            .into_iter()
-            .filter(|(_, link)| !matches!(link, crate::links::Link::Revoked { .. }))
-            .filter_map(|(daemon, _)| {
-                let peer = self.links.peer(&daemon).filter(|p| p.active_peer())?;
-                let address = crate::sync::address_of(&peer).ok()?;
-                Some((daemon, address))
-            })
-            .collect()
-    }
-
-    async fn push_lifecycle(&self, delta: Option<&RemoteResourceDelta>) -> (usize, usize) {
-        let (Some(delta), Ok(node), Some(own)) = (delta, self.node(), self.own_daemon_id()) else {
-            return (0, 0);
-        };
-        let own = own.to_string();
-        let request = self.lifecycle_request(delta);
-        let client = node.client.clone();
-        let addresses = self
-            .presleep_targets()
-            .into_iter()
-            .map(|(_, a)| a)
-            .collect();
-        fan_out(addresses, PRESLEEP_PUSH_TIMEOUT, move |address| {
-            let (client, own, request) = (client.clone(), own.clone(), request.clone());
-            async move {
-                client
-                    .crdt_sync(&address, &own, &request, PRESLEEP_PUSH_TIMEOUT)
-                    .await
-                    .is_ok()
-            }
-        })
-        .await
+    /// Triggers peer exchanges on wake and pushes `active` announcements over registered
+    /// transports (or Tailscale fallback).
+    pub(crate) fn trigger_all_presleep_targets(&self) {
+        for (daemon, _) in self.presleep_targets() {
+            self.links.trigger(&daemon);
+        }
     }
 
     /// Folds every peer lifecycle entry among `deltas`, as now converged here, into the
@@ -584,7 +659,7 @@ mod tests {
     use crate::links::Link;
     use crate::peers::{Peer, Role};
     use crate::replica::Replica;
-    use crate::wire::{Frame, Page, PeerHelloMeta, SnapshotPage};
+    use crate::wire::{self, PeerHelloMeta};
     use crate::{Listener, Node};
 
     const SCOPE: &str = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -698,17 +773,16 @@ mod tests {
         Entry::from_json(value).unwrap()
     }
 
-    fn frame(origin: &str, capability: &str, entry: Entry) -> Frame {
-        Frame {
-            origin: origin.to_owned(),
-            epoch: 1,
-            seq: entry.seq.get(),
-            operation: entry.operation,
-            capability: CapabilityName::new(capability).unwrap(),
-            resource: None,
-            tombstone: None,
-            entry,
-        }
+    fn frame(origin: &str, capability: &str, entry: Entry) -> sw_contract::ReplicationFrame {
+        wire::frame_from_entry(
+            origin,
+            1,
+            &CapabilityName::new(capability).unwrap(),
+            None,
+            None,
+            &entry,
+        )
+        .unwrap()
     }
 
     /// Gives `desktop` a replica of `origin` holding two providers and a machine, with
@@ -774,25 +848,27 @@ mod tests {
             ),
             frame(origin, READ, entry(4, &op, "result", beat, result)),
         ];
-        let blank = |seq, views, frames| SnapshotPage {
-            origin: origin.to_owned(),
-            epoch: 1,
-            build: "dev".into(),
-            seq,
-            offset: 0,
-            next: 0,
-            total: 0,
-            generations: Vec::new(),
-            views,
-            frames,
-            artifacts: Vec::new(),
+        let blank = |seq: u64, views: Vec<sw_contract::ReplicaViewState>, frames| {
+            sw_contract::ReplicationSnapshot {
+                origin: wire::parse_contract_id(origin, "origin").unwrap(),
+                epoch: wire::nonzero_u64(1, "epoch").unwrap(),
+                build: "dev".into(),
+                seq: wire::i64_of(seq),
+                offset: 0,
+                next: 0,
+                total: 0,
+                generations: Vec::new(),
+                views,
+                frames,
+                artifacts: Vec::new(),
+            }
         };
         let mut tmp = Replica::new(origin, empty.clone());
         tmp.snapshot(blank(0, Vec::new(), Vec::new()), &empty, &me, HEARTBEAT)
             .unwrap();
-        let page = Page {
-            origin: origin.to_owned(),
-            epoch: 1,
+        let page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(1, "epoch").unwrap(),
             build: "dev".into(),
             after: 0,
             through: 4,
@@ -803,7 +879,13 @@ mod tests {
         tmp.receive(&page, &registry, &me, HEARTBEAT).unwrap();
         let ok = json!({"state": "succeeded", "artifacts": []});
         let beat_frame = frame(origin, HEARTBEAT, entry(5, &op_id(9), "result", beat, ok));
-        let mut snap = blank(5, tmp.fold().states(), vec![beat_frame]);
+        let wire_views = tmp
+            .fold()
+            .states()
+            .iter()
+            .map(|s| wire::view_state_to_wire(s).unwrap())
+            .collect();
+        let mut snap = blank(5, wire_views, vec![beat_frame]);
         snap.total = 2;
         desktop
             .replicas

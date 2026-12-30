@@ -25,17 +25,28 @@ const EXCHANGE_TURN_BUDGET: SignedDuration = SignedDuration::from_secs(20);
 
 /// Replicates `peer` until it has caught up or the exchange made its most requests: pages
 /// after the cursor, a bounded snapshot when there is none or the authority says the
-/// cursor is outside what it holds. Each answer must come from the peer's enrolled node.
+/// cursor is outside what it holds. Prefers any custom [`sw_peer_transport::PeerTransport`]
+/// registered for `peer.daemon` before falling back to Tailscale `node`.
 pub(crate) async fn exchange(
     federation: &Federation,
-    node: &Node,
+    node: Option<&Node>,
     peer: &Peer,
 ) -> Result<Exchanged, EffectError> {
     let daemon = federation.daemon()?;
     let me = daemon.info().id.to_string();
     let registry = daemon.registry();
     let heartbeat = sw_kernel::HEARTBEAT;
-    let mut endpoints = PeerEndpoints::new(addresses_of(peer)?);
+    let custom_tx = federation.peer_transport_for(&peer.daemon).await;
+    if let Some(tx) = &custom_tx {
+        crate::transport_registry::verify_transport_identity(peer, tx.identity())?;
+    }
+    let mut endpoints = if custom_tx.is_none() {
+        Some(PeerEndpoints::new(addresses_of(peer)?))
+    } else {
+        None
+    };
+    let custom_client = custom_tx
+        .map(|tx| crate::transport_client::TransportPeerClient::new(tx).with_claim(me.clone()));
     let replicas = &federation.replicas;
     let empty = replicas.empty().clone();
     replicas.with(&peer.daemon, |r| r.observe_enrolled_epoch(peer.epoch));
@@ -60,21 +71,52 @@ pub(crate) async fn exchange(
         };
         match ask {
             Ask::Page { after } => {
-                match fetch_page_with_fallback(node, peer, &me, after, &mut endpoints).await {
-                    Ok(answer) => {
-                        let address = endpoints.active();
-                        if let Err(e) = check_peer_identity(address, peer, &answer.identity) {
+                let fetched = if let Some(client) = &custom_client {
+                    client
+                        .page(after, super::BYTES, crate::client::REPLICATION_TIMEOUT)
+                        .await
+                        .map_err(|err| {
+                            if err.reason == reason::SW_REPLICA_RESNAPSHOT {
+                                PeerError::Expired {
+                                    address: peer.daemon.clone(),
+                                    reason: err.reason.as_str().to_owned(),
+                                    message: err.message,
+                                }
+                            } else {
+                                crate::transport_client::peer_error_from_effect(&peer.daemon, err)
+                            }
+                        })
+                        .map(|body| (body, None))
+                } else if let (Some(node), Some(eps)) = (node, endpoints.as_mut()) {
+                    fetch_page_with_fallback(node, peer, &me, after, eps)
+                        .await
+                        .map(|ans| (ans.body, Some(ans.identity)))
+                } else {
+                    result = Err(failed(
+                        Code::AuthorityUnavailable,
+                        crate::peers::reason::SW_PEER_UNREACHABLE,
+                        format!("{} has no reachable peer transport", peer.daemon),
+                    ));
+                    break;
+                };
+                match fetched {
+                    Ok((page_body, ts_identity)) => {
+                        if let (Some(identity), Some(eps)) = (ts_identity, endpoints.as_ref())
+                            && let Err(e) = check_peer_identity(eps.active(), peer, &identity)
+                        {
                             result = Err(e);
                             break;
                         }
+                        let page_through = crate::wire::u64_of(page_body.through);
+                        let page_last = crate::wire::u64_of(page_body.last);
                         out.pages += 1;
-                        out.through = answer.body.through;
-                        out.last = answer.body.last;
+                        out.through = page_through;
+                        out.last = page_last;
                         let receipt = replicas
                             .with(&peer.daemon, |r| {
                                 let before_rev = r.fold_revision();
                                 let before_hb = r.heartbeat_at();
-                                let res = r.receive(&answer.body, registry, &me, heartbeat);
+                                let res = r.receive(&page_body, registry, &me, heartbeat);
                                 let fold_changed = r.fold_revision() != before_rev;
                                 let hb_changed = r.heartbeat_at() != before_hb;
                                 (res, fold_changed, hb_changed)
@@ -105,14 +147,14 @@ pub(crate) async fn exchange(
                                 break;
                             }
                             Ok(_) => {
-                                let lag = answer.body.last.saturating_sub(answer.body.through);
+                                let lag = page_last.saturating_sub(page_through);
                                 if lag > LARGE_LAG_RESNAPSHOT_THRESHOLD && !discretionary_resnapshot
                                 {
                                     discretionary_resnapshot = true;
                                     tracing::info!(
                                         origin = %peer.daemon,
-                                        through = answer.body.through,
-                                        last = answer.body.last,
+                                        through = page_through,
+                                        last = page_last,
                                         lag,
                                         "federation.replica: large backlog detected; switching to bounded snapshot"
                                     );
@@ -136,19 +178,46 @@ pub(crate) async fn exchange(
                 }
             }
             Ask::Snapshot { seq, offset } => {
-                match fetch_snapshot_with_fallback(node, peer, &me, seq, offset, &mut endpoints)
-                    .await
-                {
-                    Ok(answer) => {
-                        let address = endpoints.active();
-                        if let Err(e) = check_peer_identity(address, peer, &answer.identity) {
+                let fetched = if let Some(client) = &custom_client {
+                    client
+                        .snapshot(seq, offset, super::BYTES, crate::client::REPLICATION_TIMEOUT)
+                        .await
+                        .map_err(|err| {
+                            if err.reason == reason::SW_REPLICA_RESNAPSHOT {
+                                PeerError::Expired {
+                                    address: peer.daemon.clone(),
+                                    reason: err.reason.as_str().to_owned(),
+                                    message: err.message,
+                                }
+                            } else {
+                                crate::transport_client::peer_error_from_effect(&peer.daemon, err)
+                            }
+                        })
+                        .map(|body| (body, None))
+                } else if let (Some(node), Some(eps)) = (node, endpoints.as_mut()) {
+                    fetch_snapshot_with_fallback(node, peer, &me, seq, offset, eps)
+                        .await
+                        .map(|ans| (ans.body, Some(ans.identity)))
+                } else {
+                    result = Err(failed(
+                        Code::AuthorityUnavailable,
+                        crate::peers::reason::SW_PEER_UNREACHABLE,
+                        format!("{} has no reachable peer transport", peer.daemon),
+                    ));
+                    break;
+                };
+                match fetched {
+                    Ok((snap_body, ts_identity)) => {
+                        if let (Some(identity), Some(eps)) = (ts_identity, endpoints.as_ref())
+                            && let Err(e) = check_peer_identity(eps.active(), peer, &identity)
+                        {
                             result = Err(e);
                             break;
                         }
-                        let snap_seq = answer.body.seq;
+                        let snap_seq = crate::wire::u64_of(snap_body.seq);
                         let whole = replicas
                             .with(&peer.daemon, |r| {
-                                r.snapshot(answer.body, &empty, &me, heartbeat)
+                                r.snapshot(snap_body, &empty, &me, heartbeat)
                             })
                             .unwrap_or(Ok(false));
                         match whole {
@@ -224,7 +293,7 @@ pub(crate) async fn exchange(
 /// heartbeat, and whether replication is still catching up.
 pub(crate) async fn replicate(
     federation: &Federation,
-    node: &Node,
+    node: Option<&Node>,
     peer: &Peer,
 ) -> Result<(Answer, SyncState), (Option<String>, String)> {
     let exchanged = exchange(federation, node, peer)

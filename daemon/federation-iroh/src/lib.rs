@@ -1,8 +1,8 @@
 //! Opt-in sovereign `iroh 1.6.0` carrier for `swd` (`W4-03`, Track E).
 //!
-//! Constructed strictly from `iroh::endpoint::Builder::empty()` (never `presets::N0`),
-//! preferring hybrid PQ `X25519MLKEM768` key exchange (`aws-lc-rs`, zero `ring`), rejecting
-//! TLS 1.2 and 0-RTT early data (`0-RTT disabled`), and splitting ALPNs cleanly across
+//! Constructed strictly via [`sw_sovereign`] (`iroh::endpoint::Builder::empty()`, never
+//! `presets::N0`), preferring hybrid PQ `X25519MLKEM768` key exchange (`aws-lc-rs`, zero `ring`),
+//! rejecting TLS 1.2 and 0-RTT early data (`0-RTT disabled`), and splitting ALPNs cleanly across
 //! `sw-hello/1`, `sw-peers/1`, and `sw-client/1`.
 #![cfg_attr(
     test,
@@ -18,10 +18,10 @@ pub mod client;
 pub mod endpoint;
 mod io;
 pub mod p256_client;
+pub mod quotas;
 pub mod registry;
 pub mod router;
 pub mod transfer;
-pub mod tunnel;
 
 use iroh::EndpointId;
 use iroh::endpoint::VarInt;
@@ -31,27 +31,27 @@ pub use auth::{
     SW_PEER_OWNER_GRANT_REQUIRED,
 };
 pub use carrier::{CarrierOptions, IrohCarrier};
-pub use client::{ClientStreamError, QuicHttpStream, open_http_stream, send_http_request};
+pub use client::{
+    ClientStreamError, QuicHttpStream, UpgradedQuicStream, open_http_stream, open_upgrade_stream,
+    send_http_request,
+};
 pub use endpoint::{
     DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_CONCURRENT_BIDI_STREAMS, EndpointConfigError,
-    IrohRelayPolicy, SovereignEndpointConfig, build_sovereign_endpoint, is_public_n0_domain,
-    load_or_create_secret_key, pq_crypto_provider,
+    FORBIDDEN_PUBLIC_N0_SUFFIXES, IrohRelayPolicy, SovereignEndpointConfig,
+    build_sovereign_endpoint, is_public_n0_domain, load_or_create_secret_key, pq_crypto_provider,
 };
 pub use io::QuicBiStream;
 pub use iroh::SecretKey;
 pub use p256_client::P256ClientMode;
+pub use quotas::{DEFAULT_MAX_STREAMS_PER_PEER, PeerStreamQuotas};
 pub use registry::{ConnectionRegistry, ConnectionSubject};
 pub use router::IrohCarrierRouter;
-pub use transfer::IrohPeerTransferTransport;
-pub use tunnel::{
-    DEFAULT_MAX_STREAMS_PER_PEER, MAX_TUNNEL_HEADER_BYTES, PeerStreamQuotas, QuicTunnelRequest,
-    QuicTunnelResponse, TUNNEL_STREAM_MAGIC, TunnelClientError, open_quic_tunnel,
-};
+pub use transfer::{IrohPeerTransferTransport, IrohPeerTransport};
 
 /// ALPN for unenrolled daemon discovery and `sw daemon enroll --peer` (`Standing::Revoked` refused).
 pub const ALPN_SW_HELLO_V1: &[u8] = b"sw-hello/1";
 
-/// ALPN for enrolled daemon-to-daemon federation and bounded QUIC peer tunnels (`MAX_INGRESS_HOPS = 1`).
+/// ALPN for enrolled daemon-to-daemon federation and HTTP-upgraded peer tunnels (`MAX_INGRESS_HOPS = 1`).
 pub const ALPN_SW_PEERS_V1: &[u8] = b"sw-peers/1";
 
 /// ALPN for enrolled remote/mobile client devices (`ClientDeviceStore` -> `remote_client_app`).

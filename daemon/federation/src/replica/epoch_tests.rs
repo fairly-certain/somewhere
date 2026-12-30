@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use sw_kernel::{CapabilityName, Entry, FoldSpec, RegistryBuilder, ViewDecl};
 
 use super::*;
-use crate::wire::ResourceGeneration;
+use crate::wire;
 
 const ME: &str = "dmn_01M6FYH37WM416B4G08RYAJBBG";
 const B: &str = "dmn_01M6G4SN3EDVQ0Q013B4DMDYMW";
@@ -33,20 +33,19 @@ fn entry(seq: u64, op: &str, kind: &str, members: Value) -> Entry {
     Entry::from_json(value).unwrap()
 }
 
-fn frame(epoch: u64, capability: &str, entry: Entry) -> Frame {
-    Frame {
-        origin: B.into(),
+fn frame(epoch: u64, capability: &str, entry: Entry) -> ReplicationFrame {
+    wire::frame_from_entry(
+        B,
         epoch,
-        seq: entry.seq.get(),
-        operation: entry.operation,
-        capability: CapabilityName::new(capability).unwrap(),
-        resource: None,
-        tombstone: None,
-        entry,
-    }
+        &CapabilityName::new(capability).unwrap(),
+        None,
+        None,
+        &entry,
+    )
+    .unwrap()
 }
 
-fn read_op(op: &str, seq: u64, machines: &[&str]) -> Vec<Frame> {
+fn read_op(op: &str, seq: u64, machines: &[&str]) -> Vec<ReplicationFrame> {
     let rows: Vec<Value> = machines.iter().map(|m| json!({"name": m})).collect();
     vec![
         frame(
@@ -92,14 +91,14 @@ fn read_op(op: &str, seq: u64, machines: &[&str]) -> Vec<Frame> {
     ]
 }
 
-fn page(after: u64, through: u64, last: u64, frames: Vec<Frame>) -> Page {
-    Page {
-        origin: B.into(),
-        epoch: 2,
+fn page(after: u64, through: u64, last: u64, frames: Vec<ReplicationFrame>) -> ReplicationPage {
+    ReplicationPage {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
-        after,
-        through,
-        last,
+        after: wire::i64_of(after),
+        through: wire::i64_of(through),
+        last: wire::i64_of(last),
         frames,
         artifacts: Vec::new(),
     }
@@ -114,6 +113,10 @@ fn registry() -> sw_kernel::Registry {
     RegistryBuilder::new(1).build().unwrap()
 }
 
+fn nz(v: u64) -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(v).unwrap()
+}
+
 #[test]
 fn historical_replay_across_authority_restarts_succeeds_without_false_rollback() {
     let empty = decls();
@@ -123,10 +126,10 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
     // Page 1: authority has restarted to live epoch 126, serving backlog from epoch 125.
     let mut p1_frames = read_op("op_01M6G4SN3EDVQ0Q013B4DMDYA1", 1, &["vm-a"]);
     for f in &mut p1_frames {
-        f.epoch = 125;
+        f.epoch = nz(125);
     }
     let mut p1 = page(0, 4, 20, p1_frames);
-    p1.epoch = 126;
+    p1.epoch = nz(126);
     let r1 = r.receive(&p1, &registry(), ME, HEARTBEAT).unwrap();
     assert!(!r1.caught_up);
     assert_eq!(r.epoch(), 126);
@@ -135,10 +138,10 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
     // Page 2: still serving remaining epoch-125 backlog under live epoch 126 -> MUST SUCCEED.
     let mut p2_frames = read_op("op_01M6G4SN3EDVQ0Q013B4DMDYA2", 5, &["vm-a", "vm-b"]);
     for f in &mut p2_frames {
-        f.epoch = 125;
+        f.epoch = nz(125);
     }
     let mut p2 = page(4, 8, 20, p2_frames);
-    p2.epoch = 126;
+    p2.epoch = nz(126);
     let r2 = r.receive(&p2, &registry(), ME, HEARTBEAT).unwrap();
     assert!(!r2.caught_up);
     assert_eq!(r.epoch(), 126);
@@ -146,7 +149,7 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
 
     // Page 3: empty filtered page under live epoch 134 must NOT raise cursor_epoch.
     let mut p3 = page(8, 12, 20, Vec::new());
-    p3.epoch = 134;
+    p3.epoch = nz(134);
     r.receive(&p3, &registry(), ME, HEARTBEAT).unwrap();
     assert_eq!(r.epoch(), 134);
     assert_eq!(r.cursor_epoch(), Some(125));
@@ -157,12 +160,12 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
         13,
         &["vm-a", "vm-b", "vm-c"],
     );
-    p4_frames[0].epoch = 125;
-    p4_frames[1].epoch = 127;
-    p4_frames[2].epoch = 130;
-    p4_frames[3].epoch = 133;
+    p4_frames[0].epoch = nz(125);
+    p4_frames[1].epoch = nz(127);
+    p4_frames[2].epoch = nz(130);
+    p4_frames[3].epoch = nz(133);
     let mut p4 = page(12, 16, 20, p4_frames);
-    p4.epoch = 134;
+    p4.epoch = nz(134);
     r.receive(&p4, &registry(), ME, HEARTBEAT).unwrap();
     assert_eq!(r.epoch(), 134);
     assert_eq!(r.cursor_epoch(), Some(133));
@@ -170,7 +173,7 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
 
     // Genuine live authority rollback (< 134) is still refused.
     let mut rollback_live = page(16, 20, 20, Vec::new());
-    rollback_live.epoch = 133;
+    rollback_live.epoch = nz(133);
     assert_eq!(
         r.receive(&rollback_live, &registry(), ME, HEARTBEAT)
             .unwrap_err()
@@ -181,10 +184,10 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
     // Genuine historical rollback (133 -> 132) is refused atomically.
     let mut bad_hist = read_op("op_01M6G4SN3EDVQ0Q013B4DMDYA4", 17, &["vm-bad"]);
     for f in &mut bad_hist {
-        f.epoch = 132;
+        f.epoch = nz(132);
     }
     let mut p_bad_hist = page(16, 20, 20, bad_hist);
-    p_bad_hist.epoch = 134;
+    p_bad_hist.epoch = nz(134);
     assert_eq!(
         r.receive(&p_bad_hist, &registry(), ME, HEARTBEAT)
             .unwrap_err()
@@ -196,9 +199,9 @@ fn historical_replay_across_authority_restarts_succeeds_without_false_rollback()
 
     // Future frame epoch (> page.epoch) is refused atomically.
     let mut future_frame = read_op("op_01M6G4SN3EDVQ0Q013B4DMDYA5", 17, &["vm-future"]);
-    future_frame[0].epoch = 135;
+    future_frame[0].epoch = nz(135);
     let mut p_future = page(16, 20, 20, future_frame);
-    p_future.epoch = 134;
+    p_future.epoch = nz(134);
     assert_eq!(
         r.receive(&p_future, &registry(), ME, HEARTBEAT)
             .unwrap_err()
@@ -226,12 +229,12 @@ fn out_of_order_coalesced_heartbeat_across_epochs_is_admitted_in_seq_order() {
     );
     let mut machine_frames = read_op(OP, 110, &["vm-ordered"]);
     for f in &mut machine_frames {
-        f.epoch = 125;
+        f.epoch = nz(125);
     }
     let mut frames = vec![beat];
     frames.extend(machine_frames);
     let mut p = page(100, 130, 130, frames);
-    p.epoch = 126;
+    p.epoch = nz(126);
 
     let receipt = r.receive(&p, &registry(), ME, HEARTBEAT).unwrap();
     assert_eq!(receipt.added, 5);
@@ -267,9 +270,9 @@ fn legacy_mac_replica_fixture_auto_recovers_and_preserves_fences() {
     assert_eq!(r.epoch(), 126);
     assert_eq!(r.high_water_seq(), 2_123_005);
 
-    let bad_epoch = SnapshotPage {
-        origin: B.into(),
-        epoch: 125,
+    let bad_epoch = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(125, "epoch").unwrap(),
         build: "dev".into(),
         seq: 2_367_140,
         offset: 0,
@@ -287,9 +290,9 @@ fn legacy_mac_replica_fixture_auto_recovers_and_preserves_fences() {
         reason::SW_REPLICA_GENERATION
     );
 
-    let bad_seq = SnapshotPage {
-        origin: B.into(),
-        epoch: 134,
+    let bad_seq = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(134, "epoch").unwrap(),
         build: "dev".into(),
         seq: 2_123_000,
         offset: 0,
@@ -307,18 +310,15 @@ fn legacy_mac_replica_fixture_auto_recovers_and_preserves_fences() {
         reason::SW_REPLICA_GENERATION
     );
 
-    let bad_gen = SnapshotPage {
-        origin: B.into(),
-        epoch: 134,
+    let bad_gen = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(134, "epoch").unwrap(),
         build: "dev".into(),
         seq: 2_367_140,
         offset: 0,
         next: 0,
         total: 0,
-        generations: vec![ResourceGeneration {
-            id: "boat/ml-lab-base".into(),
-            generation: 4,
-        }],
+        generations: vec![wire::resource_generation("boat/ml-lab-base", 4)],
         views: Vec::new(),
         frames: Vec::new(),
         artifacts: Vec::new(),
@@ -340,18 +340,15 @@ fn legacy_mac_replica_fixture_auto_recovers_and_preserves_fences() {
             json!({"state": "succeeded", "artifacts": []}),
         ),
     );
-    let ok_snap = SnapshotPage {
-        origin: B.into(),
-        epoch: 134,
+    let ok_snap = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(134, "epoch").unwrap(),
         build: "swd dev".into(),
         seq: 2_367_140,
         offset: 0,
         next: 0,
         total: 1,
-        generations: vec![ResourceGeneration {
-            id: "boat/ml-lab-base".into(),
-            generation: 5,
-        }],
+        generations: vec![wire::resource_generation("boat/ml-lab-base", 5)],
         views: Vec::new(),
         frames: vec![beat],
         artifacts: Vec::new(),
@@ -373,9 +370,9 @@ fn snapshot_rejects_mismatched_continuation_epoch_and_invalid_offsets() {
     let empty = decls();
     let mut r = Replica::new(B, empty.clone());
 
-    let p0 = SnapshotPage {
-        origin: B.into(),
-        epoch: 10,
+    let p0 = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(10, "epoch").unwrap(),
         build: "dev".into(),
         seq: 50,
         offset: 0,
@@ -388,9 +385,9 @@ fn snapshot_rejects_mismatched_continuation_epoch_and_invalid_offsets() {
     };
     assert!(!r.snapshot(p0, &empty, ME, HEARTBEAT).unwrap());
 
-    let p1_wrong_epoch = SnapshotPage {
-        origin: B.into(),
-        epoch: 11,
+    let p1_wrong_epoch = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(11, "epoch").unwrap(),
         build: "dev".into(),
         seq: 50,
         offset: 1,
@@ -408,9 +405,9 @@ fn snapshot_rejects_mismatched_continuation_epoch_and_invalid_offsets() {
         reason::SW_REPLICA_SNAPSHOT
     );
 
-    let bad_next = SnapshotPage {
-        origin: B.into(),
-        epoch: 11,
+    let bad_next = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(11, "epoch").unwrap(),
         build: "dev".into(),
         seq: 50,
         offset: 0,
@@ -442,10 +439,7 @@ fn missing_required_artifact_refuses_page_atomically() {
         READ,
         entry(1, OP, "note", json!({"by": "example@mac", "text": "ok"})),
     );
-    gen_frame.resource = Some(ResourceGeneration {
-        id: "fake/int-1".into(),
-        generation: 9,
-    });
+    gen_frame.resource = Some(wire::resource_generation("fake/int-1", 9));
     let missing_ref = "ev_01M6G4SN3EDVQ0Q013B4DMDYZZ";
     let missing_digest = format!("sha256:{}", "a".repeat(64));
     let missing_art_frame = frame(

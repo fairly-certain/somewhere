@@ -49,6 +49,10 @@ pub trait ClientStream: Read + Write + Send {
     fn idle_alive(&mut self) -> bool {
         true
     }
+    /// Optional per-request header signer applied by the core's HTTP/1.1 writer.
+    fn request_signer(&self) -> Option<&dyn crate::http::RequestSigner> {
+        None
+    }
 }
 
 /// Dials a fresh connection to the daemon.

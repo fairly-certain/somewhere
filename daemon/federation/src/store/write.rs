@@ -4,6 +4,7 @@ use sw_kernel::{Entry, OperationId, Seq};
 use sw_store::{Normal, StoreError, Txn};
 
 use crate::replica::Replica;
+use crate::store::StoredRow;
 
 fn encode(e: serde_json::Error) -> StoreError {
     StoreError::Statement(rusqlite_error(e))
@@ -25,11 +26,11 @@ fn delete_tombstoned_artifact_refs(
     tx: &mut Txn<'_, Normal>,
     origin: &str,
     operation: OperationId,
-    tombstone: &crate::wire::Tombstone,
+    tombstone: &sw_contract::Tombstone,
 ) -> Result<bool, StoreError> {
     let op_str = operation.to_string();
-    let from = i64::try_from(tombstone.from).unwrap_or(i64::MAX);
-    let through = i64::try_from(tombstone.through).unwrap_or(i64::MAX);
+    let from = crate::wire::i64_of(tombstone.from.get());
+    let through = crate::wire::i64_of(tombstone.through.get());
     let mut seqs = Vec::new();
     {
         let mut stmt = tx.prepare(
@@ -39,7 +40,9 @@ fn delete_tombstoned_artifact_refs(
         let rows = stmt.query_map((origin, &op_str, from, through), |r| r.get::<_, i64>(0))?;
         for row in rows {
             let seq = row?;
-            if u64::try_from(seq).is_ok_and(|s| tombstone.deleted(Seq::new(s))) {
+            if u64::try_from(seq)
+                .is_ok_and(|s| crate::wire::tombstone_deleted(tombstone, Seq::new(s)))
+            {
                 seqs.push(seq);
             }
         }
@@ -85,7 +88,7 @@ pub(super) fn write_delta(
                             &entries
                                 .iter()
                                 .cloned()
-                                .map(crate::wire::Row)
+                                .map(StoredRow)
                                 .collect::<Vec<_>>(),
                         )
                         .map_err(encode)?,
@@ -133,7 +136,7 @@ pub(super) fn write_delta(
                     &entries
                         .iter()
                         .cloned()
-                        .map(crate::wire::Row)
+                        .map(StoredRow)
                         .collect::<Vec<_>>(),
                 )
                 .map_err(encode)?,
@@ -219,7 +222,7 @@ pub(super) fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), S
                             &entries
                                 .iter()
                                 .cloned()
-                                .map(crate::wire::Row)
+                                .map(StoredRow)
                                 .collect::<Vec<_>>(),
                         )
                         .map_err(encode)?,
@@ -290,7 +293,7 @@ pub(super) fn write(tx: &mut Txn<'_, Normal>, replica: &Replica) -> Result<(), S
                     &entries
                         .iter()
                         .cloned()
-                        .map(crate::wire::Row)
+                        .map(StoredRow)
                         .collect::<Vec<_>>(),
                 )
                 .map_err(encode)?,

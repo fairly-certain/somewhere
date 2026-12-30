@@ -127,29 +127,50 @@ pub(crate) fn current_peer_evidence() -> Option<PeerEvidence> {
     PEER_EVIDENCE.try_with(Clone::clone).ok()
 }
 
-/// The Tailscale carrier's boundary: evidence another carrier (or a test) attached is kept
-/// as it is; otherwise the connection's `whois` is asked once. A connection with no
-/// Tailscale identity passes on without evidence, so the hello still answers any node and
-/// every authenticated route fails closed.
-pub(crate) async fn inject_tailscale_evidence(
-    State(fed): State<Arc<Federation>>,
+/// Carrier-specific hook that resolves an incoming HTTP request's authenticated
+/// [`PeerEvidence`] once at the carrier boundary.
+pub trait EvidenceResolver: Send + Sync + std::fmt::Debug {
+    fn resolve<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> sw_kernel::EffectFuture<'a, Option<PeerEvidence>>;
+}
+
+/// Default Tailscale carrier [`EvidenceResolver`] backed by `LocalApi::whois`.
+#[derive(Debug)]
+pub struct TailscaleEvidenceResolver(pub Arc<Federation>);
+
+impl EvidenceResolver for TailscaleEvidenceResolver {
+    fn resolve<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> sw_kernel::EffectFuture<'a, Option<PeerEvidence>> {
+        let remote = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Box::pin(async move {
+            let (remote, node) = (remote?, self.0.node().ok()?);
+            let whois = node.api.whois(remote).await.ok()?;
+            Some(PeerEvidence::Tailscale {
+                remote_addr: remote,
+                whois,
+            })
+        })
+    }
+}
+
+/// Unified carrier evidence middleware: keeps any pre-injected [`PeerEvidence`] extension
+/// as-is; otherwise resolves it once through `resolver` and scopes it to the request task.
+pub async fn with_carrier_evidence(
+    State(resolver): State<Arc<dyn EvidenceResolver>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     if let Some(evidence) = request.extensions().get::<PeerEvidence>().cloned() {
         return PEER_EVIDENCE.scope(evidence, next.run(request)).await;
     }
-    let remote = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0);
-    if let (Some(remote), Ok(node)) = (remote, fed.node())
-        && let Ok(whois) = node.api.whois(remote).await
-    {
-        let evidence = PeerEvidence::Tailscale {
-            remote_addr: remote,
-            whois,
-        };
+    if let Some(evidence) = resolver.resolve(&request).await {
         request.extensions_mut().insert(evidence.clone());
         return PEER_EVIDENCE.scope(evidence, next.run(request)).await;
     }

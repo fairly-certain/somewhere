@@ -6,16 +6,21 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::http::{HeaderMap, Method};
+use bytes::Bytes;
 use iroh::endpoint::EndpointHooks;
 use sw_federation::peers::{Quarantine, Role};
+use sw_federation::{PeerLifecycleStatus, TransportPeerClient};
+use sw_peer_transport::{PeerRequest, PeerTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 
 use sw_federation_iroh::{
     ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1, APP_ERR_REVOKED, APP_ERR_UNAUTHORIZED,
-    QuicTunnelRequest, SovereignEndpointConfig, TunnelClientError, build_sovereign_endpoint,
-    iroh_node_id, open_http_stream, open_quic_tunnel, send_http_request,
+    IROH_CARRIER, IrohPeerTransport, SovereignEndpointConfig, build_sovereign_endpoint,
+    iroh_node_id, open_http_stream, send_http_request,
 };
 
 #[derive(Debug, Default)]
@@ -80,7 +85,7 @@ async fn sw_hello_answers_unenrolled_refuses_non_hello_and_refuses_revoked() {
 }
 
 #[tokio::test]
-async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_tunnels() {
+async fn sw_peers_enforces_standing_quarantine_owner_grant_and_upgraded_http_tunnels() {
     let (guest_addr, guest_task) = common::spawn_test_guest_server().await;
     let backend = Arc::new(common::LocalTcpPreviewBackend::single(8080, guest_addr));
     // Configure quota = 28 so 24 concurrent streams succeed, then quota test checks exhaustion.
@@ -185,14 +190,24 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
         1
     );
 
+    let tx = IrohPeerTransport::new(conn.clone(), &peer_daemon_id);
+    assert_eq!(tx.carrier(), IROH_CARRIER);
+    assert_eq!(
+        tx.identity().node_id,
+        iroh_node_id(server.carrier().endpoint_id())
+    );
+
     // 5. HTTP/1.1 peer route over sw-peers/1 works with verified PeerEvidence.
-    let hello = send_http_request(
-        &conn,
-        common::http_get("/v1/peers/hello", &[("Sw-Daemon", &peer_daemon_id)]),
-    )
-    .await
-    .expect("peer hello on sw-peers/1");
-    assert_eq!(hello.status().as_u16(), 200);
+    let hello = tx
+        .exchange(PeerRequest {
+            method: Method::GET,
+            path_and_query: "/v1/peers/hello".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        })
+        .await
+        .expect("peer hello on sw-peers/1");
+    assert_eq!(hello.status.as_u16(), 200);
 
     // 6. Duplicate claim triggers 409 SW_IDENTITY_DUPLICATE.
     let other_daemon_id = common::make_daemon_id(223);
@@ -217,54 +232,35 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
     assert_eq!(dup.status().as_u16(), 409);
     other_ep.close().await;
 
-    // 7. Enforce MAX_INGRESS_HOPS = 1 on QUIC tunnel streams.
-    let hop_err = open_quic_tunnel(
-        &conn,
-        &QuicTunnelRequest {
-            claimed_daemon: peer_daemon_id.clone(),
-            machine: "dev-vm".into(),
-            port: 8080,
-            instance: None,
-            generation: None,
-            hop_count: 2,
-        },
-    )
-    .await
-    .expect_err("hop_count=2 must be refused");
-    match hop_err {
-        TunnelClientError::Refused { status, reason, .. } => {
-            assert_eq!(status, 400);
-            assert_eq!(reason, "SW_INGRESS_HOP_LIMIT");
-        }
-        other => panic!("expected Refused 400 SW_INGRESS_HOP_LIMIT, got {other:?}"),
-    }
+    // 7. Enforce MAX_INGRESS_HOPS = 1 on HTTP-upgraded /v1/peers/tunnel streams.
+    let hop_err = tx
+        .open_raw(common::tunnel_upgrade_request(
+            "dev-vm",
+            8080,
+            &peer_daemon_id,
+            2,
+        ))
+        .await
+        .expect_err("hop_count=2 must be refused");
+    assert_eq!(hop_err.reason.as_str(), "SW_INGRESS_HOP_LIMIT");
 
     // 8. Multiplex 24 concurrent streams (22 asset streams + 2 full-duplex echo streams)
-    //    over THIS SINGLE QUIC CONNECTION (0 extra handshakes!).
+    //    over THIS SINGLE QUIC CONNECTION via HTTP/1.1 Upgrade: sw-tcp (0 extra handshakes!).
     let mut tasks = JoinSet::new();
     for i in 0..22usize {
-        let conn = conn.clone();
+        let tx = tx.clone();
         let claimed = peer_daemon_id.clone();
         let size = 4096 + (i * 512);
         tasks.spawn(async move {
-            let mut stream = open_quic_tunnel(
-                &conn,
-                &QuicTunnelRequest {
-                    claimed_daemon: claimed,
-                    machine: "dev-vm".into(),
-                    port: 8080,
-                    instance: None,
-                    generation: None,
-                    hop_count: 1,
-                },
-            )
-            .await
-            .expect("open asset tunnel");
+            let mut stream = tx
+                .open_raw(common::tunnel_upgrade_request("dev-vm", 8080, &claimed, 1))
+                .await
+                .expect("open asset tunnel via Upgrade: sw-tcp");
             stream
                 .write_all(format!("ASSET {size}\n").as_bytes())
                 .await
                 .expect("write ASSET cmd");
-            stream.finish_send();
+            stream.shutdown().await.expect("half-close asset stream");
             let mut received = Vec::with_capacity(size);
             stream.read_to_end(&mut received).await.expect("read asset");
             assert_eq!(received.len(), size);
@@ -274,22 +270,13 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
         });
     }
     for ws_idx in 0..2usize {
-        let conn = conn.clone();
+        let tx = tx.clone();
         let claimed = peer_daemon_id.clone();
         tasks.spawn(async move {
-            let mut stream = open_quic_tunnel(
-                &conn,
-                &QuicTunnelRequest {
-                    claimed_daemon: claimed,
-                    machine: "dev-vm".into(),
-                    port: 8080,
-                    instance: None,
-                    generation: None,
-                    hop_count: 1,
-                },
-            )
-            .await
-            .expect("open echo tunnel");
+            let mut stream = tx
+                .open_raw(common::tunnel_upgrade_request("dev-vm", 8080, &claimed, 1))
+                .await
+                .expect("open echo tunnel via Upgrade: sw-tcp");
             stream.write_all(b"ECHO\n").await.expect("write ECHO cmd");
             for round in 0..8usize {
                 let frame = format!("ws-{ws_idx}-ping-{round:04}");
@@ -304,7 +291,7 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
                     .expect("read echo reply");
                 assert_eq!(reply, frame.as_bytes());
             }
-            stream.finish_send();
+            stream.shutdown().await.expect("half-close echo stream");
         });
     }
     while let Some(res) = tasks.join_next().await {
@@ -329,7 +316,7 @@ async fn sw_peers_enforces_standing_quarantine_owner_grant_and_multiplexed_quic_
 async fn sw_peers_enforces_per_peer_concurrent_stream_quota() {
     let (guest_addr, guest_task) = common::spawn_test_guest_server().await;
     let backend = Arc::new(common::LocalTcpPreviewBackend::single(8080, guest_addr));
-    // Strict quota of 3 concurrent tunnel streams per peer.
+    // Strict quota of 3 concurrent bi-streams per peer.
     let server = common::TestDaemon::start(23, 3, Some(backend)).await;
     let server_addr = server.carrier().addr();
 
@@ -351,55 +338,181 @@ async fn sw_peers_enforces_per_peer_concurrent_stream_quota() {
         .connect(server_addr, ALPN_SW_PEERS_V1)
         .await
         .expect("connect sw-peers/1 via tag owner_grant");
+    let tx = IrohPeerTransport::new(conn.clone(), &peer_daemon_id);
 
     let mut held = Vec::new();
     for _ in 0..3 {
-        let mut s = open_quic_tunnel(
-            &conn,
-            &QuicTunnelRequest {
-                claimed_daemon: peer_daemon_id.clone(),
-                machine: "dev-vm".into(),
-                port: 8080,
-                instance: None,
-                generation: None,
-                hop_count: 1,
-            },
-        )
-        .await
-        .expect("within quota");
+        let mut s = tx
+            .open_raw(common::tunnel_upgrade_request(
+                "dev-vm",
+                8080,
+                &peer_daemon_id,
+                1,
+            ))
+            .await
+            .expect("within quota");
         s.write_all(b"ECHO\n").await.expect("start echo");
         held.push(s);
     }
 
-    // 4th concurrent stream must be rejected with 429 SW_TUNNEL_QUOTA_EXCEEDED.
-    let err = open_quic_tunnel(
-        &conn,
-        &QuicTunnelRequest {
-            claimed_daemon: peer_daemon_id.clone(),
-            machine: "dev-vm".into(),
-            port: 8080,
-            instance: None,
-            generation: None,
-            hop_count: 1,
-        },
-    )
-    .await
-    .expect_err("exceeding quota must fail fast");
-    match err {
-        TunnelClientError::Refused { status, reason, .. } => {
-            assert_eq!(status, 429);
-            assert_eq!(reason, "SW_TUNNEL_QUOTA_EXCEEDED");
-        }
-        other => panic!("expected 429 SW_TUNNEL_QUOTA_EXCEEDED, got {other:?}"),
-    }
+    // 4th concurrent stream must be rejected with SW_TUNNEL_QUOTA_EXCEEDED (429).
+    let err = tx
+        .open_raw(common::tunnel_upgrade_request(
+            "dev-vm",
+            8080,
+            &peer_daemon_id,
+            1,
+        ))
+        .await
+        .expect_err("exceeding quota must fail fast");
+    assert_eq!(err.reason.as_str(), "SW_TUNNEL_QUOTA_EXCEEDED");
+    assert!(err.retryable);
 
     for mut s in held {
-        s.finish_send();
+        let _ = s.shutdown().await;
     }
     conn.close(0u32.into(), b"done");
     peer_ep.close().await;
     server.shutdown().await;
     guest_task.abort();
+}
+
+#[tokio::test]
+async fn iroh_peer_transport_delivers_ordered_presleep_wake_and_replication_without_tailscale() {
+    let sender = common::TestDaemon::start(25, 128, None).await;
+    let receiver = common::TestDaemon::start(26, 128, None).await;
+    let sender_daemon_id = sender.daemon.info().id.to_string();
+    let receiver_daemon_id = receiver.daemon.info().id.to_string();
+
+    // Neither daemon has a Tailscale Node attached.
+    assert!(!sender.federation.has_transport_seam());
+    assert!(!receiver.federation.has_transport_seam());
+
+    // Enrol each daemon on the other using its sovereign iroh EndpointId.
+    let sender_peer = common::make_iroh_peer(
+        &sender_daemon_id,
+        sender.carrier().endpoint_id(),
+        Some("alice@example.com"),
+        &[],
+        &[Role::Authority, Role::Catalogue],
+    );
+    let receiver_peer = common::make_iroh_peer(
+        &receiver_daemon_id,
+        receiver.carrier().endpoint_id(),
+        Some("alice@example.com"),
+        &[],
+        &[Role::Authority, Role::Catalogue],
+    );
+    receiver.record_peer("presleep-sender", &sender_peer).await;
+    sender.record_peer("presleep-receiver", &receiver_peer).await;
+
+    let conn = sender
+        .carrier()
+        .endpoint()
+        .connect(receiver.carrier().addr(), ALPN_SW_PEERS_V1)
+        .await
+        .expect("connect sender daemon directly to receiver on sw-peers/1");
+    let tx = Arc::new(
+        IrohPeerTransport::new(conn.clone(), &sender_daemon_id)
+            .with_peer_daemon_id(&receiver_daemon_id),
+    );
+    assert_eq!(tx.identity().scheme, IROH_CARRIER);
+    assert_eq!(
+        tx.identity().node_id,
+        iroh_node_id(receiver.carrier().endpoint_id())
+    );
+    assert_eq!(tx.identity().daemon_id, receiver_daemon_id);
+
+    // Register outbound PeerTransport on sender; identity check verifies iroh:<endpoint_id>.
+    sender
+        .federation
+        .register_peer_transport(&receiver_daemon_id, Arc::clone(&tx) as Arc<dyn PeerTransport>);
+    assert!(sender.federation.has_transport_seam());
+    let resolved = sender
+        .federation
+        .resolve_peer_transport(&receiver_peer)
+        .await
+        .expect("resolve_peer_transport verifies iroh identity");
+    assert_eq!(resolved.carrier(), IROH_CARRIER);
+
+    // 1. Ordered pre-sleep goodbye (Draining) over POST /v1/peers/lifecycle via push_lifecycle.
+    let sleep_report = sender
+        .federation
+        .broadcast_presleep_goodbye(Some("lid_closed"))
+        .await;
+    assert!(sleep_report.draining);
+    assert_eq!(sleep_report.peers_notified, 1);
+    assert_eq!(sleep_report.peers_failed, 0);
+    assert!(
+        receiver.federation.is_peer_draining(&sender_daemon_id),
+        "receiver must mark sender draining after POST /v1/peers/lifecycle over iroh"
+    );
+
+    // 2. Ordered wake (Active) over POST /v1/peers/lifecycle via notify_wake (no crdt/sync).
+    let wake_report = sender.federation.notify_wake().await;
+    assert!(!wake_report.draining);
+    assert_eq!(wake_report.peers_notified, 1);
+    assert_eq!(wake_report.peers_failed, 0);
+    assert!(
+        !receiver.federation.is_peer_draining(&sender_daemon_id),
+        "receiver must clear sender draining mark after ordered wake over POST /v1/peers/lifecycle"
+    );
+
+    // 3. Explicit broadcast_lifecycle_over confirms Draining -> Active transition ordering.
+    let drain_over = sender
+        .federation
+        .broadcast_lifecycle_over(
+            PeerLifecycleStatus::Draining,
+            Some("maintenance"),
+            vec![(*tx).clone()],
+        )
+        .await;
+    assert_eq!(drain_over.peers_notified, 1);
+    assert!(receiver.federation.is_peer_draining(&sender_daemon_id));
+
+    let active_over = sender
+        .federation
+        .broadcast_lifecycle_over(PeerLifecycleStatus::Active, None, vec![(*tx).clone()])
+        .await;
+    assert_eq!(active_over.peers_notified, 1);
+    assert!(!receiver.federation.is_peer_draining(&sender_daemon_id));
+
+    // 4. Real daemon-to-daemon hello + snapshot + page replication over sw-peers/1.
+    let client = TransportPeerClient::new(Arc::clone(&tx)).with_claim(&sender_daemon_id);
+    let hello = client
+        .hello(Duration::from_secs(5))
+        .await
+        .expect("TransportPeerClient::hello over iroh");
+    assert_eq!(hello.claim.daemon.to_string(), receiver_daemon_id);
+    assert!(!hello.draining);
+
+    let snap = client
+        .snapshot(
+            None,
+            0,
+            sw_federation::sync::BYTES,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("TransportPeerClient::snapshot over iroh");
+    assert_eq!(snap.origin.to_string(), receiver_daemon_id);
+    assert!(sw_federation::wire::u64_of(snap.seq) >= 1);
+
+    let page = client
+        .page(0, sw_federation::sync::BYTES, Duration::from_secs(5))
+        .await
+        .expect("TransportPeerClient::page over iroh");
+    assert_eq!(page.origin.to_string(), receiver_daemon_id);
+    assert!(sw_federation::wire::u64_of(page.last) >= 1);
+
+    sender
+        .federation
+        .unregister_peer_transport(&receiver_daemon_id);
+    assert!(!sender.federation.has_transport_seam());
+
+    conn.close(0u32.into(), b"done");
+    sender.shutdown().await;
+    receiver.shutdown().await;
 }
 
 #[tokio::test]

@@ -100,6 +100,8 @@ pub fn all_crate_targets() -> Vec<(&'static str, Target)> {
     for name in [
         "sw-forks",
         "sw-ingress-types",
+        "sw-peer-transport",
+        "sw-sovereign",
         "sw-vpn-types",
         "sw-mobile-session",
         "sw-devices-usb",

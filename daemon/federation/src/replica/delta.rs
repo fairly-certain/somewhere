@@ -1,10 +1,9 @@
 //! Dirty-subset extraction for [`Replica`] persistence without cloning unchanged folds (F37).
 
-use serde_json::Value;
+use sw_contract::Tombstone;
 use sw_kernel::{Entry, OperationId, Seq};
 
 use crate::replica::{Replica, Stored};
-use crate::wire::Tombstone;
 
 /// The dirty subset of a [`Replica`] to persist to the replicas' store, without cloning
 /// unchanged folds.
@@ -16,7 +15,7 @@ pub struct SaveDelta {
     pub views: Option<Vec<sw_kernel::replica::ViewState>>,
     pub journals: Vec<(OperationId, Vec<Entry>)>,
     pub proxied: Vec<(OperationId, Option<Vec<Entry>>)>,
-    pub artifact_blobs: Vec<(String, Value)>,
+    pub artifact_blobs: Vec<(String, serde_json::Value)>,
     pub artifact_refs: Vec<(OperationId, Seq, String, String)>,
     pub artifact_tombstones: Vec<(OperationId, Tombstone)>,
     pub dropped_artifact_ops: Vec<OperationId>,

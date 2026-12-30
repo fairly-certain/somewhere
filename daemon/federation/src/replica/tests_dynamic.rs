@@ -6,6 +6,7 @@ use sw_kernel::{CapabilityName, FoldSpec, OperationId, ViewDecl};
 
 use super::super::{AuthorityEpoch, Position, Replica};
 use super::{B, HEARTBEAT, ME, READ, entry, frame, page, read, registry};
+use crate::wire;
 
 /// A late-discovered or recurring dynamic-feed Operation whose opening Accepted/Intent
 /// entries precede the replica's cursor (e.g. skipped before its first matching Result or
@@ -103,7 +104,7 @@ fn a_late_dynamic_feed_operation_backfills_its_opening_entries_without_journal_o
         101,
         vec![open_accepted.clone(), open_intent.clone(), next_result],
     );
-    p.epoch = 3;
+    p.epoch = wire::nonzero_u64(3, "epoch").unwrap();
     let receipt = r.receive(&p, &registry(), ME, HEARTBEAT).unwrap();
     assert_eq!(receipt.added, 3);
     assert_eq!(receipt.duplicates, 0);
@@ -144,7 +145,7 @@ fn a_late_dynamic_feed_operation_backfills_its_opening_entries_without_journal_o
         102,
         vec![open_accepted.clone(), open_intent, second_result],
     );
-    p2.epoch = 3;
+    p2.epoch = wire::nonzero_u64(3, "epoch").unwrap();
     let receipt2 = r.receive(&p2, &registry(), ME, HEARTBEAT).unwrap();
     assert_eq!(receipt2.added, 1);
     assert_eq!(receipt2.duplicates, 2);
@@ -168,7 +169,7 @@ fn a_late_dynamic_feed_operation_backfills_its_opening_entries_without_journal_o
         ),
     );
     let mut p3 = page(102, 102, 102, vec![stray]);
-    p3.epoch = 3;
+    p3.epoch = wire::nonzero_u64(3, "epoch").unwrap();
     let receipt3 = r.receive(&p3, &registry(), ME, HEARTBEAT).unwrap();
     assert_eq!(receipt3.added, 0);
     assert_eq!(receipt3.duplicates, 1);

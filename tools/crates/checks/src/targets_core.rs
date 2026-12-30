@@ -423,7 +423,7 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
             Target {
                 gates_run: &[
                     "test_pair",
-                    "test_rebuild_catalogue",
+                    "test_startup_resnapshot_recovery",
                     "test_forge_logs_follows_a_machine_on_the_other_host",
                     "test_a_relay",
                     "test_a_runs_intent",

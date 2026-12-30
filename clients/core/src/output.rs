@@ -288,7 +288,7 @@ fn read_once(
         headers.push(("Sw-Delegation", delegation));
     }
     let path = target(machine, query, cursor.as_deref());
-    if let Err(e) = http::write_request(&mut *stream, "GET", &path, None, &headers, false) {
+    if let Err(e) = http::write_request_stream(&mut *stream, "GET", &path, None, &headers, false) {
         return unreachable(HttpError::Lost(e));
     }
     let mut reader = BufReader::new(stream);

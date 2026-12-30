@@ -32,10 +32,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use sw_contract::ReplicationPage;
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{Body, Code, ContextId, EffectError, OperationId, Reason, Registry, Seq};
 
-use crate::wire::{Frame, Page, Tombstone};
+use crate::wire;
 
 pub mod reason {
     use sw_kernel::Reason;
@@ -135,7 +136,7 @@ pub struct Receipt {
 }
 
 /// What changed since the store last wrote the replica.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Dirty {
     /// The whole replica: a snapshot replaced it.
     pub reset: bool,
@@ -148,10 +149,10 @@ pub struct Dirty {
     pub artifact_blobs: BTreeSet<String>,
     /// `(operation, seq, ref, digest)` ownership links newly recorded since the last save.
     pub artifact_refs: Vec<(OperationId, Seq, String, String)>,
-    /// Compaction tombstones applied to `artifacts` since the last save.
-    pub artifact_tombstones: Vec<(OperationId, Tombstone)>,
     /// Settled non-recurring Operations whose artifact links were dropped since the last save.
     pub dropped_artifact_ops: BTreeSet<OperationId>,
+    /// Compaction tombstones applied to `artifacts` since the last save.
+    pub artifact_tombstones: Vec<(OperationId, sw_contract::Tombstone)>,
 }
 
 impl Dirty {
@@ -191,7 +192,7 @@ pub struct Stored {
 }
 
 mod admit;
-use admit::AdmittedPage;
+use admit::{AdmittedPage, DecodedFrame, parse_page_bounds};
 mod delta;
 pub use delta::SaveDelta;
 mod snapshot;
@@ -515,7 +516,7 @@ impl Replica {
     /// Folds one page of the entries after the cursor.
     pub fn receive(
         &mut self,
-        page: &Page,
+        page: &ReplicationPage,
         registry: &Registry,
         me: &str,
         heartbeat: &str,
@@ -528,28 +529,34 @@ impl Replica {
                 format!("the replica of {} holds no cursor to follow", self.origin),
             ));
         };
-        if page.after > seq {
+        let (after, page_through, page_last) = parse_page_bounds(&self.origin, page)?;
+        if after > seq {
             self.resnapshot();
             return Err(refused(
                 Code::Failed,
                 reason::SW_REPLICA_RESNAPSHOT,
                 format!(
-                    "{} sent the entries after {}, past this replica's {seq}",
-                    self.origin, page.after
+                    "{} sent the entries after {after}, past this replica's {seq}",
+                    self.origin
                 ),
             ));
         }
-        let page_epoch = AuthorityEpoch(page.epoch);
+        let page_epoch = AuthorityEpoch(page.epoch.get());
         if page_epoch < self.authority_epoch {
             return Err(self.stale("a page", self.authority_epoch.get(), page_epoch.get()));
         }
+        let decoded: Vec<DecodedFrame> = page
+            .frames
+            .iter()
+            .map(DecodedFrame::from_wire)
+            .collect::<Result<_, _>>()?;
         let AdmittedPage {
             backfill,
             forward,
             next_cursor_epoch,
             duplicates,
-        } = self.admit(&page.frames, seq, page_epoch, me)?;
-        let mut ordered: Vec<&Frame> = Vec::with_capacity(backfill.len() + forward.len());
+        } = self.admit(&decoded, seq, page_epoch, me)?;
+        let mut ordered: Vec<&DecodedFrame> = Vec::with_capacity(backfill.len() + forward.len());
         ordered.extend(backfill.iter().copied());
         ordered.extend(forward.iter().copied());
         let page_artifacts = artifacts::PageArtifactIndex::build(&ordered, &page.artifacts);
@@ -587,7 +594,7 @@ impl Replica {
             self.build = Some(page.build.clone());
             self.durable_meta_dirty = true;
         }
-        let through = page.through.max(seq);
+        let through = page_through.max(seq);
         if through != seq {
             self.position = Position::Following { seq: through };
             self.high_water_seq = self.high_water_seq.max(through);
@@ -596,7 +603,7 @@ impl Replica {
         Ok(Receipt {
             added: ordered.len(),
             duplicates,
-            caught_up: page.through >= page.last,
+            caught_up: page_through >= page_last,
         })
     }
 
@@ -604,7 +611,7 @@ impl Replica {
     /// and anything else goes to the fold, then its tombstone.
     fn fold_frame(
         &mut self,
-        frame: &Frame,
+        frame: &DecodedFrame,
         registry: &Registry,
         heartbeat: &str,
         page_artifacts: &artifacts::PageArtifactIndex<'_>,
@@ -621,14 +628,14 @@ impl Replica {
             if let Some(tombstone) = &frame.tombstone
                 && self
                     .proxied
-                    .tombstone(frame.operation, |seq: Seq| tombstone.deleted(seq))
+                    .tombstone(frame.operation, |seq: Seq| wire::tombstone_deleted(tombstone, seq))
             {
                 self.dirty.proxied.insert(frame.operation);
             }
-            if let Some(resource) = &frame.resource {
-                let held = self.generations.entry(resource.id.clone()).or_default();
-                if resource.generation > *held {
-                    *held = resource.generation;
+            if let Some((resource_id, resource_gen)) = &frame.resource {
+                let held = self.generations.entry(resource_id.clone()).or_default();
+                if *resource_gen > *held {
+                    *held = *resource_gen;
                     self.moved = true;
                     self.durable_meta_dirty = true;
                 }
@@ -666,7 +673,7 @@ impl Replica {
         if !is_backfill && let Some(tombstone) = &frame.tombstone {
             let entry_seq = frame.entry.seq;
             self.fold.tombstone(operation, |seq: Seq| {
-                seq < entry_seq && tombstone.deleted(seq)
+                seq < entry_seq && wire::tombstone_deleted(tombstone, seq)
             });
         }
         let artifacts_ref = &self.artifacts;
@@ -707,7 +714,7 @@ impl Replica {
         }
         if !is_backfill && let Some(tombstone) = &frame.tombstone {
             self.artifacts
-                .tombstone(operation, |seq: Seq| tombstone.deleted(seq));
+                .tombstone(operation, |seq: Seq| wire::tombstone_deleted(tombstone, seq));
             self.dirty
                 .artifact_tombstones
                 .push((operation, tombstone.clone()));
@@ -717,7 +724,7 @@ impl Replica {
 }
 
 #[cfg(test)]
-use crate::wire::SnapshotPage;
+use sw_contract::{ReplicationFrame, ReplicationSnapshot};
 #[cfg(test)]
 mod epoch_tests;
 #[cfg(test)]

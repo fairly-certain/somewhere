@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
+use sw_contract::ReplicatedArtifact;
 use sw_kernel::{Body, EvidenceId, OperationId, Seq};
 
-use crate::wire::{Artifact, Frame};
+use super::DecodedFrame;
 
 /// Summary statistics for a replica's content-addressed artifact store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -194,10 +195,10 @@ pub(crate) struct PageArtifactIndex<'a> {
 impl<'a> PageArtifactIndex<'a> {
     /// Indexes `artifacts` by `ref` and by any `ArtifactRef.content` declared on `frames`
     /// (falling back to SHA-256 of the JSON text when no frame names that ref).
-    pub(crate) fn build(frames: &[&Frame], artifacts: &'a [Artifact]) -> Self {
+    pub(crate) fn build(frames: &[&DecodedFrame], artifacts: &'a [ReplicatedArtifact]) -> Self {
         let mut by_ref: BTreeMap<&'a str, &'a Value> = BTreeMap::new();
         for art in artifacts {
-            by_ref.insert(art.reference.as_str(), &art.body);
+            by_ref.insert(art.ref_.as_str(), &art.body);
         }
         let mut by_digest: BTreeMap<String, &'a Value> = BTreeMap::new();
         let mut indexed_refs: BTreeSet<&'a str> = BTreeSet::new();
@@ -213,7 +214,7 @@ impl<'a> PageArtifactIndex<'a> {
             }
         }
         for art in artifacts {
-            if !indexed_refs.contains(art.reference.as_str()) {
+            if !indexed_refs.contains(art.ref_.as_str()) {
                 by_digest
                     .entry(ReplicaArtifacts::fallback_digest(&art.body))
                     .or_insert(&art.body);
@@ -223,8 +224,11 @@ impl<'a> PageArtifactIndex<'a> {
     }
 
     /// Indexes owned `frames` (used during snapshot ingestion).
-    pub(crate) fn build_owned(frames: &[Frame], artifacts: &'a [Artifact]) -> Self {
-        let refs: Vec<&Frame> = frames.iter().collect();
+    pub(crate) fn build_owned(
+        frames: &[DecodedFrame],
+        artifacts: &'a [ReplicatedArtifact],
+    ) -> Self {
+        let refs: Vec<&DecodedFrame> = frames.iter().collect();
         Self::build(&refs, artifacts)
     }
 
@@ -251,7 +255,7 @@ pub(crate) struct IngestOutcome {
 /// state so a missing required artifact refuses the page atomically.
 pub(crate) fn preflight_page_artifacts(
     store: &ReplicaArtifacts,
-    frames: &[&Frame],
+    frames: &[&DecodedFrame],
     page_index: &PageArtifactIndex<'_>,
     heartbeat: &str,
 ) -> Option<(u64, String)> {
@@ -287,7 +291,7 @@ pub(crate) fn preflight_page_artifacts(
 /// newly added `(operation, seq, ref, digest)` links, and whether a required body was missing.
 pub(crate) fn ingest_frame_artifacts(
     store: &mut ReplicaArtifacts,
-    frame: &Frame,
+    frame: &DecodedFrame,
     page_index: &PageArtifactIndex<'_>,
 ) -> IngestOutcome {
     let Body::Result(result) = &frame.entry.body else {
@@ -322,7 +326,7 @@ pub(crate) fn ingest_frame_artifacts(
 /// content-addressed cache.
 pub(crate) fn resolve_artifact(
     store: &ReplicaArtifacts,
-    frame: &Frame,
+    frame: &DecodedFrame,
     page_index: &PageArtifactIndex<'_>,
     reference: EvidenceId,
 ) -> Option<Value> {

@@ -77,6 +77,7 @@ sw_client_core::ClientStream: impl ClientStream for std::os::unix::net::UnixStre
 sw_client_core::ClientStream: trait ClientStream: Read + Write + Send
 sw_client_core::ClientStream: trait item fn idle_alive(&mut self) -> bool (provided)
 sw_client_core::ClientStream: trait item fn interrupter(&self) -> io::Result<Interrupter>
+sw_client_core::ClientStream: trait item fn request_signer(&self) -> Option<&dyn crate::http::RequestSigner> (provided)
 sw_client_core::ClientStream: trait item fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>
 sw_client_core::ClientStream: trait item fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>
 sw_client_core::ControllerKey: impl ControllerKey :: fn key_id(&self) -> &str
@@ -521,6 +522,8 @@ sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: fn ar
 sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: fn intent_body(&self) -> Value
 sw_client_core::ReleaseQuarantineRequest: impl ReleaseQuarantineRequest :: fn new(version: impl Into<String>, reason: impl Into<String>) -> Self
 sw_client_core::ReleaseQuarantineRequest: struct ReleaseQuarantineRequest {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
+sw_client_core::RequestSigner: trait RequestSigner: Send + Sync
+sw_client_core::RequestSigner: trait item fn sign(&self, method: &str, target: &str, headers: &[(String, String)]) -> io::Result<Vec<(String, String)>>
 sw_client_core::RetryPolicy.base_ms: u64
 sw_client_core::RetryPolicy.cap_ms: u64
 sw_client_core::RetryPolicy.stable_ms: u64
@@ -1093,6 +1096,7 @@ sw_client_core::http::HttpError: impl std::fmt::Display for HttpError
 sw_client_core::http::HttpError::Connect: Connect(io::Error)
 sw_client_core::http::HttpError::Lost: Lost(io::Error)
 sw_client_core::http::HttpError::Malformed: Malformed(String)
+sw_client_core::http::RequestSigner: pub use sw_client_core::RequestSigner
 sw_client_core::http::Response.body: Vec<u8>
 sw_client_core::http::Response.headers: Vec<(String, String)>
 sw_client_core::http::Response.status: u16

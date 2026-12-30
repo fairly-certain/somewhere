@@ -13,7 +13,7 @@ use sw_core::{Clock, Composer, DriverConfig, Open, driver};
 use sw_federation::authority::{DEFAULT_BYTES, Permit, Served};
 use sw_federation::replica::{Position, Replica};
 use sw_federation::store::Replicas as ReplicaStore;
-use sw_federation::wire::{Artifact, Frame, Page, SnapshotPage, Tombstone};
+use sw_federation::wire;
 use sw_kernel::policy::{Layer, Policy, Saved};
 use sw_kernel::replica::ReplicaFold;
 use sw_kernel::{
@@ -114,77 +114,66 @@ fn result_frame(
     ev: EvidenceId,
     digest: &str,
     bytes: usize,
-) -> Frame {
-    Frame {
-        origin: origin.into(),
-        epoch: 1,
+) -> sw_contract::ReplicationFrame {
+    let e = entry_json(
         seq,
-        operation: op,
-        capability: CapabilityName::new(READ_CAP).expect("cap"),
-        resource: None,
-        tombstone: None,
-        entry: entry_json(
-            seq,
-            op,
-            "result",
-            json!({
-                "state": "succeeded",
-                "summary": "read machines",
-                "artifacts": [{
-                    "ref": ev.to_string(),
-                    "content": digest,
-                    "bytes": bytes,
-                }],
-                "output_artifact": ev.to_string(),
-            }),
-        ),
-    }
+        op,
+        "result",
+        json!({
+            "state": "succeeded",
+            "summary": "read machines",
+            "artifacts": [{
+                "ref": ev.to_string(),
+                "content": digest,
+                "bytes": bytes,
+            }],
+            "output_artifact": ev.to_string(),
+        }),
+    );
+    wire::frame_from_entry(
+        origin,
+        1,
+        &CapabilityName::new(READ_CAP).expect("cap"),
+        None,
+        None,
+        &e,
+    )
+    .expect("wire frame")
 }
 
-fn opening_frames(origin: &str, op: OperationId, seq_start: u64) -> Vec<Frame> {
+fn opening_frames(
+    origin: &str,
+    op: OperationId,
+    seq_start: u64,
+) -> Vec<sw_contract::ReplicationFrame> {
     let digest = format!("sha256:{}", "0".repeat(64));
+    let cap = CapabilityName::new(READ_CAP).expect("cap");
+    let accepted = entry_json(
+        seq_start,
+        op,
+        "accepted",
+        json!({
+            "decision": "dec_01M6G4SN3EDVQ0Q013B4DMDYM3",
+            "principal": origin,
+            "key": format!("inv-{op}"),
+            "capability": READ_CAP,
+            "payload_digest": digest,
+        }),
+    );
+    let intent = entry_json(
+        seq_start + 1,
+        op,
+        "intent",
+        json!({
+            "effect": "repeatable_read",
+            "arguments": {"instance": "local"},
+            "parent": null,
+            "retention": "latest_only",
+        }),
+    );
     vec![
-        Frame {
-            origin: origin.into(),
-            epoch: 1,
-            seq: seq_start,
-            operation: op,
-            capability: CapabilityName::new(READ_CAP).expect("cap"),
-            resource: None,
-            tombstone: None,
-            entry: entry_json(
-                seq_start,
-                op,
-                "accepted",
-                json!({
-                    "decision": "dec_01M6G4SN3EDVQ0Q013B4DMDYM3",
-                    "principal": origin,
-                    "key": format!("inv-{op}"),
-                    "capability": READ_CAP,
-                    "payload_digest": digest,
-                }),
-            ),
-        },
-        Frame {
-            origin: origin.into(),
-            epoch: 1,
-            seq: seq_start + 1,
-            operation: op,
-            capability: CapabilityName::new(READ_CAP).expect("cap"),
-            resource: None,
-            tombstone: None,
-            entry: entry_json(
-                seq_start + 1,
-                op,
-                "intent",
-                json!({
-                    "effect": "repeatable_read",
-                    "arguments": {"instance": "local"},
-                    "parent": null,
-                    "retention": "latest_only",
-                }),
-            ),
-        },
+        wire::frame_from_entry(origin, 1, &cap, None, None, &accepted).expect("accepted"),
+        wire::frame_from_entry(origin, 1, &cap, None, None, &intent).expect("intent"),
     ]
 }
 
@@ -383,7 +372,7 @@ async fn f28_repeated_inventory_reads_dedupe_wire_and_plateau_replica_store() {
             if let Some(delta) = replica.take_save_delta() {
                 store.save_delta(&delta).expect("save delta");
             }
-            after = page.through;
+            after = wire::u64_of(page.through);
             if receipt.caught_up && after >= target_seq {
                 break;
             }
@@ -449,7 +438,7 @@ async fn f28_repeated_inventory_reads_dedupe_wire_and_plateau_replica_store() {
                 .save_delta(&delta)
                 .expect("save post-restart");
         }
-        after = page.through;
+        after = wire::u64_of(page.through);
         if receipt.caught_up && after >= target_seq {
             break;
         }
@@ -485,9 +474,9 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     // Bootstrap rep_a into Following(0) via empty snapshot.
     rep_a
         .snapshot(
-            SnapshotPage {
-                origin: ORIGIN_A.into(),
-                epoch: 1,
+            sw_contract::ReplicationSnapshot {
+                origin: wire::parse_contract_id(ORIGIN_A, "origin").expect("origin"),
+                epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
                 build: "dev".into(),
                 seq: 0,
                 offset: 0,
@@ -508,9 +497,9 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     }
 
     // Opening Accepted + Intent at seq 1..2.
-    let open_page = Page {
-        origin: ORIGIN_A.into(),
-        epoch: 1,
+    let open_page = sw_contract::ReplicationPage {
+        origin: wire::parse_contract_id(ORIGIN_A, "origin").expect("origin"),
+        epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
         build: "dev".into(),
         after: 0,
         through: 2,
@@ -538,16 +527,16 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
         let digest = sw_federation::blobs::compute_digest(text.as_bytes());
         let ev = EvidenceId::from_parts(ts(seq as i64), rev as u128);
         let frame = result_frame(ORIGIN_A, op_a, seq, ev, &digest, text.len());
-        let page = Page {
-            origin: ORIGIN_A.into(),
-            epoch: 1,
+        let page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(ORIGIN_A, "origin").expect("origin"),
+            epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
             build: "dev".into(),
-            after: seq - 1,
-            through: seq,
-            last: seq,
+            after: wire::i64_of(seq - 1),
+            through: wire::i64_of(seq),
+            last: wire::i64_of(seq),
             frames: vec![frame],
-            artifacts: vec![Artifact {
-                reference: ev.to_string(),
+            artifacts: vec![sw_contract::ReplicatedArtifact {
+                ref_: ev.to_string(),
                 body: payload,
             }],
         };
@@ -566,13 +555,13 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     let payload_10 = build_inventory_payload(300, 10);
     let digest_10 = sw_federation::blobs::compute_digest(payload_10.to_string().as_bytes());
     let ev_dup = EvidenceId::from_parts(ts(seq as i64), 999);
-    let dup_page = Page {
-        origin: ORIGIN_A.into(),
-        epoch: 1,
+    let dup_page = sw_contract::ReplicationPage {
+        origin: wire::parse_contract_id(ORIGIN_A, "origin").expect("origin"),
+        epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
         build: "dev".into(),
-        after: seq - 1,
-        through: seq,
-        last: seq,
+        after: wire::i64_of(seq - 1),
+        through: wire::i64_of(seq),
+        last: wire::i64_of(seq),
         frames: vec![result_frame(
             ORIGIN_A,
             op_a,
@@ -601,36 +590,36 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     // (rev 10, the newest run).
     seq += 1;
     let kept_seq = rev_seqs[9]; // rev 10
-    let tombstone = Tombstone {
-        from: rev_seqs[0],
-        through: rev_seqs[8],
+    let tombstone = sw_contract::Tombstone {
+        from: wire::nonzero_u64(rev_seqs[0], "from").expect("from"),
+        through: wire::nonzero_u64(rev_seqs[8], "through").expect("through"),
         kept: Vec::new(),
     };
-    let resnapshot = Frame {
-        origin: ORIGIN_A.into(),
-        epoch: 1,
+    let resnapshot_entry = entry_json(
         seq,
-        operation: op_a,
-        capability: CapabilityName::new(READ_CAP).expect("cap"),
-        resource: None,
-        tombstone: Some(tombstone),
-        entry: entry_json(
-            seq,
-            op_a,
-            "resnapshot",
-            json!({
-                "replaced": {"from": rev_seqs[0], "through": rev_seqs[8], "entries": 9},
-                "restarts": 0,
-            }),
-        ),
-    };
-    let tomb_page = Page {
-        origin: ORIGIN_A.into(),
-        epoch: 1,
+        op_a,
+        "resnapshot",
+        json!({
+            "replaced": {"from": rev_seqs[0], "through": rev_seqs[8], "entries": 9},
+            "restarts": 0,
+        }),
+    );
+    let resnapshot = wire::frame_from_entry(
+        ORIGIN_A,
+        1,
+        &CapabilityName::new(READ_CAP).expect("cap"),
+        None,
+        Some(tombstone),
+        &resnapshot_entry,
+    )
+    .expect("resnapshot frame");
+    let tomb_page = sw_contract::ReplicationPage {
+        origin: wire::parse_contract_id(ORIGIN_A, "origin").expect("origin"),
+        epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
         build: "dev".into(),
-        after: seq - 1,
-        through: seq,
-        last: seq,
+        after: wire::i64_of(seq - 1),
+        through: wire::i64_of(seq),
+        last: wire::i64_of(seq),
         frames: vec![resnapshot],
         artifacts: Vec::new(),
     };
@@ -684,9 +673,9 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     let mut rep_b = Replica::new(ORIGIN_B, empty_fold.clone());
     rep_b
         .snapshot(
-            SnapshotPage {
-                origin: ORIGIN_B.into(),
-                epoch: 1,
+            sw_contract::ReplicationSnapshot {
+                origin: wire::parse_contract_id(ORIGIN_B, "origin").expect("origin"),
+                epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
                 build: "dev".into(),
                 seq: 0,
                 offset: 0,
@@ -714,16 +703,16 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     ));
     rep_b
         .receive(
-            &Page {
-                origin: ORIGIN_B.into(),
-                epoch: 1,
+            &sw_contract::ReplicationPage {
+                origin: wire::parse_contract_id(ORIGIN_B, "origin").expect("origin"),
+                epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
                 build: "dev".into(),
                 after: 0,
                 through: 3,
                 last: 3,
                 frames: frames_b,
-                artifacts: vec![Artifact {
-                    reference: ev_b.to_string(),
+                artifacts: vec![sw_contract::ReplicatedArtifact {
+                    ref_: ev_b.to_string(),
                     body: payload_10,
                 }],
             },
@@ -753,23 +742,25 @@ fn f28_tombstones_settled_ops_and_multi_origin_dedupe_reclaim_store_cleanly() {
     assert_eq!(after_drop_a.refs, 1);
 
     // Settling op_b drops Origin B's refs and GCs the last blob down to 0!
-    let settled_page = Page {
-        origin: ORIGIN_B.into(),
-        epoch: 1,
+    let settled_entry = entry_json(4, op_b, "settled", json!({"leases_released": []}));
+    let settled_page = sw_contract::ReplicationPage {
+        origin: wire::parse_contract_id(ORIGIN_B, "origin").expect("origin"),
+        epoch: wire::nonzero_u64(1, "epoch").expect("epoch"),
         build: "dev".into(),
         after: 3,
         through: 4,
         last: 4,
-        frames: vec![Frame {
-            origin: ORIGIN_B.into(),
-            epoch: 1,
-            seq: 4,
-            operation: op_b,
-            capability: CapabilityName::new(READ_CAP).expect("cap"),
-            resource: None,
-            tombstone: None,
-            entry: entry_json(4, op_b, "settled", json!({"leases_released": []})),
-        }],
+        frames: vec![
+            wire::frame_from_entry(
+                ORIGIN_B,
+                1,
+                &CapabilityName::new(READ_CAP).expect("cap"),
+                None,
+                None,
+                &settled_entry,
+            )
+            .expect("settled frame"),
+        ],
         artifacts: Vec::new(),
     };
     rep_b
@@ -961,7 +952,7 @@ async fn f28_real_authority_compaction_tombstones_prune_replica_and_reship_reapp
             if let Some(delta) = replica.take_save_delta() {
                 store.save_delta(&delta).expect("save delta");
             }
-            *after = page.through;
+            *after = wire::u64_of(page.through);
             if receipt.caught_up && *after >= target_seq {
                 break;
             }
@@ -1223,7 +1214,7 @@ async fn f28_oneshot_settled_same_page_legacy_peer_and_dangling_digest_recovery(
         .page_for_catalogue(&daemon, CATALOGUE_ID, &permit, after, DEFAULT_BYTES * 4)
         .await
         .expect("page1");
-    assert!(page1.through >= seq1);
+    assert!(wire::u64_of(page1.through) >= seq1);
     assert_eq!(page1.artifacts.len(), 1, "op1 ships D");
     replica
         .receive(
@@ -1241,7 +1232,7 @@ async fn f28_oneshot_settled_same_page_legacy_peer_and_dangling_digest_recovery(
         0,
         "settled one-shot op1 must immediately GC its artifact blob"
     );
-    after = page1.through;
+    after = wire::u64_of(page1.through);
 
     // Now submit BOTH op2 and op3 with IDENTICAL content D, and serve them in ONE page:
     // Both op2 and op3 settle; neither may hit a dangling digest!
@@ -1251,7 +1242,7 @@ async fn f28_oneshot_settled_same_page_legacy_peer_and_dangling_digest_recovery(
         .page_for_catalogue(&daemon, CATALOGUE_ID, &permit, after, DEFAULT_BYTES * 4)
         .await
         .expect("page2");
-    assert!(page2.through >= seq3);
+    assert!(wire::u64_of(page2.through) >= seq3);
     assert_eq!(
         page2.artifacts.len(),
         2,
@@ -1296,22 +1287,23 @@ async fn f28_oneshot_settled_same_page_legacy_peer_and_dangling_digest_recovery(
     let op_bad = OperationId::from_parts(ts(500), 777);
     let missing_ev = EvidenceId::from_parts(ts(501), 778);
     let missing_digest = format!("sha256:{}", "a".repeat(64));
-    let mut bad_frames = opening_frames(&authority_origin, op_bad, page2.through + 1);
+    let p2_through = wire::u64_of(page2.through);
+    let mut bad_frames = opening_frames(&authority_origin, op_bad, p2_through + 1);
     bad_frames.push(result_frame(
         &authority_origin,
         op_bad,
-        page2.through + 3,
+        p2_through + 3,
         missing_ev,
         &missing_digest,
         4096,
     ));
-    let bad_page = Page {
-        origin: authority_origin.clone(),
-        epoch: daemon.info().epoch.get(),
+    let bad_page = sw_contract::ReplicationPage {
+        origin: wire::parse_contract_id(&authority_origin, "origin").expect("origin"),
+        epoch: wire::nonzero_u64(daemon.info().epoch.get(), "epoch").expect("epoch"),
         build: daemon.info().build.clone(),
         after: page2.through,
-        through: page2.through + 3,
-        last: page2.through + 3,
+        through: wire::i64_of(p2_through + 3),
+        last: wire::i64_of(p2_through + 3),
         frames: bad_frames,
         artifacts: Vec::new(),
     };

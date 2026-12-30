@@ -685,7 +685,7 @@ impl OutputReader for Relayed {
 mod tests {
     use super::*;
     use crate::listener::Listener;
-    use crate::wire::{Frame, Page, SnapshotPage};
+    use crate::wire;
     use sw_kernel::replica::ReplicaFold;
     use sw_kernel::{CapabilityName, FoldSpec, RegistryBuilder, ViewDecl};
 
@@ -722,16 +722,8 @@ mod tests {
                 o.extend(a.clone());
             }
             let entry = sw_kernel::Entry::from_json(val).unwrap();
-            Frame {
-                origin: origin.into(),
-                epoch: 1,
-                seq: entry.seq.get(),
-                operation: entry.operation,
-                capability: CapabilityName::new(cap).unwrap(),
-                resource: None,
-                tombstone: None,
-                entry,
-            }
+            wire::frame_from_entry(origin, 1, &CapabilityName::new(cap).unwrap(), None, None, &entry)
+                .unwrap()
         };
         let digest = format!("sha256:{}", "0".repeat(64));
         let frames = vec![
@@ -786,9 +778,9 @@ mod tests {
                 }),
             ),
         ];
-        let blank = SnapshotPage {
-            origin: origin.into(),
-            epoch: 1,
+        let blank = sw_contract::ReplicationSnapshot {
+            origin: wire::parse_contract_id(origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(1, "epoch").unwrap(),
             build: "dev".into(),
             seq: 0,
             offset: 0,
@@ -801,9 +793,9 @@ mod tests {
         };
         fed.replicas
             .apply_snapshot_for_test(origin, blank, &empty, me, "daemon.heartbeat.v1");
-        let page = Page {
-            origin: origin.into(),
-            epoch: 1,
+        let page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(1, "epoch").unwrap(),
             build: "dev".into(),
             after: 0,
             through: 4,
@@ -877,16 +869,8 @@ mod tests {
                 o.extend(a.clone());
             }
             let entry = sw_kernel::Entry::from_json(val).unwrap();
-            Frame {
-                origin: origin.into(),
-                epoch: 1,
-                seq: entry.seq.get(),
-                operation: entry.operation,
-                capability: CapabilityName::new(cap).unwrap(),
-                resource: None,
-                tombstone: None,
-                entry,
-            }
+            wire::frame_from_entry(origin, 1, &CapabilityName::new(cap).unwrap(), None, None, &entry)
+                .unwrap()
         };
         let digest = format!("sha256:{}", "0".repeat(64));
         let frames = vec![
@@ -936,9 +920,9 @@ mod tests {
                 }),
             ),
         ];
-        let blank = SnapshotPage {
-            origin: origin.into(),
-            epoch: 1,
+        let blank = sw_contract::ReplicationSnapshot {
+            origin: wire::parse_contract_id(origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(1, "epoch").unwrap(),
             build: "dev".into(),
             seq: 0,
             offset: 0,
@@ -951,9 +935,9 @@ mod tests {
         };
         fed.replicas
             .apply_snapshot_for_test(origin, blank, &empty, me, "daemon.heartbeat.v1");
-        let page = Page {
-            origin: origin.into(),
-            epoch: 1,
+        let page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(1, "epoch").unwrap(),
             build: "dev".into(),
             after: 0,
             through: 4,

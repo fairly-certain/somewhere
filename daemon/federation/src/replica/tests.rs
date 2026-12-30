@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use sw_kernel::{CapabilityName, Entry, FoldSpec, OperationId, RegistryBuilder, ViewDecl};
 
 use super::*;
-use crate::wire::{ResourceGeneration, Tombstone};
+use crate::wire;
 
 #[cfg(test)]
 #[path = "tests_dynamic.rs"]
@@ -40,22 +40,21 @@ fn entry(seq: u64, op: &str, kind: &str, members: Value) -> Entry {
     Entry::from_json(value).unwrap()
 }
 
-fn frame(epoch: u64, capability: &str, entry: Entry) -> Frame {
-    Frame {
-        origin: B.into(),
+fn frame(epoch: u64, capability: &str, entry: Entry) -> ReplicationFrame {
+    wire::frame_from_entry(
+        B,
         epoch,
-        seq: entry.seq.get(),
-        operation: entry.operation,
-        capability: CapabilityName::new(capability).unwrap(),
-        resource: None,
-        tombstone: None,
-        entry,
-    }
+        &CapabilityName::new(capability).unwrap(),
+        None,
+        None,
+        &entry,
+    )
+    .unwrap()
 }
 
 /// The journal of one inventory read: accepted, intent, receipt and a result listing
 /// `machines`, from `seq` on.
-fn read(seq: u64, machines: &[&str]) -> Vec<Frame> {
+fn read(seq: u64, machines: &[&str]) -> Vec<ReplicationFrame> {
     let rows: Vec<Value> = machines.iter().map(|m| json!({"name": m})).collect();
     vec![
         frame(
@@ -101,14 +100,14 @@ fn read(seq: u64, machines: &[&str]) -> Vec<Frame> {
     ]
 }
 
-fn page(after: u64, through: u64, last: u64, frames: Vec<Frame>) -> Page {
-    Page {
-        origin: B.into(),
-        epoch: 2,
+fn page(after: u64, through: u64, last: u64, frames: Vec<ReplicationFrame>) -> ReplicationPage {
+    ReplicationPage {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
-        after,
-        through,
-        last,
+        after: wire::i64_of(after),
+        through: wire::i64_of(through),
+        last: wire::i64_of(last),
         frames,
         artifacts: Vec::new(),
     }
@@ -147,19 +146,21 @@ fn a_replica_snapshots_by_page_then_follows_the_entries_after_it() {
             HEARTBEAT,
         )
         .unwrap();
-    let states = authority.fold().states();
-    let first = SnapshotPage {
-        origin: B.into(),
-        epoch: 2,
+    let states = authority
+        .fold()
+        .states()
+        .iter()
+        .map(|s| wire::view_state_to_wire(s).unwrap())
+        .collect();
+    let first = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
         seq: 10,
         offset: 0,
         next: 1,
         total: 2,
-        generations: vec![ResourceGeneration {
-            id: "fake/int-1".into(),
-            generation: 3,
-        }],
+        generations: vec![wire::resource_generation("fake/int-1", 3)],
         views: states,
         frames: Vec::new(),
         artifacts: Vec::new(),
@@ -186,7 +187,7 @@ fn a_replica_snapshots_by_page_then_follows_the_entries_after_it() {
             json!({"state": "succeeded", "artifacts": []}),
         ),
     );
-    let last = SnapshotPage {
+    let last = ReplicationSnapshot {
         offset: 1,
         next: 0,
         generations: Vec::new(),
@@ -239,11 +240,11 @@ fn a_stale_or_foreign_page_is_refused_whole() {
     )
     .unwrap();
     let mut old = page(4, 8, 8, read(5, &["int-9"]));
-    old.epoch = 1;
+    old.epoch = wire::nonzero_u64(1, "epoch").unwrap();
     let refused = r.receive(&old, &registry(), ME, HEARTBEAT).unwrap_err();
     assert_eq!(refused.code, Code::StaleGeneration);
     let mut reflected = page(4, 8, 8, Vec::new());
-    reflected.origin = ME.into();
+    reflected.origin = wire::parse_contract_id(ME, "origin").unwrap();
     assert_eq!(
         r.receive(&reflected, &registry(), ME, HEARTBEAT)
             .unwrap_err()
@@ -251,7 +252,7 @@ fn a_stale_or_foreign_page_is_refused_whole() {
         reason::SW_REPLICA_REFLECTED
     );
     let mut foreign = page(4, 8, 8, Vec::new());
-    foreign.origin = "dmn_01M6G4SN3EDVQ0Q013B4DMDYMX".into();
+    foreign.origin = wire::parse_contract_id("dmn_01M6G4SN3EDVQ0Q013B4DMDYMX", "origin").unwrap();
     assert_eq!(
         r.receive(&foreign, &registry(), ME, HEARTBEAT)
             .unwrap_err()
@@ -264,10 +265,7 @@ fn a_stale_or_foreign_page_is_refused_whole() {
             READ,
             entry(seq, OP, "note", json!({"by": "example@mac", "text": "y"})),
         );
-        f.resource = Some(ResourceGeneration {
-            id: "fake/int-1".into(),
-            generation,
-        });
+        f.resource = Some(wire::resource_generation("fake/int-1", generation));
         f
     };
     r.receive(
@@ -317,9 +315,9 @@ fn a_page_out_of_order_or_an_expired_cursor_starts_a_new_snapshot() {
         }
     );
     assert_eq!(rows(&r), ["int-1"], "the rows held stay shown");
-    let stray = SnapshotPage {
-        origin: B.into(),
-        epoch: 2,
+    let stray = ReplicationSnapshot {
+        origin: wire::parse_contract_id(B, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
         seq: 30,
         offset: 3,
@@ -364,9 +362,9 @@ fn a_tombstone_applies_to_the_journal_held() {
             json!({"replaced": {"from": 3, "through": 3, "entries": 1}, "restarts": 0}),
         ),
     );
-    resnapshot.tombstone = Some(Tombstone {
-        from: 3,
-        through: 3,
+    resnapshot.tombstone = Some(sw_contract::Tombstone {
+        from: wire::nonzero_u64(3, "from").unwrap(),
+        through: wire::nonzero_u64(3, "through").unwrap(),
         kept: Vec::new(),
     });
     r.receive(&page(3, 4, 4, vec![resnapshot]), &registry(), ME, HEARTBEAT)
@@ -423,9 +421,9 @@ fn a_tombstone_applies_to_the_proxied_index() {
     // The owner's compaction deleted the reads at 3 and 4 and appended its resnapshot.
     let replaced = json!({"replaced": {"from": 3, "through": 4, "entries": 2}, "restarts": 0});
     let mut resnapshot = frame(2, FACTS, entry(5, PROXIED, "resnapshot", replaced));
-    resnapshot.tombstone = Some(Tombstone {
-        from: 3,
-        through: 4,
+    resnapshot.tombstone = Some(sw_contract::Tombstone {
+        from: wire::nonzero_u64(3, "from").unwrap(),
+        through: wire::nonzero_u64(4, "through").unwrap(),
         kept: Vec::new(),
     });
     r.receive(&page(4, 5, 5, vec![resnapshot]), &registry(), ME, HEARTBEAT)
@@ -436,9 +434,9 @@ fn a_tombstone_applies_to_the_proxied_index() {
     // leaves nothing of the Operation in the index.
     let replaced = json!({"replaced": {"from": 1, "through": 6, "entries": 4}, "restarts": 0});
     let mut gone = frame(2, FACTS, entry(7, PROXIED, "resnapshot", replaced));
-    gone.tombstone = Some(Tombstone {
-        from: 1,
-        through: 6,
+    gone.tombstone = Some(sw_contract::Tombstone {
+        from: wire::nonzero_u64(1, "from").unwrap(),
+        through: wire::nonzero_u64(6, "through").unwrap(),
         kept: Vec::new(),
     });
     let seen = json!({"by": "example@mac", "text": "seen"});

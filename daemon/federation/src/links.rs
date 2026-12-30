@@ -32,7 +32,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 use crate::Federation;
-use crate::client::{GREETING_TIMEOUT, PeerError};
+use crate::client::GREETING_TIMEOUT;
 #[cfg(test)]
 use crate::links_row::row;
 use crate::links_row::row_with_sync;
@@ -559,9 +559,10 @@ impl Exchange {
 /// Uses a persistent [`JoinSet`] so one slow or stalled peer never blocks healthy peers or
 /// wake notifications.
 pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver<bool>) {
-    let Ok(node) = federation.node().cloned() else {
+    if !federation.has_transport_seam() {
         return;
-    };
+    }
+    let node = federation.node().ok().cloned();
     federation.replicas.load();
     federation.replicas.prune_expired(federation.now()).await;
     let mut last_peers_gen: Option<u64> = None;
@@ -596,8 +597,15 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
             let daemon_id = peer.daemon.clone();
             let handle = greetings.spawn(async move {
                 let outcome = match Exchange::of(&peer) {
-                    Exchange::Replicate => crate::sync::replicate(&federation, &node, &peer).await,
-                    Exchange::Greet => greeting(&federation, &node, &peer)
+                    Exchange::Replicate => {
+                        crate::sync::replicate(&federation, node.as_ref(), &peer).await
+                    }
+                    Exchange::Greet => crate::transport_registry::greet_peer(
+                        &federation,
+                        node.as_ref(),
+                        &peer,
+                        GREETING_TIMEOUT,
+                    )
                         .await
                         .map(|a| (a, SyncState::Current))
                         .map_err(|e| {
@@ -652,49 +660,6 @@ pub(crate) async fn greet(federation: Arc<Federation>, mut stop: watch::Receiver
             }
         }
     }
-}
-
-/// One greeting of `peer`: its hello at its advertised endpoint, or its enrolled name,
-/// answered by its enrolled node as the enrolled daemon.
-async fn greeting(
-    federation: &Federation,
-    node: &crate::Node,
-    peer: &Peer,
-) -> Result<Answer, String> {
-    let address = crate::sync::address_of(peer).map_err(|e| e.message)?;
-    let own = federation
-        .daemon()
-        .map_err(|e| e.message)?
-        .info()
-        .id
-        .to_string();
-    let hello = node
-        .client
-        .hello(&address, Some(&own), GREETING_TIMEOUT)
-        .await
-        .map_err(|e: PeerError| e.to_string())?;
-    if hello.identity.node != peer.node {
-        return Err(format!(
-            "{address} was answered by tailscale:{}, not the enrolled tailscale:{}",
-            hello.identity.node, peer.node
-        ));
-    }
-    if hello.claim.daemon.to_string() != peer.daemon {
-        return Err(format!(
-            "{address} answered as {}, not the enrolled {}",
-            *hello.claim.daemon, peer.daemon
-        ));
-    }
-    let meta = hello.meta();
-    let _ = meta.hlc.as_ref().map(|h| federation.receive_hlc(h));
-    Ok(Answer {
-        at: federation.now(),
-        epoch: hello.claim.epoch.get(),
-        build: hello.claim.build,
-        api: Some((hello.claim.api.min, hello.claim.api.max)),
-        heartbeat_at: hello.claim.heartbeat_at,
-        meta,
-    })
 }
 
 #[cfg(test)]

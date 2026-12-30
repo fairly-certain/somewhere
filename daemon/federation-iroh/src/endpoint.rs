@@ -1,33 +1,21 @@
-//! Sovereign `iroh 1.6.0` endpoint construction and hybrid post-quantum TLS 1.3 policy.
+//! Sovereign `iroh 1.6.0` endpoint configuration delegated to [`sw_sovereign`].
 //!
-//! Endpoints are constructed strictly from [`iroh::endpoint::Builder::empty`] — never
-//! `presets::N0` or `presets::N0DisableRelay` — guaranteeing zero DNS discovery to
-//! `dns.iroh.link`, zero public `*.relay.iroh.network` relays, `portmapper` disabled,
-//! `X25519MLKEM768` preferred first in `rustls` (`aws-lc-rs`, zero `ring`), TLS 1.3 only,
-//! and 0-RTT disabled (`max_tls_tickets(0)` + server-side early-data rejection).
+//! Keeps the carrier-facing types ([`IrohRelayPolicy`], [`SovereignEndpointConfig`],
+//! [`EndpointConfigError`], [`build_sovereign_endpoint`]) backwards-compatible while all
+//! sovereignty checks, relay validation, hybrid PQ `X25519MLKEM768` provider setup,
+//! `Builder::empty()` endpoint construction, and `0600` key persistence live in `sw-sovereign`.
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{
-    Builder, Endpoint, EndpointHooks, NetReportConfig, PortmapperConfig, QuicTransportConfig,
-    VarInt,
-};
-use iroh::{RelayMap, RelayMode, RelayUrl, SecretKey};
-use rustls::crypto::CryptoProvider;
-use rustls::crypto::aws_lc_rs::{self, kx_group};
+use iroh::endpoint::{Endpoint, EndpointHooks};
+use iroh::{RelayMode, RelayUrl, SecretKey};
+use sw_sovereign::{EndpointSpec, RelayPolicy, SovereignError, build_endpoint};
+
+pub use sw_sovereign::{FORBIDDEN_PUBLIC_N0_SUFFIXES, is_public_n0_domain, pq_crypto_provider};
 
 use crate::{ALL_ALPNS, ALPN_SW_CLIENT_V1, ALPN_SW_HELLO_V1, ALPN_SW_PEERS_V1};
-
-/// Public n0 domains refused by default under [`IrohRelayPolicy::Custom`].
-const FORBIDDEN_PUBLIC_N0_SUFFIXES: &[&str] = &[
-    "relay.iroh.network",
-    "iroh.network",
-    "iroh.link",
-    "n0.computer",
-];
 
 /// Default per-connection QUIC bidirectional stream ceiling.
 pub const DEFAULT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
@@ -45,23 +33,46 @@ pub enum IrohRelayPolicy {
     Custom(Vec<RelayUrl>),
 }
 
+impl From<IrohRelayPolicy> for RelayPolicy {
+    fn from(policy: IrohRelayPolicy) -> Self {
+        match policy {
+            IrohRelayPolicy::Disabled => Self::Disabled,
+            IrohRelayPolicy::Custom(urls) => {
+                Self::Custom(urls.into_iter().map(|u| u.to_string()).collect())
+            }
+        }
+    }
+}
+
+impl From<&IrohRelayPolicy> for RelayPolicy {
+    fn from(policy: &IrohRelayPolicy) -> Self {
+        match policy {
+            IrohRelayPolicy::Disabled => Self::Disabled,
+            IrohRelayPolicy::Custom(urls) => {
+                Self::Custom(urls.iter().map(ToString::to_string).collect())
+            }
+        }
+    }
+}
+
 impl IrohRelayPolicy {
     /// Parses a comma-separated list of custom relay URLs (`Disabled` when empty).
     pub fn parse_custom_list(raw: &str) -> Result<Self, EndpointConfigError> {
-        let mut urls = Vec::new();
-        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let url: RelayUrl = part
-                .parse()
-                .map_err(|e| EndpointConfigError::InvalidRelayUrl {
-                    url: part.to_owned(),
-                    message: format!("{e}"),
-                })?;
-            urls.push(url);
-        }
-        if urls.is_empty() {
-            Ok(Self::Disabled)
-        } else {
-            Ok(Self::Custom(urls))
+        match RelayPolicy::parse_custom_list(raw) {
+            RelayPolicy::Disabled => Ok(Self::Disabled),
+            RelayPolicy::Custom(raw_urls) => {
+                let mut urls = Vec::with_capacity(raw_urls.len());
+                for part in raw_urls {
+                    let url: RelayUrl =
+                        part.parse()
+                            .map_err(|e| EndpointConfigError::InvalidRelayUrl {
+                                url: part,
+                                message: format!("{e}"),
+                            })?;
+                    urls.push(url);
+                }
+                Ok(Self::Custom(urls))
+            }
         }
     }
 
@@ -82,74 +93,14 @@ impl IrohRelayPolicy {
         allow_insecure_loopback: bool,
         admission_token: Option<&str>,
     ) -> Result<RelayMode, EndpointConfigError> {
-        match self {
-            Self::Disabled => Ok(RelayMode::Disabled),
-            Self::Custom(urls) => {
-                if urls.is_empty() {
-                    return Err(EndpointConfigError::EmptyCustomRelays);
-                }
-                for url in urls {
-                    validate_relay_url(url, allow_public_n0_override, allow_insecure_loopback)?;
-                }
-                let map = RelayMap::from_iter(urls.iter().cloned());
-                Ok(RelayMode::Custom(match admission_token {
-                    Some(token) if !token.trim().is_empty() => map.with_auth_token(token.trim()),
-                    _ => map,
-                }))
-            }
-        }
+        RelayPolicy::from(self)
+            .into_relay_mode(
+                allow_public_n0_override,
+                allow_insecure_loopback,
+                admission_token,
+            )
+            .map_err(EndpointConfigError::from)
     }
-}
-
-/// Returns `true` if `host` belongs to a public n0 relay or discovery domain.
-#[must_use]
-pub fn is_public_n0_domain(host: &str) -> bool {
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    FORBIDDEN_PUBLIC_N0_SUFFIXES.iter().any(|suffix| {
-        normalized == *suffix
-            || normalized
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-fn validate_relay_url(
-    url: &RelayUrl,
-    allow_public_n0_override: bool,
-    allow_insecure_loopback: bool,
-) -> Result<(), EndpointConfigError> {
-    let scheme = url.scheme();
-    let host = url
-        .host_str()
-        .ok_or_else(|| EndpointConfigError::InvalidRelayUrl {
-            url: url.to_string(),
-            message: "relay URL must include a host".into(),
-        })?;
-    match scheme {
-        "https" => {}
-        "http" if allow_insecure_loopback && is_loopback_host(host) => {}
-        other => {
-            return Err(EndpointConfigError::InvalidRelayUrl {
-                url: url.to_string(),
-                message: format!("relay URL must use https (got {other:?})"),
-            });
-        }
-    }
-    if !allow_public_n0_override && is_public_n0_domain(host) {
-        return Err(EndpointConfigError::PublicN0RelayForbidden {
-            url: url.to_string(),
-            host: host.to_owned(),
-        });
-    }
-    Ok(())
 }
 
 /// Configuration for building a sovereign `iroh 1.6.0` endpoint.
@@ -261,41 +212,35 @@ pub enum EndpointConfigError {
         "refused public n0 relay URL {url:?} (host {host:?}): configure an operator-owned relay or disable relays"
     )]
     PublicN0RelayForbidden { url: String, host: String },
+    #[error("relay admission token must be a non-empty header-safe ASCII token")]
+    InvalidAdmissionToken,
     #[error("invalid UDP bind address {addr}: {message}")]
     InvalidBindAddr { addr: SocketAddr, message: String },
     #[error("failed to bind sovereign iroh endpoint: {0}")]
     Bind(String),
 }
 
-/// Builds the `rustls` `aws-lc-rs` [`CryptoProvider`] with hybrid post-quantum
-/// **`X25519MLKEM768` first** in `kx_groups` (independent of `rustls` crate features).
-///
-/// When `pq_only` is `false`, classical TLS 1.3 groups remain as fallback for custom
-/// operator HTTPS relay connections while `iroh <-> iroh` handshakes always negotiate
-/// `X25519MLKEM768`.
-#[must_use]
-pub fn pq_crypto_provider(pq_only: bool) -> Arc<CryptoProvider> {
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = if pq_only {
-        vec![kx_group::X25519MLKEM768]
-    } else {
-        vec![
-            kx_group::X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ]
-    };
-    Arc::new(provider)
+impl From<SovereignError> for EndpointConfigError {
+    fn from(err: SovereignError) -> Self {
+        match err {
+            SovereignError::EmptyCustomRelays => Self::EmptyCustomRelays,
+            SovereignError::InvalidRelayUrl { url, message } => {
+                Self::InvalidRelayUrl { url, message }
+            }
+            SovereignError::PublicN0RelayForbidden { url, host } => {
+                Self::PublicN0RelayForbidden { url, host }
+            }
+            SovereignError::InvalidAdmissionToken => Self::InvalidAdmissionToken,
+            SovereignError::InvalidBindAddr { addr, message } => {
+                Self::InvalidBindAddr { addr, message }
+            }
+            SovereignError::Bind(msg) => Self::Bind(msg),
+            other => Self::Bind(other.to_string()),
+        }
+    }
 }
 
-/// Constructs and binds a sovereign `iroh 1.6.0` [`Endpoint`] strictly from
-/// [`Builder::empty`], enforcing:
-/// - zero public n0 relays or DNS discovery (`clear_address_lookup`),
-/// - `PortmapperConfig::Disabled`,
-/// - `max_tls_tickets(0)` (0-RTT disabled on outgoing connections),
-/// - `aws-lc-rs` with `X25519MLKEM768` first in `kx_groups` (TLS 1.3 only),
-/// - unidirectional streams disabled (`max_concurrent_uni_streams = 0`).
+/// Constructs and binds a sovereign `iroh 1.6.0` [`Endpoint`] via [`sw_sovereign::build_endpoint`].
 pub async fn build_sovereign_endpoint<H>(
     config: SovereignEndpointConfig,
     hooks: Option<H>,
@@ -303,90 +248,30 @@ pub async fn build_sovereign_endpoint<H>(
 where
     H: EndpointHooks + 'static,
 {
-    let relay_mode = config.relay_policy.into_relay_mode_with_token(
-        config.allow_public_n0_override,
-        config.allow_insecure_loopback_relay,
-        config.relay_admission_token.as_deref(),
-    )?;
-    let has_custom_relay = matches!(config.relay_policy, IrohRelayPolicy::Custom(_));
-
-    let mut transport_builder = QuicTransportConfig::builder()
-        .max_concurrent_bidi_streams(VarInt::from_u32(config.max_concurrent_bidi_streams))
-        .max_concurrent_uni_streams(VarInt::from_u32(0));
-    if let Some(keep_alive) = config.keep_alive_interval {
-        transport_builder = transport_builder.keep_alive_interval(keep_alive);
-    }
-    let transport_config = transport_builder.build();
-
-    let mut net_report = NetReportConfig::default();
-    net_report.captive_portal_check = false;
-    net_report.https_probes = has_custom_relay;
-
-    // Start strictly from Builder::empty() — never presets::N0 or N0DisableRelay.
-    // 0-RTT disabled: max_tls_tickets(0) prevents storing resumption tickets, and the
-    // server accept loop never calls Accepting::into_0rtt() and rejects RecvStream::is_0rtt().
-    let mut builder = Builder::empty()
-        .clear_address_lookup()
-        .portmapper_config(PortmapperConfig::Disabled)
-        .net_report_config(net_report)
-        .max_tls_tickets(0)
-        .crypto_provider(pq_crypto_provider(config.require_pq_only))
-        .relay_mode(relay_mode)
-        .transport_config(transport_config)
-        .alpns(config.alpns);
-
-    if let Some(secret_key) = config.secret_key {
-        builder = builder.secret_key(secret_key);
-    }
-    if !config.bind_addrs.is_empty() {
-        builder = builder.clear_ip_transports();
-        for addr in config.bind_addrs {
-            builder =
-                builder
-                    .bind_addr(addr)
-                    .map_err(|e| EndpointConfigError::InvalidBindAddr {
-                        addr,
-                        message: e.to_string(),
-                    })?;
-        }
-    }
-    if let Some(hooks) = hooks {
-        builder = builder.hooks(hooks);
-    }
-
-    builder
-        .bind()
+    let spec = EndpointSpec {
+        secret_key: config.secret_key.unwrap_or_else(SecretKey::generate),
+        relay: config.relay_policy.into(),
+        admission_token: config.relay_admission_token,
+        bind_addrs: config.bind_addrs,
+        max_bidi_streams: config.max_concurrent_bidi_streams,
+        keep_alive: config.keep_alive_interval,
+        require_pq_only: config.require_pq_only,
+        allow_public_n0: config.allow_public_n0_override,
+        allow_insecure_loopback: config.allow_insecure_loopback_relay,
+        alpns: config.alpns,
+    };
+    build_endpoint(spec, hooks)
         .await
-        .map_err(|e| EndpointConfigError::Bind(e.to_string()))
+        .map_err(EndpointConfigError::from)
 }
 
 /// Loads a persisted 32-byte Ed25519 `iroh` [`SecretKey`] from `path`, or generates and
-/// persists a new key with `0600` permissions if `path` does not exist yet.
+/// persists a new key with `0600` permissions via [`sw_sovereign::load_or_create_secret_key`].
 pub fn load_or_create_secret_key(path: &Path) -> std::io::Result<SecretKey> {
-    if path.exists() {
-        let bytes = std::fs::read(path)?;
-        let raw: [u8; 32] = bytes.try_into().map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("iroh key file {} must be exactly 32 bytes", path.display()),
-            )
-        })?;
-        return Ok(SecretKey::from_bytes(&raw));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let key = SecretKey::generate();
-    use std::io::Write as _;
-    let mut file = sw_store::durable::create_private(path)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    file.write_all(&key.to_bytes())?;
-    file.sync_all()?;
-    if let Some(parent) = path.parent() {
-        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort folder sync after key file fsync
-        let _ = sw_store::durable::sync_folder(parent);
-    }
-    Ok(key)
+    sw_sovereign::load_or_create_secret_key(path).map_err(|err| match err {
+        SovereignError::SecretKeyIo { source, .. } => source,
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other),
+    })
 }
 
 #[cfg(test)]

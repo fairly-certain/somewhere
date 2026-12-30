@@ -13,7 +13,7 @@ use crate::peers::{Peer, Role};
 use crate::replica::Replica;
 use crate::sync::Replicas;
 use crate::view_cache::CatalogueCache;
-use crate::wire::{Frame, Page, SnapshotPage};
+use crate::wire;
 
 pub(super) const ME: &str = "dmn_01M6FYH37WM416B4G08RYAJBBG";
 pub(super) const HEARTBEAT: &str = "kernel.daemon.heartbeat.v1";
@@ -67,17 +67,21 @@ pub(super) fn make_entry(seq: u64, op: &str, kind: &str, ts: Timestamp, members:
     Entry::from_json(value).unwrap()
 }
 
-pub(super) fn make_frame(origin: &str, epoch: u64, capability: &str, entry: Entry) -> Frame {
-    Frame {
-        origin: origin.to_owned(),
+pub(super) fn make_frame(
+    origin: &str,
+    epoch: u64,
+    capability: &str,
+    entry: Entry,
+) -> sw_contract::ReplicationFrame {
+    wire::frame_from_entry(
+        origin,
         epoch,
-        seq: entry.seq.get(),
-        operation: entry.operation,
-        capability: CapabilityName::new(capability).unwrap(),
-        resource: None,
-        tombstone: None,
-        entry,
-    }
+        &CapabilityName::new(capability).unwrap(),
+        None,
+        None,
+        &entry,
+    )
+    .unwrap()
 }
 
 pub(super) fn machine_rows(origin_idx: usize, count: usize, extra_state: &str) -> Vec<Value> {
@@ -107,7 +111,7 @@ pub(super) fn inventory_frames(
     seq: u64,
     ts: Timestamp,
     machines: Vec<Value>,
-) -> Vec<Frame> {
+) -> Vec<sw_contract::ReplicationFrame> {
     let digest = format!("sha256:{}", "0".repeat(64));
     vec![
         make_frame(
@@ -172,13 +176,13 @@ pub(super) fn snapshot_for(
     origin_idx: usize,
     rows_per_replica: usize,
     ts: Timestamp,
-) -> SnapshotPage {
+) -> sw_contract::ReplicationSnapshot {
     let empty = ReplicaFold::new([machines_decl()]);
     let registry = RegistryBuilder::new(1).build().unwrap();
     let mut tmp = Replica::new(origin, empty.clone());
-    let init = SnapshotPage {
-        origin: origin.to_owned(),
-        epoch: 2,
+    let init = sw_contract::ReplicationSnapshot {
+        origin: wire::parse_contract_id(origin, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
         seq: 0,
         offset: 0,
@@ -198,9 +202,9 @@ pub(super) fn snapshot_for(
         machine_rows(origin_idx, rows_per_replica, "stopped"),
     );
     tmp.receive(
-        &Page {
-            origin: origin.to_owned(),
-            epoch: 2,
+        &sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             after: 0,
             through: 4,
@@ -225,16 +229,22 @@ pub(super) fn snapshot_for(
             json!({"state": "succeeded", "artifacts": []}),
         ),
     );
-    SnapshotPage {
-        origin: origin.to_owned(),
-        epoch: 2,
+    let views = tmp
+        .fold()
+        .states()
+        .iter()
+        .map(|s| wire::view_state_to_wire(s).unwrap())
+        .collect();
+    sw_contract::ReplicationSnapshot {
+        origin: wire::parse_contract_id(origin, "origin").unwrap(),
+        epoch: wire::nonzero_u64(2, "epoch").unwrap(),
         build: "dev".into(),
         seq: 5,
         offset: 0,
         next: 0,
         total: 2,
         generations: Vec::new(),
-        views: tmp.fold().states(),
+        views,
         frames: vec![beat],
         artifacts: Vec::new(),
     }
@@ -430,9 +440,9 @@ fn paged_machines_scan_100_replicas_x_100_rows_serves_all_pages_from_one_merge()
         inventory_frames(updated_origin, &op_id(20_042), 6, at(101), updated_machines);
     replicas.apply_page_for_test(
         updated_origin,
-        &Page {
-            origin: updated_origin.clone(),
-            epoch: 2,
+        &sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(updated_origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             after: 5,
             through: 9,

@@ -728,7 +728,7 @@ async fn s7_1_peer_claim_v2_hrw_server_updates_replication_and_blob_relay() {
             .await
             .expect("authority snapshot");
         let next = snap.next;
-        snap_seq = Some(snap.seq);
+        snap_seq = Some(u64::try_from(snap.seq).expect("non-negative snapshot seq"));
         cat.federation.replicas.apply_snapshot_for_test(
             &auth_id,
             snap,

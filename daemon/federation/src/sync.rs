@@ -28,7 +28,7 @@ use crate::sync_endpoints::{check_peer_identity, unreachable};
 use crate::{Federation, Node};
 
 mod exchange;
-pub(crate) use exchange::{exchange, replicate};
+pub(crate) use exchange::replicate;
 
 /// A page's byte budget as a catalogue asks for it.
 pub const BYTES: usize = 256 << 10;
@@ -380,7 +380,7 @@ impl Replicas {
     pub fn apply_snapshot_for_test(
         &self,
         origin: &str,
-        page: crate::wire::SnapshotPage,
+        page: sw_contract::ReplicationSnapshot,
         empty: &ReplicaFold,
         me: &str,
         heartbeat: &str,
@@ -399,7 +399,7 @@ impl Replicas {
     pub fn apply_page_for_test(
         &self,
         origin: &str,
-        page: &crate::wire::Page,
+        page: &sw_contract::ReplicationPage,
         registry: &sw_kernel::Registry,
         me: &str,
         heartbeat: &str,
@@ -474,7 +474,7 @@ mod tests {
     use sw_kernel::{CapabilityName, Entry, FoldSpec, RegistryBuilder, ViewDecl};
 
     use super::*;
-    use crate::wire::{Frame, Page, SnapshotPage};
+    use crate::wire;
 
     const ME: &str = "dmn_01M6FYH37WM416B4G08RYAJBBG";
     const HEARTBEAT: &str = "kernel.daemon.heartbeat.v1";
@@ -512,20 +512,14 @@ mod tests {
         seq: u64,
         names: &[&str],
         ts: Timestamp,
-    ) -> Vec<Frame> {
+    ) -> Vec<sw_contract::ReplicationFrame> {
         let machines: Vec<Value> = names
             .iter()
             .map(|n| json!({"name": n, "status": "running"}))
             .collect();
-        let make_frame = |entry: Entry| Frame {
-            origin: origin.to_owned(),
-            epoch: 2,
-            seq: entry.seq.get(),
-            operation: entry.operation,
-            capability: CapabilityName::new(READ).unwrap(),
-            resource: None,
-            tombstone: None,
-            entry,
+        let cap = CapabilityName::new(READ).unwrap();
+        let make_frame = |entry: Entry| {
+            wire::frame_from_entry(origin, 2, &cap, None, None, &entry).unwrap()
         };
         vec![
             make_frame(make_entry(
@@ -579,9 +573,9 @@ mod tests {
         let origin = "dmn_01M6G4SN3EDVQ0Q013B4DM0001".to_owned();
 
         // Baseline snapshot committed at cursor 4.
-        let init = SnapshotPage {
-            origin: origin.clone(),
-            epoch: 2,
+        let init = sw_contract::ReplicationSnapshot {
+            origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             seq: 0,
             offset: 0,
@@ -593,9 +587,9 @@ mod tests {
             artifacts: Vec::new(),
         };
         replicas.apply_snapshot_for_test(&origin, init, &empty, ME, HEARTBEAT);
-        let base_page = Page {
-            origin: origin.clone(),
-            epoch: 2,
+        let base_page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             after: 0,
             through: 4,
@@ -614,9 +608,9 @@ mod tests {
         assert_eq!(replicas.store_writes(), 1);
 
         // Apply older update (cursor 10, machine "old").
-        let old_page = Page {
-            origin: origin.clone(),
-            epoch: 2,
+        let old_page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             after: 4,
             through: 10,
@@ -672,9 +666,9 @@ mod tests {
 
         // While task A is blocked before committing delta A, apply newer update (cursor 20,
         // machine "new") and poll task B directly to `Pending` on `persist_lock`.
-        let new_page = Page {
-            origin: origin.clone(),
-            epoch: 2,
+        let new_page = sw_contract::ReplicationPage {
+            origin: wire::parse_contract_id(&origin, "origin").unwrap(),
+            epoch: wire::nonzero_u64(2, "epoch").unwrap(),
             build: "dev".into(),
             after: 10,
             through: 20,

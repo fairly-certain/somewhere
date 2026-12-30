@@ -24,11 +24,12 @@ use sw_client_core::transport::{
 };
 use sw_client_core::{Core, CoreConfig};
 
+use sw_client_core::http::RequestSigner;
 use sw_client_core::seat_auth::{ControllerKey, TAILNET_EXPORTER_LABEL};
 use sw_client_core::{HostClock, SystemClock};
 
 use crate::config::{RemoteError, pq_crypto_provider};
-use crate::tailnet_bind::{RequestBinder, TailnetBinding, leaf_spki_der};
+use crate::tailnet_bind::{TailnetBinding, TailnetRequestSigner, leaf_spki_der};
 
 /// Maps an [`io::Error`] into `sw-client-core`'s UniFFI [`StreamError`].
 pub(crate) fn io_to_stream_error(err: io::Error) -> StreamError {
@@ -330,14 +331,14 @@ impl DirectHttpsConnector {
 /// Active TLS stream over a blocking [`TcpStream`] implementing [`ClientStream`].
 pub struct DirectHttpsStream {
     inner: StreamOwned<ClientConnection, TcpStream>,
-    binder: Option<RequestBinder>,
+    signer: Option<TailnetRequestSigner>,
 }
 
 impl std::fmt::Debug for DirectHttpsStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectHttpsStream")
             .field("peer_addr", &self.inner.sock.peer_addr().ok())
-            .field("tailnet_bound", &self.binder.is_some())
+            .field("tailnet_bound", &self.signer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -350,14 +351,7 @@ impl Read for DirectHttpsStream {
 
 impl Write for DirectHttpsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match &mut self.binder {
-            None => self.inner.write(buf),
-            Some(binder) => {
-                let wire = binder.feed(buf)?;
-                self.inner.write_all(&wire)?;
-                Ok(buf.len())
-            }
-        }
+        self.inner.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -379,6 +373,10 @@ impl ClientStream for DirectHttpsStream {
         Ok(Interrupter::new(move || {
             let _ = clone.shutdown(Shutdown::Both);
         }))
+    }
+
+    fn request_signer(&self) -> Option<&dyn RequestSigner> {
+        self.signer.as_ref().map(|s| s as &dyn RequestSigner)
     }
 }
 
@@ -416,7 +414,7 @@ impl StreamConnector for DirectHttpsConnector {
         while conn.is_handshaking() {
             conn.complete_io(&mut tcp)?;
         }
-        let binder = match &self.binding {
+        let signer = match &self.binding {
             None => None,
             Some(binding) => {
                 if conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
@@ -428,12 +426,12 @@ impl StreamConnector for DirectHttpsConnector {
                 let exporter = conn
                     .export_keying_material([0u8; 32], TAILNET_EXPORTER_LABEL, None)
                     .map_err(io::Error::other)?;
-                Some(RequestBinder::new(binding.clone(), exporter))
+                Some(TailnetRequestSigner::new(binding.clone(), exporter))
             }
         };
         Ok(Box::new(DirectHttpsStream {
             inner: StreamOwned::new(conn, tcp),
-            binder,
+            signer,
         }))
     }
 

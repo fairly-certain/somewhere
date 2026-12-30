@@ -19,7 +19,6 @@ pub struct Flags {
     pub config: Option<PathBuf>,
     pub no_schedules: bool,
     pub tailnet: bool,
-    pub rebuild_catalogue: bool,
     pub check_store: bool,
     /// The store is a copy taken from another daemon, restored as a new incarnation that
     /// writes nothing until a person establishes its exclusive ownership (durability
@@ -77,7 +76,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>, harness: bool) -> Result<
             }
             Long("no-schedules") => flags.no_schedules = true,
             Long("tailnet") => flags.tailnet = true,
-            Long("rebuild-catalogue") => flags.rebuild_catalogue = true,
             Long("check-store") => flags.check_store = true,
             Long("restore") => flags.restore = true,
             Long("restore-from") => {

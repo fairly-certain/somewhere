@@ -12,7 +12,6 @@
 //! The transport's enrolment guard still looks the proven key up on every request, so a
 //! revoked controller is refused on its very next request.
 
-use std::convert::Infallible;
 use std::net::SocketAddr;
 
 use axum::Router;
@@ -20,16 +19,10 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use hyper::body::Incoming as HyperIncoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use sw_federation::tailnet_clients::{SpkiResolver, UnixNow, verify_client_binding};
 use sw_kernel::{Code, Reason, Refusal};
 use sw_transport::devices_seat::SEAT_REDEEM_PATH;
-use tokio::sync::watch;
 
-use crate::io::QuicBiStream;
 use crate::router::call_axum;
 
 /// The carrier name a P-256 controller's `iroh` evidence carries.
@@ -86,33 +79,5 @@ pub(crate) async fn serve_p256_request(
             call_axum(remote_client_router, req).await
         }
         Err((reason, message)) => refuse(reason, message),
-    }
-}
-
-/// Serves one `sw-client/1` stream of a connection whose endpoint is not itself enrolled.
-pub(crate) async fn serve_p256_client_http_stream(
-    io: QuicBiStream,
-    remote_addr: Option<SocketAddr>,
-    exporter: Option<[u8; 32]>,
-    mode: P256ClientMode,
-    remote_client_router: Router,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let svc = service_fn(move |req: Request<HyperIncoming>| {
-        let mode = mode.clone();
-        let router = remote_client_router.clone();
-        async move {
-            let req = req.map(Body::new);
-            Ok::<Response, Infallible>(
-                serve_p256_request(req, exporter, remote_addr, &mode, router).await,
-            )
-        }
-    });
-    let conn = http1::Builder::new()
-        .keep_alive(true)
-        .serve_connection(TokioIo::new(io), svc);
-    tokio::select! {
-        _ = conn => {}
-        _ = cancel_rx.wait_for(|c| *c) => {}
     }
 }

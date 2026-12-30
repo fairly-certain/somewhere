@@ -6,15 +6,18 @@ use std::task::{Context, Poll};
 
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Full-duplex `AsyncRead + AsyncWrite` wrapper over an `iroh` QUIC `(SendStream, RecvStream)`
-/// pair, with optional pre-read prefix bytes replayed before reading from `recv`.
+/// pair, with optional pre-read prefix bytes replayed before reading from `recv` and an optional
+/// per-peer quota permit held for the stream's full lifetime (including across HTTP upgrades).
 #[derive(Debug)]
 pub struct QuicBiStream {
     send: SendStream,
     recv: RecvStream,
     prefix: Vec<u8>,
     prefix_offset: usize,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl QuicBiStream {
@@ -26,6 +29,7 @@ impl QuicBiStream {
             recv,
             prefix: Vec::new(),
             prefix_offset: 0,
+            _permit: None,
         }
     }
 
@@ -37,7 +41,16 @@ impl QuicBiStream {
             recv,
             prefix,
             prefix_offset: 0,
+            _permit: None,
         }
+    }
+
+    /// Attaches a per-peer quota permit so it remains held even after Hyper transfers this
+    /// stream into an `Upgrade: sw-tcp` [`hyper::upgrade::Upgraded`] handle.
+    #[must_use]
+    pub fn with_permit(mut self, permit: OwnedSemaphorePermit) -> Self {
+        self._permit = Some(permit);
+        self
     }
 
     /// Consumes the wrapper and returns its underlying `(SendStream, RecvStream)`.

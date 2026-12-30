@@ -21,6 +21,11 @@ use crate::replica::{Replica, ReplicaArtifacts, Stored};
 
 mod write;
 
+/// Transparent wrapper storing a kernel [`sw_kernel::Entry`] in its contract row form.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(super) struct StoredRow(#[serde(with = "crate::wire::row")] pub(super) sw_kernel::Entry);
+
 const ORIGINS: RecordType = RecordType {
     name: "origins",
     ddl: "CREATE TABLE origins (origin TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;",
@@ -206,8 +211,8 @@ impl Replicas {
                         tx.prepare("SELECT body FROM journals WHERE origin = ?1")?;
                     let rows = statement.query_map([&origin], |r| r.get::<_, String>(0))?;
                     for body in rows {
-                        if let Ok(entries) = serde_json::from_str::<Vec<crate::wire::Row>>(&body?) {
-                            for crate::wire::Row(entry) in entries {
+                        if let Ok(entries) = serde_json::from_str::<Vec<StoredRow>>(&body?) {
+                            for StoredRow(entry) in entries {
                                 fold.hold(entry);
                             }
                         }
@@ -224,11 +229,11 @@ impl Replicas {
                         let (operation, body) = row?;
                         if let (Ok(operation), Ok(entries)) = (
                             operation.parse::<OperationId>(),
-                            serde_json::from_str::<Vec<crate::wire::Row>>(&body),
+                            serde_json::from_str::<Vec<StoredRow>>(&body),
                         ) {
                             proxied.restore(
                                 operation,
-                                entries.into_iter().map(|crate::wire::Row(e)| e).collect(),
+                                entries.into_iter().map(|StoredRow(e)| e).collect(),
                             );
                         }
                     }

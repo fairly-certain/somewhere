@@ -1599,9 +1599,9 @@ fn test_pair_answers_an_expired_cursor_with_gone_and_a_paged_snapshot() {
 }
 
 #[test]
-fn test_rebuild_catalogue_rebuilds_each_authority_and_verifies_it() {
+fn test_startup_resnapshot_recovery_rebuilds_lost_catalogue() {
     let Some(mut p) = Pair::try_start_sides(
-        "pair-rebuild-catalogue",
+        "pair-startup-resnapshot",
         PairSide::default(),
         PairSide {
             config: pair_fake("int-9299"),
@@ -1619,49 +1619,24 @@ fn test_rebuild_catalogue_rebuilds_each_authority_and_verifies_it() {
         |row, _| row.get("owner").and_then(Value::as_str) == Some(id_b.as_str()),
     );
     p.a.kill();
-    let out = p.a.run_stopped(&["--rebuild-catalogue"]);
-    assert!(
-        out.success(),
-        "forged --rebuild-catalogue: {}",
-        out.combined()
-    );
-    #[derive(Deserialize)]
-    struct Report {
-        seconds: f64,
-        authorities: Vec<AuthorityReport>,
+    let replicas_db = p.a.store.with_extension("replicas.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let path = format!("{}{suffix}", replicas_db.display());
+        let _ = std::fs::remove_file(path);
     }
-    #[derive(Deserialize)]
-    struct AuthorityReport {
-        origin: String,
-        seq: i64,
-        last: i64,
-        #[serde(default)]
-        folds: BTreeMap<String, String>,
-        verified: bool,
-    }
-    let report: Report = serde_json::from_str(&out.stdout)
-        .unwrap_or_else(|e| panic!("the rebuild's report: {e}\n{}", out.stdout));
-    assert_eq!(
-        report.authorities.len(),
-        1,
-        "the rebuild's report: {}",
-        out.stdout
-    );
-    let v = &report.authorities[0];
-    assert!(
-        v.origin == id_b
-            && v.verified
-            && v.seq == v.last
-            && v.folds.get("machines").is_some_and(|s| !s.is_empty())
-            && report.seconds > 0.0,
-        "the rebuild did not verify B: {}",
-        out.stdout
+    let started = monotonic_elapsed();
+    p.a.restart();
+    wait_machine(
+        &p.a,
+        "fake/int-9299",
+        Duration::from_secs(20),
+        "automatically resnapshotted on startup",
+        |row, _| row.get("owner").and_then(Value::as_str) == Some(id_b.as_str()),
     );
     eprintln!(
-        "the rebuild of {} took {:.3} s and verified {} = {}",
-        v.origin, report.seconds, v.seq, v.last
+        "automatic startup resnapshot of {id_b} took {:.3} s",
+        monotonic_elapsed().saturating_sub(started).as_secs_f64()
     );
-    p.a.restart();
     let view = catalogue(&p.a);
     let row = machine_row(&view, "fake/int-9299");
     assert!(
@@ -1669,7 +1644,7 @@ fn test_rebuild_catalogue_rebuilds_each_authority_and_verifies_it() {
             .and_then(|r| r.get("owner"))
             .and_then(Value::as_str)
             == Some(id_b.as_str()),
-        "A's restart does not show B's rows from its rebuilt replica: {row:?}"
+        "A's startup resnapshot does not show B's rows: {row:?}"
     );
 }
 

@@ -503,22 +503,27 @@ impl Federation {
         Ok(out)
     }
 
-    /// Queries an enrolled remote peer's Plugged-In seat status over Tailscale.
+    /// Queries an enrolled remote peer's Plugged-In seat status over any registered
+    /// [`sw_peer_transport::PeerTransport`] or Tailscale fallback.
     pub async fn peer_seat_status(&self, owner: &str) -> Result<Value, EffectError> {
         let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
-        let node = self.node()?;
-        let answer = node
-            .client
-            .seat_get(
-                &address,
-                &claim,
-                "/v1/peers/seat/status",
-                SEAT_STATUS_TIMEOUT,
-            )
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        verify_peer_identity(owner, &peer, &answer.identity.node)?;
-        Ok(answer.body.get("seat").cloned().unwrap_or(answer.body))
+        let body = if let Some(tx) = self.peer_transport_for(owner).await {
+            crate::transport_registry::verify_transport_identity(&peer, tx.identity())?;
+            crate::transport_client::TransportPeerClient::new(tx)
+                .with_claim(claim)
+                .seat_get("/v1/peers/seat/status", SEAT_STATUS_TIMEOUT)
+                .await?
+        } else {
+            let answer = self
+                .node()?
+                .client
+                .seat_get(&address, &claim, "/v1/peers/seat/status", SEAT_STATUS_TIMEOUT)
+                .await
+                .map_err(|e| peer_error_to_effect(owner, e))?;
+            verify_peer_identity(owner, &peer, &answer.identity.node)?;
+            answer.body
+        };
+        Ok(body.get("seat").cloned().unwrap_or(body))
     }
 
     /// The host's `tailscaled` status now, with its peers when `peers` is set: the route
@@ -572,6 +577,32 @@ impl Federation {
             .await
     }
 
+    async fn seat_post_answer(
+        &self,
+        owner: &str,
+        path: &str,
+        payload: &Value,
+        limit: Duration,
+    ) -> Result<(Value, std::net::IpAddr), EffectError> {
+        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
+        if let Some(tx) = self.peer_transport_for(owner).await {
+            crate::transport_registry::verify_transport_identity(&peer, tx.identity())?;
+            let body = crate::transport_client::TransportPeerClient::new(tx)
+                .with_claim(claim)
+                .seat_post(path, payload, limit)
+                .await?;
+            return Ok((body, std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        }
+        let (answer, remote_ip) = self
+            .node()?
+            .client
+            .seat_post_with_remote(&address, &claim, path, payload, limit)
+            .await
+            .map_err(|e| peer_error_to_effect(owner, e))?;
+        verify_peer_identity(owner, &peer, &answer.identity.node)?;
+        Ok((answer.body, remote_ip))
+    }
+
     /// [`Self::peer_seat_offer`], asking the receiver to switch the session's direction when
     /// `switch_direction` is set; an older receiver ignores the ask.
     pub async fn peer_seat_offer_with_switch(
@@ -581,8 +612,6 @@ impl Federation {
         modifier_policy: &str,
         switch_direction: bool,
     ) -> Result<PeerSeatAnswer, EffectError> {
-        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
-        let node = self.node()?;
         let mut payload = json!({
             "offer": offer,
             "modifier_policy": modifier_policy,
@@ -590,20 +619,11 @@ impl Federation {
         if switch_direction {
             payload["switch_direction"] = Value::Bool(true);
         }
-        let (answer, remote_ip) = node
-            .client
-            .seat_post_with_remote(
-                &address,
-                &claim,
-                "/v1/peers/seat/offer",
-                &payload,
-                SEAT_OFFER_TIMEOUT,
-            )
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        verify_peer_identity(owner, &peer, &answer.identity.node)?;
+        let (body, remote_ip) = self
+            .seat_post_answer(owner, "/v1/peers/seat/offer", &payload, SEAT_OFFER_TIMEOUT)
+            .await?;
         Ok(PeerSeatAnswer {
-            answer: answer.body.get("answer").cloned().unwrap_or(answer.body),
+            answer: body.get("answer").cloned().unwrap_or(body),
             remote_ip,
         })
     }
@@ -614,41 +634,31 @@ impl Federation {
         owner: &str,
         session_id: Option<&str>,
     ) -> Result<Value, EffectError> {
-        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
-        let node = self.node()?;
         let payload = json!({ "session_id": session_id });
-        let answer = node
-            .client
-            .seat_post(
-                &address,
-                &claim,
-                "/v1/peers/seat/stop",
-                &payload,
-                SEAT_STOP_TIMEOUT,
-            )
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        verify_peer_identity(owner, &peer, &answer.identity.node)?;
-        Ok(answer.body.get("result").cloned().unwrap_or(answer.body))
+        let (body, _) = self
+            .seat_post_answer(owner, "/v1/peers/seat/stop", &payload, SEAT_STOP_TIMEOUT)
+            .await?;
+        Ok(body.get("result").cloned().unwrap_or(body))
     }
 
-    /// Sends an ephemeral `ScreenShareOffer` to an enrolled remote peer over Tailscale and
-    /// returns its `ScreenShareAnswer` paired with the WhoIs-verified remote Tailscale IP.
+    /// Sends an ephemeral `ScreenShareOffer` to an enrolled remote peer and returns its
+    /// `ScreenShareAnswer` paired with any WhoIs-verified remote IP.
     pub async fn peer_seat_screen_offer(
         &self,
         owner: &str,
         offer: Value,
     ) -> Result<PeerSeatAnswer, EffectError> {
-        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
-        let node = self.node()?;
-        let (answer, remote_ip) = node
-            .client
-            .seat_screen_offer(&address, &claim, offer)
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        verify_peer_identity(owner, &peer, &answer.identity.node)?;
+        let payload = json!({ "offer": offer });
+        let (body, remote_ip) = self
+            .seat_post_answer(
+                owner,
+                "/v1/peers/seat/screen/offer",
+                &payload,
+                SEAT_OFFER_TIMEOUT,
+            )
+            .await?;
         Ok(PeerSeatAnswer {
-            answer: answer.body.get("answer").cloned().unwrap_or(answer.body),
+            answer: body.get("answer").cloned().unwrap_or(body),
             remote_ip,
         })
     }
@@ -659,15 +669,16 @@ impl Federation {
         owner: &str,
         session_id: Option<&str>,
     ) -> Result<Value, EffectError> {
-        let (peer, address, claim) = self.enrolled_seat_target(owner).await?;
-        let node = self.node()?;
-        let answer = node
-            .client
-            .seat_screen_stop(&address, &claim, session_id)
-            .await
-            .map_err(|e| peer_error_to_effect(owner, e))?;
-        verify_peer_identity(owner, &peer, &answer.identity.node)?;
-        Ok(answer.body.get("result").cloned().unwrap_or(answer.body))
+        let payload = json!({ "session_id": session_id });
+        let (body, _) = self
+            .seat_post_answer(
+                owner,
+                "/v1/peers/seat/screen/stop",
+                &payload,
+                SEAT_STOP_TIMEOUT,
+            )
+            .await?;
+        Ok(body.get("result").cloned().unwrap_or(body))
     }
 }
 

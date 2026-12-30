@@ -4786,6 +4786,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sw-client-core",
+ "sw-sovereign",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5343,6 +5344,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "bytes",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -5359,6 +5361,7 @@ dependencies = [
  "sw-contract",
  "sw-core",
  "sw-kernel",
+ "sw-peer-transport",
  "sw-store",
  "sw-transport",
  "tempfile",
@@ -5390,6 +5393,8 @@ dependencies = [
  "sw-core",
  "sw-federation",
  "sw-kernel",
+ "sw-peer-transport",
+ "sw-sovereign",
  "sw-store",
  "sw-transport",
  "tempfile",
@@ -5739,6 +5744,16 @@ name = "sw-names"
 version = "0.2.0"
 
 [[package]]
+name = "sw-peer-transport"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "http",
+ "sw-kernel-types",
+ "tokio",
+]
+
+[[package]]
 name = "sw-policy"
 version = "0.2.0"
 dependencies = [
@@ -5927,6 +5942,17 @@ dependencies = [
  "sw-kernel-types",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "sw-sovereign"
+version = "0.2.0"
+dependencies = [
+ "iroh",
+ "rustls",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
