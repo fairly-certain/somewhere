@@ -26,7 +26,7 @@ pub enum ContextIdError {
 /// The restricted character set (no `:`, `/`, whitespace, or uppercase) guarantees that
 /// `ctx:<context>/<suffix>` is injective and unambiguous against unprefixed default keys.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct ContextId(String);
+pub struct ContextId(sw_ident::ContextId);
 
 impl ContextId {
     /// The canonical default Context spelling.
@@ -42,45 +42,33 @@ impl ContextId {
 
     /// Returns the default Context (`"default"`).
     pub fn default_context() -> Self {
-        Self(Self::DEFAULT_STR.to_owned())
+        Self(sw_ident::ContextId::default_context())
     }
 
     /// Returns `true` when this is the default Context (`"default"`).
     pub fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT_STR
+        self.0.is_default()
     }
 
     /// Returns the underlying Context identifier string.
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// Scopes `suffix` under this Context: unchanged for `"default"`, or
     /// `ctx:<context>/<suffix>` for any non-default Context.
     pub fn scoped(&self, suffix: &str) -> String {
-        if self.is_default() {
-            suffix.to_owned()
-        } else {
-            format!("ctx:{}/{suffix}", self.0)
-        }
+        self.0.scoped(suffix)
     }
 
-    fn validate(raw: &str) -> Result<(), ContextIdError> {
-        let bytes = raw.as_bytes();
-        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
-            return Err(ContextIdError::Empty);
-        };
-        if bytes.len() > Self::MAX_LEN {
-            return Err(ContextIdError::TooLong { len: bytes.len() });
+    fn map_err(err: sw_ident::ContextIdError) -> ContextIdError {
+        match err {
+            sw_ident::ContextIdError::Empty => ContextIdError::Empty,
+            sw_ident::ContextIdError::TooLong { len } => ContextIdError::TooLong { len },
+            sw_ident::ContextIdError::InvalidCharacters { value } => {
+                ContextIdError::InvalidCharacters { value }
+            }
         }
-        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        let valid_body = bytes.iter().all(|&b| is_alnum(b) || b == b'-');
-        if !is_alnum(first) || !is_alnum(last) || !valid_body {
-            return Err(ContextIdError::InvalidCharacters {
-                value: raw.to_owned(),
-            });
-        }
-        Ok(())
     }
 }
 
@@ -92,13 +80,13 @@ impl Default for ContextId {
 
 impl fmt::Display for ContextId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
 impl AsRef<str> for ContextId {
     fn as_ref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
@@ -114,8 +102,9 @@ impl TryFrom<&str> for ContextId {
     type Error = ContextIdError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::validate(value)?;
-        Ok(Self(value.to_owned()))
+        sw_ident::ContextId::try_from(value)
+            .map(Self)
+            .map_err(Self::map_err)
     }
 }
 
@@ -123,14 +112,15 @@ impl TryFrom<String> for ContextId {
     type Error = ContextIdError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::validate(&value)?;
-        Ok(Self(value))
+        sw_ident::ContextId::try_from(value)
+            .map(Self)
+            .map_err(Self::map_err)
     }
 }
 
 impl Serialize for ContextId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -140,6 +130,8 @@ impl<'de> Deserialize<'de> for ContextId {
         Self::try_from(raw).map_err(serde::de::Error::custom)
     }
 }
+
+const _: () = assert!(ContextId::MAX_LEN == sw_ident::ContextId::MAX_LEN);
 
 #[cfg(test)]
 mod tests {

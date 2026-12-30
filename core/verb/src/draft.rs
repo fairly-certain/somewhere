@@ -16,7 +16,7 @@ use sw_kernel_types::{
     ChildOnly, Compensation, Composite, Effect, Execute, FollowUpDecl, HistoryOf,
     InterruptedHistory, Interruption, InvalidCapability, LeaseDecl, Pin, Principal,
     QualifiedBulkhead, Reconcilable, RecoveryDecl, Recurrence, RegistryError, ResourceAt,
-    RestartLimit, Retention, SchemaDoc, WhenBusy,
+    RestartLimit, Retention, SchemaDoc, TriggerScope, WhenBusy,
 };
 
 use crate::adapter::Typed;
@@ -53,6 +53,7 @@ pub struct Options {
     pub timeout: SignedDuration,
     pub schedule: Option<Recurrence>,
     pub triggered_by: Vec<CapabilityName>,
+    pub trigger_scope: TriggerScope,
     pub follow_up: Option<FollowUpDecl>,
     pub evidence: bool,
     pub fixed_resources: Vec<String>,
@@ -91,6 +92,7 @@ impl Default for Options {
             timeout: SignedDuration::from_mins(10),
             schedule: None,
             triggered_by: Vec::new(),
+            trigger_scope: TriggerScope::AnyContext,
             follow_up: None,
             evidence: false,
             fixed_resources: Vec::new(),
@@ -162,6 +164,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         timeout,
         schedule,
         triggered_by,
+        trigger_scope,
         follow_up,
         evidence,
         fixed_resources,
@@ -202,7 +205,7 @@ fn declaration(fixed: Fixed, options: Options) -> CapabilityDecl {
         timeout,
         schedule,
         triggered_by,
-        trigger_scope: sw_kernel_types::TriggerScope::AnyContext,
+        trigger_scope,
         follow_up,
         evidence,
         describe,

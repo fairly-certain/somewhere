@@ -98,10 +98,6 @@ pub fn slot_key(context: &ContextId, slot: &str) -> String {
     }
 }
 
-fn is_valid_context_ident(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.bytes().any(|b| matches!(b, b'/' | b':' | b'\0'))
-}
-
 /// Derives an injective slot key from `(context, machine, slot, isolation)`.
 /// Non-`Process` isolations reuse [`slot_key`]; `Isolation::Process` scopes by `machine`
 /// (`host:<machine>:<slot>` or `ctx:<context>:host:<machine>:<slot>`) so machines sharing a host
@@ -112,7 +108,7 @@ pub fn scoped_slot_key(
     slot: &str,
     isolation: sw_compute::Isolation,
 ) -> Result<String, EffectError> {
-    if !context.is_default() && !is_valid_context_ident(context.as_str()) {
+    if !context.is_default() && context.as_str().parse::<sw_ident::ContextId>().is_err() {
         return Err(refused(
             reason::SW_MACHINE_NAME_INVALID,
             format!("invalid context identifier {:?}", context.as_str()),

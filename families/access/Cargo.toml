@@ -17,6 +17,7 @@ planted = []
 base64.workspace = true
 sw-compose = { path = "../../core/compose" }
 sw-compute = { path = "../../core/compute" }
+sw-ident = { path = "../../core/ident" }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-verb = { path = "../../core/verb" }
 jiff.workspace = true

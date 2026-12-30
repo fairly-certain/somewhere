@@ -230,3 +230,48 @@ fn peer_claim_v2_n_minus_1_and_n_plus_1_compat() -> Result<()> {
     ensure!(ahead.node_role == Some(sw_contract::NodeRole::Server));
     Ok(())
 }
+
+#[test]
+fn n_plus_1_unknown_members_are_recorded() -> Result<()> {
+    let index = read_index()?;
+    let mut checked = 0usize;
+    for entry in index.fixtures.iter().filter(|e| e.tier == "n_plus_1") {
+        // Feature-gate rejection fixtures test required_host_features rather than unknown fields.
+        if entry.expect_error_reason.as_deref() == Some("SW_MANIFEST_FEATURE_UNSUPPORTED") {
+            continue;
+        }
+        let path = compat_dir().join(&entry.file);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let raw: Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let (ignored, captured_extra) = match entry.schema.as_str() {
+            "View" => {
+                let (view, ignored) = decode_collect_ignored::<sw_contract::View>(raw)?;
+                (ignored, !view.extra.is_empty())
+            }
+            "Operation" => (
+                decode_collect_ignored::<sw_contract::Operation>(raw)?.1,
+                false,
+            ),
+            "ErrorResponse" => (
+                decode_collect_ignored::<sw_contract::ErrorResponse>(raw)?.1,
+                false,
+            ),
+            "Health" => (decode_collect_ignored::<sw_contract::Health>(raw)?.1, false),
+            "BundleManifest" => (
+                decode_collect_ignored::<sw_contract::BundleManifest>(raw)?.1,
+                false,
+            ),
+            other => bail!("unsupported schema {other:?} in {}", entry.file),
+        };
+        ensure!(
+            !ignored.is_empty() || captured_extra,
+            "n_plus_1 fixture {} recorded zero unknown members (ignored={ignored:?}, extra={captured_extra})",
+            entry.file
+        );
+        checked += 1;
+    }
+    ensure!(checked > 0, "no n_plus_1 fixtures checked");
+    Ok(())
+}

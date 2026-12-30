@@ -25,6 +25,7 @@ sw-client-core = { path = "../core" }
 sw-config = { path = "../../core/config" }
 sw-contract = { path = "../../core/contract" }
 sw-digest = { path = "../../core/digest" }
+sw-ident = { path = "../../core/ident" }
 sw-names = { path = "../../core/names" }
 tempfile.workspace = true
 thiserror.workspace = true

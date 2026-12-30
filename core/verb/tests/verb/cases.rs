@@ -369,6 +369,19 @@ fn the_declaration_snapshot_shows_each_option_the_schema_snapshot_does_not() {
     assert!(plain.get("redact").is_none());
     let redacted = of(|o| o.redact = Some(sw_kernel::ArgumentsRedact(std::sync::Arc::new(|_| {}))));
     assert_eq!(redacted["redact"], json!(true));
+
+    assert!(plain.get("trigger_scope").is_none());
+    let same_ctx_decl = complete(
+        declare(Touch, "touches")
+            .options(|o| o.trigger_scope = sw_kernel::TriggerScope::SameContext),
+    )
+    .expect("a declaration");
+    assert_eq!(
+        same_ctx_decl.trigger_scope,
+        sw_kernel::TriggerScope::SameContext
+    );
+    let same_ctx_snap = declaration(&same_ctx_decl);
+    assert_eq!(same_ctx_snap["trigger_scope"], json!("SameContext"));
 }
 
 /// A verb declared on `touches` whose instance is the argument `/instance`, and whose run

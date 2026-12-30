@@ -2,7 +2,6 @@
 //! `destinations`, `contexts`, and GCP integration identifiers).
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -11,32 +10,9 @@ use super::types::Config;
 use super::types_ext::{BundleDesiredConfig, ContextConfig, DestinationOverride};
 use crate::error::{CliError, CliResult};
 
-fn valid_context_name_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9-]{0,62}$").unwrap_or_else(|_| unreachable!()))
-}
-
 fn destination_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-z0-9-.]{1,32}$").unwrap_or_else(|_| unreachable!()))
-}
-
-fn dns_label_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-            .unwrap_or_else(|_| unreachable!())
-    })
-}
-
-fn all_digits_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9]+$").unwrap_or_else(|_| unreachable!()))
-}
-
-fn hex_literal_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^0[xX][0-9a-fA-F]+$").unwrap_or_else(|_| unreachable!()))
 }
 
 fn fail(msg: impl Into<String>) -> CliError {
@@ -47,9 +23,11 @@ fn check(ok: bool, msg: &str) -> CliResult<()> {
     if ok { Ok(()) } else { Err(fail(msg)) }
 }
 
-/// Returns true for valid context names (`^[a-z][a-z0-9-]{0,62}$`).
+/// Returns true for valid context names: a lowercase-starting [`sw_ident::ContextId`]
+/// (`[a-z]([a-z0-9-]*[a-z0-9])?`, at most 63 bytes).
 pub fn valid_context_name(name: &str) -> bool {
-    valid_context_name_re().is_match(name)
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.parse::<sw_ident::ContextId>().is_ok()
 }
 
 /// Returns true for safe single-`@` Google account emails.
@@ -160,10 +138,6 @@ fn valid_destination_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-fn is_numeric_or_hex_label(label: &str) -> bool {
-    all_digits_re().is_match(label) || hex_literal_re().is_match(label)
-}
-
 fn is_plain_destination_path(path: &str) -> bool {
     if !path.starts_with('/') || path.contains('\\') {
         return false;
@@ -213,28 +187,8 @@ pub fn valid_destination_base(raw: &str) -> Result<(), String> {
         ));
     }
     let host = authority.to_ascii_lowercase();
-    if host.len() > 253 || !host.contains('.') {
-        return Err("base must use a valid multi-label DNS hostname".to_owned());
-    }
-    if host.parse::<IpAddr>().is_ok() {
-        return Err("base must use a valid DNS hostname (no IP literals)".to_owned());
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    let label_re = dns_label_re();
-    let mut all_numeric = true;
-    for label in &labels {
-        if !label_re.is_match(label) {
-            return Err(format!(
-                "base host {host:?} contains invalid DNS label {label:?}"
-            ));
-        }
-        if !is_numeric_or_hex_label(label) {
-            all_numeric = false;
-        }
-    }
-    let last = labels.last().copied().unwrap_or("");
-    if is_numeric_or_hex_label(last) || all_numeric {
-        return Err("base must use a valid DNS hostname (no IP literals)".to_owned());
+    if !sw_ident::is_valid_dns_hostname(&host) {
+        return Err("base must use a valid multi-label DNS hostname (no IP literals)".to_owned());
     }
     if has_path && !is_plain_destination_path(&format!("/{path_suffix}")) {
         return Err(

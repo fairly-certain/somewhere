@@ -16,6 +16,7 @@ faults = []
 
 [dependencies]
 sw-digest = { path = "../../core/digest" }
+sw-ident = { path = "../ident" }
 jiff.workspace = true
 jsonschema.workspace = true
 rand.workspace = true

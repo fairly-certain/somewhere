@@ -1,0 +1,9 @@
+[
+  {
+    "version": 9,
+    "file": "openapi-v9.json",
+    "digest": "sha256:bf4f3f1f9e93d1ffd7f0d421c6f28e04109bc477fd0d3cbb3cef9a2af2fcc82c",
+    "commit": "2ae13143",
+    "tag": "baseline-v9"
+  }
+]

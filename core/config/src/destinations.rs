@@ -2,7 +2,6 @@
 //! `forge.yaml`), validated strictly at load time as plain `https://` DNS URLs.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -28,50 +27,6 @@ pub fn valid_destination_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-}
-
-fn is_valid_dns_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn is_hex_literal_label(label: &str) -> bool {
-    let lower = label.to_ascii_lowercase();
-    lower
-        .strip_prefix("0x")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn is_numeric_or_hex_label(label: &str) -> bool {
-    (!label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())) || is_hex_literal_label(label)
-}
-
-fn is_valid_dns_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.ends_with('.') || !host.contains('.') {
-        return false;
-    }
-    if host.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.iter().any(|l| !is_valid_dns_label(l)) {
-        return false;
-    }
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    if is_numeric_or_hex_label(tld) {
-        return false;
-    }
-    if labels.iter().all(|l| is_numeric_or_hex_label(l)) {
-        return false;
-    }
-    true
 }
 
 fn is_plain_path(path: &str) -> bool {
@@ -119,7 +74,7 @@ pub fn validate_destination_base(name: &str, raw: &str) -> Result<String, Config
         return Err(bad("must not have a trailing dot on the host"));
     }
     let host = authority.to_ascii_lowercase();
-    if !is_valid_dns_hostname(&host) {
+    if !sw_ident::is_valid_dns_hostname(&host) {
         return Err(bad("must use a valid DNS hostname (no IP literals)"));
     }
     let mut normalized = format!("https://{host}");

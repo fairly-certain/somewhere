@@ -56,7 +56,7 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         timeout,
         schedule,
         triggered_by,
-        trigger_scope: _,
+        trigger_scope,
         follow_up,
         evidence,
         describe,
@@ -115,6 +115,11 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         "recovery": debug(recovery),
     });
     // Printed only where a capability declares one, so every snapshot without one stands.
+    if *trigger_scope != sw_kernel_types::TriggerScope::AnyContext
+        && let Some(members) = row.as_object_mut()
+    {
+        members.insert("trigger_scope".into(), debug(trigger_scope));
+    }
     if admits.is_some()
         && let Some(members) = row.as_object_mut()
     {

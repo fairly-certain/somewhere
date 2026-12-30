@@ -482,6 +482,8 @@ impl From<Delegation> for WireDelegation {
     }
 }
 
+const _: () = assert!(IntentKey::MAX == sw_ident::IntentKey::MAX);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -407,12 +407,7 @@ impl Inner {
 /// An Intent key the daemon and a file name both take: 1 to 128 of letters, digits, `.`,
 /// `_` and `-`, starting with a letter or digit.
 pub fn valid_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 128
-        && key.as_bytes()[0].is_ascii_alphanumeric()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    sw_ident::IntentKey::new(key).is_ok()
 }
 
 /// The terminal Operation states.

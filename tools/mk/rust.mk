@@ -1,13 +1,16 @@
 # The Rust workspace's gates, the client core and guest agent, the app contract and the
 # generated skills. Included by root Makefile; recipes run at the repository root.
 
-.PHONY: contract contract-check compat-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
+.PHONY: contract contract-check contract-drift compat-check skills skills-check skills-registry names names-check swd-debug rust rust-fmt rust-clippy rust-test rust-test-slow-commits rust-sweep rust-power-loss rust-deny rust-boundary rust-contract-check rust-fuzz client-core guestd-rust
 
 # The app contract: contract/openapi.yaml generates Rust wire types and daemon routes.
 contract:
 	cargo run --quiet --locked -p sw-contract-gen
 
-contract-check: rust-contract-check
+contract-drift:
+	cargo build --locked --quiet -p sw-contract-guard && "$(TOOLS_CARGO_TARGET_DIR)/debug/sw-contract-guard" "$(CURDIR)" $(CONTRACT_GUARD_ARGS)
+
+contract-check: rust-contract-check contract-drift compat-check
 	cargo test --locked --quiet -p sw-kernel --test kernel -- registration_refuses_a_reconcilable_write_without_its_interrupted_history
 	cargo test --locked --quiet -p sw-family-machines -p sw-family-vpn --test family -- classes:: recovery::
 

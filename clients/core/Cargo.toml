@@ -26,6 +26,7 @@ fake-daemon = ["dep:serde-saphyr"]
 [dependencies]
 sw-contract = { path = "../../core/contract" }
 sw-digest = { path = "../../core/digest" }
+sw-ident = { path = "../../core/ident" }
 sw-names = { path = "../../core/names" }
 sw-store = { path = "../../core/store" }
 base64.workspace = true

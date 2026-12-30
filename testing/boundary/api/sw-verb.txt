@@ -108,6 +108,7 @@ sw_verb::Options.schedule: Option<Recurrence>
 sw_verb::Options.secret: bool
 sw_verb::Options.steerable: Vec<String>
 sw_verb::Options.timeout: SignedDuration
+sw_verb::Options.trigger_scope: TriggerScope
 sw_verb::Options.triggered_by: Vec<CapabilityName>
 sw_verb::Options.when_busy: WhenBusy
 sw_verb::Options: impl Default for Options

@@ -15,12 +15,20 @@ pub fn is_all_contexts_view(name: &str) -> bool {
     )
 }
 
-/// Validates a Context identifier matching `sw_kernel::ContextId` syntax (`[a-z0-9][a-z0-9_-]{0,63}`).
+/// Validates a Context identifier using `sw-ident`'s canonical [`sw_ident::ContextId`] grammar
+/// (`[a-z0-9]([a-z0-9-]*[a-z0-9])?`, 1 to 63 ASCII bytes).
 pub fn valid_context_id(raw: &str) -> bool {
+    raw.parse::<sw_ident::ContextId>().is_ok()
+}
+
+/// Former permissive client grammar (`[a-z0-9][a-z0-9_-]{0,63}`), used only to emit a warning
+/// when rejecting values the daemon already refuses.
+fn legacy_permissive_context_id(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    !bytes.is_empty()
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && bytes.len() <= 64
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
@@ -30,15 +38,22 @@ fn parse_context_value(raw: Option<&str>) -> Result<Option<String>> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if !valid_context_id(trimmed) {
-        return Err(CoreError::Invalid {
-            detail: format!("invalid context {trimmed:?}: must match [a-z0-9][a-z0-9_-]{{0,63}}"),
-        });
-    }
-    if trimmed == "default" {
+    let parsed = trimmed.parse::<sw_ident::ContextId>().map_err(|err| {
+        if legacy_permissive_context_id(trimmed) {
+            tracing::warn!(
+                context = %trimmed,
+                error = %err,
+                "context id matches legacy client grammar [a-z0-9][a-z0-9_-]{{0,63}} but is rejected by sw-ident ContextId"
+            );
+        }
+        CoreError::Invalid {
+            detail: format!("invalid context {trimmed:?}: {err}"),
+        }
+    })?;
+    if parsed.is_default() {
         Ok(None)
     } else {
-        Ok(Some(trimmed.to_string()))
+        Ok(Some(parsed.as_str().to_owned()))
     }
 }
 

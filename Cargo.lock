@@ -4690,6 +4690,7 @@ dependencies = [
  "sw-config",
  "sw-contract",
  "sw-digest",
+ "sw-ident",
  "sw-names",
  "tempfile",
  "thiserror 2.0.21",
@@ -4758,6 +4759,7 @@ dependencies = [
  "sw-client-core",
  "sw-contract",
  "sw-digest",
+ "sw-ident",
  "sw-names",
  "sw-store",
  "tempfile",
@@ -4839,6 +4841,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sw-digest",
+ "sw-ident",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
@@ -4907,6 +4910,19 @@ dependencies = [
  "serde_json",
  "syn 3.0.10",
  "typify",
+]
+
+[[package]]
+name = "sw-contract-guard"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sw-digest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -5010,6 +5026,7 @@ dependencies = [
  "sw-compose",
  "sw-compute",
  "sw-core",
+ "sw-ident",
  "sw-kernel",
  "sw-kernel-types",
  "sw-verb",
@@ -5118,6 +5135,7 @@ dependencies = [
  "sw-conditions",
  "sw-core",
  "sw-digest",
+ "sw-ident",
  "sw-kernel",
  "sw-kernel-types",
  "sw-names",
@@ -5370,6 +5388,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-ident"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sw-kernel"
 version = "0.2.0"
 dependencies = [
@@ -5399,6 +5425,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sw-digest",
+ "sw-ident",
  "thiserror 2.0.21",
  "ulid",
 ]

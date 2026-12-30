@@ -265,15 +265,11 @@ pub fn resolve_context_at_dir(
     "default".to_owned()
 }
 
-/// Returns true for valid context names (`^[a-z][a-z0-9-]{0,62}$`).
+/// Returns true for valid context names: a lowercase-starting [`sw_ident::ContextId`]
+/// (`[a-z]([a-z0-9-]*[a-z0-9])?`, at most 63 bytes).
 pub fn is_valid_context_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 63 || !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.parse::<sw_ident::ContextId>().is_ok()
 }
 
 /// Default state directory (`~/.local/state/somewhere`).

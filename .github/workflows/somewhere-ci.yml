@@ -17,12 +17,16 @@ on:
         required: false
         default: false
         type: boolean
-  # Only a release tag starts the run, so pushes to main and pull requests use no runner time.
-  # Run it by hand (workflow_dispatch) to check a commit before tagging it. A tag push has no
-  # base commit, so the changes job below runs every check. There is no path filter: a list here
-  # was a second classifier that missed the Rust workspace (the Rust crates, Cargo.toml, Cargo.lock,
-  # boundary.toml, fuzz) and other inputs the jobs check.
+  # Only a release tag starts the full run; pushes to main and pull requests run only the
+  # lightweight contract-drift job (zero swd or Go build). Run workflow_dispatch to check a
+  # commit before tagging it. A tag push has no base commit, so the changes job below runs
+  # every check. There is no path filter: a list here was a second classifier that missed the
+  # Rust workspace (the Rust crates, Cargo.toml, Cargo.lock, boundary.toml, fuzz) and other
+  # inputs the jobs check.
+  pull_request:
   push:
+    branches:
+      - main
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
@@ -66,12 +70,34 @@ jobs:
       - name: Quick checks
         run: make quick
 
+  # Fast contract, schema, and wire drift guard (O1-O13, C5, C6) plus codegen and compat checks.
+  # Runs on every PR and push to main with zero swd or Go build.
+  contract-drift:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: coreload-lite-4vcpu-8gb
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Pinned by commit: zizmor requires it for actions outside actions/*.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: mold@2.42.1
+          fallback: none
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+      - name: Contract drift and compatibility
+        env:
+          CONTRACT_GUARD_ARGS: --strict-git
+        run: make contract-drift rust-contract-check compat-check
+
   # forge-checks, the classifier of the local tiers, decides the scope (checktier.ChooseCI):
   # code=false when only documents changed, and mac=false only for documents or for Rust crates
   # with no code for macOS. A run by hand, and a tag push, which has no base commit,
   # run everything.
   changes:
-    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'Full'
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.suite == 'Full')
     runs-on: coreload-lite-4vcpu-8gb
     outputs:
       code: ${{ steps.scope.outputs.code || steps.base.outputs.code }}

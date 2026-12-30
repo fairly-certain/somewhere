@@ -1,53 +1,7 @@
 //! Strict `allowed_hosts` pattern validation and fail-closed runtime `base` override
 //! resolution for [`Destination`].
 
-use std::net::IpAddr;
-
 use crate::destination::{Destination, Invalid, plain_path};
-
-fn is_valid_dns_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn is_hex_literal_label(label: &str) -> bool {
-    let lower = label.to_ascii_lowercase();
-    lower
-        .strip_prefix("0x")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn is_numeric_or_hex_label(label: &str) -> bool {
-    (!label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())) || is_hex_literal_label(label)
-}
-
-fn is_valid_dns_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.ends_with('.') || !host.contains('.') {
-        return false;
-    }
-    if host.parse::<IpAddr>().is_ok() {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.iter().any(|l| !is_valid_dns_label(l)) {
-        return false;
-    }
-    let Some(tld) = labels.last() else {
-        return false;
-    };
-    if is_numeric_or_hex_label(tld) {
-        return false;
-    }
-    if labels.iter().all(|l| is_numeric_or_hex_label(l)) {
-        return false;
-    }
-    true
-}
 
 /// Validates and lowercases one `allowed_hosts` pattern: either an exact DNS hostname with
 /// at least one `.` or a single-prefix wildcard `*.<domain>` where `<domain>` has at least
@@ -65,14 +19,14 @@ pub(crate) fn validate_allowed_host_pattern(pattern: &str) -> Result<String, Str
     }
     let lower = pattern.to_ascii_lowercase();
     if let Some(suffix) = lower.strip_prefix("*.") {
-        if suffix.contains('*') || !is_valid_dns_hostname(suffix) {
+        if suffix.contains('*') || !sw_ident::is_valid_dns_hostname(suffix) {
             return Err(format!(
                 "allowed_hosts wildcard pattern {pattern:?} must be *.<domain> with at least one dot"
             ));
         }
         return Ok(format!("*.{suffix}"));
     }
-    if lower.contains('*') || !is_valid_dns_hostname(&lower) {
+    if lower.contains('*') || !sw_ident::is_valid_dns_hostname(&lower) {
         return Err(format!(
             "allowed_hosts pattern {pattern:?} must be a valid DNS hostname or *.<domain>"
         ));
@@ -85,7 +39,7 @@ fn host_matches_pattern(host: &str, pattern: &str) -> bool {
         let Some(prefix) = host.strip_suffix(&format!(".{suffix}")) else {
             return false;
         };
-        return !prefix.is_empty() && prefix.split('.').all(is_valid_dns_label);
+        return !prefix.is_empty() && prefix.split('.').all(sw_ident::is_valid_dns_label);
     }
     host == pattern
 }
@@ -136,7 +90,7 @@ pub(crate) fn validate_override_base(
         )));
     }
     let host = authority.to_ascii_lowercase();
-    if !is_valid_dns_hostname(&host) {
+    if !sw_ident::is_valid_dns_hostname(&host) {
         return Err(bad(format!(
             "runtime base {override_base:?} does not have a valid DNS hostname"
         )));

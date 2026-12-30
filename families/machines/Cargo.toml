@@ -12,6 +12,7 @@ sw-compose = { path = "../../core/compose" }
 sw-compute = { path = "../../core/compute" }
 sw-conditions = { path = "../../core/conditions" }
 sw-digest = { path = "../../core/digest" }
+sw-ident = { path = "../../core/ident" }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-names = { path = "../../core/names" }
 # A checkpoint export writes its files through forge_store::durable, so each sync and rename is

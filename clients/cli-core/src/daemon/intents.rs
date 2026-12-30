@@ -8,13 +8,7 @@ use crate::error::{CliError, CliResult};
 /// Returns true if `key` satisfies Somewhere's Intent key rules:
 /// 1..=128 ASCII letters, digits, `.`, `_`, or `-`, starting with an ASCII letter or digit.
 pub fn is_valid_intent_key(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    sw_ident::IntentKey::new(key).is_ok()
 }
 
 impl DaemonClient {
