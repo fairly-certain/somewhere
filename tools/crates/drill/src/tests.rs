@@ -593,13 +593,3 @@ fn helpers_awake_and_digest_and_capability_names() {
         "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
     );
 }
-
-#[test]
-fn entry_deserializes_sse_frame_without_epoch_or_seq() {
-    let raw = r#"{"kind":"result","operation":"op_123","at":"2026-11-11T09:00:00Z"}"#;
-    let entry: Entry = serde_json::from_str(raw).expect("decode SSE entry");
-    assert_eq!(entry.epoch, 0);
-    assert_eq!(entry.seq, 0);
-    assert_eq!(entry.kind, "result");
-    assert_eq!(entry.operation, "op_123");
-}

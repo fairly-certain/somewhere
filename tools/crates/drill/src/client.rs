@@ -15,7 +15,8 @@ use sw_client_core::sse::Parser as SseParser;
 use crate::DrillError;
 use crate::sha256::sha256_digest;
 use crate::types::{
-    Entry, Identity, Load, Pending, Read, Step, WAIT_CAPABILITY, WAIT_KEY, parse_cursor, settled,
+    Entry, Identity, Load, Pending, Position, Read, Step, WAIT_CAPABILITY, WAIT_KEY, parse_cursor,
+    settled,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -264,11 +265,8 @@ impl Client {
                     }
                     if let Some(frame) = parser.line(trimmed)
                         && let Some(id_str) = frame.id.as_deref()
-                        && let Ok(at) = parse_cursor(id_str)
-                        && let Ok(mut e) = serde_json::from_str::<Entry>(&frame.data)
+                        && let Some((_, e)) = decode_sse_entry(id_str, &frame.data)
                     {
-                        e.epoch = at.epoch;
-                        e.seq = at.seq;
                         entries.push(e);
                     }
                 }
@@ -328,11 +326,8 @@ impl Client {
                             return Err(DrillError::NotRetained);
                         }
                         if let Some(id_str) = frame.id.as_deref()
-                            && let Ok(at) = parse_cursor(id_str)
-                            && let Ok(mut e) = serde_json::from_str::<Entry>(&frame.data)
+                            && let Some((at, e)) = decode_sse_entry(id_str, &frame.data)
                         {
-                            e.epoch = at.epoch;
-                            e.seq = at.seq;
                             let done = at.seq >= end.seq;
                             entries.push(e);
                             if done {
@@ -356,6 +351,37 @@ fn cancel_schema_digest() -> String {
 
 fn map_http_error(path: &str, err: HttpError) -> DrillError {
     DrillError::Message(format!("GET {path}: {err}"))
+}
+
+#[derive(Deserialize)]
+struct SseEntry {
+    #[serde(default)]
+    epoch: i64,
+    #[serde(default)]
+    seq: i64,
+    kind: String,
+    #[serde(default)]
+    intent: String,
+    operation: String,
+    at: Timestamp,
+    #[serde(default)]
+    state: String,
+}
+
+pub(crate) fn decode_sse_entry(id_str: &str, data: &str) -> Option<(Position, Entry)> {
+    let at = parse_cursor(id_str).ok()?;
+    let raw: SseEntry = serde_json::from_str(data).ok()?;
+    let _ = (raw.epoch, raw.seq);
+    let entry = Entry {
+        epoch: at.epoch,
+        seq: at.seq,
+        kind: raw.kind,
+        intent: raw.intent,
+        operation: raw.operation,
+        at: raw.at,
+        state: raw.state,
+    };
+    Some((at, entry))
 }
 
 #[derive(Deserialize)]
@@ -466,4 +492,66 @@ struct InFlightRow {
     operation: String,
     since: Option<Timestamp>,
     budget_ends: Option<Timestamp>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::decode_sse_entry;
+    use crate::types::{Entry, Observation};
+
+    #[test]
+    fn sse_decoder_defaults_epoch_and_seq_while_persisted_entry_is_strict() {
+        let raw = r#"{"kind":"result","operation":"op_123","at":"2026-11-11T09:00:00Z"}"#;
+        let (pos, entry) = decode_sse_entry("dmn_A:3:42", raw).expect("decode SSE");
+        assert_eq!(pos.epoch, 3);
+        assert_eq!(pos.seq, 42);
+        assert_eq!(entry.epoch, 3);
+        assert_eq!(entry.seq, 42);
+        assert_eq!(entry.kind, "result");
+        assert_eq!(entry.operation, "op_123");
+
+        assert!(
+            decode_sse_entry(
+                "dmn_A:3:42",
+                r#"{"operation":"op_123","at":"2026-11-11T09:00:00Z"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            decode_sse_entry(
+                "dmn_A:3:42",
+                r#"{"kind":"result","at":"2026-11-11T09:00:00Z"}"#
+            )
+            .is_none()
+        );
+
+        for bad in [
+            r#"{"kind":"result","operation":"op_123","at":"2026-11-11T09:00:00Z"}"#,
+            r#"{"epoch":3,"kind":"result","operation":"op_123","at":"2026-11-11T09:00:00Z"}"#,
+            r#"{"epoch":3,"seq":42,"operation":"op_123","at":"2026-11-11T09:00:00Z"}"#,
+            r#"{"epoch":3,"seq":42,"kind":"result","at":"2026-11-11T09:00:00Z"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Entry>(bad).is_err(),
+                "persisted Entry accepted incomplete JSON: {bad}"
+            );
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal/drill/testdata/mac-restart-2026-11-12.json");
+        let raw_obs = fs::read(&path).expect("read mac-restart fixture");
+        for field in ["kind", "operation"] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&raw_obs).expect("parse fixture JSON");
+            let entry = value["journal"][0].as_object_mut().expect("journal[0]");
+            entry.remove(field);
+            assert!(
+                serde_json::from_value::<Observation>(value).is_err(),
+                "Observation accepted journal entry missing {field}"
+            );
+        }
+    }
 }

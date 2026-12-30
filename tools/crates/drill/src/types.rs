@@ -329,20 +329,16 @@ pub struct LogLine {
 /// One journal entry from `/v1/events` or `/v1/operations/{id}/events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    /// Serving epoch (populated from SSE `id:` when omitted in frame JSON).
-    #[serde(default)]
+    /// Serving epoch.
     pub epoch: i64,
-    /// Monotonic sequence number across epochs (populated from SSE `id:` when omitted in frame JSON).
-    #[serde(default)]
+    /// Monotonic sequence number across epochs.
     pub seq: i64,
     /// Entry kind.
-    #[serde(default)]
     pub kind: String,
     /// Optional intent classification (`"next-read"`, `"trigger"`, `"event"`, etc.).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub intent: String,
     /// Operation ID.
-    #[serde(default)]
     pub operation: String,
     /// Entry timestamp.
     pub at: Timestamp,
