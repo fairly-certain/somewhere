@@ -21,6 +21,7 @@ members = [
     "guest/sw-emu-bridge",
     "guest/guest-protocol",
     "testing/boundary",
+    "testing/gates",
     "testing/harness",
     "daemon/broker",
     "daemon/bundle",

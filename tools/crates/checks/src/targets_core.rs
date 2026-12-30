@@ -384,6 +384,14 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
                 ..empty_target()
             },
         ),
+        (
+            "sw-gates",
+            Target {
+                why: "the cut gates suite against the Rust swd",
+                gates: true,
+                ..empty_target()
+            },
+        ),
         ("sw-transport", empty_target()),
         (
             "sw-federation",

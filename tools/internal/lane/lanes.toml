@@ -109,6 +109,7 @@ paths = [
 
 [lanes.scenarios]
 paths = [
+    "testing/gates/",
     "testing/scenario/",
     "tools/internal/gates/",
     "docs/proposals/forge/core-platform/fixtures/",

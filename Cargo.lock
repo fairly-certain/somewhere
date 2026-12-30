@@ -5319,6 +5319,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-gates"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "rcgen",
+ "regex",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "signal-hook",
+ "sw-client-core",
+ "sw-contract",
+ "sw-names",
+ "sw-scorecard",
+ "sw-tools-core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "sw-guest-protocol"
 version = "0.2.0"
 

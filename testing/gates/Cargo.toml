@@ -1,0 +1,38 @@
+[package]
+name = "sw-gates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The cut gates suite against the Rust swd daemon: harness, fake tailnet Pair and Fleet, fake Firecracker runtime, P7 performance gates, pure kill-plan judges, and opt-in live Docker/Firecracker gates."
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "http1", "server"] }
+jiff.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sw-client-core = { path = "../../clients/core" }
+sw-contract = { path = "../../core/contract" }
+sw-names = { path = "../../core/names" }
+sw-scorecard = { path = "../../tools/crates/scorecard" }
+sw-tools-core = { path = "../../tools/crates/core" }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "time"] }
+signal-hook.workspace = true
+
+[lints]
+workspace = true
