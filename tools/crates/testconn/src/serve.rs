@@ -461,6 +461,24 @@ fn kill_self() -> ! {
     std::process::exit(137);
 }
 
+struct SharedErr<'a, 'b>(&'a Mutex<&'b mut (dyn Write + Send)>);
+
+impl Write for SharedErr<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut w) => w.write(buf),
+            Err(_) => Err(std::io::Error::other("stderr lock poisoned")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.lock() {
+            Ok(mut w) => w.flush(),
+            Err(_) => Err(std::io::Error::other("stderr lock poisoned")),
+        }
+    }
+}
+
 /// Runs the connector JSON-RPC protocol loop over `input` and `output` until EOF.
 pub fn run(
     input: &mut dyn Read,
@@ -477,7 +495,7 @@ pub fn run(
         sender: sender.clone(),
         cancels: Mutex::new(HashMap::new()),
     });
-    let err_sink = Arc::new(Mutex::new(err_out));
+    let err_sink = Mutex::new(err_out);
     let mut reader = FrameReader::new(input, 0);
 
     let loop_result: Result<(), TestConnError> = std::thread::scope(|scope| {
@@ -506,18 +524,11 @@ pub fn run(
                     let params = msg.params;
                     let srv = Arc::clone(&server);
                     let snd = sender.clone();
-                    let sink = Arc::clone(&err_sink);
+                    let sink = &err_sink;
                     scope.spawn(move || {
-                        let res = {
-                            let mut buf = Vec::new();
-                            let r = srv.handle_request(&method_owned, params, &mut buf);
-                            if !buf.is_empty()
-                                && let Ok(mut w) = sink.lock()
-                            {
-                                let _ = w.write_all(&buf);
-                            }
-                            r
-                        };
+                        let mut writer = SharedErr(sink);
+                        let res = srv.handle_request(&method_owned, params, &mut writer);
+                        let _ = writer.flush();
                         let reply = match res {
                             Ok(val) => Message {
                                 jsonrpc: "2.0".to_owned(),
