@@ -327,6 +327,18 @@ jobs:
         with:
           tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }},cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
           fallback: none
+      - name: Use tmpfs for SQLite test scratch space
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-tmpfs
+          if sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /tmp/ci-tmpfs 2>/dev/null; then
+            echo "TMPDIR=/tmp/ci-tmpfs" >> "${GITHUB_ENV}"
+          elif df -T /dev/shm | awk 'NR==2 {exit ($2 == "tmpfs" && $4 >= 1048576) ? 0 : 1}'; then
+            mkdir -p /dev/shm/ci-tmp && chmod 1777 /dev/shm/ci-tmp
+            echo "TMPDIR=/dev/shm/ci-tmp" >> "${GITHUB_ENV}"
+          else
+            echo "No tmpfs available; keeping TMPDIR=${TMPDIR}"
+          fi
       - name: Format
         run: make rust-fmt
       - name: Clippy
@@ -375,6 +387,18 @@ jobs:
         with:
           tool: cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
           fallback: none
+      - name: Use tmpfs for SQLite test scratch space
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-tmpfs
+          if sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /tmp/ci-tmpfs 2>/dev/null; then
+            echo "TMPDIR=/tmp/ci-tmpfs" >> "${GITHUB_ENV}"
+          elif df -T /dev/shm | awk 'NR==2 {exit ($2 == "tmpfs" && $4 >= 1048576) ? 0 : 1}'; then
+            mkdir -p /dev/shm/ci-tmp && chmod 1777 /dev/shm/ci-tmp
+            echo "TMPDIR=/dev/shm/ci-tmp" >> "${GITHUB_ENV}"
+          else
+            echo "No tmpfs available; keeping TMPDIR=${TMPDIR}"
+          fi
       - name: Crash sweep
         run: make rust-sweep
       - name: Power-loss sweep
@@ -416,6 +440,18 @@ jobs:
           cache-dependency-path: |
             runtime/go.sum
           cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
+      - name: Use tmpfs for SQLite test scratch space
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-tmpfs
+          if sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /tmp/ci-tmpfs 2>/dev/null; then
+            echo "TMPDIR=/tmp/ci-tmpfs" >> "${GITHUB_ENV}"
+          elif df -T /dev/shm | awk 'NR==2 {exit ($2 == "tmpfs" && $4 >= 1048576) ? 0 : 1}'; then
+            mkdir -p /dev/shm/ci-tmp && chmod 1777 /dev/shm/ci-tmp
+            echo "TMPDIR=/dev/shm/ci-tmp" >> "${GITHUB_ENV}"
+          else
+            echo "No tmpfs available; keeping TMPDIR=${TMPDIR}"
+          fi
       # The Go contract types and samples against the schemas, and the kernel's registration
       # rule: needs Go and the Rust toolchain.
       - name: Contract drift
