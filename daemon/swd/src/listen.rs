@@ -1,6 +1,8 @@
-//! `--foreground`: `forged` binds the socket itself, where no init system passes one. The
-//! socket's directory is made private, a socket another server still answers on is
-//! refused, a stale one is replaced, and the new one is the user's alone.
+//! `--foreground` and init socket activation: delegates to [`crate::activation::activated`]
+//! (systemd `LISTEN_FDS == 1` on Linux, clearing the `LISTEN_*` variables, and
+//! `launch_activate_socket` on macOS) and otherwise binds the socket itself. The socket's
+//! directory is made private, a socket another server still answers on is refused, a stale
+//! one is replaced, and the new one is the user's alone.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -10,6 +12,15 @@ use crate::SwdError;
 /// The longest Unix socket path every supported system accepts: macOS allows 103 bytes,
 /// Linux 107.
 pub const MAX_SOCKET_PATH: usize = 103;
+
+/// Adopts the init system's inherited listener via [`crate::activation::activated`] when
+/// present (leaving `path` untouched), and otherwise binds `path` directly via [`bind`].
+pub fn listen_or_bind(path: &Path) -> Result<std::os::unix::net::UnixListener, SwdError> {
+    if let Some(listener) = crate::activation::activated()? {
+        return Ok(listener);
+    }
+    bind(path)
+}
 
 /// Binds the socket at `path`.
 pub fn bind(path: &Path) -> Result<std::os::unix::net::UnixListener, SwdError> {
@@ -66,5 +77,45 @@ mod tests {
         assert_eq!(mode, 0o600);
         let long = dir.path().join("x".repeat(120));
         assert!(bind(&long).is_err());
+    }
+
+    #[test]
+    fn listen_or_bind_delegates_activation_and_rejects_multiple_fds() {
+        assert!(
+            !crate::activation::inherited(None, None, 42).unwrap(),
+            "no activation env means bind"
+        );
+        assert!(
+            !crate::activation::inherited(Some("41"), Some("1"), 42).unwrap(),
+            "pid mismatch means bind"
+        );
+        assert!(crate::activation::inherited(Some("42"), Some("1"), 42).unwrap());
+        assert!(
+            matches!(
+                crate::activation::inherited(Some("42"), Some("2"), 42),
+                Err(SwdError::Activation(_))
+            ),
+            "LISTEN_FDS > 1 must be refused with SwdError::Activation"
+        );
+    }
+
+    #[test]
+    fn listen_or_bind_falls_back_cleanly_on_pid_mismatch() {
+        let _forks = crate::FORKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir_in("/tmp")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let path = dir.path().join("fallback.sock");
+        // Verify the mismatch check directly without mutating process env in parallel tests.
+        let mismatched = (std::process::id().wrapping_add(1)).to_string();
+        assert!(
+            !crate::activation::inherited(Some(&mismatched), Some("1"), std::process::id())
+                .unwrap()
+        );
+        let listener = listen_or_bind(&path).unwrap();
+        assert!(path.exists());
+        drop(listener);
     }
 }

@@ -242,20 +242,9 @@ pub(crate) fn append_evidence(path: &Path, packet: &UpgradeEvidence) -> Result<(
     let mut line = serde_json::to_vec(packet).map_err(|e| e.to_string())?;
     line.push(b'\n');
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "atomic O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW (0600) single-write NDJSON append"
-    )]
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut file =
+        sw_compute::nofollow::open_private_write_nofollow(path, 0o600, true, true, false)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     let fmeta = file
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;

@@ -91,6 +91,7 @@ pub fn rename_atomic(_from: &Path, _to: &Path) -> CoreResult<()> {
 
 fn sync_parent_dir(dir: &Path) {
     if let Ok(handle) = File::open(dir) {
+        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort parent directory sync after atomic rename
         let _ = handle.sync_all();
     }
 }

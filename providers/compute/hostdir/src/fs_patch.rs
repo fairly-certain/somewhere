@@ -177,6 +177,7 @@ fn apply_patch_inner(
                         if request.fsync
                             && let Some(parent) = abs.parent()
                         {
+                            // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort parent directory sync after file removal
                             let _ = sw_store::durable::sync_folder(parent);
                         }
                         touched.push(rel.clone());

@@ -74,6 +74,7 @@ pub(super) fn invalidate_snapshot(path: &Path) {
         .open(path)
     {
         Ok(file) => {
+            // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort sync during fallback truncation of stale snapshot
             let _ = file.sync_all();
         }
         Err(trunc_err) => {
@@ -87,6 +88,7 @@ pub(super) fn invalidate_snapshot(path: &Path) {
                     .open(path)
                 {
                     Ok(file) => {
+                        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort sync during chmod-retry truncation of stale snapshot
                         let _ = file.sync_all();
                         return;
                     }

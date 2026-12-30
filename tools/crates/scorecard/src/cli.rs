@@ -11,11 +11,11 @@ use crate::check::{check, missing, retry, stale};
 use crate::known::{
     KNOWN_FAILURES_FILE, KnownFailures, findings_for, known_failures_beside, load_known_failures,
 };
-use crate::ratchet::ratchet;
 use crate::record::{
     Better, Cause, Status, Verdict, fmt_g, fmt_g_full, go_os, read_lines, throttle_notes,
 };
 use crate::thresholds::{Threshold, Thresholds, load_thresholds, write_thresholds};
+use crate::tighten::ratchet;
 
 const DEFAULT_THRESHOLDS: &str = "testdata/scorecard/thresholds.json";
 

@@ -27,6 +27,7 @@ mod devices_agent;
 mod devices_screen;
 mod hostdir_registrar;
 mod offload_artifacts;
+mod options;
 pub mod peer_transfer;
 mod policy;
 mod preview;
@@ -40,6 +41,7 @@ use bootstrap::{
     join_driver, out, owner_principal, place_export, protocol, rebuild_catalogue,
     spawn_memory_monitor,
 };
+pub use options::{CompositionOptions, Shipped};
 
 /// What a binary adds to the composition: the harness adds the fake kind, its clock and its
 /// control socket. Both binaries compose the configured instances and every family the same
@@ -220,16 +222,6 @@ pub trait Extras {
     fn peer_roots(&self, flags: &Flags) -> Result<Vec<u8>, SwdError> {
         let _ = flags;
         Ok(Vec::new())
-    }
-}
-
-/// The shipped daemon.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Shipped;
-
-impl Extras for Shipped {
-    fn command(&self) -> &'static str {
-        "swd"
     }
 }
 

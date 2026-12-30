@@ -294,9 +294,7 @@ async fn unified_daily_spend_enforces_both_orders_without_double_charging_and_su
     ));
     let spend = Arc::new(DailySpendTracker::open_durable(
         Some(dir.path().join("daily-spend.json")),
-        |path, bytes| {
-            let _ = sw_store::durable::replace(path, bytes);
-        },
+        |path, bytes| sw_store::durable::replace(path, bytes).map_err(|e| e.to_string()),
     ));
     let provider = PaygMockProvider::default();
 

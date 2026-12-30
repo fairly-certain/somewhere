@@ -246,6 +246,7 @@ pub(crate) fn write_atomic(
                     && let Err(e) =
                         std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(m))
                 {
+                    // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort temp file cleanup on chmod failure
                     let _ = sw_store::durable::remove(&candidate);
                     return Err(format!("set permissions: {e}"));
                 }
@@ -262,6 +263,7 @@ pub(crate) fn write_atomic(
     }
     let tmp = tmp.ok_or_else(|| "could not allocate unique temp file".to_owned())?;
     if let Err(e) = sw_store::durable::rename(&tmp, path) {
+        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort temp file cleanup on rename failure
         let _ = sw_store::durable::remove(&tmp);
         return Err(format!("rename temp file: {e}"));
     }

@@ -1,0 +1,45 @@
+id: no-libc-for-file-operations
+language: rust
+severity: error
+message: libc is used for a file or socket operation that rustix owns
+note: Use rustix (or sw_compute::nofollow); libc stays for mallopt/proc_pid_rusage/getloadavg/rlimit/sysctl, which rustix does not wrap on both targets.
+files:
+  - "daemon/**/src/**/*.rs"
+  - "families/*/src/**/*.rs"
+  - "clients/**/src/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+rule:
+  any:
+    - pattern: libc::open($$$A)
+    - pattern: libc::openat($$$A)
+    - pattern: libc::chmod($$$A)
+    - pattern: libc::fchmod($$$A)
+    - pattern: libc::mkdir($$$A)
+    - pattern: libc::mkfifo($$$A)
+    - pattern: libc::unlink($$$A)
+    - pattern: libc::rename($$$A)
+    - pattern: libc::stat($$$A)
+    - pattern: libc::fstat($$$A)
+    - pattern: libc::lstat($$$A)
+---
+id: no-hand-rolled-no-follow-open
+language: rust
+severity: error
+message: hand-rolled custom_flags(libc::O_NOFOLLOW) open; use sw_compute::nofollow instead
+note: Use sw_compute::nofollow::{read_regular_nofollow, read_regular_private_nofollow, open_private_write_nofollow}.
+files:
+  - "daemon/**/src/**/*.rs"
+  - "families/*/src/**/*.rs"
+  - "clients/**/src/**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+rule:
+  pattern: $OPTS.custom_flags($FLAGS)
+  has:
+    stopBy: end
+    pattern: libc::O_NOFOLLOW

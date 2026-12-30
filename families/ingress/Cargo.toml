@@ -12,6 +12,7 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sw-compose = { path = "../../core/compose" }
+sw-compute = { path = "../../core/compute" }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-names = { path = "../../core/names" }
 sw-verb = { path = "../../core/verb" }

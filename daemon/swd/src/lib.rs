@@ -37,6 +37,7 @@ pub mod flags;
 pub mod forward;
 pub mod gateway;
 pub mod gcp_token;
+#[cfg(any(test, feature = "harness"))]
 pub mod gdocs;
 #[cfg(feature = "harness")]
 pub mod harness;

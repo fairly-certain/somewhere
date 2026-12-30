@@ -200,6 +200,7 @@ impl HostStore {
             detail: format!("replacing {}: {e}", self.path.display()),
         })?;
         if let Ok(d) = std::fs::File::open(dir) {
+            // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort parent dir sync after atomic rename
             let _ = d.sync_all();
         }
         Ok(())

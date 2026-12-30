@@ -303,12 +303,18 @@ impl GatewayService {
         status
     }
 
-    fn save_state(&self, args: &GatewayArgs, status: &Status) {
+    fn save_state(&self, args: &GatewayArgs, status: &Status) -> Result<(), EffectError> {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = state_dir_for(&self.state_root, &args.backend);
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            err_failed(
+                REASON_START_FAILED,
+                format!(
+                    "cannot create the gateway state directory {}: {e}",
+                    dir.display()
+                ),
+            )
+        })?;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         let saved = SavedState {
             mode: status.mode.clone(),
@@ -319,18 +325,28 @@ impl GatewayService {
             },
             saved_at: self.clock.now().to_string(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&saved) {
-            let path = dir.join("gateway.json");
-            let _ = sw_store::durable::replace(&path, &bytes);
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        let bytes = serde_json::to_vec(&saved).map_err(|e| {
+            err_failed(
+                REASON_START_FAILED,
+                format!("cannot encode gateway state: {e}"),
+            )
+        })?;
+        let path = dir.join("gateway.json");
+        sw_store::durable::replace(&path, &bytes).map_err(|e| {
+            err_failed(
+                REASON_START_FAILED,
+                format!("cannot persist gateway state {}: {e}", path.display()),
+            )
+        })?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
     }
 
     async fn start(&self, args: &GatewayArgs) -> Result<Status, EffectError> {
         use std::os::unix::fs::PermissionsExt as _;
         let status = self.probe_status(args).await;
         if status.mode == "direct" {
-            self.save_state(args, &status);
+            self.save_state(args, &status)?;
             return Ok(status);
         }
         if args.mac_ssh_target.trim().is_empty() {
@@ -420,7 +436,7 @@ impl GatewayService {
                 ),
             ));
         }
-        self.save_state(args, &after);
+        self.save_state(args, &after)?;
         Ok(after)
     }
 

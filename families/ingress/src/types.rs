@@ -336,12 +336,12 @@ pub struct GrantRequest {
 }
 
 /// Result of issuing a scoped agent browser grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct GrantOutcome {
     pub grant: ActiveGrant,
     /// One-time opaque bearer token (`swg_<hex>`) redeemed once at `redeem_path` for an `HttpOnly`
     /// host-only cookie; never persisted in plaintext or published to Views.
-    pub token: String,
+    pub token: sw_compute::OneTime<String>,
     /// Loopback redemption path (`/__sw_grant`) on the machine's `*.sw.localhost` host.
     pub redeem_path: String,
     pub rows: Vec<ActiveGrant>,

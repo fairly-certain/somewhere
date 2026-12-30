@@ -22,6 +22,7 @@ pub mod persona_verbs;
 pub mod share_verbs;
 pub mod types;
 mod verbs;
+mod views;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -254,6 +255,8 @@ fn share_write(o: &mut Options) {
     ];
     o.publishes = vec![SHARES_VIEW.into(), VIEW.into(), "operation".into()];
 }
+
+pub use views::views;
 
 /// Registers the ingress capabilities (one-shot `ingress.observe.v1`, `ingress.pin.v1`,
 /// `ingress.unpin.v1`) and the `endpoints` View over `runtime`.

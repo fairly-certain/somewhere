@@ -78,9 +78,9 @@ pub enum ChecksError {
     /// Wrapper around core tool errors.
     #[error(transparent)]
     Core(#[from] sw_tools_core::ToolsError),
-    /// Wrapper around land ratchet errors.
+    /// Wrapper around scorecard ratchet errors.
     #[error(transparent)]
-    Land(#[from] sw_land::LandError),
+    Scorecard(#[from] sw_scorecard::ScorecardError),
     /// Plan or step execution error.
     #[error("{0}")]
     Message(String),

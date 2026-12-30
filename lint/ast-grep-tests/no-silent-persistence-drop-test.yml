@@ -1,0 +1,40 @@
+id: no-silent-persistence-drop
+valid:
+  - |
+    fn close_handle(file: std::fs::File) {
+        drop(file);
+    }
+  - |
+    fn cleanup(d: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(d);
+    }
+  - |
+    fn notify(tx: &std::sync::mpsc::Sender<u32>, v: u32) {
+        let _ = tx.send(v);
+    }
+  - |
+    fn save(p: &std::path::Path, b: &[u8]) -> Result<(), sw_store::StoreError> {
+        sw_store::durable::replace(p, b)?;
+        Ok(())
+    }
+invalid:
+  - |
+    fn save_silent(p: &std::path::Path, b: &[u8]) {
+        let _ = sw_store::durable::replace(p, b);
+    }
+  - |
+    fn save_dropped(p: &std::path::Path, b: &[u8]) {
+        drop(sw_store::durable::replace(p, b));
+    }
+  - |
+    fn sync_silent(f: &std::fs::File) {
+        let _ = f.sync_all();
+    }
+  - |
+    fn folder_silent(p: &std::path::Path) {
+        let _ = sw_store::durable::sync_folder(p);
+    }
+  - |
+    fn remove_silent(p: &std::path::Path) {
+        let _ = sw_store::durable::remove(p);
+    }

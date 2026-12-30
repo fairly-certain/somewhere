@@ -1,0 +1,23 @@
+# A durable write, sync or remove whose error is discarded reports success for a
+# mutation that did not reach the disk. serve/devices.rs:190 shipped this way
+# (plan bug #7) and the daily-spend tracker repeated it at options.rs:106 and
+# bundles.rs:388, where a dropped write means a quota that is enforced in memory
+# and not on disk.
+id: no-silent-persistence-drop
+language: rust
+severity: error
+message: a durable write, sync or remove result is silently discarded
+note: "Propagate the StoreError (or use sw_store::Guarded<T>), or mark the line above with `// ast-grep-ignore: no-silent-persistence-drop -- debt(durable): <why>`."
+files:
+  - "**/*.rs"
+ignores:
+  - "**/tests/**"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+rule:
+  any:
+    - pattern: let _ = $EXPR;
+    - pattern: drop($EXPR)
+constraints:
+  EXPR:
+    regex: '(^|::)(durable::(replace|remove|sync|sync_folder|create)|[A-Za-z_]+\.sync_all\()'

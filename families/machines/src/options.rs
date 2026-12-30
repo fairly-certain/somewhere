@@ -103,7 +103,14 @@ impl DurabilityOptions {
             Arc::new(sw_compute::DailySpendTracker::open_durable(
                 self.daily_spend_path.clone(),
                 |path, bytes| {
-                    let _ = sw_store::durable::replace(path, bytes);
+                    sw_store::durable::replace(path, bytes).map_err(|error| {
+                        tracing::error!(
+                            path = %path.display(),
+                            %error,
+                            "daily-spend: failed to persist ledger"
+                        );
+                        error.to_string()
+                    })
                 },
             ))
         })

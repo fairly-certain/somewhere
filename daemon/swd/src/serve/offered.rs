@@ -17,16 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{Extras, Paths, Tailnet, compose};
+use super::{CompositionOptions, Paths, Tailnet, compose};
 use crate::config::Config;
-
-struct Shipped;
-
-impl Extras for Shipped {
-    fn command(&self) -> &'static str {
-        "swd"
-    }
-}
 
 /// The capability names the registry holds over the instances `instances` configures.
 fn offered(dir: &Path, instances: &str) -> BTreeSet<String> {
@@ -107,8 +99,9 @@ fn compose_config(dir: &Path, config_path: &Path) -> super::Composed {
         control: None,
     };
     let clock: Arc<dyn sw_compute::Clock> = Arc::new(sw_compute::SystemClock);
+    let opts = CompositionOptions::shipped();
     compose(
-        &Shipped,
+        &opts,
         &clock,
         &config,
         &paths,

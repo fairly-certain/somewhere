@@ -100,18 +100,47 @@ async fn get_artifact(
     response
 }
 
-/// Runs the blocking artifact cache HTTP server until SIGINT/SIGTERM.
-pub fn run(address: &str, port: u16, network: &str, root: PathBuf) -> Result<(), SwdError> {
+/// Validates the artifact cache server's bind address, allowed IPv4 CIDR, and root path.
+pub fn validate_config(
+    address: &str,
+    network: &str,
+    root: &std::path::Path,
+) -> Result<(), SwdError> {
+    let _ = parse_config(address, network, root)?;
+    Ok(())
+}
+
+fn parse_config(
+    address: &str,
+    network: &str,
+    root: &std::path::Path,
+) -> Result<(Ipv4Addr, Ipv4Cidr), SwdError> {
+    let config_err = |message: String| SwdError::Config {
+        reason: "SW_DAEMON_CONFIG",
+        message,
+    };
+    if address.is_empty() {
+        return Err(config_err("missing --address".into()));
+    }
+    if network.is_empty() {
+        return Err(config_err("missing --network".into()));
+    }
     if !root.is_absolute() {
-        return Err(SwdError::Failed(format!(
+        return Err(config_err(format!(
             "the artefact root {:?} must be absolute",
             root
         )));
     }
-    let allowed = Ipv4Cidr::parse(network)?;
+    let allowed = Ipv4Cidr::parse(network).map_err(|e| config_err(e.to_string()))?;
     let ip: Ipv4Addr = address
         .parse()
-        .map_err(|e| SwdError::Failed(format!("invalid listen address {address:?}: {e}")))?;
+        .map_err(|e| config_err(format!("invalid listen address {address:?}: {e}")))?;
+    Ok((ip, allowed))
+}
+
+/// Runs the blocking artifact cache HTTP server until SIGINT/SIGTERM.
+pub fn run(address: &str, port: u16, network: &str, root: PathBuf) -> Result<(), SwdError> {
+    let (ip, allowed) = parse_config(address, network, &root)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -537,21 +537,34 @@ pub(super) async fn enforce(
     )) = pending_daily_reserve
     {
         let extra_committed_micro = placements_daily_spend(instances, &bucket_key).await?;
-        if let Err(prior_micro) = daily_spend.try_reserve(
+        if let Err(err) = daily_spend.try_reserve(
             &bucket_key,
             this_micro,
             &utc_date,
             extra_committed_micro,
             max_day_micro,
         ) {
-            let prior_usd = (prior_micro as f64) / 1_000_000.0;
-            let projected_usd = (prior_micro.saturating_add(this_micro) as f64) / 1_000_000.0;
-            return Err(refused(
-                reason::SW_MACHINE_ALLOWANCE,
-                format!(
-                    "projected UTC-day PAYG spend ${projected_usd:.4} (prior=${prior_usd:.4} + run=${estimated_usd:.4}) for {person_id} on {utc_date} exceeds max_usd_per_day (${max_day:.4})"
+            return Err(match err {
+                sw_compute::ReserveError::Exceeded {
+                    prior_micro_usd: prior_micro,
+                } => {
+                    let prior_usd = (prior_micro as f64) / 1_000_000.0;
+                    let projected_usd =
+                        (prior_micro.saturating_add(this_micro) as f64) / 1_000_000.0;
+                    refused(
+                        reason::SW_MACHINE_ALLOWANCE,
+                        format!(
+                            "projected UTC-day PAYG spend ${projected_usd:.4} (prior=${prior_usd:.4} + run=${estimated_usd:.4}) for {person_id} on {utc_date} exceeds max_usd_per_day (${max_day:.4})"
+                        ),
+                    )
+                }
+                sw_compute::ReserveError::Persist(msg) => refused(
+                    reason::SW_MACHINE_ALLOWANCE,
+                    format!(
+                        "failed to persist daily PAYG spend reservation for {person_id} on {utc_date}: {msg}; failing closed"
+                    ),
                 ),
-            ));
+            });
         }
         Some(DailySpendCharge {
             bucket_key,
@@ -596,10 +609,15 @@ mod tests {
             .expect("first reservation within cap succeeds");
         assert_eq!(tracker.spent(key), 120_000);
         // Second concurrent reservation must fail atomically before allocation runs.
-        let prior = tracker
+        let err = tracker
             .try_reserve(key, 120_000, date, 0, 200_000)
             .expect_err("second reservation exceeding cap must fail atomically");
-        assert_eq!(prior, 120_000);
+        assert_eq!(
+            err,
+            sw_compute::ReserveError::Exceeded {
+                prior_micro_usd: 120_000
+            }
+        );
         assert_eq!(tracker.spent(key), 120_000);
         // Refunding failed first reservation restores full capacity.
         tracker.refund(key, 120_000);

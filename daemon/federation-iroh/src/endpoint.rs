@@ -383,6 +383,7 @@ pub fn load_or_create_secret_key(path: &Path) -> std::io::Result<SecretKey> {
     file.write_all(&key.to_bytes())?;
     file.sync_all()?;
     if let Some(parent) = path.parent() {
+        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort folder sync after key file fsync
         let _ = sw_store::durable::sync_folder(parent);
     }
     Ok(key)

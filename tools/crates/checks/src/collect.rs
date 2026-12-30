@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use sw_land::{SKIP_RATCHET_ENV, check_working_tree_ratchet};
+use sw_scorecard::{SKIP_RATCHET_ENV, check_working_tree_ratchet};
 use sw_tools_core::process::{CommandSpec, run_captured};
 use sw_tools_core::time::monotonic_elapsed;
 use walkdir::WalkDir;

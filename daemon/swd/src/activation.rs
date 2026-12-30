@@ -159,7 +159,9 @@ mod tests {
             !inherited(Some("41"), Some("1"), 42).unwrap(),
             "meant for another process"
         );
+        assert!(!inherited(Some("not-a-pid"), Some("1"), 42).unwrap());
         assert!(inherited(Some("42"), Some("1"), 42).unwrap());
+        assert!(inherited(Some("42"), Some("0"), 42).is_err());
         assert!(inherited(Some("42"), Some("2"), 42).is_err());
         assert!(inherited(Some("42"), Some("x"), 42).is_err());
     }

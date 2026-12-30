@@ -12,8 +12,6 @@ glob.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sw-land = { path = "../land" }
-sw-lane = { path = "../lane" }
 sw-scorecard = { path = "../scorecard" }
 sw-tools-core = { path = "../core" }
 thiserror.workspace = true

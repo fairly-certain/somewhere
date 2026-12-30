@@ -277,7 +277,7 @@ impl Verb for ApplyWrite {
             .map(|cap| crate::allowance::usd_to_micro_usd_cap_checked(cap, "max_usd_per_day"))
             .transpose()?
             .unwrap_or(u64::MAX);
-            if let Err(prior_micro) = self.family.daily_spend.try_reserve_placement(
+            if let Err(err) = self.family.daily_spend.try_reserve_placement(
                 &operation,
                 &daily_bucket_key,
                 this_micro,
@@ -285,13 +285,23 @@ impl Verb for ApplyWrite {
                 view_daily_spend,
                 max_day_micro,
             ) {
-                let prior_usd = (prior_micro as f64) / 1_000_000.0;
-                let total_usd = (prior_micro.saturating_add(this_micro) as f64) / 1_000_000.0;
-                let cap_usd = (max_day_micro as f64) / 1_000_000.0;
-                return Err(ComputeFailure::Allowance(format!(
-                    "projected UTC-day PAYG spend ${total_usd:.4} (daily_spent=${prior_usd:.4} + run=${:.4}) exceeds max_usd_per_day (${cap_usd:.4})",
-                    estimate.estimated_run_usd.unwrap_or(0.0)
-                )));
+                return Err(match err {
+                    sw_compute::ReserveError::Exceeded {
+                        prior_micro_usd: prior_micro,
+                    } => {
+                        let prior_usd = (prior_micro as f64) / 1_000_000.0;
+                        let total_usd =
+                            (prior_micro.saturating_add(this_micro) as f64) / 1_000_000.0;
+                        let cap_usd = (max_day_micro as f64) / 1_000_000.0;
+                        ComputeFailure::Allowance(format!(
+                            "projected UTC-day PAYG spend ${total_usd:.4} (daily_spent=${prior_usd:.4} + run=${:.4}) exceeds max_usd_per_day (${cap_usd:.4})",
+                            estimate.estimated_run_usd.unwrap_or(0.0)
+                        ))
+                    }
+                    sw_compute::ReserveError::Persist(msg) => ComputeFailure::Allowance(format!(
+                        "failed to persist daily PAYG spend reservation for {operation} on {utc_date}: {msg}; failing closed"
+                    )),
+                });
             }
         }
         let replanned = admitted.replanned();

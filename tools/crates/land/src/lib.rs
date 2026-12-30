@@ -28,8 +28,7 @@ pub mod state;
 use std::io::Write;
 use std::path::Path;
 
-/// Environment variable that skips the working-tree static-debt ratchet preflight.
-pub const SKIP_RATCHET_ENV: &str = "SOMEWHERE_SKIP_RATCHET";
+pub use sw_scorecard::ratchet::{LAND_SKIP_RATCHET_ENV, RatchetError, SKIP_RATCHET_ENV};
 
 /// Error returned by `sw-land` operations.
 #[derive(Debug, thiserror::Error)]
@@ -54,14 +53,7 @@ pub fn check_working_tree_ratchet(
     merge_base: &str,
     out: &mut dyn Write,
 ) -> Result<(), LandError> {
-    if ratchet::skip_ratchet() {
-        return Ok(());
-    }
-    match ratchet::check_ratchet(root, merge_base, "", true, out, None) {
-        Ok(()) => Ok(()),
-        Err(ratchet::RatchetOrOther::Ratchet(e)) => Err(LandError::Message(e.to_string())),
-        Err(ratchet::RatchetOrOther::Other(e)) => Err(e),
-    }
+    sw_scorecard::check_working_tree_ratchet(root, merge_base, out).map_err(LandError::from)
 }
 
 /// Runs the `sw-land` CLI entrypoint.

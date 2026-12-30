@@ -11,7 +11,6 @@
 //! Reads use `O_NOFOLLOW` + regular-file check + a 4 MiB ceiling on Unix.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 #[cfg(unix)]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -190,53 +189,18 @@ impl WakeObligations {
 }
 
 fn read_obligations_file(path: &Path) -> Result<BTreeMap<String, WakeObligation>, String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "bounded O_NOFOLLOW read of convergence wake-obligations.json"
-    )]
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+    let max_bytes = usize::try_from(MAX_OBLIGATIONS_BYTES).unwrap_or(usize::MAX);
+    let Some(bytes) = sw_compute::nofollow::read_regular_private_nofollow(path, max_bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+    else {
+        return Ok(BTreeMap::new());
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "{}: wake obligations path must be a regular file",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_OBLIGATIONS_BYTES {
-        return Err(format!(
-            "{}: wake obligations file exceeds {MAX_OBLIGATIONS_BYTES} bytes",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_OBLIGATIONS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if (bytes.len() as u64) > MAX_OBLIGATIONS_BYTES {
-        return Err(format!(
-            "{}: wake obligations file exceeds {MAX_OBLIGATIONS_BYTES} bytes",
-            path.display()
-        ));
-    }
     serde_json::from_slice(&bytes).map_err(|e| format!("{} does not read: {e}", path.display()))
 }
 
 #[cfg(unix)]
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -248,19 +212,9 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .unwrap_or(FILE_NAME),
         std::process::id()
     ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "atomic 0600 O_NOFOLLOW temp write for convergence wake-obligations.json"
-    )]
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut file =
+        sw_compute::nofollow::open_private_write_nofollow(&tmp, 0o600, true, false, true)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     file.write_all(bytes)

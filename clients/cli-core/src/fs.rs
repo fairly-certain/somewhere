@@ -60,6 +60,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], file_mode: u32, dir_mode: u32) ->
         )
     })?;
     if let Ok(dir) = File::open(parent) {
+        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort parent dir sync after atomic persist
         let _ = dir.sync_all();
     }
     Ok(())
@@ -83,6 +84,7 @@ pub fn rename_atomic(from: &Path, to: &Path) -> CliResult<()> {
     if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = File::open(parent)
     {
+        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort parent dir sync after atomic rename
         let _ = dir.sync_all();
     }
     Ok(())

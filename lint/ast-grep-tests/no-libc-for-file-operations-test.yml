@@ -1,0 +1,33 @@
+id: no-libc-for-file-operations
+valid:
+  - |
+    fn chmod_rustix(fd: &rustix::fd::OwnedFd) {
+        let _ = rustix::fs::fchmod(fd, rustix::fs::Mode::from_bits_truncate(0o600));
+    }
+  - |
+    fn tune_malloc() {
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    }
+invalid:
+  - |
+    fn bad_fchmod(fd: libc::c_int) {
+        unsafe { libc::fchmod(fd, 0o600) };
+    }
+  - |
+    fn bad_open(path: *const libc::c_char) {
+        unsafe { libc::open(path, libc::O_RDONLY) };
+    }
+---
+id: no-hand-rolled-no-follow-open
+valid:
+  - |
+    fn read_safe(path: &std::path::Path) {
+        let _ = sw_compute::nofollow::read_regular_nofollow(path, 1024);
+    }
+invalid:
+  - |
+    fn bad_custom_flags(path: &std::path::Path) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let _ = opts.open(path);
+    }

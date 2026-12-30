@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use sw_land::{SKIP_RATCHET_ENV, check_working_tree_ratchet};
+use sw_scorecard::{SKIP_RATCHET_ENV, check_working_tree_ratchet};
 use sw_tools_core::atomic::{append_line, write_atomic};
 use sw_tools_core::process::{CommandSpec, look_path, run_captured};
 use sw_tools_core::time::monotonic_elapsed;

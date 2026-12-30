@@ -73,8 +73,7 @@ use arb::stop_local_session;
 pub(super) struct Coordinator {
     pub(super) federation: Arc<Federation>,
     pub(super) clock: Arc<dyn Clock>,
-    edges_path: PathBuf,
-    edges: Mutex<BTreeMap<String, String>>,
+    edges: sw_store::Guarded<BTreeMap<String, String>>,
     arbiter: arb::DirectionArbiter,
     remediation_policy: route::RemediationPolicy,
     /// The screen sessions this host shows to other devices, one per viewing device.
@@ -102,10 +101,17 @@ impl Coordinator {
     pub(super) fn new(federation: Arc<Federation>, home: &Path, clock: Arc<dyn Clock>) -> Self {
         let edges_path = home.join("device_edges.json");
         let grants_path = home.join("device_grants.json");
-        let edges = std::fs::read_to_string(&edges_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
-            .unwrap_or_default();
+        let edges = sw_store::Guarded::load_or_default(
+            edges_path.clone(),
+            |m| serde_json::to_vec_pretty(m).map_err(|e| e.to_string()),
+            |b| serde_json::from_slice(b).map_err(|e| e.to_string()),
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "devices: could not load edges; starting empty");
+            sw_store::Guarded::new(edges_path, BTreeMap::new(), |m| {
+                serde_json::to_vec_pretty(m).map_err(|e| e.to_string())
+            })
+        });
         let now = clock.now().as_second();
         let store =
             seat_store::SeatGrantStore::open(&home.join("swd.seat-grants.db"), &grants_path, now);
@@ -124,8 +130,7 @@ impl Coordinator {
         Self {
             federation,
             clock,
-            edges_path,
-            edges: Mutex::new(edges),
+            edges,
             arbiter: arb::DirectionArbiter::new(),
             remediation_policy: route::RemediationPolicy::from_env(),
             hosted_screens: Arc::default(),
@@ -174,21 +179,17 @@ impl Coordinator {
     }
 
     fn remembered_edge(&self, peer_id: &str) -> String {
-        locked(&self.edges)
-            .get(peer_id)
-            .cloned()
-            .unwrap_or_else(|| "left".to_owned())
+        self.edges.read(|map| {
+            map.get(peer_id)
+                .cloned()
+                .unwrap_or_else(|| "left".to_owned())
+        })
     }
 
-    fn save_edge(&self, peer_id: &str, edge: &str) {
-        let snapshot = {
-            let mut map = locked(&self.edges);
+    fn save_edge(&self, peer_id: &str, edge: &str) -> Result<(), sw_store::GuardedError> {
+        self.edges.mutate(|map| {
             drop(map.insert(peer_id.to_owned(), edge.to_owned()));
-            map.clone()
-        };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
-            drop(sw_store::durable::replace(&self.edges_path, &bytes));
-        }
+        })
     }
 
     /// Mac → Mac keeps physical modifiers while Mac → Linux swaps Cmd/Ctrl.
@@ -490,7 +491,9 @@ impl DeviceSeats for Coordinator {
                 return Err(self.arbiter.superseded_error(&session_id));
             }
 
-            self.save_edge(&target.daemon, edge);
+            if let Err(error) = self.save_edge(&target.daemon, edge) {
+                tracing::error!(peer = %target.daemon, edge, %error, "devices: failed to persist edge");
+            }
             self.invalidate_peer_cache(&target.daemon);
             let connected = commit
                 .get("connected")
@@ -678,4 +681,55 @@ pub(super) fn adapter(
     let coordinator = Arc::new(Coordinator::new(federation.clone(), home, clock));
     federation.set_seat_backend(coordinator.clone());
     coordinator
+}
+
+#[cfg(test)]
+mod edges_tests {
+    use super::*;
+
+    fn decode_edges(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn save_edge_surfaces_write_error_and_leaves_in_memory_state_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (coord, _clock) = seat_tests::coordinator(dir.path());
+        coord
+            .save_edge("dmn_peer", "top")
+            .expect("initial edge write succeeds");
+        assert_eq!(coord.remembered_edge("dmn_peer"), "top");
+
+        // Block durable::replace's temp file with a non-empty directory so the real OS write
+        // fails loudly even when running as root.
+        let tmp_blocker = dir.path().join("device_edges.json.tmp");
+        std::fs::create_dir_all(tmp_blocker.join("keep")).expect("create blocker dir");
+        let err = coord
+            .save_edge("dmn_peer", "bottom")
+            .expect_err("blocked durable::replace must surface an error");
+        assert!(
+            matches!(err, sw_store::GuardedError::Persist { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            coord.remembered_edge("dmn_peer"),
+            "top",
+            "in-memory edge must NOT diverge from disk when save_edge fails"
+        );
+        let on_disk: BTreeMap<String, String> =
+            decode_edges(&std::fs::read(dir.path().join("device_edges.json")).expect("read"))
+                .expect("decode");
+        assert_eq!(on_disk.get("dmn_peer").map(String::as_str), Some("top"));
+
+        // Removing the blocker allows subsequent saves to succeed and persist.
+        std::fs::remove_dir_all(&tmp_blocker).expect("remove blocker");
+        coord
+            .save_edge("dmn_peer", "right")
+            .expect("edge write recovers");
+        assert_eq!(coord.remembered_edge("dmn_peer"), "right");
+        let on_disk: BTreeMap<String, String> =
+            decode_edges(&std::fs::read(dir.path().join("device_edges.json")).expect("read"))
+                .expect("decode");
+        assert_eq!(on_disk.get("dmn_peer").map(String::as_str), Some("right"));
+    }
 }

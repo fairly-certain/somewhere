@@ -10,16 +10,18 @@
 mod check;
 mod cli;
 mod descriptors;
+mod git;
 mod known;
 mod marks;
 mod polls;
 mod quota;
-mod ratchet;
+pub mod ratchet;
 mod record;
 mod rustlex;
 mod stores;
 mod swiftlex;
 mod thresholds;
+mod tighten;
 
 use std::path::{Path, PathBuf};
 
@@ -66,7 +68,11 @@ pub use crate::marks::{
 };
 pub use crate::polls::{METRIC_POLLS_GO, go_polls, poll_test_code};
 pub use crate::quota::cpu_quota;
-pub use crate::ratchet::ratchet;
+pub use crate::ratchet::{
+    DiffEntry, LAND_SKIP_RATCHET_ENV, RatchetError, RatchetOrOther, RatchetViolation,
+    SKIP_RATCHET_ENV, check_ratchet, check_static_debt_ratchet, check_working_tree_ratchet,
+    parse_git_diff_raw, skip_ratchet,
+};
 pub use crate::record::{
     Better, Cause, Change, ENV_ATTEMPT, ENV_COMMIT, ENV_PATH, ENV_RUNNER, Line,
     METRIC_COMPUTE_BRIEF_BYTES_150_PROVIDERS, METRIC_COMPUTE_BRIEF_BYTES_DEFAULT, RUN_DEV_LOOP,
@@ -80,3 +86,4 @@ pub use crate::swiftlex::{SwiftComment, lex_swift};
 pub use crate::thresholds::{
     HostLimit, KNOWN_HOSTS, Threshold, Thresholds, load_thresholds, write_thresholds,
 };
+pub use crate::tighten::ratchet;

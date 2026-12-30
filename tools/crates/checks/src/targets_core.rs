@@ -493,6 +493,21 @@ pub(crate) fn platform_and_tool_targets() -> Vec<(&'static str, Target)> {
                 ..empty_target()
             },
         ),
+        (
+            "sw-contract-guard",
+            Target {
+                make: &["contract-drift"],
+                ..empty_target()
+            },
+        ),
+        ("sw-ident", empty_target()),
+        (
+            "sw-intent-types",
+            Target {
+                make: &["contract-drift"],
+                ..empty_target()
+            },
+        ),
         ("sw-conform", empty_target()),
         (
             "sw-conformance",

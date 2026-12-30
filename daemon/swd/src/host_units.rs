@@ -51,13 +51,16 @@ pub fn artifact_unit(forged: &str, ip: Ipv4Addr, port: u16, root: &str) -> Strin
         "[Unit]\n\
          Description=Forge artefact cache, read-only, for guests on the Forge bridge\n\
          After=network.target\n\
-         # The bridge exists only while the Forge runtime's network is up; keep retrying.\n\
-         StartLimitIntervalSec=0\n\n\
+         ConditionPathExists={root}\n\
+         # Rate-limit restart loops so a broken unit or missing command stops retrying.\n\
+         StartLimitIntervalSec=300\n\
+         StartLimitBurst=5\n\n\
          [Service]\n\
          Type=simple\n\
          ExecStart={forged} --serve-artifacts --address {ip} --port {port} --network {network} --root {root}\n\
          Restart=always\n\
          RestartSec=15\n\
+         RestartPreventExitStatus=78\n\
          NoNewPrivileges=yes\n\
          UMask=0077\n\n\
          [Install]\n\
@@ -71,8 +74,10 @@ pub fn mirror_unit(git: &str, root: &str, address: &str, port: u16, hook: &str) 
         "[Unit]\n\
          Description=Forge Git mirrors, read-only, for guests on the Forge bridge\n\
          After=network.target\n\
-         # The bridge exists only while the Forge runtime's network is up; keep retrying.\n\
-         StartLimitIntervalSec=0\n\n\
+         ConditionPathExists={root}\n\
+         # Rate-limit restart loops so a broken unit or missing command stops retrying.\n\
+         StartLimitIntervalSec=300\n\
+         StartLimitBurst=5\n\n\
          [Service]\n\
          Type=simple\n\
          Environment=GIT_CONFIG_NOSYSTEM=1\n\
@@ -80,6 +85,7 @@ pub fn mirror_unit(git: &str, root: &str, address: &str, port: u16, hook: &str) 
          ExecStart={git} daemon --reuseaddr --export-all --base-path={root} --listen={address} --port={port} --max-connections=32 --init-timeout=30 --timeout=600 --disable=receive-pack --forbid-override=receive-pack --disable=upload-archive --forbid-override=upload-archive \"--access-hook={hook}\" {root}\n\
          Restart=always\n\
          RestartSec=15\n\
+         RestartPreventExitStatus=78\n\
          NoNewPrivileges=yes\n\
          UMask=0077\n\n\
          [Install]\n\
@@ -458,5 +464,47 @@ mod tests {
         let found = stale(h.path());
         assert_eq!(found.len(), 1);
         assert!(found[0].why.contains("access hook"), "{}", found[0].why);
+    }
+
+    #[test]
+    fn units_enforce_restart_rate_limits_and_exit_status_78() {
+        let artifact = artifact_unit(
+            "/x/forged",
+            "172.31.240.1".parse().unwrap(),
+            9419,
+            "/x/artifacts",
+        );
+        let mirror = mirror_unit(
+            "/usr/bin/git",
+            "/x/mirrors",
+            "172.31.240.1",
+            9418,
+            "/x/hook.sh",
+        );
+        for (name, unit, root) in [
+            ("artifact", artifact, "/x/artifacts"),
+            ("mirror", mirror, "/x/mirrors"),
+        ] {
+            assert!(
+                !unit.contains("StartLimitIntervalSec=0"),
+                "{name} must never disable systemd restart rate limiting:\n{unit}"
+            );
+            assert!(
+                unit.contains("StartLimitIntervalSec=300"),
+                "{name} missing StartLimitIntervalSec=300:\n{unit}"
+            );
+            assert!(
+                unit.contains("StartLimitBurst=5"),
+                "{name} missing StartLimitBurst=5:\n{unit}"
+            );
+            assert!(
+                unit.contains("RestartPreventExitStatus=78"),
+                "{name} missing RestartPreventExitStatus=78:\n{unit}"
+            );
+            assert!(
+                unit.contains(&format!("ConditionPathExists={root}")),
+                "{name} missing ConditionPathExists={root}:\n{unit}"
+            );
+        }
     }
 }

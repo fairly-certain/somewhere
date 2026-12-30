@@ -119,6 +119,7 @@ async fn download_to_file(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort folder sync after hard_link; file bytes are already fsynced
         let _ = sw_store::durable::sync_folder(parent);
     }
     Ok(())

@@ -7,8 +7,8 @@
 //! while refusing symlinks via `symlink_metadata`, `O_NOFOLLOW`, and `(dev, ino)` verification.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -175,60 +175,8 @@ pub(crate) fn read_regular_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("{}: refuses symlink", path.display()));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!("{}: exceeds {max_bytes} bytes", path.display()));
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "read-only open with O_NOFOLLOW | O_NONBLOCK; writes use sw_store::durable"
-    )]
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let fmeta = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !fmeta.file_type().is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.dev() != fmeta.dev() || meta.ino() != fmeta.ino() {
-            return Err(format!("{}: file changed during open", path.display()));
-        }
-    }
-    if fmeta.len() > max_bytes as u64 {
-        return Err(format!("{}: exceeds {max_bytes} bytes", path.display()));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() > max_bytes {
-        return Err(format!("{}: exceeds {max_bytes} bytes", path.display()));
-    }
-    Ok(Some(bytes))
+    sw_compute::nofollow::read_regular_nofollow(path, max_bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Atomically writes `bytes` to `path` as a `0600` regular file, refusing symlinks at `path`.

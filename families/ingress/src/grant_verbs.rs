@@ -242,7 +242,7 @@ impl Verb for Grant {
         Ok(Ran::new(
             Granted {
                 grant: outcome.grant,
-                token: outcome.token,
+                token: outcome.token.expose_once(),
                 redeem_path: outcome.redeem_path,
                 rows: outcome.rows,
             },

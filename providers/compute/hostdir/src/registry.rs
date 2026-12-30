@@ -479,6 +479,7 @@ impl HostdirRegistry {
         };
         let routes_dir = state_dir.join(ROUTES_DIR);
         if path.parent() == Some(routes_dir.as_path()) {
+            // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort cleanup of stale route file
             let _ = sw_store::durable::remove(path);
         }
     }
@@ -616,6 +617,7 @@ fn write_private_durable(path: &Path, bytes: &[u8]) -> Result<(), ProviderError>
     let mut tmp_name = OsString::from(path.file_name().unwrap_or_default());
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
+    // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): best-effort removal of any stale .tmp before create_private
     let _ = sw_store::durable::remove(&tmp);
     let mut file = sw_store::durable::create_private(&tmp).map_err(|e| ProviderError::Failed {
         reason: reason::SW_PROVIDER_FAILED,

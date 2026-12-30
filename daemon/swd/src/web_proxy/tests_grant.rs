@@ -49,19 +49,24 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
         .await
         .expect("issue grant");
 
-    assert!(issued.token.starts_with("swg_"));
+    // OneTime<String> must redact in Debug and Serialize while exposing once to the live caller.
+    assert!(!format!("{issued:?}").contains("swg_"));
+    let outcome_json = serde_json::to_value(&issued).unwrap();
+    assert_eq!(outcome_json["token"], "[REDACTED]");
+    let issued_token = issued.token.expose_once();
+    assert!(issued_token.starts_with("swg_"));
     assert_eq!(issued.redeem_path, REDEEM_PATH);
     assert!(issued.grant.token_sha256.starts_with("sha256:"));
 
     // Raw token must NEVER be persisted to disk or stored in ActiveGrant JSON.
     let disk_text = std::fs::read_to_string(&grants_path).unwrap();
     assert!(
-        !disk_text.contains(&issued.token),
+        !disk_text.contains(&issued_token),
         "raw token leaked on disk"
     );
     assert!(disk_text.contains(&issued.grant.token_sha256));
     let active_json = serde_json::to_string(&issued.grant).unwrap();
-    assert!(!active_json.contains(&issued.token));
+    assert!(!active_json.contains(&issued_token));
 
     // Normal desktop request without any grant credential passes through untouched.
     let empty_headers = HeaderMap::new();
@@ -73,7 +78,7 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
     ));
 
     // Redeem token via /__sw_grant -> sets host-only HttpOnly cookie and redirects to next.
-    let redeem_uri: Uri = format!("{REDEEM_PATH}?token={}&next=/app/dashboard", issued.token)
+    let redeem_uri: Uri = format!("{REDEEM_PATH}?token={issued_token}&next=/app/dashboard")
         .parse()
         .unwrap();
     let GrantIntercept::Answered(redeem_resp) = mgr
@@ -105,7 +110,7 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
         session_token.starts_with("sws_"),
         "expected sws_ session cookie, got {set_cookie}"
     );
-    assert_ne!(session_token, issued.token);
+    assert_ne!(session_token, issued_token);
     assert!(set_cookie.contains("HttpOnly"));
     assert!(
         !set_cookie.to_ascii_lowercase().contains("domain="),
@@ -114,7 +119,7 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
 
     // Neither bootstrap nor session token may appear in plaintext on disk.
     let disk_after_redeem = std::fs::read_to_string(&grants_path).unwrap();
-    assert!(!disk_after_redeem.contains(&issued.token));
+    assert!(!disk_after_redeem.contains(&issued_token));
     assert!(!disk_after_redeem.contains(&session_token));
 
     // Replaying the one-time `/__sw_grant` bootstrap URL returns 410 Gone, and presenting the
@@ -130,7 +135,7 @@ async fn grant_redeems_cookie_enforces_method_path_generation_and_never_persists
     let mut consumed_headers = HeaderMap::new();
     consumed_headers.insert(
         header::COOKIE,
-        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={}", issued.token)).unwrap(),
+        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={issued_token}")).unwrap(),
     );
     let GrantIntercept::Answered(consumed_resp) = mgr
         .intercept("int-4a", 30000, &Method::GET, &uri_app, &consumed_headers)
@@ -361,7 +366,8 @@ async fn grant_redeem_blocks_backslash_and_protocol_relative_open_redirects() {
             )
             .await
             .expect("issue grant");
-        let redeem_uri: Uri = format!("{REDEEM_PATH}?token={}&next={bad_next}", issued.token)
+        let issued_token = issued.token.expose_once();
+        let redeem_uri: Uri = format!("{REDEEM_PATH}?token={issued_token}&next={bad_next}")
             .parse()
             .unwrap();
         let GrantIntercept::Answered(resp) = mgr

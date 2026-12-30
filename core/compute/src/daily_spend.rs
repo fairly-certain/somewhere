@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-type PersistFn = Arc<dyn Fn(&Path, &[u8]) + Send + Sync>;
+type PersistFn = Arc<dyn Fn(&Path, &[u8]) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +68,7 @@ fn decode_persisted(bytes: &[u8]) -> Option<TrackerState> {
             placement_ops: state.placement_ops,
             legacy_migrated,
             unmigrated_direct,
+            last_persist_error: None,
         });
     }
     serde_json::from_slice::<BTreeMap<String, u64>>(bytes)
@@ -78,6 +79,7 @@ fn decode_persisted(bytes: &[u8]) -> Option<TrackerState> {
             placement_ops: BTreeMap::new(),
             legacy_migrated: Some(false),
             unmigrated_direct: None,
+            last_persist_error: None,
         })
 }
 
@@ -102,6 +104,19 @@ struct TrackerState {
     /// unreadable, so keys absent from the original envelope still add legacy spend on recovery
     /// without double-counting keys already migrated before upgrade.
     unmigrated_direct: Option<BTreeMap<String, u64>>,
+    /// Most recent persistence failure, cleared once a subsequent persist succeeds.
+    last_persist_error: Option<String>,
+}
+
+/// Error returned when a daily-spend reservation cannot be recorded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReserveError {
+    /// The projected daily spend exceeds the configured `max_day_micro` ceiling.
+    #[error("daily spend limit exceeded (prior spend {prior_micro_usd} micro-USD)")]
+    Exceeded { prior_micro_usd: u64 },
+    /// Persisting the updated daily spend state failed; in-memory state was rolled back.
+    #[error("persisting daily spend failed: {0}")]
+    Persist(String),
 }
 
 /// Shared atomic per-person UTC-day PAYG spend tracker.
@@ -128,12 +143,22 @@ impl DailySpendTracker {
     }
 
     /// Opens a tracker preloaded from `path` that persists updates atomically via `persist`
-    /// (such as `sw_store::durable::replace`).
+    /// (such as `sw_store::durable::replace`). Persistence errors are recorded and exposed via
+    /// [`DailySpendTracker::last_persist_error`] rather than silently dropped.
     pub fn open_durable(
         path: Option<PathBuf>,
-        persist: impl Fn(&Path, &[u8]) + Send + Sync + 'static,
+        persist: impl Fn(&Path, &[u8]) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         Self::open_inner(path, Some(Arc::new(persist)))
+    }
+
+    /// Returns the most recent persistence error, if the last durable write failed.
+    pub fn last_persist_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_persist_error
+            .clone()
     }
 
     fn open_inner(path: Option<PathBuf>, persist: Option<PersistFn>) -> Self {
@@ -193,26 +218,47 @@ impl DailySpendTracker {
             state: Mutex::new(state),
         };
         if merged_legacy {
-            let guard = tracker.state.lock().unwrap_or_else(PoisonError::into_inner);
-            tracker.persist_locked(&guard);
+            let mut guard = tracker.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = tracker.persist_locked(&mut guard);
         }
         tracker
     }
 
-    fn persist_locked(&self, state: &TrackerState) {
-        if let (Some(path), Some(persist)) = (&self.path, &self.persist)
-            && let Ok(bytes) = serde_json::to_vec(&PersistedStateRef {
-                direct: &state.direct,
-                placements_floor: &state.placements_floor,
-                placement_ops: &state.placement_ops,
-                legacy_migrated: state.legacy_migrated,
-                unmigrated_direct: state.unmigrated_direct.as_ref(),
-            })
-        {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+    fn persist_locked(&self, state: &mut TrackerState) -> Result<(), String> {
+        let (Some(path), Some(persist)) = (&self.path, &self.persist) else {
+            return Ok(());
+        };
+        let bytes = match serde_json::to_vec(&PersistedStateRef {
+            direct: &state.direct,
+            placements_floor: &state.placements_floor,
+            placement_ops: &state.placement_ops,
+            legacy_migrated: state.legacy_migrated,
+            unmigrated_direct: state.unmigrated_direct.as_ref(),
+        }) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let msg = format!("encode {}: {err}", path.display());
+                state.last_persist_error = Some(msg.clone());
+                return Err(msg);
             }
-            persist(path, &bytes);
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            let msg = format!("mkdir {}: {err}", parent.display());
+            state.last_persist_error = Some(msg.clone());
+            return Err(msg);
+        }
+        match persist(path, &bytes) {
+            Ok(()) => {
+                state.last_persist_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                state.last_persist_error = Some(err.clone());
+                Err(err)
+            }
         }
     }
 
@@ -229,6 +275,8 @@ impl DailySpendTracker {
 
     /// Atomically checks `direct + max(view_placements, placements_floor) + micro_usd <= max_day_micro`
     /// and reserves `micro_usd` into `direct` for a direct `machine.create.v1`.
+    ///
+    /// Rolls back in-memory mutations and returns [`ReserveError::Persist`] if persistence fails.
     pub fn try_reserve(
         &self,
         bucket_key: &str,
@@ -236,27 +284,54 @@ impl DailySpendTracker {
         utc_date: &str,
         view_placements_micro: u64,
         max_day_micro: u64,
-    ) -> Result<(), u64> {
+    ) -> Result<(), ReserveError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.direct.retain(|k, _| bucket_date_ge(k, utc_date));
-        guard
-            .placements_floor
-            .retain(|k, _| bucket_date_ge(k, utc_date));
-        guard
-            .placement_ops
-            .retain(|_, hold| bucket_date_ge(&hold.bucket_key, utc_date));
-        let local_direct = guard.direct.get(bucket_key).copied().unwrap_or(0);
-        let floor_placements = guard.placements_floor.get(bucket_key).copied().unwrap_or(0);
+        let key_kept = bucket_date_ge(bucket_key, utc_date);
+        let local_direct = if key_kept {
+            guard.direct.get(bucket_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let floor_placements = if key_kept {
+            guard.placements_floor.get(bucket_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
         let placements = view_placements_micro.max(floor_placements);
         let prior = local_direct.saturating_add(placements);
         let projected = prior.saturating_add(micro_usd);
         if projected > max_day_micro {
-            return Err(prior);
+            return Err(ReserveError::Exceeded {
+                prior_micro_usd: prior,
+            });
         }
         if micro_usd > 0 {
+            let prev_direct = guard.direct.clone();
+            let prev_floor = guard.placements_floor.clone();
+            let prev_ops = guard.placement_ops.clone();
+            guard.direct.retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placements_floor
+                .retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placement_ops
+                .retain(|_, hold| bucket_date_ge(&hold.bucket_key, utc_date));
             let entry = guard.direct.entry(bucket_key.to_owned()).or_insert(0);
             *entry = entry.saturating_add(micro_usd);
-            self.persist_locked(&guard);
+            if let Err(msg) = self.persist_locked(&mut guard) {
+                guard.direct = prev_direct;
+                guard.placements_floor = prev_floor;
+                guard.placement_ops = prev_ops;
+                return Err(ReserveError::Persist(msg));
+            }
+        } else {
+            guard.direct.retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placements_floor
+                .retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placement_ops
+                .retain(|_, hold| bucket_date_ge(&hold.bucket_key, utc_date));
         }
         Ok(())
     }
@@ -273,12 +348,14 @@ impl DailySpendTracker {
             if *entry == 0 {
                 guard.direct.remove(bucket_key);
             }
-            self.persist_locked(&guard);
+            let _ = self.persist_locked(&mut guard);
         }
     }
 
     /// Atomically checks `direct + max(view_placements, placements_floor) + micro_usd <= max_day_micro`
     /// and advances `placements_floor` idempotently for `operation_id` (`placement.apply.v1`).
+    ///
+    /// Rolls back in-memory mutations and returns [`ReserveError::Persist`] if persistence fails.
     pub fn try_reserve_placement(
         &self,
         operation_id: &str,
@@ -287,18 +364,24 @@ impl DailySpendTracker {
         utc_date: &str,
         view_placements_micro: u64,
         max_day_micro: u64,
-    ) -> Result<(), u64> {
+    ) -> Result<(), ReserveError> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.direct.retain(|k, _| bucket_date_ge(k, utc_date));
-        guard
-            .placements_floor
-            .retain(|k, _| bucket_date_ge(k, utc_date));
-        guard
+        let key_kept = bucket_date_ge(bucket_key, utc_date);
+        let existing = guard
             .placement_ops
-            .retain(|_, hold| bucket_date_ge(&hold.bucket_key, utc_date));
-        let existing = guard.placement_ops.get(operation_id).cloned();
-        let local_direct = guard.direct.get(bucket_key).copied().unwrap_or(0);
-        let raw_floor = guard.placements_floor.get(bucket_key).copied().unwrap_or(0);
+            .get(operation_id)
+            .filter(|hold| bucket_date_ge(&hold.bucket_key, utc_date))
+            .cloned();
+        let local_direct = if key_kept {
+            guard.direct.get(bucket_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let raw_floor = if key_kept {
+            guard.placements_floor.get(bucket_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
         let floor_without_self = match &existing {
             Some(hold) if hold.bucket_key == bucket_key => raw_floor.saturating_sub(hold.micro_usd),
             _ => raw_floor,
@@ -307,32 +390,58 @@ impl DailySpendTracker {
         let prior = local_direct.saturating_add(placements);
         let projected = prior.saturating_add(micro_usd);
         if projected > max_day_micro {
-            return Err(prior);
+            return Err(ReserveError::Exceeded {
+                prior_micro_usd: prior,
+            });
         }
-        if let Some(prev) = &existing
-            && prev.bucket_key != bucket_key
-            && let Some(old_floor) = guard.placements_floor.get_mut(&prev.bucket_key)
-        {
-            *old_floor = old_floor.saturating_sub(prev.micro_usd);
-            if *old_floor == 0 {
-                guard.placements_floor.remove(&prev.bucket_key);
-            }
-        }
-        if micro_usd > 0 {
+        if micro_usd > 0 || existing.is_some() {
+            let prev_direct = guard.direct.clone();
+            let prev_floor = guard.placements_floor.clone();
+            let prev_ops = guard.placement_ops.clone();
+            guard.direct.retain(|k, _| bucket_date_ge(k, utc_date));
             guard
                 .placements_floor
-                .insert(bucket_key.to_owned(), placements.saturating_add(micro_usd));
-            guard.placement_ops.insert(
-                operation_id.to_owned(),
-                PlacementOpHold {
-                    bucket_key: bucket_key.to_owned(),
-                    micro_usd,
-                },
-            );
-            self.persist_locked(&guard);
-        } else if existing.is_some() {
-            guard.placement_ops.remove(operation_id);
-            self.persist_locked(&guard);
+                .retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placement_ops
+                .retain(|_, hold| bucket_date_ge(&hold.bucket_key, utc_date));
+            if let Some(prev) = &existing
+                && prev.bucket_key != bucket_key
+                && let Some(old_floor) = guard.placements_floor.get_mut(&prev.bucket_key)
+            {
+                *old_floor = old_floor.saturating_sub(prev.micro_usd);
+                if *old_floor == 0 {
+                    guard.placements_floor.remove(&prev.bucket_key);
+                }
+            }
+            if micro_usd > 0 {
+                guard
+                    .placements_floor
+                    .insert(bucket_key.to_owned(), placements.saturating_add(micro_usd));
+                guard.placement_ops.insert(
+                    operation_id.to_owned(),
+                    PlacementOpHold {
+                        bucket_key: bucket_key.to_owned(),
+                        micro_usd,
+                    },
+                );
+            } else {
+                guard.placement_ops.remove(operation_id);
+            }
+            if let Err(msg) = self.persist_locked(&mut guard) {
+                guard.direct = prev_direct;
+                guard.placements_floor = prev_floor;
+                guard.placement_ops = prev_ops;
+                return Err(ReserveError::Persist(msg));
+            }
+        } else {
+            guard.direct.retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placements_floor
+                .retain(|k, _| bucket_date_ge(k, utc_date));
+            guard
+                .placement_ops
+                .retain(|_, hold| bucket_date_ge(&hold.bucket_key, utc_date));
         }
         Ok(())
     }
@@ -350,7 +459,7 @@ impl DailySpendTracker {
                 guard.placements_floor.remove(&hold.bucket_key);
             }
         }
-        self.persist_locked(&guard);
+        let _ = self.persist_locked(&mut guard);
     }
 
     /// Returns `direct + max(view_placements, placements_floor)` for `bucket_key`.
@@ -420,7 +529,9 @@ mod tests {
             .expect("direct $0.10 fits");
         assert_eq!(
             tracker.try_reserve_placement("op-1", key, 100_000, date, 0, 150_000),
-            Err(100_000)
+            Err(ReserveError::Exceeded {
+                prior_micro_usd: 100_000
+            })
         );
         // Refund direct, then reverse order: placement $0.10 -> direct $0.10 must be refused.
         tracker.refund(key, 100_000);
@@ -429,7 +540,9 @@ mod tests {
             .expect("placement $0.10 fits");
         assert_eq!(
             tracker.try_reserve(key, 100_000, date, 0, 150_000),
-            Err(100_000)
+            Err(ReserveError::Exceeded {
+                prior_micro_usd: 100_000
+            })
         );
         // Refund placement floor restores full cap and is idempotent on repeat calls.
         tracker.refund_placement("op-1");
@@ -482,8 +595,8 @@ mod tests {
         std::fs::create_dir_all(&legacy_merge_dir).expect("mkdir legacy-merge");
 
         let path = dir.join("daily-spend.json");
-        let persist = |p: &Path, bytes: &[u8]| {
-            std::fs::write(p, bytes).expect("write daily spend");
+        let persist = |p: &Path, bytes: &[u8]| -> Result<(), String> {
+            std::fs::write(p, bytes).map_err(|e| e.to_string())
         };
         let key = "daily_spend:person:alice:2026-11-28";
         let date = "2026-11-28";
@@ -509,7 +622,9 @@ mod tests {
         );
         assert_eq!(
             reopened.try_reserve(key, 10_000, date, 0, 150_000),
-            Err(150_000),
+            Err(ReserveError::Exceeded {
+                prior_micro_usd: 150_000
+            }),
             "persisted placements_floor must still count toward cap for other callers"
         );
         reopened
@@ -560,8 +675,8 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("forge-daily-spend-r8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let persist = |p: &Path, bytes: &[u8]| {
-            std::fs::write(p, bytes).expect("write daily spend");
+        let persist = |p: &Path, bytes: &[u8]| -> Result<(), String> {
+            std::fs::write(p, bytes).map_err(|e| e.to_string())
         };
         let key = "daily_spend:person:alice:2026-11-28";
         let date = "2026-11-28";
@@ -645,8 +760,8 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("forge-daily-spend-r9-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let persist = |p: &Path, bytes: &[u8]| {
-            std::fs::write(p, bytes).expect("write daily spend");
+        let persist = |p: &Path, bytes: &[u8]| -> Result<(), String> {
+            std::fs::write(p, bytes).map_err(|e| e.to_string())
         };
         let key = "daily_spend:alice:2026-11-28";
         let date = "2026-11-28";
@@ -710,5 +825,49 @@ mod tests {
         assert_eq!(s3.spent(key), 135_000);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failing_persist_callback_is_recorded_and_not_silently_dropped() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-daily-spend-persist-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("daily-spend.json");
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = fail_next.clone();
+        let tracker = DailySpendTracker::open_durable(Some(path), move |_p, _bytes| {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("injected ENOSPC".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        let key = "daily_spend:person:alice:2026-11-28";
+        let date = "2026-11-28";
+        let err = tracker
+            .try_reserve(key, 50_000, date, 0, 200_000)
+            .expect_err("persist failure must fail closed with ReserveError::Persist");
+        assert_eq!(err, ReserveError::Persist("injected ENOSPC".to_owned()));
+        assert_eq!(
+            tracker.spent(key),
+            0,
+            "failed persist must roll back in-memory direct spend"
+        );
+        assert_eq!(
+            tracker.last_persist_error().as_deref(),
+            Some("injected ENOSPC"),
+            "persist failure must be surfaced, not silently dropped"
+        );
+        // Once persistence recovers, a subsequent reservation succeeds and clears the error.
+        fail_next.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracker
+            .try_reserve(key, 50_000, date, 0, 200_000)
+            .expect("reservation succeeds once persistence recovers");
+        assert_eq!(tracker.spent(key), 50_000);
+        assert_eq!(tracker.last_persist_error(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

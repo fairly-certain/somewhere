@@ -51,7 +51,9 @@ mod file_transfer_fallback;
 mod file_transfer_fallback_scripts;
 pub mod guest_cas;
 mod identity;
+pub mod nofollow;
 pub mod offload_artifacts;
+mod onetime;
 mod pressure;
 mod preview;
 mod ready;
@@ -72,7 +74,7 @@ pub use cas_sync::{
     sync_tree_via_file_transfer, sync_tree_via_guest_cas,
 };
 pub use cas_sync_plan::{CasSyncBaseline, CasSyncPlan, check_tree_path_collisions, plan_cas_sync};
-pub use daily_spend::DailySpendTracker;
+pub use daily_spend::{DailySpendTracker, ReserveError};
 pub use deps::{
     Clock, Deps, HttpRequest, HttpResponse, HttpStream, HttpUpgrade, ManualClock, ProcessError,
     ProcessOutput, ProcessRequest, ProcessRunner, SecretReader, SystemClock, Transfer, UnixHttp,
@@ -111,6 +113,7 @@ pub use offload_artifacts::{
     OFFLOAD_ARTIFACT_ID_PREFIX, OffloadArtifactStore, OffloadArtifactWriter, OpenedOffloadArtifact,
     StoredOffloadArtifact, validate_offload_artifact_id,
 };
+pub use onetime::OneTime;
 pub use pressure::{HostPressure, HostPressureSource, PressureBand};
 pub use preview::{Preview, PreviewAccess};
 pub use ready::{ReadinessReading, Ready};

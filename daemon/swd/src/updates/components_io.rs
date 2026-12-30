@@ -58,49 +58,6 @@ pub(super) fn ensure_no_symlink_ancestors(home: &Path, dir: &Path) -> Result<boo
     Ok(true)
 }
 
-fn open_regular_file(path: &Path, max_bytes: usize) -> Result<Option<File>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("{}: refuses symlink", path.display()));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!("{}: exceeds {max_bytes} bytes", path.display()));
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "read-only open with O_NOFOLLOW | O_NONBLOCK; sw_store::durable is for writes"
-    )]
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let fmeta = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !fmeta.file_type().is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
-    }
-    if fmeta.len() > max_bytes as u64 {
-        return Err(format!("{}: exceeds {max_bytes} bytes", path.display()));
-    }
-    Ok(Some(file))
-}
-
 /// Validates ancestor directories under `home` contain no symlinks, verifies `path` is a regular
 /// file within `max_bytes` (opened with `O_NOFOLLOW | O_NONBLOCK` on Unix), and reads UTF-8 text.
 /// Returns `Ok(None)` when absent.
@@ -115,16 +72,11 @@ pub(super) fn read_regular_file_under(
     if !ensure_no_symlink_ancestors(home, parent)? {
         return Ok(None);
     }
-    let Some(file) = open_regular_file(path, max_bytes)? else {
+    let Some(bytes) = sw_compute::nofollow::read_regular_nofollow(path, max_bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+    else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() > max_bytes {
-        return Err(format!("{}: exceeds {max_bytes} bytes", path.display()));
-    }
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|e| format!("{}: invalid UTF-8: {e}", path.display()))

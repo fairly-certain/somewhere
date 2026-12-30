@@ -1,0 +1,31 @@
+# Template unit for Somewhere host services served directly by `swd`.
+# Supported instance: `artifacts` (`swd --serve-artifacts`).
+# Git mirrors run under `git daemon` via `sw-git-mirror.service`, not `swd`.
+#
+# Required keys in %h/.config/somewhere/host/artifacts.env:
+#   SW_HOST_ADDRESS=172.31.240.1
+#   SW_HOST_NETWORK=172.31.240.0/24
+#   SW_HOST_ROOT=/path/to/artifacts
+# Optional key (defaults to 9419):
+#   SW_HOST_PORT=9419
+[Unit]
+Description=Somewhere host service (%i)
+After=network.target
+ConditionPathExists=%h/.config/somewhere/host/%i.env
+# Rate-limit restart loops so a broken unit or missing command stops retrying.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=SW_HOST_PORT=9419
+EnvironmentFile=%h/.config/somewhere/host/%i.env
+ExecStart=%h/.local/bin/swd --serve-%i --address "${SW_HOST_ADDRESS}" --port "${SW_HOST_PORT}" --network "${SW_HOST_NETWORK}" --root "${SW_HOST_ROOT}"
+Restart=always
+RestartSec=15
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

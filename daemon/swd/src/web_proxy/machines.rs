@@ -220,38 +220,11 @@ fn read_command(fallback: Option<&str>) -> Vec<String> {
 /// Reads a host-local per-enrolment routes file directly from disk without following symlinks,
 /// rejecting non-regular files, and bounding reads to [`routes::MAX_FILE_BYTES`].
 pub(super) fn read_local_routes_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    match sw_compute::nofollow::read_regular_prefix_nofollow(path, routes::MAX_FILE_BYTES) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Ok(Vec::new()),
+        Err(error) => Err(format!("reading {} failed: {error}", path.display())),
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "read-only O_NOFOLLOW open of per-enrolment hostdir routes file"
-    )]
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("reading {} failed: {error}", path.display())),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("reading {} failed: {error}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "reading {} failed: routes file must be a regular file",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(routes::MAX_FILE_BYTES as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("reading {} failed: {error}", path.display()))?;
-    Ok(bytes)
 }
 
 impl ReadRoutes for InOperation<'_> {

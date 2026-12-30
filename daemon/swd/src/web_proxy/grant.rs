@@ -408,7 +408,7 @@ impl GrantManager {
         let rows = self.active_rows(&map, now);
         Ok(GrantOutcome {
             grant,
-            token,
+            token: sw_compute::OneTime::new(token),
             redeem_path: REDEEM_PATH.into(),
             rows,
         })

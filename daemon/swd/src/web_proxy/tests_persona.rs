@@ -312,11 +312,11 @@ personas:
         )
         .await
         .unwrap();
+    let plain_token = plain_grant.token.expose_once();
     let plain_agent_raw = send_raw(
         proxy_addr,
         &format!(
-            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={}\r\nConnection: close\r\n\r\n",
-            plain_grant.token
+            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={plain_token}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -333,7 +333,7 @@ personas:
         "{plain_agent_raw}"
     );
     assert!(
-        !plain_agent_raw.contains(&plain_grant.token),
+        !plain_agent_raw.contains(&plain_token),
         "the guest must never see the grant cookie: {plain_agent_raw}"
     );
     // The same grant presented as `X-Somewhere-Grant` or a Bearer is still read by the local
@@ -342,8 +342,7 @@ personas:
         let raw = send_raw(
             proxy_addr,
             &format!(
-                "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\n{credential}{}\r\nConnection: close\r\n\r\n",
-                plain_grant.token
+                "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\n{credential}{plain_token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
@@ -351,7 +350,7 @@ personas:
             raw.contains("x-somewhere-grant-principal: agent:claude/session-plain"),
             "{credential}: {raw}"
         );
-        assert!(!raw.contains(&plain_grant.token), "{credential}: {raw}");
+        assert!(!raw.contains(&plain_token), "{credential}: {raw}");
     }
 
     // 6. Agent grant WITH `readonly` (`agent_allowed: true`) receives `readonly` JWT + `grant_id`,
@@ -373,12 +372,12 @@ personas:
         )
         .await
         .unwrap();
+    let ro_token = ro_grant.token.expose_once();
     assert_eq!(ro_grant.grant.persona.as_deref(), Some("readonly"));
     let ro_raw = send_raw(
         proxy_addr,
         &format!(
-            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={}\r\nConnection: close\r\n\r\n",
-            ro_grant.token
+            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={ro_token}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -430,8 +429,7 @@ personas:
     let revoked_persona_raw = send_raw(
         proxy_addr,
         &format!(
-            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={}\r\nConnection: close\r\n\r\n",
-            ro_grant.token
+            "GET /echo HTTP/1.1\r\nHost: {mux_host}\r\nCookie: {GRANT_COOKIE_NAME}={ro_token}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -465,7 +463,7 @@ personas:
     let mut cookie_hdr = HeaderMap::new();
     cookie_hdr.insert(
         header::COOKIE,
-        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={}", ro_grant.token)).unwrap(),
+        HeaderValue::from_str(&format!("{GRANT_COOKIE_NAME}={ro_token}")).unwrap(),
     );
     let uri: Uri = "/".parse().unwrap();
     let GrantIntercept::Answered(resp) = grants
