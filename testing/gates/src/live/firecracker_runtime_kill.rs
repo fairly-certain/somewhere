@@ -218,6 +218,14 @@ impl RuntimeKillRecord {
         }
     }
 
+    pub fn add_before(&self, line: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .before
+            .push(line);
+    }
+
     pub fn add(&self, case_name: &str, outcome: &str, verdict: &str) {
         let mut g = self
             .inner

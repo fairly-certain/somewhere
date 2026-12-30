@@ -23,7 +23,7 @@ use sw_names::{ACCESS_GRANT_V1, ACCESS_REVOKE_V1, MACHINE_CHECKPOINT_V1, MACHINE
 use sw_tools_core::time::monotonic_elapsed;
 
 use crate::common::{
-    TestGate, WORLD_FILE, boundaries_path, firecracker_live_enabled, random_token,
+    DrainOnDrop, TestGate, WORLD_FILE, boundaries_path, firecracker_live_enabled, random_token,
     recorded_boundaries, start_live_stop, write_record_file,
 };
 use crate::runtime::{
@@ -363,17 +363,21 @@ fn test_track_d_on_the_firecracker_kind_survives_a_real_kill_at_every_boundary()
                 plan.each(&mut results, |p| {
                     let s = p.scenario;
                     let sub_gate = TestGate::child(format!("fc-trackd-{}", s.name));
+                    let _drain_sub = DrainOnDrop::new(&sub_gate);
                     let sub_stop = stop.for_test(sub_gate.clone() as Arc<dyn GateT>);
                     let mut result = KillResult {
                         started: true,
                         ..KillResult::default()
                     };
                     let machine = td_machine_for(s.name);
-                    let rm_gate = Arc::clone(&sub_gate);
+                    let rm_gate = Arc::downgrade(&sub_gate);
                     let rm_r = r.clone();
                     let rm_machine = machine.clone();
                     sub_stop.own(format!("{machine} on the Firecracker runtime"), move || {
-                        remove_machine(&rm_gate, &rm_r, &rm_machine)
+                        match rm_gate.upgrade() {
+                            Some(g) => remove_machine(&g, &rm_r, &rm_machine),
+                            None => false,
+                        }
                     });
                     let opts = Options {
                         config: td_config(&forge),
@@ -440,16 +444,20 @@ fn test_track_d_on_the_firecracker_kind_survives_a_real_kill_at_every_boundary()
                     d.drop_copies();
                     d.fc.finish_scenario(&mut result);
 
-                    if result.complete && all_passed(!sub_gate.errors().is_empty(), &result.rows) {
-                        if let Err(err) = plan.keep_pass(p, false, &result.rows, &result.notes) {
-                            sub_gate.errorf(format!("keep pass {}: {err}", p.name));
-                        }
-                    } else {
+                    let passed_before_cleanup =
+                        result.complete && all_passed(!sub_gate.errors().is_empty(), &result.rows);
+                    if !passed_before_cleanup {
                         d.fc.h.keep();
                     }
-                    let sub_errors = sub_gate.errors();
                     drop(d);
-                    drop(sub_gate);
+                    sub_gate.drain_cleanups();
+                    if result.complete
+                        && all_passed(!sub_gate.errors().is_empty(), &result.rows)
+                        && let Err(err) = plan.keep_pass(p, false, &result.rows, &result.notes)
+                    {
+                        sub_gate.errorf(format!("keep pass {}: {err}", p.name));
+                    }
+                    let sub_errors = sub_gate.errors();
                     for err in sub_errors {
                         gate.errorf(err);
                     }
@@ -474,6 +482,7 @@ fn test_brokered_access_on_a_firecracker_guest() {
         return;
     }
     let gate = TestGate::new("test_brokered_access_on_a_firecracker_guest");
+    let _drain_gate = DrainOnDrop::new(&gate);
     let (stop, _stop_guard) = start_live_stop(
         Arc::clone(&gate),
         "test_brokered_access_on_a_firecracker_guest",
@@ -484,14 +493,17 @@ fn test_brokered_access_on_a_firecracker_guest() {
     require_track_d(&r);
     make_machine(&gate, &r, TD_BROKER);
     let copied = format!("{TD_BROKER}-copied");
-    let rm_gate = Arc::clone(&gate);
+    let rm_gate = Arc::downgrade(&gate);
     let rm_r = r.clone();
     let rm_copied = copied.clone();
     stop.own(
         format!("{TD_BROKER} and its copied on the Firecracker runtime"),
-        move || {
-            destroy_copy(&rm_gate, &rm_r, &rm_copied);
-            remove_machine(&rm_gate, &rm_r, TD_BROKER)
+        move || match rm_gate.upgrade() {
+            Some(g) => {
+                destroy_copy(&g, &rm_r, &rm_copied);
+                remove_machine(&g, &rm_r, TD_BROKER)
+            }
+            None => false,
         },
     );
 
@@ -499,7 +511,7 @@ fn test_brokered_access_on_a_firecracker_guest() {
     let finished_slot = Arc::new(AtomicBool::new(false));
     let rows_c = Arc::clone(&rows_slot);
     let fin_c = Arc::clone(&finished_slot);
-    let rec_gate = Arc::clone(&gate);
+    let rec_gate = Arc::downgrade(&gate);
     let rec_stop = stop.clone();
     gate.cleanup(Box::new(move || {
         let rows = rows_c
@@ -517,12 +529,15 @@ fn test_brokered_access_on_a_firecracker_guest() {
                 "\nNot run: the gate {ended} after the rows above.\n"
             ));
         }
-        rec_gate.logf(format!("brokered access on a Firecracker guest:\n{table}"));
+        if let Some(g) = rec_gate.upgrade() {
+            g.logf(format!("brokered access on a Firecracker guest:\n{table}"));
+        }
         if let Ok(path) = std::env::var("SOMEWHERE_FIRECRACKER_BROKER_RECORD")
             && !path.is_empty()
             && let Err(err) = write_record_file(Path::new(&path), table.as_bytes())
+            && let Some(g) = rec_gate.upgrade()
         {
-            rec_gate.errorf(format!("write the record: {err}"));
+            g.errorf(format!("write the record: {err}"));
         }
     }));
 

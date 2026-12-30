@@ -12,6 +12,10 @@ pub struct TestRun {
 /// Rust test runs executed by `make swd-rust`.
 pub const FORGED_RUST_RUNS: &[TestRun] = &[
     TestRun {
+        crate_name: "sw-gates",
+        test: "",
+    },
+    TestRun {
         crate_name: "swd",
         test: "",
     },

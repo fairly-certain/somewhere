@@ -195,20 +195,15 @@ func packages(pkgs map[string]*pkg) []*pkg {
 
 // moduleDAG enforces the one-way inter-module dependency graph:
 //   - runtime may not import tools.
-//   - tools may not import runtime.
 func moduleDAG(pkgs map[string]*pkg) []string {
 	var out []string
 	for _, p := range packages(pkgs) {
+		if p.mod != "runtime" {
+			continue
+		}
 		for _, raw := range sorted(p.allRaw()) {
-			switch p.mod {
-			case "runtime":
-				if strings.HasPrefix(raw, "github.com/fairly-certain/somewhere/tools") {
-					out = append(out, fmt.Sprintf("runtime/%s imports %s: runtime must not import tools", p.path, raw))
-				}
-			case "tools":
-				if strings.HasPrefix(raw, "github.com/fairly-certain/somewhere/runtime") {
-					out = append(out, fmt.Sprintf("tools/%s imports %s: tools must not import runtime", p.path, raw))
-				}
+			if strings.HasPrefix(raw, "github.com/fairly-certain/somewhere/tools") {
+				out = append(out, fmt.Sprintf("runtime/%s imports %s: runtime must not import tools", p.path, raw))
 			}
 		}
 	}

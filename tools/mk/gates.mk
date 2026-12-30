@@ -15,6 +15,17 @@ GATES_JOURNAL_TESTS := test_the_clis_provision_runs_as_a_composite test_a_cancel
 GATES_DOLLAR := $$
 GATES_RUN_TOKENS = $(strip $(subst ^,,$(subst $(GATES_DOLLAR), ,$(subst |, ,$(value SOMEWHERE_GATES_RUN)))))
 swd-rust-gates:
+ifneq ($(strip $(value SOMEWHERE_GATES_RUN)),)
+	@if [ -z "$(GATES_RUN_TOKENS)" ]; then \
+		printf "swd-rust-gates: SOMEWHERE_GATES_RUN='%s' produced no test filter tokens (Rust gate names are snake_case, e.g. test_an_aws_login_request)\n" '$(subst ','\'',$(value SOMEWHERE_GATES_RUN))' >&2; \
+		exit 2; \
+	fi
+	@listed="$$(cargo test --locked -p sw-gates -- --list $(GATES_RUN_TOKENS))" || exit $$?; \
+	if ! printf '%s\n' "$$listed" | grep -q ': test$$'; then \
+		printf "swd-rust-gates: SOMEWHERE_GATES_RUN='%s' matched no Rust sw-gates tests (Rust gate names are snake_case, e.g. test_an_aws_login_request)\n" '$(subst ','\'',$(value SOMEWHERE_GATES_RUN))' >&2; \
+		exit 2; \
+	fi
+endif
 	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 cargo test --locked -p sw-gates$(if $(GATES_RUN_TOKENS), -- $(GATES_RUN_TOKENS) $(GATES_JOURNAL_TESTS))
 	SOMEWHERE_GATES_STORES="$(abspath $(GATES_STORES))" SOMEWHERE_GATES_REQUIRED=1 \
 		cargo test -p sw-scenario --locked --test statechart -- the_gates_journals --nocapture

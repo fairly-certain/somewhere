@@ -17,24 +17,93 @@ use sw_gates::wait::wait_for_every;
 use sw_names::MACHINE_START_V1;
 use sw_tools_core::process::{CommandSpec, run_captured_outcome};
 
-use crate::common::{TestGate, WORLD_FILE, firecracker_live_enabled, start_live_stop};
+use crate::common::{DrainOnDrop, TestGate, WORLD_FILE, firecracker_live_enabled, start_live_stop};
 use crate::runtime::{
     FcDriver, lock_firecracker_machine, lock_firecracker_runtime, make_machine, o6_config,
     observed_by_name, remove_machine, start_request_id, systemd_value,
 };
 
+fn parse_go_duration(raw: &str) -> Option<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "0" || s == "+0" {
+        return Some(Duration::ZERO);
+    }
+    let mut rest = s.strip_prefix('+').unwrap_or(s);
+    if rest.starts_with('-') {
+        return None;
+    }
+    let mut total_nanos: u128 = 0;
+    while !rest.is_empty() {
+        let int_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let int_part = &rest[..int_end];
+        rest = &rest[int_end..];
+        let (frac_part, has_frac) = if let Some(after_dot) = rest.strip_prefix('.') {
+            let f_end = after_dot
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(after_dot.len());
+            let f = &after_dot[..f_end];
+            rest = &after_dot[f_end..];
+            (f, true)
+        } else {
+            ("", false)
+        };
+        if int_part.is_empty() && (!has_frac || frac_part.is_empty()) {
+            return None;
+        }
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+        let scale: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3600 * 1_000_000_000,
+            _ => return None,
+        };
+        let whole: u128 = if int_part.is_empty() {
+            0
+        } else {
+            int_part.parse().ok()?
+        };
+        let mut nanos = whole.checked_mul(scale)?;
+        if !frac_part.is_empty() {
+            let mut frac_val: u128 = 0;
+            let mut frac_div: u128 = 1;
+            for b in frac_part.bytes().take(12) {
+                frac_val = frac_val
+                    .checked_mul(10)?
+                    .checked_add(u128::from(b - b'0'))?;
+                frac_div = frac_div.checked_mul(10)?;
+            }
+            nanos = nanos.checked_add(frac_val.checked_mul(scale)? / frac_div)?;
+        }
+        total_nanos = total_nanos.checked_add(nanos)?;
+    }
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
+    let sub_nanos = u32::try_from(total_nanos % 1_000_000_000).ok()?;
+    Some(Duration::new(secs, sub_nanos))
+}
+
 fn runtime_kill_wait(dry: bool) -> Duration {
     if dry {
         return Duration::from_secs(10);
     }
-    if let Ok(raw) = std::env::var("SOMEWHERE_FIRECRACKER_RUNTIME_KILL_WAIT")
-        && let Ok(secs) = raw
-            .trim()
-            .strip_suffix('s')
-            .unwrap_or(raw.trim())
-            .parse::<u64>()
-    {
-        return Duration::from_secs(secs);
+    if let Ok(raw) = std::env::var("SOMEWHERE_FIRECRACKER_RUNTIME_KILL_WAIT") {
+        if let Some(d) = parse_go_duration(&raw) {
+            return d;
+        }
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return Duration::from_secs(secs);
+        }
     }
     Duration::from_secs(15 * 60)
 }
@@ -112,6 +181,7 @@ fn test_the_firecracker_runtime_survives_its_owners_kills() {
     let dry = std::env::var("SOMEWHERE_FIRECRACKER_RUNTIME_KILL_DRY").as_deref() == Ok("1");
     let signal_within = runtime_kill_wait(dry);
     let gate = TestGate::new("test_the_firecracker_runtime_survives_its_owners_kills");
+    let _drain_gate = DrainOnDrop::new(&gate);
     let (stop, _stop_guard) = start_live_stop(
         Arc::clone(&gate),
         "test_the_firecracker_runtime_survives_its_owners_kills",
@@ -120,7 +190,7 @@ fn test_the_firecracker_runtime_survives_its_owners_kills() {
     let _m_lock = lock_firecracker_machine(O6_MACHINE);
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/o6-runtime-kills.sh")
+        .join("../../tools/scripts/o6-runtime-kills.sh")
         .display()
         .to_string();
     let marker_dir = tempfile::Builder::new()
@@ -146,11 +216,14 @@ fn test_the_firecracker_runtime_survives_its_owners_kills() {
     make_machine(&gate, &r, O6_MACHINE);
     let made = observed_by_name(&r, O6_MACHINE)
         .unwrap_or_else(|| panic!("the runtime lists no {O6_MACHINE}"));
-    let rm_gate = Arc::clone(&gate);
+    let rm_gate = Arc::downgrade(&gate);
     let rm_r = r.clone();
     stop.own(
         format!("{O6_MACHINE} on the Firecracker runtime"),
-        move || remove_machine(&rm_gate, &rm_r, O6_MACHINE),
+        move || match rm_gate.upgrade() {
+            Some(g) => remove_machine(&g, &rm_r, O6_MACHINE),
+            None => false,
+        },
     );
 
     let mut files = BTreeMap::new();
@@ -183,14 +256,30 @@ fn test_the_firecracker_runtime_survives_its_owners_kills() {
 
     let rec_cleanup = rec.clone();
     let rec_stop = stop.clone();
+    let d_cleanup = Arc::clone(&d);
     let record_path = std::env::var("SOMEWHERE_FIRECRACKER_RUNTIME_KILL_RECORD")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let rec_gate = Arc::clone(&gate);
     gate.cleanup(Box::new(move || {
+        let drv = d_cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for row in &drv.rows {
+            rec_cleanup.add_before(format!(
+                "| {} {} | {}, runtime {} | {} |",
+                row.scenario, row.death, row.outcome, row.engine, row.verdict
+            ));
+        }
+        let retried = drv.runtime.reads.take();
+        if !retried.is_empty() {
+            rec_cleanup.add_before(format!(
+                "| runtime reads retried in this run | {} | note |",
+                retried.join(" / ")
+            ));
+        }
+        drop(drv);
         rec_cleanup.write(record_path.as_deref(), &rec_stop.reason());
-        let _ = &rec_gate;
     }));
 
     let mut cases: Vec<RuntimeKillCase> = Vec::new();

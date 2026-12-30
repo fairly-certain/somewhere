@@ -90,6 +90,14 @@ pub(crate) fn classify(in_data: &Inputs<'_>) -> Change {
         }
         let crate_name = crate_of(&crates, file);
         if !crate_name.is_empty() {
+            if crate_name == "sw-gates"
+                && let Some(r) = rule_for(file)
+            {
+                c.rules
+                    .entry(r.name.to_owned())
+                    .or_default()
+                    .push(file.clone());
+            }
             c.crates.insert(crate_name.to_owned());
             c.crate_files
                 .entry(crate_name.to_owned())

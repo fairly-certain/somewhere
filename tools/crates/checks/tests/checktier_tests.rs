@@ -95,6 +95,13 @@ fn test_crates() -> Vec<Crate> {
             ..Default::default()
         },
         Crate {
+            name: "sw-gates".into(),
+            dir: "testing/gates".into(),
+            lib: true,
+            deps: vec!["sw-client-core".into()],
+            ..Default::default()
+        },
+        Crate {
             name: "sw-names".into(),
             dir: "core/names".into(),
             lib: true,
@@ -453,6 +460,14 @@ fn go_changes_importers_and_cross_os_vet() {
         &["(cd runtime && go build", "live-docker-kill"],
     );
 
+    let live_src = choose_for(Tier::Targeted, &["testing/gates/src/live/mod.rs"]);
+    assert_has(&live_src, &["SOMEWHERE_HARNESS_PROFILE=dev make swd-rust"]);
+    assert!(
+        live_src
+            .suggest
+            .contains(&concat!("SOMEWHERE_DOCKER_", "LIVE=1 make live-docker-kill").to_owned())
+    );
+
     let gomod = choose_for(Tier::Smoke, &["runtime/go.mod"]);
     assert!(commands(&gomod).contains(&"(cd runtime && go test ./...)".to_owned()));
 }
@@ -776,6 +791,7 @@ fn ci_scope_rules() {
 
 #[test]
 fn suites_helpers_match_expected_runs() {
+    assert!(runs_tests_of(FORGED_RUST_RUNS, "sw-gates"));
     assert!(runs_tests_of(FORGED_RUST_RUNS, "swd"));
     assert!(runs_tests_of(gate_runs(MAC_GATE), "sw-provider-apple"));
     assert!(runs_tests_of(gate_runs(KILL_GATE), "sw-provider-docker"));
@@ -986,6 +1002,101 @@ fn narrowings_tests_only_and_lock_diff() {
     assert_eq!(parsed[0].dir, "foo");
     let (_, mems) = parse_resolve(meta_json).expect("resolve");
     assert_eq!(mems["foo"], lock_key("foo", "0.1.0", ""));
+}
+
+#[test]
+fn sw_gates_tests_only_keeps_swd_rust_and_kill_driver_suggestion() {
+    let mut crates = test_crates();
+    for c in &mut crates {
+        if c.name == "sw-gates" {
+            c.tests = vec![
+                TestTarget {
+                    name: "core_gates".into(),
+                    path: "testing/gates/tests/core_gates.rs".into(),
+                    required_features: vec![],
+                },
+                TestTarget {
+                    name: "live_docker_gates".into(),
+                    path: "testing/gates/tests/live_docker_gates/kill.rs".into(),
+                    required_features: vec![],
+                },
+            ];
+        }
+    }
+    let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut units = BTreeMap::new();
+    units.insert(
+        format!("{SWEEP_CRATE}/sweep"),
+        "/r/testing/scenario/tests/sweep.rs\n".into(),
+    );
+    units.insert(
+        "sw-gates/core_gates".into(),
+        "/r/testing/gates/tests/core_gates.rs\n".into(),
+    );
+    units.insert(
+        "sw-gates/live_docker_gates".into(),
+        "/r/testing/gates/tests/live_docker_gates/kill.rs\n".into(),
+    );
+    for name in with_dev(
+        &crates,
+        &[SWEEP_CRATE, "swd", "sw-provider-docker", "sw-broker"],
+    ) {
+        if let Some(c) = crates.iter().find(|c| c.name == name && c.lib) {
+            units.insert(
+                format!("{name}/{}", unit_name(&name)),
+                format!("/r/{}/src/lib.rs\n", c.dir),
+            );
+        }
+    }
+    let built: BTreeMap<String, _> = units.keys().map(|k| (k.clone(), t0)).collect();
+    let mut sources = BTreeMap::new();
+    sources.insert("sw-gates".into(), t0 - Duration::from_secs(3600));
+    let dep_info = DepInfo {
+        units,
+        built,
+        sources,
+    };
+
+    let core_plan = choose(
+        Tier::Targeted,
+        &Inputs {
+            base: "base".into(),
+            changed: vec!["testing/gates/tests/core_gates.rs".into()],
+            crates: crates.clone(),
+            packages: test_packages(),
+            goos: "linux".into(),
+            tools: default_tools(),
+            dep_info: Some(dep_info.clone()),
+            ..Default::default()
+        },
+    );
+    assert_said(&core_plan, "Sweep: not run for sw-gates");
+    assert_said(&core_plan, "swd-rust");
+    assert_has(&core_plan, &["SOMEWHERE_HARNESS_PROFILE=dev make swd-rust"]);
+    assert_has_not(&core_plan, &["--test sweep"]);
+    assert!(core_plan.suggest.is_empty());
+
+    let kill_plan = choose(
+        Tier::Targeted,
+        &Inputs {
+            base: "base".into(),
+            changed: vec!["testing/gates/tests/live_docker_gates/kill.rs".into()],
+            crates,
+            packages: test_packages(),
+            goos: "linux".into(),
+            tools: default_tools(),
+            dep_info: Some(dep_info),
+            ..Default::default()
+        },
+    );
+    assert_said(&kill_plan, "Sweep: not run for sw-gates");
+    assert_has(&kill_plan, &["SOMEWHERE_HARNESS_PROFILE=dev make swd-rust"]);
+    assert_has_not(&kill_plan, &["--test sweep"]);
+    assert!(
+        kill_plan
+            .suggest
+            .contains(&concat!("SOMEWHERE_DOCKER_", "LIVE=1 make live-docker-kill").to_owned())
+    );
 }
 
 #[test]

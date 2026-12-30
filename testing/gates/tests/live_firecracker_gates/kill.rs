@@ -10,7 +10,7 @@ use sw_gates::live::firecracker_run::{O6_SOCKET, fc_kill_machine, fc_scenarios, 
 use sw_gates::live::run::{KillResult, LiveGate, all_passed};
 use sw_gates::live::stop::GateT;
 
-use crate::common::{TestGate, WORLD_FILE, firecracker_live_enabled, start_live_stop};
+use crate::common::{DrainOnDrop, TestGate, WORLD_FILE, firecracker_live_enabled, start_live_stop};
 use crate::runtime::{
     lock_firecracker_gate, remove_machine, start_firecracker_scenario, with_plan_firecracker_run,
 };
@@ -62,18 +62,22 @@ fn test_the_firecracker_kind_survives_a_real_kill_at_every_boundary() {
             plan.each(&mut results, |p| {
                 let s = p.scenario;
                 let sub_gate = TestGate::child(format!("fc-kill-{}", s.name));
+                let _drain_sub = DrainOnDrop::new(&sub_gate);
                 let sub_stop = stop.for_test(sub_gate.clone() as Arc<dyn GateT>);
                 let mut result = KillResult {
                     started: true,
                     ..KillResult::default()
                 };
                 let machine = fc_kill_machine(s.name);
-                let rm_gate = Arc::clone(&sub_gate);
+                let rm_gate = Arc::downgrade(&sub_gate);
                 let rm_r = r.clone();
                 let rm_machine = machine.clone();
                 sub_stop.own(
                     format!("{machine} on the Firecracker runtime"),
-                    move || remove_machine(&rm_gate, &rm_r, &rm_machine),
+                    move || match rm_gate.upgrade() {
+                        Some(g) => remove_machine(&g, &rm_r, &rm_machine),
+                        None => false,
+                    },
                 );
                 let mut files = BTreeMap::new();
                 files.insert(WORLD_FILE.to_owned(), "{}".to_owned());
@@ -135,16 +139,19 @@ fn test_the_firecracker_kind_survives_a_real_kill_at_every_boundary() {
                 d.lost_fc(&s);
                 d.finish_scenario(&mut result);
 
-                if result.complete && all_passed(!sub_gate.errors().is_empty(), &result.rows) {
-                    if let Err(err) = plan.keep_pass(p, false, &result.rows, &result.notes) {
-                        sub_gate.errorf(format!("keep pass {}: {err}", p.name));
-                    }
-                } else {
+                let passed_before_cleanup =
+                    result.complete && all_passed(!sub_gate.errors().is_empty(), &result.rows);
+                if !passed_before_cleanup {
                     d.h.keep();
                 }
-                let sub_errors = sub_gate.errors();
                 drop(d);
-                drop(sub_gate);
+                sub_gate.drain_cleanups();
+                if result.complete && all_passed(!sub_gate.errors().is_empty(), &result.rows)
+                    && let Err(err) = plan.keep_pass(p, false, &result.rows, &result.notes)
+                {
+                    sub_gate.errorf(format!("keep pass {}: {err}", p.name));
+                }
+                let sub_errors = sub_gate.errors();
                 for err in sub_errors {
                     gate.errorf(err);
                 }

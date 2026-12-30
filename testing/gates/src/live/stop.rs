@@ -417,14 +417,22 @@ impl LiveStop {
     }
 
     /// Registers `what` as owned and schedules `remove` on the test's cleanup stack.
+    ///
+    /// Holds only a [`Weak`](std::sync::Weak) handle to `self.t` so the cleanup stack cannot
+    /// form a strong `Arc` cycle that suppresses `Drop`.
     pub fn own(&self, what: impl Into<String>, remove: impl FnOnce() -> bool + Send + 'static) {
         let what = what.into();
         lock_or_recover(&self.core.state).left.push(what.clone());
-        let t = Arc::clone(&self.t);
+        let t = Arc::downgrade(&self.t);
         let core = Arc::clone(&self.core);
         self.t.cleanup(Box::new(move || {
             if !remove() {
-                t.errorf(format!("left: {what}"));
+                if let Some(t) = t.upgrade() {
+                    t.errorf(format!("left: {what}"));
+                } else {
+                    let mut out = lock_or_recover(&core.out);
+                    let _ = writeln!(out, "left: {what}");
+                }
                 return;
             }
             let mut st = lock_or_recover(&core.state);

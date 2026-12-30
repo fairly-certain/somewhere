@@ -1,24 +1,32 @@
 //! Docker Engine HTTP-over-Unix-socket client, event-log follower, orphan sweeper, and CLI helper.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sw_client_core::http;
 use sw_gates::live::docker_plan::{DOCKER_SOCKET, INSTANCE_LABEL, KILL_INSTANCE};
-use sw_gates::live::docker_run::{
-    DockerEvent, DockerTruth, EventLog, kill_family, owned, serves_kill_family,
-};
+#[cfg(target_os = "linux")]
+use sw_gates::live::docker_run::serves_kill_family;
+use sw_gates::live::docker_run::{DockerEvent, DockerTruth, EventLog, kill_family, owned};
 use sw_gates::live::stop::{GateT, LiveStop};
 use sw_gates::wait::wait_for_every;
 use sw_tools_core::process::{CommandSpec, run_captured_outcome};
-use sw_tools_core::time::{monotonic_elapsed, now_utc, sleep_blocking};
+#[cfg(target_os = "linux")]
+use sw_tools_core::time::monotonic_elapsed;
+use sw_tools_core::time::now_utc;
+#[cfg(unix)]
+use sw_tools_core::time::sleep_blocking;
 
 use crate::common::{TestGate, url_encode};
 
@@ -428,9 +436,16 @@ impl Engine {
         let started = Arc::new(AtomicBool::new(false));
         let filter_thread = self.labelled();
         std::thread::scope(|scope| {
+            struct CancelOnDrop<'a>(&'a AtomicBool);
+            impl Drop for CancelOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
             let log_t = Arc::clone(&log);
             let cancel_t = Arc::clone(&cancel);
             let started_t = Arc::clone(&started);
+            let _cancel = CancelOnDrop(&cancel);
             scope.spawn(move || {
                 follow_loop(&log_t, &cancel_t, &started_t, &filter_thread);
             });
@@ -442,9 +457,7 @@ impl Engine {
                 "the engine's event stream for {} was not read within 30 s",
                 self.instance
             );
-            let result = body(Arc::clone(&log));
-            cancel.store(true, Ordering::Release);
-            result
+            body(Arc::clone(&log))
         })
     }
 }

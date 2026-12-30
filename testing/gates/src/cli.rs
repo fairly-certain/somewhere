@@ -156,6 +156,11 @@ pub fn testconn_binary() -> Result<PathBuf, String> {
     tool_binary("sw-testconn", "sw-testconn", ENV_TESTCONN)
 }
 
+/// Locates or builds the gate `sw-gate-testconn` binary.
+pub fn gate_testconn_binary() -> Result<PathBuf, String> {
+    tool_binary("sw-gates", "sw-gate-testconn", ENV_TESTCONN)
+}
+
 /// Locates or builds the `boundary-drill` binary.
 pub fn drill_binary() -> Result<PathBuf, String> {
     tool_binary("boundary-drill", "boundary-drill", ENV_BOUNDARY_DRILL)

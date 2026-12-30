@@ -325,6 +325,10 @@ impl TestGate {
             .clone()
     }
 
+    pub(super) fn drain_cleanups(&self) {
+        self.cleanups.run_all();
+    }
+
     pub(super) fn finish(&self) {
         self.cleanups.run_all();
         let errs = self.errors();
@@ -335,6 +339,21 @@ impl TestGate {
             errs.len(),
             errs.join("\n")
         );
+    }
+}
+
+/// RAII guard that drains a [`TestGate`]'s cleanup stack on drop while the `Arc` is still live.
+pub(super) struct DrainOnDrop<'a>(&'a TestGate);
+
+impl<'a> DrainOnDrop<'a> {
+    pub(super) fn new(gate: &'a TestGate) -> Self {
+        Self(gate)
+    }
+}
+
+impl Drop for DrainOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.drain_cleanups();
     }
 }
 

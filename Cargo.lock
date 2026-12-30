@@ -5341,6 +5341,7 @@ dependencies = [
  "sw-contract",
  "sw-names",
  "sw-scorecard",
+ "sw-testconn",
  "sw-tools-core",
  "tempfile",
  "thiserror 2.0.21",

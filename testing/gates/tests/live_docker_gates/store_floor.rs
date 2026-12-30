@@ -1,13 +1,16 @@
 //! Live store-floor gate on a size-limited tmpfs in a labelled Docker container (`store_floor_test.go`).
 
 use std::fmt::Write as _;
-use std::io::{BufReader, Read as _, Write as _};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::io::{BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sw_client_core::http;
 use sw_contract::{CONTRACT_VERSION, Operation, OperationState};
 use sw_gates::cli::run_cli_with_env;
@@ -354,7 +357,7 @@ impl FloorRun {
             "pkill",
             "-KILL",
             "-f",
-            "forged-harness",
+            "swd-harness",
         ])
         .unwrap_or_else(|e| panic!("kill the daemon: {e}"));
         self.h

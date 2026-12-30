@@ -243,8 +243,15 @@ pub(super) fn with_beside_watch<R>(mine: &[String], body: impl FnOnce(Arc<Beside
     watch.probe();
     let stop = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| {
+        struct CancelOnDrop<'a>(&'a AtomicBool);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
         let stop_t = Arc::clone(&stop);
         let watch_t = Arc::clone(&watch);
+        let _cancel = CancelOnDrop(&stop);
         scope.spawn(move || {
             while !stop_t.load(Ordering::Acquire) {
                 let end = monotonic_elapsed().saturating_add(Duration::from_secs(5));
@@ -256,9 +263,7 @@ pub(super) fn with_beside_watch<R>(mine: &[String], body: impl FnOnce(Arc<Beside
                 }
             }
         });
-        let result = body(Arc::clone(&watch));
-        stop.store(true, Ordering::Release);
-        result
+        body(Arc::clone(&watch))
     })
 }
 

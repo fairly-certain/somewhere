@@ -98,11 +98,22 @@ fn docker_planned(
 
 #[test]
 fn test_the_docker_kill_gates_plan() {
-    let dir = tempfile::tempdir().expect("tempdir");
     let tested = KillPassKey {
         harness: "not read by the plan".to_owned(),
         ..KillPassKey::default()
     };
+    if std::env::var("SOMEWHERE_DOCKER_KILL_PLAN").as_deref() == Ok("1") {
+        let only = std::env::var("SOMEWHERE_DOCKER_KILL_ONLY").unwrap_or_default();
+        let passes_env = std::env::var("SOMEWHERE_DOCKER_KILL_PASSES").unwrap_or_default();
+        let passes = (!passes_env.is_empty()).then(|| Path::new(passes_env.as_str()));
+        let fresh = std::env::var("SOMEWHERE_DOCKER_KILL_FRESH").as_deref() == Ok("1");
+        let plan = docker_kill_plan(&only, passes, fresh, &tested).expect("docker_kill_plan");
+        let mut out = Vec::new();
+        plan.announce_to(&mut out);
+        eprintln!("{}", String::from_utf8_lossy(&out));
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
     let plan = docker_kill_plan("", Some(dir.path()), false, &tested).expect("plan");
     let mut out = Vec::new();
     plan.announce_to(&mut out);
@@ -111,6 +122,47 @@ fn test_the_docker_kill_gates_plan() {
     assert!(text.contains("13 scenarios"));
     assert!(text.contains("SAMPLED, not a cut: fork and pool-fill"));
     assert_eq!(std::fs::read_dir(dir.path()).expect("readdir").count(), 0);
+}
+
+#[test]
+fn test_go_null_slices_and_fresh_stale_cut_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let go_cut = br#"{
+        "key": {"scenario": "cut", "harness_sha256": "", "gate_sha256": ""},
+        "run": "20261118T110000Z",
+        "commit": "deadbeef",
+        "at": "2026-11-18T11:00:00Z",
+        "parallel": 1,
+        "rows": null
+    }"#;
+    write_atomic(&pass_path(dir.path(), "cut"), go_cut, 0o600, 0o750).expect("write cut.json");
+    let cut = read_pass(dir.path(), "cut")
+        .expect("read cut.json")
+        .expect("cut present");
+    assert!(cut.rows.is_empty());
+
+    let tested = KillPassKey {
+        harness: "h".to_owned(),
+        gate: "g".to_owned(),
+        ..KillPassKey::default()
+    };
+    let plan = docker_kill_plan("", Some(dir.path()), false, &tested)
+        .expect("docker_kill_plan with Go null rows cut");
+    assert!(plan.partial.is_empty());
+    assert!(plan.why.contains("the cut of run 20261118T110000Z"));
+
+    let go_scenario: sw_gates::live::run::KillRecordScenario = serde_json::from_str(
+        r#"{"scenario":"stop","ran":"now","kills":0,"failed":0,"rows":null,"not_run":null}"#,
+    )
+    .expect("decode KillRecordScenario with null vecs");
+    assert!(go_scenario.rows.is_empty());
+    assert!(go_scenario.not_run.is_empty());
+
+    write_atomic(&pass_path(dir.path(), "cut"), b"{not json", 0o600, 0o750).expect("write bad cut");
+    assert!(docker_kill_plan("", Some(dir.path()), false, &tested).is_err());
+    let fresh_plan = docker_kill_plan("", Some(dir.path()), true, &tested)
+        .expect("fresh cut ignores stale unparseable cut marker");
+    assert!(fresh_plan.why.contains("SOMEWHERE_DOCKER_KILL_FRESH=1"));
 }
 
 #[test]

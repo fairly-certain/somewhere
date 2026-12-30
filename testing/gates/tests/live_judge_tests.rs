@@ -589,3 +589,84 @@ fn test_a_dry_run_times_out_each_case_and_cleans_up() {
     let record = rig.recorded();
     assert_eq!(record.matches("as a dry run expects | dry |").count(), 3);
 }
+
+#[test]
+fn test_own_breaks_arc_cycle_and_propagates_cleanup_failure() {
+    let g = Arc::new(GateDouble::new());
+    let weak = Arc::downgrade(&g);
+    let out = LockedBuffer::new();
+    let (stop, sender) = LiveStop::listen(g.clone(), Box::new(out));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_cb = Arc::clone(&ran);
+    stop.own("fake-fc-machine", move || {
+        ran_cb.fetch_add(1, Ordering::SeqCst);
+        false
+    });
+    assert!(stop.left_text().contains("fake-fc-machine"));
+    drop(sender);
+    drop(stop);
+    assert_eq!(
+        Arc::strong_count(&g),
+        1,
+        "own() must not hold a strong Arc cycle back to GateT"
+    );
+
+    g.run(std::panic::AssertUnwindSafe(|| {}));
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(
+        g.errors()
+            .iter()
+            .any(|e| e.contains("left: fake-fc-machine")),
+        "expected cleanup failure on gate, got {:?}",
+        g.errors()
+    );
+    drop(g);
+    assert!(weak.upgrade().is_none(), "GateDouble leaked after drop");
+}
+
+#[test]
+fn test_each_catches_worker_panic_and_keeps_other_results() {
+    let scenarios = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| KillPlanned {
+            name: name.to_owned(),
+            scenario: name.to_owned(),
+            key: KillPassKey::default(),
+            resumed: None,
+            why: String::new(),
+        })
+        .collect();
+    let plan = KillPlan {
+        gate: fake_gate(),
+        run: "r-panic".to_owned(),
+        commit: String::new(),
+        parallel: 2,
+        why: String::new(),
+        passes: None,
+        scenarios,
+        beside: None,
+        partial: String::new(),
+    };
+    let mut results = vec![KillResult::default(); 3];
+    plan.each(&mut results, |p| {
+        if p.name == "b" {
+            panic!("worker boom");
+        }
+        KillResult {
+            started: true,
+            complete: true,
+            rows: vec![KillRow {
+                scenario: p.name.clone(),
+                verdict: "pass".to_owned(),
+                ..KillRow::default()
+            }],
+            ..KillResult::default()
+        }
+    });
+    assert!(results[0].complete && results[0].rows[0].verdict == "pass");
+    assert!(results[2].complete && results[2].rows[0].verdict == "pass");
+    assert!(results[1].started);
+    assert!(!results[1].complete);
+    assert_eq!(results[1].stopped, "panic");
+    assert!(results[1].rows[0].verdict.contains("worker boom"));
+}

@@ -435,7 +435,14 @@ pub fn docker_kill_plan(
 ) -> Result<DockerPlan, String> {
     let mut chosen = choose_scenarios(only)?;
     let cut = match passes {
-        Some(dir) => read_pass(dir, "cut")?,
+        Some(dir) => match read_pass(dir, "cut") {
+            Ok(c) => c,
+            Err(err) if fresh => {
+                eprintln!("warning: ignoring unreadable cut marker on fresh cut: {err}");
+                None
+            }
+            Err(err) => return Err(err),
+        },
         None => None,
     };
     let mut every_msg = "SOMEWHERE_DOCKER_KILL_FRESH=1, a cut, runs every boundary".to_owned();

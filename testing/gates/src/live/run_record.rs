@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sw_scorecard::append_lines;
 use sw_tools_core::atomic::write_atomic;
 
-use crate::live::run::{KillPlan, KillResult, format_rfc3339_seconds};
+use crate::live::run::{KillPlan, KillResult, format_rfc3339_seconds, null_as_empty_vec};
 use crate::live::stop::LiveStop;
 use crate::live::timings::{KillRow, rows_table, timing_summary};
 
@@ -22,10 +22,15 @@ pub struct KillRecordScenario {
     pub key: String,
     pub kills: usize,
     pub failed: usize,
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub rows: Vec<KillRow>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_empty_vec"
+    )]
     pub not_run: Vec<String>,
 }
 

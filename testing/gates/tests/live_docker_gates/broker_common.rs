@@ -223,7 +223,14 @@ impl StandIn {
         };
         let repos_path = repos.path().to_path_buf();
         std::thread::scope(|scope| {
+            struct CancelOnDrop<'a>(&'a AtomicBool);
+            impl Drop for CancelOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
             let stop_t = Arc::clone(&stop);
+            let _cancel = CancelOnDrop(&stop);
             scope.spawn(move || {
                 while !stop_t.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -244,9 +251,7 @@ impl StandIn {
                     }
                 }
             });
-            let result = body(&server);
-            stop.store(true, Ordering::Release);
-            result
+            body(&server)
         })
     }
 
@@ -439,8 +444,14 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Vec<u8> {
             break;
         };
         if size == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            loop {
+                let mut trailer = String::new();
+                if reader.read_line(&mut trailer).unwrap_or(0) == 0
+                    || trailer.trim_end_matches(['\r', '\n']).is_empty()
+                {
+                    break;
+                }
+            }
             break;
         }
         let mut chunk = vec![0u8; size];
@@ -757,6 +768,129 @@ fn is_socket(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_socket(_path: &Path) -> bool {
     false
+}
+
+/// Persistent HTTP/1.1 keep-alive client over `<channel>/broker.sock`.
+#[cfg(unix)]
+pub(super) struct BrokerSocketClient {
+    sock: std::path::PathBuf,
+    reader: Option<BufReader<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(unix)]
+impl BrokerSocketClient {
+    pub(super) fn connect(channel: &str) -> Self {
+        Self {
+            sock: Path::new(channel).join("broker.sock"),
+            reader: None,
+        }
+    }
+
+    pub(super) fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> (u16, String) {
+        use std::os::unix::net::UnixStream;
+        if self.reader.is_none() {
+            let stream = match UnixStream::connect(&self.sock) {
+                Ok(s) => s,
+                Err(e) => return (0, e.to_string()),
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            self.reader = Some(BufReader::new(stream));
+        }
+        let mut head =
+            format!("{method} {path} HTTP/1.1\r\nHost: machine\r\nConnection: keep-alive\r\n");
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(bytes) = body {
+            head.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+        }
+        head.push_str("\r\n");
+        let Some(reader) = self.reader.as_mut() else {
+            return (0, "broker socket unavailable".to_owned());
+        };
+        let stream = reader.get_mut();
+        if stream.write_all(head.as_bytes()).is_err() {
+            self.reader = None;
+            return (0, "write head failed".to_owned());
+        }
+        if let Some(bytes) = body
+            && stream.write_all(bytes).is_err()
+        {
+            self.reader = None;
+            return (0, "write body failed".to_owned());
+        }
+        if stream.flush().is_err() {
+            self.reader = None;
+            return (0, "flush failed".to_owned());
+        }
+        let Ok((status, headers)) = http::read_response_head(reader) else {
+            self.reader = None;
+            return (0, "read response head failed".to_owned());
+        };
+        let mut close_after = headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+        let is_chunked = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        });
+        let content_length = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+        let no_body = status == 204
+            || status == 304
+            || (100..200).contains(&status)
+            || method.eq_ignore_ascii_case("HEAD");
+        let out = if no_body {
+            Vec::new()
+        } else if is_chunked {
+            read_chunked(reader)
+        } else if let Some(len) = content_length {
+            let mut buf = vec![0u8; len];
+            if len > 0 && reader.read_exact(&mut buf).is_err() {
+                self.reader = None;
+                return (0, "read response body failed".to_owned());
+            }
+            buf
+        } else {
+            close_after = true;
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        };
+        if close_after {
+            self.reader = None;
+        }
+        (status, String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct BrokerSocketClient;
+
+#[cfg(not(unix))]
+impl BrokerSocketClient {
+    pub(super) fn connect(_channel: &str) -> Self {
+        Self
+    }
+
+    pub(super) fn request(
+        &mut self,
+        _method: &str,
+        _path: &str,
+        _extra_headers: &[(&str, &str)],
+        _body: Option<&[u8]>,
+    ) -> (u16, String) {
+        (0, "unix sockets unsupported".to_owned())
+    }
 }
 
 /// Sends an HTTP/1.1 request to `<channel>/broker.sock`.

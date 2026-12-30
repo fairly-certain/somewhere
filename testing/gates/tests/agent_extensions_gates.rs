@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use sw_contract::{CONTRACT_VERSION, Operation, OperationState};
-use sw_gates::cli::{drill_binary, run_binary, run_cli, testconn_binary, workspace_root};
+use sw_gates::cli::{drill_binary, gate_testconn_binary, run_binary, run_cli, workspace_root};
 use sw_gates::harness::{ENV_SWD_HARNESS, Harness, Options, require_binary};
 use sw_gates::wait::wait_for_every;
 use sw_names::{KERNEL_OPERATION_ANSWER_V1, MACHINE_PROVISION_V1};
@@ -74,238 +74,6 @@ const TESTCONN_CONFIRM: &str = "testconn.http.confirm.v1";
 const TESTCONN_PERMITTED: &str = "http://status.internal.example.com/";
 const FETCH_CAP: &str = "testconn.transport.fetch.v1";
 const PROBE_CAP: &str = "testconn.compiled.probe.v1";
-
-// Minimal JSON-RPC test connector supporting all 6 Go `testconn.Mode` values (`serve`,
-// `exit-in-hello`, `silent`, `flood`, `killed`, `reach-owner`) when run inside `bwrap`
-// (`sw-testconn` binary itself takes no CLI flags and only serves its embedded manifest
-// against real DNS).
-const TESTCONN_SCRIPT: &str = r#"import hashlib, http.client, json, os, signal, socket, sys, threading, time
-from datetime import datetime, timezone
-
-mode, manifest_path, address = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(manifest_path, "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-digest = "sha256:" + hashlib.sha256(canonical).hexdigest()
-
-write_lock = threading.Lock()
-pending_asks = {}
-pending_lock = threading.Lock()
-cancels = {}
-cancels_lock = threading.Lock()
-ask_counter = [0]
-
-def send(obj):
-    raw = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-    with write_lock:
-        sys.stdout.buffer.write(raw)
-        sys.stdout.buffer.flush()
-
-def notify(method, params):
-    send({"jsonrpc": "2.0", "method": method, "params": params})
-
-def fail(code, reason, message, hint=""):
-    return {"code": -32000, "message": message, "data": {"code": code, "reason": reason, "message": message, "hint": hint}}
-
-def parse_deadline(text):
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    return datetime.fromisoformat(text)
-
-def remaining_secs(deadline):
-    diff = (parse_deadline(deadline) - datetime.now(timezone.utc)).total_seconds()
-    return diff
-
-def do_get(url, headers):
-    if mode == "reach-owner":
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(5)
-            sock.connect(address)
-            req = "GET /v1/daemon HTTP/1.1\r\nHost: swd\r\nX-Sw-API: 1\r\nConnection: close\r\n\r\n"
-            sock.sendall(req.encode("ascii"))
-            data = b""
-            while len(data) < (1 << 20):
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-            head, _, body = data.partition(b"\r\n\r\n")
-            status = int(head.split(b"\r\n")[0].split()[1])
-            return status, body
-        finally:
-            sock.close()
-    host, port_s = address.rsplit(":", 1)
-    conn = http.client.HTTPConnection(host, int(port_s), timeout=10)
-    try:
-        path = "/"
-        rest = url.split("://", 1)[1]
-        if "/" in rest:
-            path = "/" + rest.split("/", 1)[1]
-        conn.request("GET", path, headers=headers)
-        resp = conn.getresponse()
-        body = resp.read(1 << 20)
-        return resp.status, body
-    finally:
-        conn.close()
-
-def do_probe(params, cancel_ev):
-    args = params.get("arguments") or {}
-    url = args.get("url", "")
-    expect_status = args.get("expect_status") or 200
-    if url not in manifest.get("network", []):
-        return None, fail("failed", "TESTCONN_NOT_PERMITTED", f"{url} is not a destination this bundle's manifest permits", "Nothing was fetched.")
-    notify("progress", {"operation": params["operation"], "stage": "fetching", "completed": 1, "total": 2})
-    started = time.monotonic()
-    try:
-        status, body = do_get(url, {})
-    except OSError as exc:
-        msg = str(exc).lower()
-        if cancel_ev.is_set() or remaining_secs(params["deadline"]) <= 0:
-            return None, fail("failed", "TESTCONN_CANCELLED", f"the fetch stopped: {msg}")
-        return None, fail("failed", "TESTCONN_FETCH", f"the fetch failed: {msg}", "Check that the work VPN is connected.")
-    notify("progress", {"operation": params["operation"], "stage": "reading", "completed": 2, "total": 2})
-    elapsed_ms = int((time.monotonic() - started) * 1000)
-    return {
-        "data": {"status": status, "matched": status == expect_status, "elapsed_ms": elapsed_ms},
-        "summary": f"{url} answered {status} in {elapsed_ms} ms.",
-        "spill": {"body": body.decode("utf-8", errors="replace")},
-    }, None
-
-def do_confirm(params, cancel_ev):
-    args = params.get("arguments") or {}
-    url = args.get("url", "")
-    op_id = params["operation"]
-    notify("progress", {"operation": op_id, "stage": "asking", "completed": 0, "total": 2})
-    ev = threading.Event()
-    holder = {}
-    with pending_lock:
-        ask_counter[0] += 1
-        ask_id = 1000 + ask_counter[0]
-        pending_asks[ask_id] = (ev, holder)
-    send({
-        "jsonrpc": "2.0",
-        "id": ask_id,
-        "method": "ask",
-        "params": {
-            "operation": op_id,
-            "kind": "confirm",
-            "subject": f"url:{url}",
-            "purpose": f"Confirm that forge-test-connector may fetch {url} once. Answer to fetch it; cancel the Operation to refuse.",
-            "place": "app",
-            "secret_path": "none",
-            "expiry_seconds": 300,
-        },
-    })
-    rem = max(0.1, remaining_secs(params["deadline"]))
-    ev.wait(timeout=rem)
-    with pending_lock:
-        pending_asks.pop(ask_id, None)
-    if "error" in holder:
-        sys.stderr.write(f"forge-testconn: the ask on {op_id} was refused: {holder['error']}; nothing was fetched\n")
-        sys.stderr.flush()
-        return None, fail("failed", "TESTCONN_ASK", f"the ask was refused: {holder['error']}")
-    res = holder.get("result")
-    if not res:
-        sys.stderr.write(f"forge-testconn: the ask on {op_id} was refused: deadline; nothing was fetched\n")
-        sys.stderr.flush()
-        return None, fail("failed", "TESTCONN_ASK", "the ask timed out")
-    outcome = res.get("outcome", "")
-    attempt = res.get("attempt", "")
-    if outcome != "answered":
-        sys.stderr.write(f"forge-testconn: the ask {attempt} on {op_id} ended {outcome}; nothing was fetched\n")
-        sys.stderr.flush()
-        return None, fail("failed", "TESTCONN_NOT_CONFIRMED", f"the person did not confirm the fetch: the Operation ended {outcome}")
-    if remaining_secs(params["deadline"]) <= 0:
-        return None, fail("failed", "TESTCONN_CANCELLED", "the fetch stopped: context deadline exceeded")
-    return do_probe(params, cancel_ev)
-
-def handle_invoke(req_id, params):
-    cap = params.get("capability", "")
-    op_id = params.get("operation", "")
-    provided = [p["capability"] for p in manifest.get("provides", [])]
-    if cap not in provided:
-        send({"jsonrpc": "2.0", "id": req_id, "error": fail("unknown-capability", "TESTCONN_CAPABILITY", f"this connector does not provide {cap}")})
-        return
-    if mode == "silent":
-        sys.stderr.write(f"forge-testconn: holds {op_id} and will not answer\n")
-        sys.stderr.flush()
-        while True:
-            time.sleep(60)
-    if mode == "flood":
-        chunk = b"x" * (64 << 10)
-        while True:
-            with write_lock:
-                try:
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                except OSError:
-                    return
-    if mode == "killed":
-        notify("progress", {"operation": op_id, "stage": "fetching", "completed": 1, "total": 2})
-        time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGKILL)
-        return
-    if remaining_secs(params["deadline"]) <= 0:
-        send({"jsonrpc": "2.0", "id": req_id, "error": fail("failed", "TESTCONN_CANCELLED", "the invocation stopped: context deadline exceeded")})
-        return
-    cancel_ev = threading.Event()
-    with cancels_lock:
-        cancels[op_id] = cancel_ev
-    try:
-        if cap.endswith(".confirm.v1"):
-            res, err = do_confirm(params, cancel_ev)
-        else:
-            res, err = do_probe(params, cancel_ev)
-    finally:
-        with cancels_lock:
-            cancels.pop(op_id, None)
-    if err is not None:
-        send({"jsonrpc": "2.0", "id": req_id, "error": err})
-    else:
-        send({"jsonrpc": "2.0", "id": req_id, "result": res})
-
-for raw in sys.stdin.buffer:
-    raw = raw.strip()
-    if not raw:
-        continue
-    msg = json.loads(raw.decode("utf-8"))
-    if "method" not in msg and "id" in msg:
-        with pending_lock:
-            entry = pending_asks.get(msg["id"])
-        if entry:
-            ev, holder = entry
-            if "error" in msg and msg["error"]:
-                holder["error"] = msg["error"].get("message", str(msg["error"]))
-            else:
-                holder["result"] = msg.get("result")
-            ev.set()
-        continue
-    method = msg.get("method")
-    req_id = msg.get("id")
-    params = msg.get("params") or {}
-    if method == "hello":
-        if mode == "exit-in-hello":
-            sys.stderr.write("forge-testconn: exiting during hello, as its mode says\n")
-            sys.stderr.flush()
-            sys.exit(3)
-        caps = [p["capability"] for p in manifest.get("provides", [])]
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocol": 1, "bundle": digest, "capabilities": caps}})
-    elif method == "probe":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"ready": True}})
-    elif method == "cancel":
-        if mode != "silent":
-            op_id = params.get("operation", "")
-            with cancels_lock:
-                ev = cancels.get(op_id)
-            if ev:
-                ev.set()
-    elif method == "invoke":
-        t = threading.Thread(target=handle_invoke, args=(req_id, params), daemon=True)
-        t.start()
-    elif req_id is not None:
-        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"{method} is not a method this connector serves"}})
-"#;
 
 #[derive(Debug, Clone, Default)]
 struct ConnOpts {
@@ -1691,8 +1459,7 @@ fn build_testconn_manifest(opts: &ConnOpts) -> (Value, Value) {
 }
 
 fn install_connector(c: &mut Connector, o: &mut Options) {
-    // Build/locate the Rust `sw-testconn` binary as requested.
-    let _testconn_bin = testconn_binary().expect("build sw-testconn");
+    let testconn_bin = gate_testconn_binary().expect("build sw-gate-testconn");
     let (manifest, schemas) = build_testconn_manifest(&c.loaded);
     let served = match &c.served {
         Some(opts) => build_testconn_manifest(opts).0,
@@ -1718,22 +1485,19 @@ fn install_connector(c: &mut Connector, o: &mut Options) {
         0o700,
     )
     .expect("write served.json");
-    let script_path = hold.path().join("connector.py");
-    write_atomic(&script_path, TESTCONN_SCRIPT.as_bytes(), 0o600, 0o700)
-        .expect("write connector.py");
     let wrapper = if c.mode == "reach-owner" {
         let rel =
             r#"$(printf %s "${PWD#"${PWD%/extensions/*}"/}" | sed 's|[^/][^/]*|..|g')/sw-api.sock"#;
         format!(
-            "#!/bin/sh\nexec /usr/bin/python3 '{}' '{}' '{}' \"{rel}\"\n",
-            script_path.display(),
+            "#!/bin/sh\nexec '{}' '{}' '{}' \"{rel}\"\n",
+            testconn_bin.display(),
             c.mode,
             served_path.display(),
         )
     } else {
         format!(
-            "#!/bin/sh\nexec /usr/bin/python3 '{}' '{}' '{}' '{}'\n",
-            script_path.display(),
+            "#!/bin/sh\nexec '{}' '{}' '{}' '{}'\n",
+            testconn_bin.display(),
             c.mode,
             served_path.display(),
             c.address,

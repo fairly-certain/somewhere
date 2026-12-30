@@ -2,9 +2,11 @@
 //!
 //! Ported from `tools/internal/gates/p7_test.go` and `tools/internal/gates/p7_fleet_test.go`.
 //! Select a recorded measurement mode with `SOMEWHERE_P7_MODE`:
-//! - `quick`: CI's quick sizes (`run = "quick"`)
-//! - `full`: the plan's full sizes (`run = "full"`)
-//! - unset or empty: every test returns early cleanly so plain `cargo test -p sw-gates` skips P7.
+//! - `quick`: CI's quick sizes (`run = "quick"`), recorded to the scorecard.
+//! - `full`: the plan's full sizes (`run = "full"`), recorded to the scorecard.
+//! - unset or empty: smoke sizes (matching Go without `-p7`/`-p7quick`), recording nothing and
+//!   failing no target; tests requiring `swd-harness` return cleanly when `SOMEWHERE_SWD_HARNESS`
+//!   is unset and `SOMEWHERE_GATES_REQUIRED` is not `1`.
 //! - any other value: panics loudly.
 
 use std::collections::{BTreeMap, HashMap};
@@ -27,7 +29,7 @@ use sw_client_core::http;
 use sw_contract::{CONTRACT_VERSION, Operation, OperationState, View};
 use sw_gates::cli::{run_cli, workspace_root};
 use sw_gates::fleet::Fleet;
-use sw_gates::harness::{Harness, Options, short_root};
+use sw_gates::harness::{ENV_SWD_HARNESS, Harness, Options, require_binary, short_root};
 use sw_gates::pair::{Pair, PairSide};
 use sw_gates::scorecard::{
     Better, KnownFailures, RUN_FULL, RUN_QUICK, findings_for, known_failures_beside,
@@ -65,15 +67,19 @@ fn p7_mode() -> Option<&'static str> {
     }
 }
 
-fn p7_pick(run: &str, full: usize, quick: usize) -> usize {
-    if run == RUN_FULL { full } else { quick }
+fn p7_pick(run: Option<&str>, full: usize, quick: usize, smoke: usize) -> usize {
+    match run {
+        Some(RUN_FULL) => full,
+        Some(RUN_QUICK) => quick,
+        _ => smoke,
+    }
 }
 
-fn p7_fleet_size(run: &str) -> (usize, usize, usize) {
+fn p7_fleet_size(run: Option<&str>) -> (usize, usize, usize) {
     (
-        p7_pick(run, 100, 20),
-        p7_pick(run, 100, 50),
-        p7_pick(run, 200, 50),
+        p7_pick(run, 100, 20, 3),
+        p7_pick(run, 100, 50, 10),
+        p7_pick(run, 200, 50, 10),
     )
 }
 
@@ -107,10 +113,11 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
-/// Prints one measurement's `P7 | ...` line, records its p95 to the scorecard, and appends
-/// any target miss (unless held by the known-failures list) to `failures`.
+/// Prints one measurement's `P7 | ...` line; at a recorded size (`quick` or `full`) records
+/// its p95 to the scorecard and appends any target miss (unless held by the known-failures list)
+/// to `failures`. In smoke mode (`run = None`), records nothing and fails no target.
 fn p7_report(
-    run: &str,
+    run: Option<&str>,
     metric: &str,
     name: &str,
     samples: &[Duration],
@@ -123,13 +130,16 @@ fn p7_report(
     let p95 = quantile(samples, 0.95);
     let p99 = quantile(samples, 0.99);
     let max = samples.iter().copied().max().unwrap_or(Duration::ZERO);
-    let verdict = if !target.is_zero() && p95 < target {
+    let mut verdict = if !target.is_zero() && p95 < target {
         format!("target p95 < {}: pass", fmt_duration(target))
     } else if !target.is_zero() {
         format!("target p95 < {}: FAIL", fmt_duration(target))
     } else {
         "no target".to_owned()
     };
+    if run.is_none() {
+        verdict.push_str(" (smoke size)");
+    }
     eprintln!(
         "P7 | {name} | n={} p50={} p95={} p99={} max={} | {verdict} | {detail}",
         samples.len(),
@@ -138,6 +148,9 @@ fn p7_report(
         fmt_duration(p99),
         fmt_duration(max),
     );
+    let Some(run) = run else {
+        return;
+    };
 
     // Harness creates every daemon home (and store) under short_root().
     let stores = short_root();
@@ -337,13 +350,11 @@ fn lease_holder(data: &[u8]) -> (String, bool) {
     (trimmed.to_owned(), true)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ClockHook(fn() -> Timestamp);
-
 struct Intents<'a> {
-    h: &'a Harness,
+    h: Option<&'a Harness>,
     authority: String,
     schemas: BTreeMap<String, String>,
+    now: Option<fn() -> Timestamp>,
     held_retries: usize,
 }
 
@@ -353,17 +364,34 @@ impl<'a> Intents<'a> {
         schemas.insert(MACHINE_START_V1.to_owned(), schema_in(h, MACHINE_START_V1));
         schemas.insert(MACHINE_STOP_V1.to_owned(), schema_in(h, MACHINE_STOP_V1));
         Self {
-            h,
+            h: Some(h),
             authority,
             schemas,
+            now: None,
             held_retries: 0,
         }
     }
 
+    fn with_clock(now: fn() -> Timestamp) -> Self {
+        Self {
+            h: None,
+            authority: String::new(),
+            schemas: BTreeMap::new(),
+            now: Some(now),
+            held_retries: 0,
+        }
+    }
+
+    fn clock(&self) -> Timestamp {
+        self.now.map_or_else(sw_tools_core::time::now_utc, |f| f())
+    }
+
     fn wait_operation_settled(&self, op: &str, limit: Duration) {
-        let path = format!("/v1/operations/{op}/events");
-        let mut stream = self
+        let h = self
             .h
+            .unwrap_or_else(|| panic!("Intents::wait_operation_settled called without a Harness"));
+        let path = format!("/v1/operations/{op}/events");
+        let mut stream = h
             .open_stream_with_timeout(&path, limit.max(Duration::from_secs(1)), limit)
             .unwrap_or_else(|e| panic!("GET {path}: {e}"));
         let started = monotonic_elapsed();
@@ -382,6 +410,9 @@ impl<'a> Intents<'a> {
     }
 
     fn send(&mut self, capability: &str, key: &str, machine: &str) -> (Operation, Duration) {
+        let h = self
+            .h
+            .unwrap_or_else(|| panic!("Intents::send called without a Harness"));
         let arguments = json!({"machine": machine});
         let digest = canonical_digest_of(&arguments);
         let schema = self
@@ -397,17 +428,19 @@ impl<'a> Intents<'a> {
             "arguments": arguments,
             "payload_digest": digest,
         });
-        let deadline = monotonic_elapsed() + Duration::from_secs(30);
+        let deadline = self
+            .clock()
+            .checked_add(jiff::SignedDuration::from_secs(30))
+            .unwrap_or_else(|e| panic!("deadline overflow: {e}"));
         let (status, data, took) = loop {
             let started = monotonic_elapsed();
-            let (status, data) = self
-                .h
+            let (status, data) = h
                 .do_request("POST", "/v1/intents", Some(&body))
                 .unwrap_or_else(|e| panic!("{capability} {key}: {e}"));
             let took = monotonic_elapsed().saturating_sub(started);
             if status == 409 {
                 let (holder, held) = lease_holder(&data);
-                let now = monotonic_elapsed();
+                let now = self.clock();
                 if held && now < deadline {
                     if holder.is_empty() {
                         panic!(
@@ -416,7 +449,9 @@ impl<'a> Intents<'a> {
                         );
                     }
                     self.held_retries += 1;
-                    self.wait_operation_settled(&holder, deadline.saturating_sub(now));
+                    let rem =
+                        Duration::try_from(deadline.duration_since(now)).unwrap_or(Duration::ZERO);
+                    self.wait_operation_settled(&holder, rem);
                     continue;
                 }
             }
@@ -991,16 +1026,17 @@ fn wait_machine_owner(h: &Harness, machine: &str, owner: &str, limit: Duration) 
     }
 }
 
-fn relay_pair(test_name: &str, mut a: PairSide, mut b: PairSide) -> (Pair, String, String) {
+fn relay_pair(test_name: &str, mut a: PairSide, mut b: PairSide) -> Option<(Pair, String, String)> {
+    require_binary(ENV_SWD_HARNESS)?;
     a.config = format!("{}{}", pair_fake("int-9313"), a.config);
     b.config = format!(
         "instances:\n  - id: fake\n    kind: fake\n    configuration:\n      resources:\n        - {{name: int-9299}}\n        - {{name: int-9300}}\n{}",
         b.config
     );
-    let p = Pair::start_sides(test_name, a, b);
+    let p = Pair::try_start_sides(test_name, a, b)?;
     let (id_a, id_b) = enrol_pair(&p);
     wait_machine_owner(&p.a, "fake/int-9299", &id_b, Duration::from_secs(20));
-    (p, id_a, id_b)
+    Some((p, id_a, id_b))
 }
 
 fn stuck_config(stuck: usize) -> String {
@@ -1098,9 +1134,10 @@ fn read_view(
     }
 }
 
-fn fleet_enrolled(test_name: &str, daemons: usize, resources: usize) -> Fleet {
+fn fleet_enrolled(test_name: &str, daemons: usize, resources: usize) -> Option<Fleet> {
+    require_binary(ENV_SWD_HARNESS)?;
     let built = monotonic_elapsed();
-    let f = Fleet::start(test_name, daemons, "", |i| fleet_authority(resources, i));
+    let f = Fleet::try_start(test_name, daemons, "", |i| fleet_authority(resources, i))?;
     let started = monotonic_elapsed().saturating_sub(built);
     let intents = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let enrol = |h: &Harness, args: &[&str]| {
@@ -1152,7 +1189,7 @@ fn fleet_enrolled(test_name: &str, daemons: usize, resources: usize) -> Fleet {
         fmt_duration(enrolled),
         fmt_duration(monotonic_elapsed().saturating_sub(built)),
     );
-    f
+    Some(f)
 }
 
 fn idle_catalogue(f: &Fleet) {
@@ -1193,9 +1230,6 @@ fn idle_catalogue(f: &Fleet) {
 /// Port of `TestP7ReadsTheKnownFailuresList`.
 #[test]
 fn test_p7_reads_the_known_failures_list() {
-    let Some(_run) = p7_mode() else {
-        return;
-    };
     let path = known_failures_beside(&thresholds_path());
     std::fs::metadata(&path)
         .unwrap_or_else(|e| panic!("known-failures file {}: {e}", path.display()));
@@ -1205,9 +1239,6 @@ fn test_p7_reads_the_known_failures_list() {
 /// Port of `TestLeaseHolderAndIntentsClock`.
 #[test]
 fn test_p7_lease_holder_and_intents_clock() {
-    let Some(_run) = p7_mode() else {
-        return;
-    };
     let (id, held) = lease_holder(
         br#"{"error":{"reason":"SW_LEASE_HELD","message":"machine:fake/int-9313 is held by op_01ABC"}}"#,
     );
@@ -1226,26 +1257,26 @@ fn test_p7_lease_holder_and_intents_clock() {
             .parse()
             .unwrap_or_else(|e| panic!("parse fixed timestamp: {e}"))
     }
-    let hook = ClockHook(fixed_clock);
-    assert_eq!(hook.0(), fixed_clock());
+    let got = Intents::with_clock(fixed_clock).clock();
+    assert_eq!(got, fixed_clock());
 }
 
 /// Port of `TestP7IntentAcceptanceAndTheDirectPathToAConnectedClient`.
 #[test]
 fn test_p7_intent_acceptance_and_the_direct_path_to_a_connected_client() {
-    let Some(run) = p7_mode() else {
-        return;
-    };
-    let h = Harness::start(
+    let run = p7_mode();
+    let Some(h) = Harness::try_start(
         "p7-direct",
         Options {
             config: FAKE_CONFIG.to_owned(),
             ..Options::default()
         },
-    );
+    ) else {
+        return;
+    };
     let authority = daemon_id(&h);
     let mut send = Intents::new(&h, authority);
-    let repeats = p7_pick(run, 250, 50);
+    let repeats = p7_pick(run, 250, 50, 5);
     let (accepted, visible, settled, resnaps) = with_follower(&h, "/v1/events", |events| {
         let mut accepted = Vec::with_capacity(repeats);
         let mut visible = Vec::with_capacity(repeats);
@@ -1305,12 +1336,13 @@ fn test_p7_intent_acceptance_and_the_direct_path_to_a_connected_client() {
 /// Port of `TestP7TheRelayedPathToAConnectedClient`.
 #[test]
 fn test_p7_the_relayed_path_to_a_connected_client() {
-    let Some(run) = p7_mode() else {
+    let run = p7_mode();
+    let Some((p, id_a, _)) = relay_pair("p7-relayed", PairSide::default(), PairSide::default())
+    else {
         return;
     };
-    let (p, id_a, _) = relay_pair("p7-relayed", PairSide::default(), PairSide::default());
     let mut send = Intents::new(&p.a, id_a);
-    let repeats = p7_pick(run, 100, 20);
+    let repeats = p7_pick(run, 100, 20, 5);
     let mut relayed = Vec::with_capacity(repeats);
     for i in 0..repeats {
         let sent = monotonic_elapsed();
@@ -1342,17 +1374,17 @@ fn test_p7_the_relayed_path_to_a_connected_client() {
 /// Port of `TestP7AStuckProviderNeitherBlocksTheViewsNorHoldsTheOtherInstancesWrites`.
 #[test]
 fn test_p7_a_stuck_provider_neither_blocks_the_views_nor_holds_the_other_instances_writes() {
-    let Some(run) = p7_mode() else {
-        return;
-    };
-    let stuck = p7_pick(run, 32, 8);
-    let h = Harness::start(
+    let run = p7_mode();
+    let stuck = p7_pick(run, 32, 8, 4);
+    let Some(h) = Harness::try_start(
         "p7-stuck",
         Options {
             config: stuck_config(stuck),
             ..Options::default()
         },
-    );
+    ) else {
+        return;
+    };
     let authority = daemon_id(&h);
     let mut send = Intents::new(&h, authority);
     let mut failures = Vec::new();
@@ -1387,7 +1419,7 @@ fn test_p7_a_stuck_provider_neither_blocks_the_views_nor_holds_the_other_instanc
             events.wait(id, "effect_begun", Duration::from_secs(5));
         }
 
-        let repeats = p7_pick(run, 500, 100);
+        let repeats = p7_pick(run, 500, 100, 10);
         let mut views = Vec::with_capacity(repeats * 3);
         for _ in 0..repeats {
             for view in ["machines", "daemon", "providers"] {
@@ -1421,7 +1453,7 @@ fn test_p7_a_stuck_provider_neither_blocks_the_views_nor_holds_the_other_instanc
             &mut failures,
         );
 
-        let writes = p7_pick(run, 100, 40);
+        let writes = p7_pick(run, 100, 40, 6);
         let mut local = Vec::with_capacity(writes);
         for i in 0..writes {
             let sent = monotonic_elapsed();
@@ -1464,16 +1496,16 @@ fn test_p7_a_stuck_provider_neither_blocks_the_views_nor_holds_the_other_instanc
 /// Port of `TestP7ASlowSubscriberIsResnapshottedAndTheLargeLogStaysOnItsChannel`.
 #[test]
 fn test_p7_a_slow_subscriber_is_resnapshotted_and_the_large_log_stays_on_its_channel() {
-    let Some(run) = p7_mode() else {
-        return;
-    };
-    let h = Harness::start(
+    let run = p7_mode();
+    let Some(h) = Harness::try_start(
         "p7-s8",
         Options {
             config: FAKE_CONFIG.to_owned(),
             ..Options::default()
         },
-    );
+    ) else {
+        return;
+    };
     let authority = daemon_id(&h);
     let mut send = Intents::new(&h, authority);
     let (origin_str, origin) = cursor_of(&h, "/v1/views/machines");
@@ -1493,7 +1525,7 @@ fn test_p7_a_slow_subscriber_is_resnapshotted_and_the_large_log_stays_on_its_cha
     let (done_tx_fast, done_rx_fast) = mpsc::channel();
     let (done_tx_slow, done_rx_slow) = mpsc::channel();
     let (done_tx_stalled, done_rx_stalled) = mpsc::channel();
-    let burst = p7_pick(run, 2000, 800);
+    let burst = p7_pick(run, 2000, 800, 60);
     let (accepted, views, end, submitted, load, state) = thread::scope(|scope| {
         let mut guard = SlowReaderGuard {
             done_flag: Arc::clone(&done_flag),
@@ -1630,7 +1662,7 @@ fn test_p7_a_slow_subscriber_is_resnapshotted_and_the_large_log_stays_on_its_cha
     eprintln!(
         "P7 | f: S8 a subscriber keeping up through the load | {verdict} | {frames} frames read, {rate:.0} entries a second"
     );
-    if fast_failed {
+    if run.is_some() && fast_failed {
         failures.push(
             "P7 S8: a subscriber keeping up was told to resnapshot or fell behind".to_owned(),
         );
@@ -1655,7 +1687,7 @@ fn test_p7_a_slow_subscriber_is_resnapshotted_and_the_large_log_stays_on_its_cha
             end.seq - seq
         );
         // Only the full run fails here (F27).
-        if run == RUN_FULL && resnapshots == 0 {
+        if run == Some(RUN_FULL) && resnapshots == 0 {
             failures.push(format!("P7 S8: {name} was never told to resnapshot"));
         }
     }
@@ -1665,11 +1697,11 @@ fn test_p7_a_slow_subscriber_is_resnapshotted_and_the_large_log_stays_on_its_cha
 /// Port of `TestP7TheCatalogueViewsAndItsRebuild`.
 #[test]
 fn test_p7_the_catalogue_views_and_its_rebuild() {
-    let Some(run) = p7_mode() else {
+    let run = p7_mode();
+    let (daemons, resources, repeats) = p7_fleet_size(run);
+    let Some(mut f) = fleet_enrolled("p7-fleet", daemons, resources) else {
         return;
     };
-    let (daemons, resources, repeats) = p7_fleet_size(run);
-    let mut f = fleet_enrolled("p7-fleet", daemons, resources);
     let mut failures = Vec::new();
     for (path, label, metric, bytes, every) in [
         (
@@ -1802,20 +1834,20 @@ fn test_p7_the_catalogue_views_and_its_rebuild() {
 /// Port of `TestP7TheOwnershipView`.
 #[test]
 fn test_p7_the_ownership_view() {
-    let Some(run) = p7_mode() else {
-        return;
-    };
+    let run = p7_mode();
     let (daemons, resources, repeats) = p7_fleet_size(run);
     let total = daemons * resources;
     let owned = daemons;
     let built = monotonic_elapsed();
-    let h = Harness::start(
+    let Some(h) = Harness::try_start(
         "p7-ownership",
         Options {
             config: ownership_config(total, owned),
             ..Options::default()
         },
-    );
+    ) else {
+        return;
+    };
     let authority = daemon_id(&h);
     with_follower(&h, "/v1/events", |events| {
         let observe_args = json!({"instance": "fake"});

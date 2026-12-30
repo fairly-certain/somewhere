@@ -22,8 +22,9 @@ use sw_tools_core::time::monotonic_elapsed;
 
 use crate::broker_common::{
     BASIC_API_USER, BROKER_APPROVALS, BROKER_CEILING, BROKER_INSTANCE, BROKER_PREFIX,
-    BROKER_SOCKET, BrokerTokens, DirectHttpsClient, FORWARDER_LISTEN, StandIn, await_listening,
-    broker_socket_request, channel_of, exec_shell, guest_image, holds, random_token, sweep_broker,
+    BROKER_SOCKET, BrokerSocketClient, BrokerTokens, DirectHttpsClient, FORWARDER_LISTEN, StandIn,
+    await_listening, broker_socket_request, channel_of, exec_shell, guest_image, holds,
+    random_token, sweep_broker,
 };
 use crate::common::{
     TestGate, docker_live_enabled, lock_docker_live, machine_arg, seal_of, start_live_stop,
@@ -312,11 +313,12 @@ fn test_brokered_access_on_the_live_engine() {
         );
         assert_eq!(g.state, OperationState::Succeeded, "grant for overhead");
         let mut direct = DirectHttpsClient::connect(&server.url, &server.ca);
+        let mut broker_client = BrokerSocketClient::connect(&channel);
         let mut brokered = Vec::with_capacity(OVERHEAD_REQUESTS);
         let mut straight = Vec::with_capacity(OVERHEAD_REQUESTS);
         for _ in 0..OVERHEAD_REQUESTS {
             let start = monotonic_elapsed();
-            let (c, b) = broker_socket_request(&channel, "GET", "/proget/feed", &[], Some(b"{}"));
+            let (c, b) = broker_client.request("GET", "/proget/feed", &[], Some(b"{}"));
             assert_eq!(c, 200, "brokered: {c} {b}");
             brokered.push(monotonic_elapsed().saturating_sub(start));
 
@@ -552,4 +554,63 @@ fn test_await_listening_waits_for_a_listener_that_opens_late() {
         reads >= 2,
         "the wait took a connection or another port's listener for the listener"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_broker_socket_client_reuses_keep_alive_connection() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("broker.sock");
+    let listener = UnixListener::bind(&sock).expect("bind unix socket");
+    let accepted = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (stream, _) = listener.accept().expect("accept");
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            for i in 0..2 {
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).expect("read header") > 0);
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut buf = vec![0u8; content_len];
+                    reader.read_exact(&mut buf).expect("read body");
+                }
+                let resp = if i == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+                } else {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nworld\r\n0\r\nX-Trailer: ok\r\n\r\n"
+                };
+                reader.get_mut().write_all(resp.as_bytes()).expect("write");
+                reader.get_mut().flush().expect("flush");
+            }
+        });
+
+        let channel = dir.path().display().to_string();
+        let mut client = BrokerSocketClient::connect(&channel);
+        assert_eq!(
+            client.request("GET", "/a", &[], Some(b"{}")),
+            (200, "hello".to_owned())
+        );
+        assert_eq!(
+            client.request("GET", "/b", &[], None),
+            (200, "world".to_owned())
+        );
+        server.join().expect("server thread");
+    });
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }

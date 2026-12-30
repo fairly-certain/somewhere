@@ -396,39 +396,56 @@ impl Harness {
         if self.store_kept {
             return;
         }
-        self.store_kept = true;
-        let Ok(keep) = std::env::var(ENV_GATES_STORES) else {
+        let Some(keep) = std::env::var_os(ENV_GATES_STORES).filter(|v| !v.is_empty()) else {
             return;
         };
-        if keep.is_empty() || !self.store.exists() {
+        if !self.store.exists() {
             return;
         }
         let sanitized = self.test_name.replace(['/', ' '], "_");
-        let dir = match Builder::new()
+        let copy_result = Builder::new()
             .prefix(&format!("{sanitized}-"))
             .tempdir_in(&keep)
-        {
-            Ok(d) => d.keep(),
-            Err(_) => return,
-        };
-        let identity = self.store.with_extension("id");
-        let files = [
-            (self.store.clone(), "swd.db"),
-            (
-                PathBuf::from(format!("{}-wal", self.store.display())),
-                "swd.db-wal",
-            ),
-            (
-                PathBuf::from(format!("{}-shm", self.store.display())),
-                "swd.db-shm",
-            ),
-            (identity, "swd.id"),
-        ];
-        for (from, to) in files {
-            if let Ok(data) = std::fs::read(&from) {
-                let _ = write_atomic(&dir.join(to), &data, 0o600, 0o700);
+            .map_err(|e| format!("create store dir in {}: {e}", Path::new(&keep).display()))
+            .and_then(|d| {
+                let dir = d.keep();
+                let files = [
+                    (self.store.clone(), "swd.db", true),
+                    (
+                        PathBuf::from(format!("{}-wal", self.store.display())),
+                        "swd.db-wal",
+                        false,
+                    ),
+                    (
+                        PathBuf::from(format!("{}-shm", self.store.display())),
+                        "swd.db-shm",
+                        false,
+                    ),
+                    (self.store.with_extension("id"), "swd.id", false),
+                ];
+                for (from, to, required) in files {
+                    match std::fs::read(&from) {
+                        Ok(data) => {
+                            let dst = dir.join(to);
+                            write_atomic(&dst, &data, 0o600, 0o700)
+                                .map_err(|e| format!("write {}: {e}", dst.display()))?;
+                        }
+                        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("read {}: {e}", from.display())),
+                    }
+                }
+                Ok(())
+            });
+        if let Err(err) = copy_result {
+            let msg = format!("keep_store for {}: {err}", self.test_name);
+            if std::thread::panicking() {
+                eprintln!("{msg}");
+            } else {
+                panic!("{msg}");
             }
+            return;
         }
+        self.store_kept = true;
     }
 
     /// Runs the `swd-harness` binary once over this harness's socket, store, config, and
