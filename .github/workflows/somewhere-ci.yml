@@ -352,10 +352,12 @@ jobs:
 
   # Heavy crash-sweep and SQLite power-loss fault-injection suites run in parallel with the
   # main Rust workspace gates under fast-test (opt-level 2 + debug assertions) and cargo-nextest.
+  # Uses the 8-vCPU pool so Full CI stays at two 16-vCPU runners (rust + swd-gates) and avoids
+  # queuing the third 16-vCPU job on Coreload.
   rust-faults:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: coreload-lite-16vcpu-32gb
+    runs-on: coreload-lite-8vcpu-16gb
     timeout-minutes: 30
     steps:
       - name: Install Linux build tools
