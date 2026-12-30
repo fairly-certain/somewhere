@@ -1954,9 +1954,111 @@ async fn exec_and_forward(t: &mut Table<'_>, worlds: &Worlds) {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_failure_and_receipt_is_the_table_committed() {
-    let provider = std::env::var("SOMEWHERE_GOLDEN_PROVIDER").ok();
+fn compact_failure_entry(entry: &Value) -> Value {
+    if let Some(err) = entry.get("error") {
+        json!({
+            "case": entry["case"],
+            "capability": entry["capability"],
+            "arguments": entry["arguments"],
+            "error": err,
+        })
+    } else {
+        let receipt = &entry["receipt"];
+        let output = &receipt["output"];
+        let compact_output = match output {
+            Value::Object(map) if golden::compact_line(output).len() > 120 => {
+                let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                json!({
+                    "keys": keys,
+                    "sha256": golden::canonical_sha256(output),
+                })
+            }
+            other => other.clone(),
+        };
+        json!({
+            "case": entry["case"],
+            "capability": entry["capability"],
+            "call_provider": entry["call_provider"],
+            "arguments": entry["arguments"],
+            "receipt": {
+                "provider": receipt["provider"],
+                "summary": receipt["summary"],
+                "resource_generation": receipt["resource_generation"],
+                "native_sha256": golden::canonical_sha256(&receipt["native"]),
+                "output": compact_output,
+            },
+        })
+    }
+}
+
+fn format_compact_failures(doc: &Value) -> String {
+    let mut out = String::new();
+    out.push_str("{\n  \"format\": \"compact-failures-v1\",\n  \"entries\": [\n");
+    let entries = doc["entries"].as_array().expect("entries array");
+    for (i, entry) in entries.iter().enumerate() {
+        let comma = if i + 1 == entries.len() { "" } else { "," };
+        out.push_str("    {\n");
+        out.push_str(&format!(
+            "      \"case\": {},\n",
+            golden::compact_line(&entry["case"])
+        ));
+        if let Some(cp) = entry.get("call_provider") {
+            out.push_str(&format!(
+                "      \"capability\": {}, \"call_provider\": {},\n",
+                golden::compact_line(&entry["capability"]),
+                golden::compact_line(cp)
+            ));
+        } else {
+            out.push_str(&format!(
+                "      \"capability\": {},\n",
+                golden::compact_line(&entry["capability"])
+            ));
+        }
+        out.push_str(&format!(
+            "      \"arguments\": {},\n",
+            golden::compact_line(&entry["arguments"])
+        ));
+        if let Some(err) = entry.get("error") {
+            out.push_str(&format!("      \"error\": {}\n", golden::compact_line(err)));
+        } else {
+            let r = &entry["receipt"];
+            out.push_str("      \"receipt\": {\n");
+            out.push_str(&format!(
+                "        \"provider\": {}, \"summary\": {}, \"resource_generation\": {}, \"native_sha256\": {},\n",
+                golden::compact_line(&r["provider"]),
+                golden::compact_line(&r["summary"]),
+                golden::compact_line(&r["resource_generation"]),
+                golden::compact_line(&r["native_sha256"])
+            ));
+            out.push_str(&format!(
+                "        \"output\": {}\n      }}\n",
+                golden::compact_line(&r["output"])
+            ));
+        }
+        out.push_str(&format!("    }}{comma}\n"));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+fn verify_failures_invariants(doc: &Value) {
+    assert_eq!(doc["format"].as_str(), Some("compact-failures-v1"));
+    let entries = doc["entries"].as_array().expect("entries array");
+    assert_eq!(
+        entries.len(),
+        315,
+        "all 315 entries (217 errors + 98 receipts) must be preserved"
+    );
+    let errors = entries.iter().filter(|e| e.get("error").is_some()).count();
+    let receipts = entries
+        .iter()
+        .filter(|e| e.get("receipt").is_some())
+        .count();
+    assert_eq!(errors, 217, "expected 217 error entries");
+    assert_eq!(receipts, 98, "expected 98 receipt entries");
+}
+
+async fn collect_failures_doc(provider: Option<String>) -> (Value, String) {
     let worlds = Worlds::new();
     let composition = worlds.compose();
     let mut table = Table {
@@ -2052,5 +2154,112 @@ async fn every_failure_and_receipt_is_the_table_committed() {
             .collect();
         panic!("receipts' providers:\n{}", lines.join("\n"));
     }
-    golden::golden("failures.json", &rows, "failures and receipts");
+    let compact_entries: Vec<Value> = rows
+        .as_array()
+        .expect("rows array")
+        .iter()
+        .map(compact_failure_entry)
+        .collect();
+    let doc = json!({
+        "format": "compact-failures-v1",
+        "entries": compact_entries,
+    });
+    verify_failures_invariants(&doc);
+    let formatted = format_compact_failures(&doc);
+    (doc, formatted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_failure_and_receipt_is_the_table_committed() {
+    let provider = std::env::var("SOMEWHERE_GOLDEN_PROVIDER").ok();
+    let (_doc, text) = collect_failures_doc(provider).await;
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/failures.json",
+        &text,
+        "the machines family's failures and receipts",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planted_failure_mutations_fail_loudly() {
+    let (doc, _committed) = collect_failures_doc(None).await;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/failures.json");
+
+    // Mutation 1: changing an error reason fails loudly.
+    let mut bad_reason = doc.clone();
+    let err_entry = bad_reason["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .iter_mut()
+        .find(|e| e.get("error").is_some())
+        .expect("an error entry");
+    err_entry["error"]["reason"] = json!("SW_MUTATED_REASON");
+    let text = format_compact_failures(&bad_reason);
+    assert!(
+        std::panic::catch_unwind(|| {
+            sw_golden::compare_with_flags(
+                &fixture,
+                sw_golden::DEFAULT_BLESS_ENV,
+                false,
+                false,
+                &text,
+                "mutated failure reason",
+            );
+        })
+        .is_err(),
+        "mutating an error reason must fail loudly"
+    );
+
+    // Mutation 2: flipping an error retryable flag fails loudly.
+    let mut bad_retry = doc.clone();
+    let err_entry = bad_retry["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .iter_mut()
+        .find(|e| e.get("error").is_some())
+        .expect("an error entry");
+    let cur = err_entry["error"]["retryable"].as_bool().unwrap_or(false);
+    err_entry["error"]["retryable"] = json!(!cur);
+    let text = format_compact_failures(&bad_retry);
+    assert!(
+        std::panic::catch_unwind(|| {
+            sw_golden::compare_with_flags(
+                &fixture,
+                sw_golden::DEFAULT_BLESS_ENV,
+                false,
+                false,
+                &text,
+                "mutated retryable flag",
+            );
+        })
+        .is_err(),
+        "flipping an error retryable flag must fail loudly"
+    );
+
+    // Mutation 3: changing a receipt output digest fails loudly.
+    let mut bad_digest = doc.clone();
+    let rcpt_entry = bad_digest["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .iter_mut()
+        .find(|e| e.pointer("/receipt/output/sha256").is_some())
+        .expect("a digested receipt entry");
+    rcpt_entry["receipt"]["output"]["sha256"] =
+        json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+    let text = format_compact_failures(&bad_digest);
+    assert!(
+        std::panic::catch_unwind(|| {
+            sw_golden::compare_with_flags(
+                &fixture,
+                sw_golden::DEFAULT_BLESS_ENV,
+                false,
+                false,
+                &text,
+                "mutated receipt output digest",
+            );
+        })
+        .is_err(),
+        "mutating a receipt output digest must fail loudly"
+    );
 }

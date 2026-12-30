@@ -196,7 +196,10 @@ pub fn check(root: &Path) -> Result<Vec<Finding>, GuardError> {
                 })?;
             let decl_rows: Value = serde_json::from_str(&decl_text)
                 .map_err(|e| GuardError::JsonParse(format!("{decl_rel}: {e}")))?;
-            if let Some(arr) = decl_rows.as_array() {
+            if let Some(arr) = decl_rows
+                .as_array()
+                .or_else(|| decl_rows.get("capabilities").and_then(Value::as_array))
+            {
                 let decl_caps: BTreeSet<String> = arr
                     .iter()
                     .filter_map(|r| r.get("name").and_then(Value::as_str).map(ToOwned::to_owned))

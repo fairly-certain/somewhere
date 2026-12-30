@@ -11,19 +11,17 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sw_compute::{
-    Allocation, Constraints, CoverageScope, ExecChunk, ExecSession, Executor, Factory, Instance,
-    InstanceId, Inventory, InventoryPage, InventoryQuery, Isolation, LifecycleAction,
-    LookupContext, MachineState, ManualClock, OperationContext, PageCoverage, Persistence,
-    Platform, ProviderError, ProviderKind, Resource, ResourceGeneration, ResourceId, RunReply,
+    CoverageScope, ExecChunk, ExecSession, Executor, Inventory, InventoryPage, InventoryQuery,
+    Isolation, LifecycleAction, LookupContext, MachineState, ManualClock, OperationContext,
+    PageCoverage, Platform, ProviderError, Resource, ResourceGeneration, ResourceId, RunReply,
     RunRequest,
 };
 use sw_core::{Composer, Daemon, DriverConfig, Open, driver};
 use sw_family_machines::{Settings, register, service_verbs};
 use sw_kernel::policy::{Layer, Policy, Saved};
 use sw_kernel::{
-    CapabilityName, ContextId, CoverageStatus, Disposition, DynamicFeed, EffectFuture, FoldSpec,
-    Intent, IntentKey, KernelConfig, Observation, OperationState, Principal, ProviderClass, RngIds,
-    SchemaDoc, TerminalKind, ViewDecl,
+    CapabilityName, ContextId, CoverageStatus, Disposition, EffectFuture, Intent, IntentKey,
+    KernelConfig, Observation, OperationState, Principal, ProviderClass, RngIds, TerminalKind,
 };
 
 #[derive(Debug)]
@@ -150,28 +148,7 @@ fn allow_all() -> Policy {
 }
 
 fn register_claims_view(composer: &mut Composer) {
-    composer.fold(ViewDecl {
-        fold: FoldSpec {
-            view: "claims".into(),
-            key: "/key".into(),
-            replace: true,
-            stale_seconds: None,
-            unavailable_seconds: None,
-        },
-        capability: CapabilityName::new(service_verbs::ENSURE).expect("cap"),
-        rows: "/claims".into(),
-        updates: Vec::new(),
-        resources: None,
-        completeness: None,
-        source: None,
-        dynamic: Some(DynamicFeed {
-            rows: "/claims".into(),
-            subjects: Some("/claim_subjects".into()),
-            principal_capabilities: Vec::new(),
-        }),
-        index: Some("/object_key".into()),
-        partition: Default::default(),
-    });
+    composer.fold(crate::harness::claims_view_decl());
 }
 
 fn open_daemon(
@@ -180,27 +157,12 @@ fn open_daemon(
     seed: u64,
     guest: Arc<SharedHostGuest>,
 ) -> (sw_core::Started, Daemon, Principal) {
-    let mut inst = Instance::new(
-        InstanceId::new("local").expect("id"),
-        &Factory {
-            kind: ProviderKind::new("local").expect("kind"),
-            schema: SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema"),
-            verbs: BTreeSet::new(),
-            class: ProviderClass::EvidenceOnly,
-            constraints: Constraints {
-                architectures: vec!["amd64".into()],
-                isolation: Isolation::Process,
-                persistence: Persistence::Persistent,
-                max_memory_mib: None,
-                allocation: Allocation::Enroll,
-                hosts: Vec::new(),
-                channel: false,
-            },
-            build: Arc::new(|_, _, _| unreachable!()),
-        },
-    );
-    inst.inventory = Some(guest.clone());
-    inst.executor = Some(guest);
+    let factory =
+        crate::harness::test_factory("local", Isolation::Process, ProviderClass::EvidenceOnly);
+    let inst = crate::harness::FakeCloud::new()
+        .with_inventory(guest.clone())
+        .with_executor(guest)
+        .into_instance("local", &factory);
 
     let mut composer = Composer::new();
     composer.instance(inst);

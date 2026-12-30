@@ -164,8 +164,221 @@ fn classed() -> Vec<Value> {
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_reconcilable_write_recovers_as_the_table_committed() {
+const EARLIER_REVISIONS: [&str; 2] = [
+    "sha256:24ce28cbdbf199dbf9a47ff578169046bd7be9564aeb4c6f1ac642a8968dec38",
+    "sha256:1c4b8f5691f5bf6199353dd12d8670f1d680b4bdbee0d89c4cf585810ade6936",
+];
+
+fn compact_answers(raw: &Value) -> Value {
+    let absent = &raw["absent"];
+    let done = &raw["done"];
+    let kept = if &raw["nothing done, kept"] == absent {
+        json!("same_as:absent")
+    } else {
+        raw["nothing done, kept"].clone()
+    };
+    let ran_lookup = if &raw["effect ran"]["lookup"] == done {
+        json!("same_as:done")
+    } else {
+        raw["effect ran"]["lookup"].clone()
+    };
+    json!({
+        "nothing_done_kept": kept,
+        "done": done,
+        "absent": absent,
+        "unknown": raw["unknown"],
+        "pending": raw["pending"],
+        "lookup_fails": raw["lookup fails"],
+        "effect_ran": {
+            "effect": raw["effect ran"]["effect"],
+            "lookup": ran_lookup,
+        },
+    })
+}
+
+fn compact_class_groups(classes: &[Value]) -> Vec<Value> {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut groups: std::collections::BTreeMap<(String, String), (Value, Vec<usize>)> =
+        std::collections::BTreeMap::new();
+    for (idx, item) in classes.iter().enumerate() {
+        let class = item["class"].as_str().expect("class string").to_owned();
+        let rev_key = golden::compact_line(&item["revision"]);
+        let key = (class, rev_key);
+        if let Some((_, indices)) = groups.get_mut(&key) {
+            indices.push(idx);
+        } else {
+            order.push(key.clone());
+            groups.insert(key, (item["revision"].clone(), vec![idx]));
+        }
+    }
+    order
+        .into_iter()
+        .map(|key| {
+            let (rev, indices) = groups.remove(&key).expect("group exists");
+            json!({
+                "class": key.0,
+                "revision": rev,
+                "indices": indices,
+            })
+        })
+        .collect()
+}
+
+fn format_compact_recovery(doc: &Value) -> String {
+    let mut out = String::new();
+    out.push_str("{\n  \"format\": \"compact-recovery-v1\",\n");
+
+    out.push_str("  \"class_probes\": [\n");
+    let probes = doc["class_probes"].as_array().expect("class_probes");
+    for (i, p) in probes.iter().enumerate() {
+        let comma = if i + 1 == probes.len() { "" } else { "," };
+        out.push_str(&format!("    {}{comma}\n", golden::compact_line(p)));
+    }
+    out.push_str("  ],\n");
+
+    out.push_str("  \"capabilities\": [\n");
+    let caps = doc["capabilities"].as_array().expect("capabilities");
+    for (i, cap) in caps.iter().enumerate() {
+        let cap_comma = if i + 1 == caps.len() { "" } else { "," };
+        out.push_str("    {\n");
+        out.push_str(&format!(
+            "      \"name\": {}, \"semantic\": {}, \"cannot_perform\": {},\n",
+            golden::compact_line(&cap["name"]),
+            golden::compact_line(&cap["semantic"]),
+            golden::compact_line(&cap["cannot_perform"])
+        ));
+        out.push_str("      \"class_groups\": [\n");
+        let groups = cap["class_groups"].as_array().expect("class_groups");
+        for (g, grp) in groups.iter().enumerate() {
+            let g_comma = if g + 1 == groups.len() { "" } else { "," };
+            out.push_str(&format!("        {}{g_comma}\n", golden::compact_line(grp)));
+        }
+        out.push_str("      ],\n");
+        out.push_str("      \"histories\": [\n");
+        let hists = cap["histories"].as_array().expect("histories");
+        for (h, hist) in hists.iter().enumerate() {
+            let h_comma = if h + 1 == hists.len() { "" } else { "," };
+            out.push_str("        {\n");
+            out.push_str(&format!(
+                "          \"of\": {},\n",
+                golden::compact_line(&hist["of"])
+            ));
+            out.push_str(&format!(
+                "          \"arguments\": {}, \"at\": {}, \"proof\": {}, \"class\": {},\n",
+                golden::compact_line(&hist["arguments"]),
+                golden::compact_line(&hist["at"]),
+                golden::compact_line(&hist["proof"]),
+                golden::compact_line(&hist["class"])
+            ));
+            out.push_str("          \"answers\": {\n");
+            let ans = &hist["answers"];
+            out.push_str(&format!(
+                "            \"nothing_done_kept\": {}, \"absent\": {},\n",
+                golden::compact_line(&ans["nothing_done_kept"]),
+                golden::compact_line(&ans["absent"])
+            ));
+            out.push_str(&format!(
+                "            \"done\": {},\n",
+                golden::compact_line(&ans["done"])
+            ));
+            out.push_str(&format!(
+                "            \"unknown\": {}, \"pending\": {}, \"lookup_fails\": {},\n",
+                golden::compact_line(&ans["unknown"]),
+                golden::compact_line(&ans["pending"]),
+                golden::compact_line(&ans["lookup_fails"])
+            ));
+            out.push_str(&format!(
+                "            \"effect_ran\": {}\n          }},\n",
+                golden::compact_line(&ans["effect_ran"])
+            ));
+            out.push_str(&format!(
+                "          \"on_fc\": {}\n",
+                golden::compact_line(&hist["on_fc"])
+            ));
+            out.push_str(&format!("        }}{h_comma}\n"));
+        }
+        out.push_str("      ]\n");
+        out.push_str(&format!("    }}{cap_comma}\n"));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+fn verify_recovery_invariants(doc: &Value) {
+    assert_eq!(doc["format"].as_str(), Some("compact-recovery-v1"));
+    let probes = doc["class_probes"].as_array().expect("class_probes");
+    assert_eq!(probes.len(), 12, "expected 12 class probes");
+
+    let caps = doc["capabilities"].as_array().expect("capabilities");
+    assert_eq!(
+        caps.len(),
+        WRITES.len(),
+        "expected all 12 reconcilable writes"
+    );
+
+    let mut total_probes = 0usize;
+    let mut found_earlier: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for cap in caps {
+        let name = cap["name"].as_str().expect("cap name");
+        let groups = cap["class_groups"].as_array().expect("class_groups");
+        let mut seen_indices = std::collections::BTreeSet::new();
+        for grp in groups {
+            assert!(grp["class"].is_string(), "{name}: missing probe class");
+            assert!(
+                grp["revision"].is_object(),
+                "{name}: missing probe revision"
+            );
+            for idx in grp["indices"].as_array().expect("indices") {
+                let i = idx.as_u64().expect("probe index") as usize;
+                assert!(i < 12, "{name}: out-of-range probe index {i}");
+                assert!(seen_indices.insert(i), "{name}: duplicate probe index {i}");
+                total_probes += 1;
+            }
+        }
+        assert_eq!(
+            seen_indices.len(),
+            12,
+            "{name}: class_groups must cover all 12 probes"
+        );
+
+        let histories = cap["histories"].as_array().expect("histories");
+        assert!(
+            !histories.is_empty(),
+            "{name}: must have at least one history"
+        );
+        for hist in histories {
+            if name == "machine.stage.machine.v1"
+                && let Some(rev) = hist.pointer("/of/earlier").and_then(Value::as_str)
+            {
+                found_earlier.insert(rev.to_owned());
+            }
+            if name == "machine.stage.services.v1" || name == "machine.stage.stack.v1" {
+                let reason = hist
+                    .pointer("/answers/effect_ran/effect/error/reason")
+                    .and_then(Value::as_str);
+                assert_eq!(
+                    reason,
+                    Some("SW_PROVIDER_ACTION_UNSUPPORTED"),
+                    "{name}: local effect_ran must preserve Err(SW_PROVIDER_ACTION_UNSUPPORTED)"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        total_probes, 144,
+        "expected 144 total class probes (12 * 12)"
+    );
+    for rev in EARLIER_REVISIONS {
+        assert!(
+            found_earlier.contains(rev),
+            "machine.stage.machine.v1 must preserve history-only Earlier revision {rev}"
+        );
+    }
+}
+
+async fn collect_recovery_doc() -> (Value, String) {
     let worlds = Worlds::new();
     let composition = worlds.compose();
     let reconcilable: Vec<&str> = golden::family(&composition)
@@ -174,7 +387,8 @@ async fn every_reconcilable_write_recovers_as_the_table_committed() {
         .map(|d| d.name.as_str())
         .collect();
     assert_eq!(reconcilable, WRITES, "every reconcilable write");
-    let mut rows = Vec::new();
+    let probes = classed();
+    let mut capabilities = Vec::new();
     for capability in WRITES {
         let (_, decl) = decl_of(&worlds, capability);
         let mut histories = Vec::new();
@@ -202,39 +416,148 @@ async fn every_reconcilable_write_recovers_as_the_table_committed() {
             if let Some(members) = on_fc.as_object_mut() {
                 members.insert("instance".into(), json!("fc"));
             }
+            let local_raw = answers(capability, &history.arguments).await;
+            let fc_raw = answers(capability, &on_fc).await;
+            let fc_answers = if fc_raw == local_raw {
+                json!("same_as:local")
+            } else {
+                compact_answers(&fc_raw)
+            };
             histories.push(json!({
                 "of": pinned,
                 "arguments": history.arguments,
                 "at": at,
                 "proof": proof,
                 "class": handler(&decl).class(&history.arguments).name(),
-                "answers": answers(capability, &history.arguments).await,
-                "on fc": {
+                "answers": compact_answers(&local_raw),
+                "on_fc": {
                     "revision": sw_kernel::revision::revision(&decl, &on_fc)
                         .map(|d| d.to_string()).map_err(|e| e.to_string()),
-                    "answers": answers(capability, &on_fc).await,
+                    "answers": fc_answers,
                 },
             }));
         }
-        let classes: Vec<Value> = classed()
-            .into_iter()
+        let classes: Vec<Value> = probes
+            .iter()
             .map(|arguments| {
-                let class = handler(&decl).class(&arguments);
+                let class = handler(&decl).class(arguments);
                 json!({
-                    "arguments": arguments,
                     "class": format!("{class:?}"),
-                    "revision": sw_kernel::revision::revision(&decl, &arguments)
+                    "revision": sw_kernel::revision::revision(&decl, arguments)
                         .map(|d| d.to_string()).map_err(|e| e.to_string()),
                 })
             })
             .collect();
-        rows.push(json!({
+        capabilities.push(json!({
             "name": capability,
             "semantic": decl.recovery.semantic,
             "cannot_perform": format!("{:?}", decl.recovery.cannot_perform),
+            "class_groups": compact_class_groups(&classes),
             "histories": histories,
-            "classes": classes,
         }));
     }
-    golden::golden("recovery.json", &Value::Array(rows), "recovery proofs");
+    let doc = json!({
+        "format": "compact-recovery-v1",
+        "class_probes": probes,
+        "capabilities": capabilities,
+    });
+    verify_recovery_invariants(&doc);
+    let formatted = format_compact_recovery(&doc);
+    (doc, formatted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_reconcilable_write_recovers_as_the_table_committed() {
+    let (_doc, text) = collect_recovery_doc().await;
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/recovery.json",
+        &text,
+        "the machines family's recovery proofs",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planted_recovery_mutations_fail_loudly() {
+    let (doc, _committed) = collect_recovery_doc().await;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recovery.json");
+
+    // Mutation 1: dropping or altering either Earlier revision of machine.stage.machine.v1 fails loudly.
+    for rev in EARLIER_REVISIONS {
+        let mut dropped = doc.clone();
+        let stage_machine = dropped["capabilities"]
+            .as_array_mut()
+            .expect("capabilities")
+            .iter_mut()
+            .find(|c| c["name"] == "machine.stage.machine.v1")
+            .expect("machine.stage.machine.v1");
+        stage_machine["histories"]
+            .as_array_mut()
+            .expect("histories")
+            .retain(|h| h.pointer("/of/earlier").and_then(Value::as_str) != Some(rev));
+        assert!(
+            std::panic::catch_unwind(|| verify_recovery_invariants(&dropped)).is_err(),
+            "dropping Earlier revision {rev} must fail invariant check"
+        );
+        let text = format_compact_recovery(&dropped);
+        assert!(
+            std::panic::catch_unwind(|| {
+                sw_golden::compare_with_flags(
+                    &fixture,
+                    sw_golden::DEFAULT_BLESS_ENV,
+                    false,
+                    false,
+                    &text,
+                    "dropped earlier revision",
+                );
+            })
+            .is_err(),
+            "dropping Earlier revision {rev} must fail snapshot comparison"
+        );
+    }
+
+    // Mutation 2: changing a disposition fails loudly.
+    let mut bad_disp = doc.clone();
+    bad_disp["capabilities"][0]["histories"][0]["answers"]["done"] = json!({"mutated": true});
+    let text = format_compact_recovery(&bad_disp);
+    assert!(
+        std::panic::catch_unwind(|| {
+            sw_golden::compare_with_flags(
+                &fixture,
+                sw_golden::DEFAULT_BLESS_ENV,
+                false,
+                false,
+                &text,
+                "mutated disposition",
+            );
+        })
+        .is_err(),
+        "changing a disposition must fail loudly"
+    );
+
+    // Mutation 3: breaking a class probe (dropping an index) fails loudly.
+    let mut bad_probe = doc.clone();
+    bad_probe["capabilities"][0]["class_groups"][0]["indices"]
+        .as_array_mut()
+        .expect("indices")
+        .pop();
+    assert!(
+        std::panic::catch_unwind(|| verify_recovery_invariants(&bad_probe)).is_err(),
+        "breaking a class probe must fail invariant check"
+    );
+    let text = format_compact_recovery(&bad_probe);
+    assert!(
+        std::panic::catch_unwind(|| {
+            sw_golden::compare_with_flags(
+                &fixture,
+                sw_golden::DEFAULT_BLESS_ENV,
+                false,
+                false,
+                &text,
+                "broken class probe",
+            );
+        })
+        .is_err(),
+        "breaking a class probe must fail snapshot comparison"
+    );
 }

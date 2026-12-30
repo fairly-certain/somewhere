@@ -33,6 +33,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+sw-golden = { path = "../../testing/golden" }
 sw-core = { path = "../../core/driver" }
 # The tests' attempt identities, which only the faults feature builds.
 sw-kernel = { path = "../../core/kernel", features = ["faults"] }

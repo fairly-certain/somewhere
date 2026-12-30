@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use sw_compute::{
     Action, AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, AttemptKey, CaptureId,
     CaptureReceipt, CaptureRequest, Captures, Constraints, CoverageScope, ExecSession,
-    ExportedCapture, Factory, ImportedCapture, Instance, InstanceId, Inventory, InventoryPage,
+    ExportedCapture, Factory, ImportedCapture, InstanceId, Inventory, InventoryPage,
     InventoryQuery, Lifecycle, LifecycleAction, LookupContext, MachineState, OperationContext,
     PageCoverage, Platform, ProviderError, ProviderKind, ReadinessReading, Ready, Resource,
     ResourceGeneration, ResourceId, RestoreInto, RunOutput, RunReply, RunRequest, Standing,
@@ -934,36 +934,34 @@ impl Worlds {
     }
 
     pub(crate) fn register_into(&self, composer: &mut Composer) {
-        let mut local = Instance::new(
-            InstanceId::new("local").expect("an ID"),
-            &factory("test", ProviderClass::EvidenceOnly),
-        );
-        local.inventory = Some(self.local.clone());
-        local.allocator = Some(self.local.clone());
-        local.lifecycle = Some(self.local.clone());
-        local.captures = Some(self.local.clone());
-        local.executor = Some(self.local.clone());
+        let local = crate::harness::FakeCloud::new()
+            .with_inventory(self.local.clone())
+            .with_allocator(self.local.clone())
+            .with_lifecycle(self.local.clone())
+            .with_captures(self.local.clone())
+            .with_executor(self.local.clone())
+            .into_instance("local", &factory("test", ProviderClass::EvidenceOnly));
         let chain = sw_kernel::Chain::new(["swd", "firecracker"]).expect("a chain");
-        let mut fc = Instance::new(
-            InstanceId::new("fc").expect("an ID"),
-            &factory("firecracker", ProviderClass::Authoritative { chain }),
-        );
-        fc.inventory = Some(self.fc.clone());
-        fc.lifecycle = Some(self.fc.clone());
-        fc.captures = Some(self.fc.clone());
-        fc.executor = Some(self.fc.clone());
-        fc.ready = Some(self.fc.clone());
-        let mut bare = Instance::new(
-            InstanceId::new("bare").expect("an ID"),
-            &factory("bare", ProviderClass::EvidenceOnly),
-        );
-        bare.ready = Some(self.bare.clone());
+        let fc = crate::harness::FakeCloud::new()
+            .with_inventory(self.fc.clone())
+            .with_lifecycle(self.fc.clone())
+            .with_captures(self.fc.clone())
+            .with_executor(self.fc.clone())
+            .with_ready(self.fc.clone())
+            .into_instance(
+                "fc",
+                &factory("firecracker", ProviderClass::Authoritative { chain }),
+            );
+        let bare = crate::harness::FakeCloud::new()
+            .with_ready(self.bare.clone())
+            .into_instance("bare", &factory("bare", ProviderClass::EvidenceOnly));
         let mut channelled = factory("plain", ProviderClass::EvidenceOnly);
         channelled.constraints.channel = true;
-        let mut plain = Instance::new(InstanceId::new("plain").expect("an ID"), &channelled);
-        plain.inventory = Some(self.plain.clone());
-        plain.allocator = Some(self.plain.clone());
-        plain.lifecycle = Some(self.plain.clone());
+        let plain = crate::harness::FakeCloud::new()
+            .with_inventory(self.plain.clone())
+            .with_allocator(self.plain.clone())
+            .with_lifecycle(self.plain.clone())
+            .into_instance("plain", &channelled);
         let fc_id = fc.id.clone();
         composer.instance(local);
         composer.instance(fc);
@@ -990,29 +988,7 @@ impl Worlds {
             },
         )
         .expect("the family registers");
-        composer.fold(sw_kernel::ViewDecl {
-            fold: sw_kernel::FoldSpec {
-                view: "claims".into(),
-                key: "/key".into(),
-                replace: true,
-                stale_seconds: None,
-                unavailable_seconds: None,
-            },
-            capability: sw_kernel::CapabilityName::new(sw_family_machines::service_verbs::ENSURE)
-                .expect("cap"),
-            rows: "/claims".into(),
-            updates: Vec::new(),
-            resources: None,
-            completeness: None,
-            source: None,
-            dynamic: Some(sw_kernel::DynamicFeed {
-                rows: "/claims".into(),
-                subjects: Some("/claim_subjects".into()),
-                principal_capabilities: Vec::new(),
-            }),
-            index: Some("/object_key".into()),
-            partition: Default::default(),
-        });
+        composer.fold(crate::harness::claims_view_decl());
     }
 }
 
@@ -1130,38 +1106,53 @@ pub(crate) fn family(composition: &Composition) -> Vec<&CapabilityDecl> {
     decls
 }
 
-/// Writes `value` to `tests/<file>` when blessing, else compares it with what is there.
+/// Writes `text` to `tests/<file>` when blessing, else compares it with what is there,
+/// delegating to `sw_golden::bless_or_compare` (which refuses blessing in CI).
+pub(crate) fn golden_text(file: &str, text: &str, what: &str) {
+    let rel = format!("tests/{file}");
+    let label = format!("the machines family's {what}");
+    sw_golden::bless_or_compare(env!("CARGO_MANIFEST_DIR"), &rel, text, &label);
+}
+
+/// Writes `value` pretty-printed to `tests/<file>` when blessing, else compares it with what is there.
 pub(crate) fn golden(file: &str, value: &Value, what: &str) {
-    const BLESS: &str = "SOMEWHERE_SCHEMA_BLESS";
     let mut text = serde_json::to_string_pretty(value).expect("the snapshot");
     text.push('\n');
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join(file);
-    if std::env::var(BLESS).is_ok_and(|v| v == "1") {
-        std::fs::write(&path, &text).expect("the snapshot is written");
-        return;
+    golden_text(file, &text, what);
+}
+
+/// Canonical SHA-256 hex digest (`sha256:<64 hex>`) of a JSON value with object keys sorted.
+pub(crate) fn canonical_sha256(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn canonicalize(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+                for (k, val) in map {
+                    sorted.insert(k.clone(), canonicalize(val));
+                }
+                Value::Object(sorted.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
+            other => other.clone(),
+        }
     }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
-    if committed != text {
-        let diff: Vec<String> = committed
-            .lines()
-            .zip(text.lines())
-            .enumerate()
-            .filter(|(_, (a, b))| a != b)
-            .take(12)
-            .map(|(i, (a, b))| format!("line {}:\n  was: {a}\n  now: {b}", i + 1))
-            .collect();
-        panic!(
-            "the machines family's {what} differ from tests/{file} ({} lines committed, {} now). \
-             Keep them as they were: they are persisted or read by clients. A meant change is \
-             the owner's, after which `{BLESS}=1 cargo test -p forge-family-machines --test \
-             <test>` rewrites the snapshot.\n{}",
-            committed.lines().count(),
-            text.lines().count(),
-            diff.join("\n")
-        );
+
+    let bytes = serde_json::to_vec(&canonicalize(value)).expect("canonical json");
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
     }
+    hex
+}
+
+/// Serializes a JSON value as a single compact line (with sorted keys).
+pub(crate) fn compact_line(value: &Value) -> String {
+    serde_json::to_string(value).expect("compact json")
 }
 
 /// A child's outcome as a composite's own effect reads it.

@@ -25,9 +25,8 @@ use sw_core::{Composer, Daemon, DriverConfig, Open, driver};
 use sw_family_machines::{Settings, register, service_verbs};
 use sw_kernel::policy::{Layer, Policy, Saved};
 use sw_kernel::{
-    CapabilityName, ContextId, Disposition, DynamicFeed, EffectFuture, FoldSpec, Intent, IntentKey,
-    KernelConfig, Observation, OperationState, Principal, ProviderClass, RngIds, SchemaDoc,
-    TerminalKind, ViewDecl,
+    CapabilityName, ContextId, Disposition, EffectFuture, Intent, IntentKey, KernelConfig,
+    Observation, OperationState, Principal, ProviderClass, RngIds, SchemaDoc, TerminalKind,
 };
 
 #[derive(Debug)]
@@ -236,28 +235,7 @@ fn pid_alive(pid: u64) -> bool {
 }
 
 fn register_claims_view(composer: &mut Composer) {
-    composer.fold(ViewDecl {
-        fold: FoldSpec {
-            view: "claims".into(),
-            key: "/key".into(),
-            replace: true,
-            stale_seconds: None,
-            unavailable_seconds: None,
-        },
-        capability: CapabilityName::new(service_verbs::ENSURE).expect("cap"),
-        rows: "/claims".into(),
-        updates: Vec::new(),
-        resources: None,
-        completeness: None,
-        source: None,
-        dynamic: Some(DynamicFeed {
-            rows: "/claims".into(),
-            subjects: Some("/claim_subjects".into()),
-            principal_capabilities: Vec::new(),
-        }),
-        index: Some("/object_key".into()),
-        partition: Default::default(),
-    });
+    composer.fold(crate::harness::claims_view_decl());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

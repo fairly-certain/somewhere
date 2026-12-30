@@ -526,12 +526,12 @@ fn cloud_instance(id: &str, cloud: &TestCloud) -> Instance {
         },
         build: Arc::new(|_, _, _| unreachable!()),
     };
-    let mut inst = Instance::new(InstanceId::new(id).expect("id"), &factory);
-    inst.inventory = Some(Arc::new(cloud.clone()));
-    inst.lifecycle = Some(Arc::new(cloud.clone()));
-    inst.allocator = Some(Arc::new(cloud.clone()));
-    inst.captures = Some(Arc::new(cloud.clone()));
-    inst
+    crate::harness::FakeCloud::new()
+        .with_inventory(Arc::new(cloud.clone()))
+        .with_lifecycle(Arc::new(cloud.clone()))
+        .with_allocator(Arc::new(cloud.clone()))
+        .with_captures(Arc::new(cloud.clone()))
+        .into_instance(id, &factory)
 }
 
 fn shipped_default_policy_with_person_setup() -> Policy {

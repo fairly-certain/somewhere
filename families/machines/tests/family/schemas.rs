@@ -19,5 +19,12 @@ fn every_schema_digest_is_the_snapshot_committed() {
         .iter()
         .map(|d| sw_verb::snapshot::schema(d).expect("a document"))
         .collect();
-    golden::golden("schemas.json", &Value::Array(rows), "schemas");
+    let mut text = serde_json::to_string_pretty(&Value::Array(rows)).expect("schemas snapshot");
+    text.push('\n');
+    sw_golden::bless_or_compare(
+        env!("CARGO_MANIFEST_DIR"),
+        "tests/schemas.json",
+        &text,
+        "the machines family's schemas",
+    );
 }
