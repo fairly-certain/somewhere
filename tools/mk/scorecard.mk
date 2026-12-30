@@ -17,6 +17,7 @@ p7-quick:
 P7_STORES ?= $(HOME)/.cache
 p7-run: swd-debug
 	cargo build -p swd --locked --profile $(P7_PROFILE) --features harness --bin swd-harness
+	cargo test --locked --profile $(P7_PROFILE) -p sw-gates --test p7_gates --no-run
 	@mkdir -p "$(dir $(SCORECARD))"; rm -f "$(SCORECARD)"; log="$$(mktemp)"; tmp="$$(mktemp -d)"; \
 	stores="$$(mkdir -p "$(P7_STORES)" && mktemp -d "$(P7_STORES)/fp7.XXXXXX")" || exit 1; trap 'rm -rf "$$tmp" "$$log" "$$stores"' EXIT; \
 	[ $${#stores} -le 52 ] || { echo "p7-$(P7_KIND): $$stores is longer than 52 bytes, too long for the daemons' socket paths under it; set P7_STORES to a shorter folder on a disk" >&2; exit 2; }; \
@@ -27,7 +28,7 @@ p7-run: swd-debug
 	worst=0; failed() { echo "p7-$(P7_KIND): $$1 failed with status $$2; the run goes on to the next step" >&2; [ "$$2" -le $$worst ] || worst=$$2; }; \
 	run=1; while :; do \
 		attempt=; [ "$(P7_RUNS)" -eq 1 ] || { attempt=$$run; echo "p7-$(P7_KIND): run $$run of up to $(P7_RUNS)"; }; \
-		SOMEWHERE_P7_MODE="$(P7_KIND)" SOMEWHERE_SCORECARD_ATTEMPT="$$attempt" cargo test --locked -p sw-gates --test p7_gates -- --nocapture --test-threads=1 >"$$log" 2>&1; status=$$?; \
+		SOMEWHERE_P7_MODE="$(P7_KIND)" SOMEWHERE_SCORECARD_ATTEMPT="$$attempt" cargo test --locked --profile $(P7_PROFILE) -p sw-gates --test p7_gates -- --nocapture --test-threads=1 >"$$log" 2>&1; status=$$?; \
 		grep -E '(P7|quality|kernel) \||^(test |test result:|running )' "$$log"; [ $$status -eq 0 ] || { cat "$$log"; failed "the P7 measurements" $$status; break; }; \
 		[ $$run -lt $(P7_RUNS) ] || break; \
 		cargo run --quiet --locked -p sw-scorecard -- retry --thresholds "$(abspath $(SCORECARD_THRESHOLDS))" "$(abspath $(SCORECARD))"; status=$$?; \
