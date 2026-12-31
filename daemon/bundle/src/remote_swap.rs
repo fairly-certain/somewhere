@@ -2,6 +2,7 @@
 //! configuration + health probe (`prepare_swap`), atomic live link flip (`commit_swap`),
 //! rollback/abort (`abort_swap`), and bounded in-flight RPC draining (`drain_flights`).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -84,6 +85,20 @@ impl Session {
         generation: String,
         end: Option<End>,
     ) -> Result<PreparedSwap, String> {
+        self.prepare_swap_with_broker(conn, limit, generation, end, None)
+            .await
+    }
+
+    /// Like [`Self::prepare_swap`], also recording the candidate process's own broker socket
+    /// announced in `hello` so confined provider bundles can reach their broker via `deps.http`.
+    pub async fn prepare_swap_with_broker(
+        &self,
+        conn: Conn,
+        limit: Arc<Limit>,
+        generation: String,
+        end: Option<End>,
+        broker_socket: Option<PathBuf>,
+    ) -> Result<PreparedSwap, String> {
         let epoch = self.shared.epochs.fetch_add(1, Ordering::SeqCst) + 1;
         let link = Link {
             conn,
@@ -93,6 +108,7 @@ impl Session {
             runtime: tokio::runtime::Handle::current(),
             configured: Arc::default(),
             end,
+            broker_socket,
         };
         let instances: Vec<InstanceId> = lock(&self.shared.instances).keys().cloned().collect();
         for instance in instances {

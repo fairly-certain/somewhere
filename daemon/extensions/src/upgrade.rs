@@ -423,11 +423,12 @@ async fn run_upgrade(
             Arc::new(move || kill(group)) as sw_bundle::remote::End
         });
         match session
-            .prepare_swap(
+            .prepare_swap_with_broker(
                 candidate_proc.conn.clone(),
                 candidate_proc.limit.clone(),
                 to_generation.clone(),
                 end,
+                candidate_proc.broker_socket(),
             )
             .await
         {

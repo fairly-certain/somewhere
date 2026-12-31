@@ -299,6 +299,11 @@ impl Standalone {
         self.process.group()
     }
 
+    /// The process's own broker socket announced in `hello`, when destinations are brokered.
+    pub fn broker_socket(&self) -> Option<PathBuf> {
+        self.process.broker_socket()
+    }
+
     /// What the process asks the host, once: a provider's `deps.http`.
     pub fn requests(&mut self) -> Option<mpsc::UnboundedReceiver<Incoming>> {
         self.requests.take()

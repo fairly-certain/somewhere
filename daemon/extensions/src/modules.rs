@@ -572,7 +572,7 @@ impl Modules {
                 let epoch = match &session {
                     Some(session) => {
                         let attached = session
-                            .attach(
+                            .attach_with_broker(
                                 process.conn.clone(),
                                 process.limit.clone(),
                                 key.digest.to_string(),
@@ -580,6 +580,7 @@ impl Modules {
                                     let kill = self.settings.kill_group.clone();
                                     Arc::new(move || kill(group)) as sw_bundle::remote::End
                                 }),
+                                process.broker_socket(),
                             )
                             .await;
                         match attached {

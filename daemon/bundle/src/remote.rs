@@ -79,6 +79,9 @@ pub(crate) struct Link {
     pub(crate) configured: Arc<Mutex<BTreeSet<InstanceId>>>,
     /// Ends the process as a crash does, when the module host gave a way to.
     pub(crate) end: Option<End>,
+    /// The process's own broker socket announced in `hello`, allowed through `deps.http`
+    /// even when it resides under `forbidden.state` (mirrors `role_session`).
+    pub(crate) broker_socket: Option<PathBuf>,
 }
 
 /// How the module host ends a process as a crash does: its whole process group killed.
@@ -244,6 +247,21 @@ impl Session {
         generation: String,
         end: Option<End>,
     ) -> Result<u64, String> {
+        self.attach_with_broker(conn, limit, generation, end, None)
+            .await
+    }
+
+    /// Like [`Self::attach`], also recording the process's own broker socket announced in
+    /// `hello` so confined provider bundles (such as `[.Stdio]` Blood providers) can reach
+    /// their broker listener via `deps.http` without opening sockets directly.
+    pub async fn attach_with_broker(
+        &self,
+        conn: Conn,
+        limit: Arc<Limit>,
+        generation: String,
+        end: Option<End>,
+        broker_socket: Option<PathBuf>,
+    ) -> Result<u64, String> {
         let epoch = self.shared.epochs.fetch_add(1, Ordering::SeqCst) + 1;
         let link = Link {
             conn,
@@ -253,6 +271,7 @@ impl Session {
             runtime: tokio::runtime::Handle::current(),
             configured: Arc::default(),
             end,
+            broker_socket,
         };
         let instances: Vec<InstanceId> = lock(&self.shared.instances).keys().cloned().collect();
         for instance in instances {
@@ -856,12 +875,21 @@ impl Shared {
             let configured = self
                 .configured(&instance)
                 .ok_or_else(|| deny(format!("the {instance} instance is not configured")))?;
-            let socket = resolve_allowed_socket(
-                &instance,
-                &configured.sockets,
-                &wire.socket,
-                &self.forbidden,
-            )?;
+            let is_own_broker = link
+                .broker_socket
+                .as_ref()
+                .is_some_and(|s| s == &wire.socket)
+                && self.forbidden.socket.as_deref() != Some(wire.socket.as_path());
+            let socket = if is_own_broker {
+                wire.socket.clone()
+            } else {
+                resolve_allowed_socket(
+                    &instance,
+                    &configured.sockets,
+                    &wire.socket,
+                    &self.forbidden,
+                )?
+            };
             if wire.limit > HTTP_LIMIT {
                 return Err(deny(format!("its limit {} passes 1 GiB", wire.limit)));
             }
@@ -1397,6 +1425,7 @@ pub(crate) mod tests {
             runtime: tokio::runtime::Handle::current(),
             configured: Arc::default(),
             end: None,
+            broker_socket: None,
         };
         let prev = session
             .shared
@@ -1435,6 +1464,7 @@ pub(crate) mod tests {
             runtime: tokio::runtime::Handle::current(),
             configured: Arc::default(),
             end: None,
+            broker_socket: None,
         };
         assert!(session.shared.publish_link(stale).is_err());
         assert_eq!(
@@ -1444,5 +1474,161 @@ pub(crate) mod tests {
                 generation: "g2".into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn deps_http_allows_attached_broker_socket_under_state_dir_but_refuses_daemon_and_other_sockets()
+     {
+        use sw_compute::{
+            Deps, HttpRequest, HttpResponse, InstanceConfig, ProcessError, ProviderKind, UnixHttp,
+        };
+
+        #[derive(Debug)]
+        struct RecordingHttp(AtomicUsize);
+        impl UnixHttp for RecordingHttp {
+            fn request(
+                &self,
+                req: HttpRequest,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = Result<HttpResponse, ProcessError>> + Send + '_>,
+            > {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![("x-socket".into(), req.socket.display().to_string())],
+                        body: b"ok".to_vec(),
+                    })
+                })
+            }
+        }
+
+        let state_dir = PathBuf::from("/tmp/sw-test-state-remote-broker");
+        let daemon_sock = state_dir.join("sw-api.sock");
+        let broker_sock = state_dir.join("extensions/123/op/broker.sock");
+        let sibling_sock = state_dir.join("extensions/123/other/broker.sock");
+
+        let member = json!({
+            "kind": "boat",
+            "verbs": ["inventory"],
+            "constraints": {
+                "architectures": ["amd64"],
+                "isolation": "vm",
+                "persistence": "persistent",
+                "allocation": "allocate",
+                "hosts": []
+            },
+            "class": "evidence_only",
+        });
+        let schema = SchemaDoc::parse(r#"{"type":"object"}"#).expect("schema");
+        let session = Session::new(
+            Provider::read("sw-kind-boat", &member, schema).expect("provider"),
+            Forbidden {
+                socket: Some(daemon_sock.clone()),
+                state: Some(state_dir.clone()),
+            },
+        );
+        let http = Arc::new(RecordingHttp(AtomicUsize::new(0)));
+        let factory = session.factory();
+        let instance_id = InstanceId::new("boat").expect("instance id");
+        let config = InstanceConfig {
+            id: instance_id.clone(),
+            kind: ProviderKind::new("boat").expect("provider kind"),
+            configuration: json!({}),
+        };
+        let mut deps = Deps::clock(Arc::new(sw_compute::SystemClock));
+        deps.http = Some(http.clone());
+        let _instance = (factory.build)(&factory, &config, &deps).expect("build instance");
+
+        // Pair a live duplex Conn and drive the process side to accept configure and issue deps.http.
+        let (host_io, proc_io) = tokio::io::duplex(64 * 1024);
+        let (host_r, host_w) = tokio::io::split(host_io);
+        let (proc_r, proc_w) = tokio::io::split(proc_io);
+        let (host_conn, mut host_inbox) = Conn::open(BufReader::new(host_r), host_w);
+        let (proc_conn, mut proc_inbox) = Conn::open(BufReader::new(proc_r), proc_w);
+
+        let proc_configure = tokio::spawn(async move {
+            let req = proc_inbox.requests.recv().await.expect("configure request");
+            assert_eq!(req.method, method::CONFIGURE);
+            proc_conn
+                .answer(req.id, Ok(json!({})))
+                .expect("answer configure");
+            (proc_conn, proc_inbox)
+        });
+
+        let epoch = session
+            .attach_with_broker(
+                host_conn,
+                Arc::new(Limit::new(2)),
+                "gen-blood".into(),
+                None,
+                Some(broker_sock.clone()),
+            )
+            .await
+            .expect("attach with broker");
+        let (proc_conn, _proc_inbox) = proc_configure.await.expect("configure task");
+
+        // Register a synthetic in-flight call so deps.http passes flight lookup.
+        let (ended_tx, _ended_rx) = watch::channel(false);
+        lock(&session.shared.flights).insert(
+            (epoch, 7),
+            Flight {
+                instance: instance_id.clone(),
+                deadline: None,
+                transfers: HashMap::new(),
+                ended: ended_tx,
+            },
+        );
+
+        let serve_session = session.clone();
+        let router = tokio::spawn(async move {
+            while let Some(incoming) = host_inbox.requests.recv().await {
+                assert!(serve_session.serve(epoch, &incoming));
+            }
+        });
+
+        let make_params = |sock: &PathBuf| {
+            json!({
+                "instance": "boat",
+                "call": 7,
+                "request": {
+                    "socket": sock,
+                    "method": "GET",
+                    "path": "/boat/sandboxes",
+                    "headers": [],
+                    "timeout_ms": 5000,
+                    "limit": 65536,
+                    "transfer": "in_memory"
+                }
+            })
+        };
+
+        // 1. Own broker socket under forbidden.state MUST succeed.
+        let ok = proc_conn
+            .call(method::HTTP, make_params(&broker_sock))
+            .await
+            .expect("own broker socket allowed");
+        assert_eq!(ok["answered"]["status"], 200);
+        assert_eq!(http.0.load(Ordering::SeqCst), 1);
+
+        // 2. Sibling bundle's socket under forbidden.state MUST be refused.
+        let sibling_err = proc_conn
+            .call(method::HTTP, make_params(&sibling_sock))
+            .await
+            .expect_err("sibling socket refused");
+        assert!(sibling_err.to_string().contains("daemon's own"));
+
+        // 3. Daemon's own API socket MUST be refused.
+        let daemon_err = proc_conn
+            .call(method::HTTP, make_params(&daemon_sock))
+            .await
+            .expect_err("daemon socket refused");
+        assert!(daemon_err.to_string().contains("daemon's own"));
+        assert_eq!(http.0.load(Ordering::SeqCst), 1);
+
+        session.detach(epoch);
+        drop(proc_conn);
+        drop(_proc_inbox);
+        router.abort();
     }
 }

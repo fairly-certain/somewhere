@@ -203,11 +203,12 @@ impl Host {
                 .map(|group| Arc::new(move || kill_group(group)) as sw_bundle::remote::End);
             let epoch = match self
                 .session
-                .attach(
+                .attach_with_broker(
                     conn.clone(),
                     process.limit(),
                     installed.generation.to_string(),
                     end,
+                    process.broker_socket(),
                 )
                 .await
             {
