@@ -106,12 +106,21 @@ pub fn digest<K: DigestKind>(text: &str) -> Result<Digest<K>, CanonicalError> {
 pub fn digest_value<K: DigestKind>(value: &serde_json::Value) -> Result<Digest<K>, CanonicalError> {
     // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
-    write_value(value, &mut hasher, 0)?;
-    let bytes: [u8; 32] = hasher.finalize().into();
-    Ok(Digest {
-        bytes,
-        kind: PhantomData,
-    })
+    match write_value(value, &mut hasher, 0) {
+        Ok(()) => {
+            let bytes: [u8; 32] = hasher.finalize().into();
+            Ok(Digest {
+                bytes,
+                kind: PhantomData,
+            })
+        }
+        // The streaming walk cannot know the byte offset the canonical parser reports, so
+        // only on this exceptional path re-run the text digest to return the identical error.
+        Err(CanonicalError::TooDeep { .. }) => {
+            digest::<K>(&serde_json::to_string(value).unwrap_or_default())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(any(test, feature = "json"))]
@@ -157,13 +166,13 @@ fn write_value(
         }
         serde_json::Value::Object(members) => {
             // Members sort by their names' UTF-16 code units (RFC 8785 section 3.2.3).
-            let mut sorted: Vec<(Vec<u16>, &str, &serde_json::Value)> = members
+            let mut sorted: Vec<(&str, &serde_json::Value)> = members
                 .iter()
-                .map(|(name, value)| (name.encode_utf16().collect(), name.as_str(), value))
+                .map(|(name, value)| (name.as_str(), value))
                 .collect();
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            sorted.sort_by(|a, b| cmp_utf16(a.0, b.0));
             out.update(b"{");
-            for (i, (_, name, value)) in sorted.into_iter().enumerate() {
+            for (i, (name, value)) in sorted.into_iter().enumerate() {
                 if i > 0 {
                     out.update(b",");
                 }
@@ -175,6 +184,11 @@ fn write_value(
         }
     }
     Ok(())
+}
+
+#[cfg(any(test, feature = "json"))]
+fn cmp_utf16(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 #[cfg(any(test, feature = "json"))]
@@ -450,13 +464,8 @@ mod tests {
             value = serde_json::Value::Array(vec![value]);
         }
         let text = serde_json::to_string(&value).unwrap();
-        assert!(matches!(
-            digest_value::<Payload>(&value),
-            Err(CanonicalError::TooDeep { .. })
-        ));
-        assert!(matches!(
-            digest::<Payload>(&text),
-            Err(CanonicalError::TooDeep { .. })
-        ));
+        let via_value = digest_value::<Payload>(&value);
+        let via_text = digest::<Payload>(&text);
+        assert_eq!(via_value, via_text);
     }
 }

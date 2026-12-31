@@ -18,7 +18,7 @@ base64.workspace = true
 sw-compute = { path = "../../core/compute" }
 sw-contract = { path = "../../core/contract" }
 sw-core = { path = "../../core/driver" }
-sw-digest = { path = "../../core/digest" }
+sw-digest = { path = "../../core/digest", features = ["json"] }
 sw-kernel = { path = "../../core/kernel" }
 sw-names = { path = "../../core/names" }
 form_urlencoded.workspace = true

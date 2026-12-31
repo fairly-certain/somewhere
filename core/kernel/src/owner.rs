@@ -249,7 +249,7 @@ pub(crate) fn create(
         .unwrap_or_default();
     let arguments = json!({"kind": kind, "id": resource.id});
     let payload = json!({"capability": OWN, "arguments": arguments});
-    let payload_digest = sw_digest::digest::<Payload>(&payload.to_string())
+    let payload_digest = sw_digest::digest_value::<Payload>(&payload)
         .map_err(|e| crate::kernel::malformed(e.to_string()))?;
     let pinned = crate::lifetime::kernel_generations(core, Some(decision.generation));
     let key = key(core, tx, &kind, &resource.id)?;

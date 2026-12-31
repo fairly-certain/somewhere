@@ -328,8 +328,7 @@ pub fn daemon_view_with_metrics(
         current["log"] = json!(log.display().to_string());
     }
     let fold: sw_digest::Digest<Fold> =
-        sw_digest::digest(&json!({"view": "daemon", "builtin": true}).to_string())
-            .map_err(de_err)?;
+        sw_digest::digest_value(&json!({"view": "daemon", "builtin": true})).map_err(de_err)?;
     let mut arguments = Map::new();
     arguments.insert("daemon".into(), Value::String(id.clone()));
     let mut row = Map::new();
@@ -429,7 +428,7 @@ impl Sent {
             ));
         }
         let arguments = self.arguments();
-        let digest = sw_digest::digest::<Payload>(&arguments.to_string())
+        let digest = sw_digest::digest_value::<Payload>(&arguments)
             .map_err(|e| bad(reason::SW_INTENT_ARGUMENTS, format!("the arguments: {e}")))?;
         let sent = self.text("payload_digest").unwrap_or_default();
         if sent != digest.to_string() {

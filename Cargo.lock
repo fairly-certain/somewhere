@@ -5056,6 +5056,7 @@ dependencies = [
  "sw-digest",
  "sw-kernel",
  "sw-names",
+ "sw-store",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -296,6 +296,84 @@ mod tests {
     }
 
     #[test]
+    fn every_upstream_cli_crate_command_is_registered_and_recognised_by_fast_path() {
+        let mut upstream = Vec::new();
+        upstream.extend(sw_client_cli_workspace::core_commands());
+        upstream.extend(sw_client_cli_workspace::plumbing_commands());
+        upstream.extend(sw_client_cli_workspace::legacy_commands());
+        upstream.extend(sw_client_cli_compute::core_commands());
+        upstream.extend(sw_client_cli_compute::plumbing_commands());
+        upstream.extend(sw_client_cli_compute::legacy_commands());
+        upstream.extend(sw_client_cli_admin::plumbing_commands());
+        upstream.extend(sw_client_cli_admin::legacy_commands());
+        upstream.push(sw_client_cli_updater::update_command());
+        upstream.push(sw_client_cli_updater::rollback_command());
+
+        assert!(!upstream.is_empty(), "upstream command oracle is empty");
+        let registry_names: BTreeSet<&str> =
+            TOP_LEVEL_COMMANDS.iter().map(|spec| spec.name).collect();
+        let static_names: BTreeSet<&str> = STATIC_TOP_LEVEL_NAMES.iter().copied().collect();
+
+        for cmd in &upstream {
+            let name = cmd.get_name();
+            assert!(
+                registry_names.contains(name),
+                "TOP_LEVEL_COMMANDS is missing upstream CLI command {name:?}"
+            );
+            assert!(
+                top_level_command_for(name).is_some(),
+                "fast-path lookup missed upstream CLI command {name:?}"
+            );
+            assert!(
+                static_names.contains(name),
+                "STATIC_TOP_LEVEL_NAMES missed upstream CLI command {name:?}"
+            );
+            let fast_root = build_root_command_for("sw", name).unwrap_or_else(|| {
+                panic!("fast path unexpectedly fell back for upstream CLI command {name:?}")
+            });
+            assert!(
+                fast_root.find_subcommand(name).is_some(),
+                "fast path tree for upstream CLI command {name:?} lacked its subcommand"
+            );
+
+            for alias in cmd.get_all_aliases() {
+                assert!(
+                    top_level_command_for(alias).is_some(),
+                    "fast-path lookup missed upstream CLI alias {alias:?} for {name:?}"
+                );
+                assert!(
+                    static_names.contains(alias),
+                    "STATIC_TOP_LEVEL_NAMES missed upstream CLI alias {alias:?} for {name:?}"
+                );
+                let alias_root = build_root_command_for("sw", alias).unwrap_or_else(|| {
+                    panic!("fast path unexpectedly fell back for alias {alias:?} of {name:?}")
+                });
+                assert!(
+                    alias_root.find_subcommand(name).is_some(),
+                    "fast path tree for alias {alias:?} lacked canonical command {name:?}"
+                );
+            }
+        }
+
+        let upstream_names: BTreeSet<String> = upstream
+            .iter()
+            .map(|cmd| cmd.get_name().to_owned())
+            .collect();
+        let mut expected_names = upstream_names;
+        for builtin in ["version", "completion", "internal"] {
+            expected_names.insert(builtin.to_owned());
+        }
+        let actual_names: BTreeSet<String> = TOP_LEVEL_COMMANDS
+            .iter()
+            .map(|spec| spec.name.to_owned())
+            .collect();
+        assert_eq!(
+            actual_names, expected_names,
+            "TOP_LEVEL_COMMANDS drifted from the upstream CLI command builders"
+        );
+    }
+
+    #[test]
     fn top_level_table_has_zero_drift_from_root_command_tree() {
         let root = build_root_command("sw", Vec::new());
         assert_eq!(

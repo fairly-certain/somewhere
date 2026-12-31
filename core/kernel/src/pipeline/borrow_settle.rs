@@ -613,7 +613,7 @@ pub(crate) fn retried_write(
     arguments: &serde_json::Value,
 ) -> (Option<crate::principal::IntentKey>, Option<OperationId>) {
     let payload = serde_json::json!({"capability": capability.as_str(), "arguments": arguments});
-    let Ok(digest) = sw_digest::digest::<sw_digest::Payload>(&payload.to_string()) else {
+    let Ok(digest) = sw_digest::digest_value::<sw_digest::Payload>(&payload) else {
         return (None, None);
     };
     let mut writes: Vec<&Operation> = core

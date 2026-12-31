@@ -179,6 +179,7 @@ pub fn replace_private_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result
     check_private_target(path, false)?;
     let parent = folder_of(path);
     std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
+    clear_stale_regular_tmp(tmp)?;
     let file = create_private(tmp)?;
     let mut cleanup = TempCleanup(Some(tmp.to_path_buf()));
     let result = finish_private_replace(path, tmp, file, bytes);
@@ -199,6 +200,7 @@ pub fn replace_pointer_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result
     check_private_target(path, true)?;
     let parent = folder_of(path);
     std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
+    clear_stale_regular_tmp(tmp)?;
     let file = create_private(tmp)?;
     let mut cleanup = TempCleanup(Some(tmp.to_path_buf()));
     let result = finish_private_replace(path, tmp, file, bytes);
@@ -206,6 +208,30 @@ pub fn replace_pointer_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result
         cleanup.0 = None;
     }
     result
+}
+
+fn clear_stale_regular_tmp(tmp: &Path) -> Result<(), StoreError> {
+    match std::fs::symlink_metadata(tmp) {
+        Ok(meta) if meta.file_type().is_file() => {
+            std::fs::remove_file(tmp).map_err(|e| StoreError::io(tmp, e))
+        }
+        Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::io(
+            tmp,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink temp file: {}", tmp.display()),
+            ),
+        )),
+        Ok(_) => Err(StoreError::io(
+            tmp,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular temp file: {}", tmp.display()),
+            ),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::io(tmp, err)),
+    }
 }
 
 struct TempCleanup(Option<PathBuf>);
@@ -629,6 +655,40 @@ mod private_replace_tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(temps.is_empty(), "temp files leaked: {temps:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_private_with_tmp_recovers_stale_regular_tmp_but_refuses_symlink_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let tmp = dir.path().join(".state.upgrade.tmp");
+        std::fs::write(&tmp, b"stale from a crash").expect("write stale tmp");
+
+        replace_private_with_tmp(&path, &tmp, b"fresh").expect("stale regular tmp recovers");
+        assert_eq!(std::fs::read(&path).expect("read"), b"fresh");
+        assert!(!tmp.exists(), "temp must be renamed away");
+
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"outside").expect("write target");
+        std::os::unix::fs::symlink(&target, &tmp).expect("symlink tmp");
+        let err = replace_private_with_tmp(&path, &tmp, b"overwrite")
+            .expect_err("symlink tmp must be refused");
+        assert!(
+            err.to_string().contains("refusing symlink temp file"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&target).expect("read"), b"outside");
+
+        std::fs::remove_file(&tmp).expect("rm symlink");
+        std::fs::create_dir(&tmp).expect("mkdir tmp");
+        let err = replace_private_with_tmp(&path, &tmp, b"overwrite")
+            .expect_err("directory tmp must be refused");
+        assert!(
+            err.to_string().contains("refusing non-regular temp file"),
+            "{err}"
+        );
+        assert!(tmp.is_dir());
     }
 
     #[cfg(unix)]

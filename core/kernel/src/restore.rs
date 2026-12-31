@@ -174,7 +174,7 @@ fn accept(
     let operation: OperationId = core.new_id(now);
     let arguments = json!({"from": from.to_string(), "epoch": core.epoch.get()});
     let payload = json!({"capability": RESTORE, "arguments": arguments});
-    let payload_digest = sw_digest::digest::<Payload>(&payload.to_string())
+    let payload_digest = sw_digest::digest_value::<Payload>(&payload)
         .map_err(|e| crate::kernel::malformed(e.to_string()))?;
     let pinned = crate::lifetime::kernel_generations(core, Some(decision.generation));
     core.record_decision(tx, &decision, operation)?;

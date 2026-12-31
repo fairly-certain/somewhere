@@ -224,7 +224,7 @@ pub(super) fn compute_row_key(
             "writer": stamp_id,
         })
     };
-    let key = sw_digest::digest::<Payload>(&payload.to_string())
+    let key = sw_digest::digest_value::<Payload>(&payload)
         .ok()?
         .to_string();
     Some((subject, obj_key, key))

@@ -139,7 +139,7 @@ fn exported(evidence: &[Evidence]) -> (Vec<Value>, u64) {
 
 /// The digest of a steer's arguments, which an export names instead of them.
 fn arguments_digest(arguments: &Value) -> String {
-    sw_digest::digest::<sw_digest::Payload>(&arguments.to_string())
+    sw_digest::digest_value::<sw_digest::Payload>(arguments)
         .map(|d| d.to_string())
         .unwrap_or_default()
 }

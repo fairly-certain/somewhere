@@ -151,7 +151,7 @@ fn arguments_digest(query: &Query) -> Result<sw_digest::Digest<sw_digest::Payloa
     {
         obj.insert("context".into(), json!(query.context.as_str()));
     }
-    sw_digest::digest::<sw_digest::Payload>(&asked.to_string())
+    sw_digest::digest_value::<sw_digest::Payload>(&asked)
         .map_err(|e| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), e.to_string()))
 }
 

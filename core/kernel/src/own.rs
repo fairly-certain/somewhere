@@ -238,7 +238,7 @@ pub(crate) fn submit(
         let operation: OperationId = core.new_id(now);
         let arguments = json!({"daemon": core.daemon.to_string()});
         let payload = json!({"capability": own.capability(), "arguments": arguments});
-        let payload_digest = sw_digest::digest::<Payload>(&payload.to_string())
+        let payload_digest = sw_digest::digest_value::<Payload>(&payload)
             .map_err(|e| crate::kernel::malformed(e.to_string()))?;
         let pinned = crate::lifetime::kernel_generations(core, Some(decision.generation));
         let (interval, jitter) = own.every();

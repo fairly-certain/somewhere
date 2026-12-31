@@ -62,8 +62,8 @@ async fn meter(
     let failed =
         |message: String| Refusal::new(Code::Failed, Reason::new("SW_DAEMON_ERROR"), message);
     let asked = json!({"capability": capability, "arguments": arguments});
-    let arguments_digest = sw_digest::digest::<sw_digest::Payload>(&asked.to_string())
-        .map_err(|e| failed(e.to_string()))?;
+    let arguments_digest =
+        sw_digest::digest_value::<sw_digest::Payload>(&asked).map_err(|e| failed(e.to_string()))?;
     let bytes = serde_json::to_vec(&answer.output).map_or(0, |b| b.len() as u64);
     let cursor = match daemon.feed().newest() {
         Some(cursor) => cursor,

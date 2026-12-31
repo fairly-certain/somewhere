@@ -84,9 +84,10 @@ sw-client-cli = ["sw-client-cli-admin", "sw-client-cli-compute", "sw-client-cli-
 sw-digest = []
 # sw-core: module lifecycle is capabilities, which register through the compose seam;
 # sw-contract: the BundleManifest a bundle's manifest decodes as; sw-digest: a manifest's
-# and a schema document's digests. sw-compute is a development edge only: the security
-# tests' daemon clock (K2 phase 1).
-sw-extensions = ["sw-bundle", "sw-claims", "sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-intent-types", "sw-kernel", "sw-names"]
+# and a schema document's digests. sw-store: durable 0600 state-file writes and bounded
+# symlink-refusing reads. sw-compute is a development edge only: the security tests'
+# daemon clock (K2 phase 1).
+sw-extensions = ["sw-bundle", "sw-claims", "sw-compute", "sw-contract", "sw-core", "sw-digest", "sw-intent-types", "sw-kernel", "sw-names", "sw-store"]
 # sw-compute: the SecretReader the composition root gives it, which reads a destination's
 # secret where the person keeps it.
 # sw-core and sw-kernel are development edges only: integration tests open core's driver.

@@ -28,6 +28,8 @@ sw-digest = { path = "../../core/digest" }
 sw-kernel = { path = "../../core/kernel" }
 # The access family's grant capability, by its generated name (development-loop-plan.md, phase 5).
 sw-names = { path = "../../core/names" }
+# Durable 0600 state-file writes and bounded symlink-refusing reads (F156).
+sw-store = { path = "../../core/store" }
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

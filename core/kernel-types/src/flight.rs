@@ -66,7 +66,7 @@ pub fn fault_signature(
         "stage": stage,
         "resource_generation": resource_generation,
     });
-    sw_digest::digest::<Payload>(&payload.to_string())
+    sw_digest::digest_value::<Payload>(&payload)
         .map(|d| d.to_string())
         .unwrap_or_else(|_| format!("fault:{}:{}:{stage}", capability.as_str(), reason.as_str()))
 }

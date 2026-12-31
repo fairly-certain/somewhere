@@ -17,7 +17,7 @@ fuzz = ["sw-kernel-types/fuzz"]
 faults = ["sw-kernel-types/faults"]
 
 [dependencies]
-sw-digest = { path = "../../core/digest" }
+sw-digest = { path = "../../core/digest", features = ["json"] }
 sw-kernel-types = { path = "../kernel-types" }
 sw-policy = { path = "../policy" }
 sw-store = { path = "../../core/store" }

@@ -267,6 +267,10 @@ async fn proxy_http_request(
     } else {
         &state.client
     };
+    let requires_zero_content_length = matches!(
+        method,
+        reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+    );
     let mut builder = active_client.request(method, &target_url);
     let mut existing_cookie: Option<String> = None;
     for (name, value) in &in_headers {
@@ -303,6 +307,10 @@ async fn proxy_http_request(
     }
     if !body_bytes.is_empty() {
         builder = builder.body(body_bytes);
+    } else if requires_zero_content_length {
+        builder = builder
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Vec::<u8>::new());
     }
 
     let resp = match builder.send().await {
@@ -1188,6 +1196,99 @@ mod tests {
             let (report, (), ()) = tokio::join!(forward, upstream_server, client);
             assert_eq!(report.expect("forward report").connections, 2);
         }
+    }
+
+    #[tokio::test]
+    async fn forwards_empty_post_with_zero_content_length() {
+        use sw_transport::ForwardBindings as _;
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+        let upstream_server = async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                req_buf.push(byte[0]);
+            }
+            let req_text = String::from_utf8_lossy(&req_buf).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            req_text
+        };
+
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let forwarder = TcpForwarder::new(clock.clone());
+        let operation = "op_01J00000000000000000000006".parse().unwrap();
+        let upstream_url = format!("http://127.0.0.1:{upstream_port}");
+        let mut forward = forwarder.forward(
+            operation,
+            ForwardSpec {
+                listen_host: "127.0.0.1".into(),
+                listen_port: 0,
+                target_host: upstream_url.clone(),
+                target_port: 30000,
+                duration: Some(jiff::SignedDuration::from_millis(500)),
+                simulator: None,
+                peer: None,
+                upstream_http: Some(UpstreamHttp {
+                    url: upstream_url,
+                    headers: BTreeMap::new(),
+                    cookie_exchange_url: None,
+                }),
+            },
+        );
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(forward.as_mut().poll(&mut context).is_pending());
+        let (addr, _) = forwarder.binding(operation).expect("live listener");
+        let listen_port = addr.port();
+
+        let client_clock = clock.clone();
+        let client = async move {
+            let http = reqwest::Client::new();
+            let mut resp = None;
+            for _ in 0..100 {
+                match http
+                    .post(format!("http://127.0.0.1:{listen_port}/submit"))
+                    .body(Vec::<u8>::new())
+                    .send()
+                    .await
+                {
+                    Ok(r) => {
+                        resp = Some(r);
+                        break;
+                    }
+                    Err(_) => {
+                        client_clock
+                            .sleep(jiff::SignedDuration::from_millis(15))
+                            .await
+                    }
+                }
+            }
+            let resp = resp.expect("forward did not accept the client");
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.text().await.unwrap(), "ok");
+        };
+
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the forward, upstream and client finish
+        let (report, req_text, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(forward, upstream_server, client)
+        })
+        .await
+        .expect("empty POST forwarding timed out");
+        assert_eq!(report.expect("forward report").connections, 1);
+        let mut lines = req_text.split("\r\n");
+        assert_eq!(lines.next(), Some("POST /submit HTTP/1.1"));
+        assert!(
+            lines.any(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.starts_with("content-length:") && lower.trim() == "content-length: 0"
+            }),
+            "upstream did not receive Content-Length: 0; request was:\n{req_text}"
+        );
     }
 
     #[tokio::test]

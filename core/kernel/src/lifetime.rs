@@ -97,7 +97,7 @@ pub(crate) fn begin(
     let operation: OperationId = core.new_id(now);
     let arguments = json!({"epoch": core.epoch.get(), "build": core.config.build});
     let payload = json!({"capability": LIFETIME, "arguments": arguments});
-    let payload_digest = sw_digest::digest::<Payload>(&payload.to_string()).map_err(refusal)?;
+    let payload_digest = sw_digest::digest_value::<Payload>(&payload).map_err(refusal)?;
     let pinned = kernel_generations(core, Some(decision.generation));
     let give_way: WaitSubject = format!("give-way:{}", core.daemon)
         .parse()

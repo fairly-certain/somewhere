@@ -2,41 +2,11 @@
 //!
 //! All bundle state files (`install.json`, `manifest.json`, `schemas.json`, `.current`,
 //! `.quarantine.json`, class sidecars, context-generation pins, failed-input records) route
-//! through [`replace`] and [`read_bounded`] so no writer skips `create_new`, `0600`, `sync_all`,
-//! or parent-directory `fsync`.
+//! through [`replace`] and [`read_bounded`], which delegate to [`sw_store::durable`] so no
+//! writer skips `create_new`, `0600`, `sync_all`, or parent-directory `fsync`.
 
-use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0x8000;
-
-#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-const O_NOFOLLOW: i32 = 0x20000;
-
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "linux"
-)))]
-const O_NOFOLLOW: i32 = 0;
+use std::io;
+use std::path::Path;
 
 /// Checks that `path` is not a symlink, returning `Ok(None)` when missing.
 pub(crate) fn check_not_symlink(
@@ -53,28 +23,11 @@ pub(crate) fn check_not_symlink(
     }
 }
 
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        a.dev() == b.dev() && a.ino() == b.ino()
+fn io_error(err: sw_store::StoreError) -> io::Error {
+    match err {
+        sw_store::StoreError::Io { source, .. } => source,
+        other => io::Error::other(other.to_string()),
     }
-    #[cfg(not(unix))]
-    {
-        a.len() == b.len() && a.file_type() == b.file_type()
-    }
-}
-
-fn temp_sibling(path: &Path) -> io::Result<PathBuf> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "path has no valid file name")
-    })?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id())))
 }
 
 /// Atomically and durably replaces `path` with `bytes`:
@@ -82,8 +35,7 @@ fn temp_sibling(path: &Path) -> io::Result<PathBuf> {
 /// `create_new`, writes all bytes, `sync_all`s the file, renames it over `path`, and `fsync`s
 /// the parent directory.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = temp_sibling(path)?;
-    replace_with_tmp(path, &tmp, bytes)
+    sw_store::durable::replace_private(path, bytes).map_err(io_error)
 }
 
 /// Like [`replace`], staging through an explicit sibling temporary path `tmp`.
@@ -92,20 +44,7 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// are cleaned up safely while non-regular obstacles (directories, symlinks) fail closed via
 /// `create_new`.
 pub(crate) fn replace_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state file");
-    if let Some(meta) = check_not_symlink(path, label)
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?
-        && !meta.file_type().is_file()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing non-regular {label}: {}", path.display()),
-        ));
-    }
-    stage_and_rename(path, tmp, bytes)
+    sw_store::durable::replace_private_with_tmp(path, tmp, bytes).map_err(io_error)
 }
 
 /// Atomically replaces `path` with `bytes` through an explicit sibling temporary path `tmp`,
@@ -116,59 +55,7 @@ pub(crate) fn replace_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Res
 /// `tmp` exclusively with `O_CREAT|O_EXCL` (`0600`), syncs, atomically renames over `path`
 /// without following any symlink at `path`, and `fsync`s the parent directory.
 pub(crate) fn replace_pointer_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state file");
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || meta.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing non-regular {label}: {}", path.display()),
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    stage_and_rename(path, tmp, bytes)
-}
-
-fn stage_and_rename(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): durable state-file replace creates a unique 0600 temp file, syncs, renames, and fsyncs parent dir"
-    )]
-    let mut file = opts.open(tmp)?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(files): durable state-file replace atomically publishes a synced temp file"
-        )]
-        std::fs::rename(tmp, path)?;
-        let dir = std::fs::File::open(parent)?;
-        dir.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
+    sw_store::durable::replace_pointer_with_tmp(path, tmp, bytes).map_err(io_error)
 }
 
 /// Reads `path` safely with a hard upper bound of `max` bytes, returning `Ok(None)` when absent.
@@ -176,53 +63,7 @@ fn stage_and_rename(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Refuses symlinks (via `symlink_metadata` and `O_NOFOLLOW`), non-regular files, concurrent
 /// file replacement (via dev/ino re-check), and files larger than `max`.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state file");
-    let Some(pre) = check_not_symlink(path, label)? else {
-        return Ok(None);
-    };
-    if !pre.file_type().is_file() {
-        return Err(format!("refusing non-regular {label}: {}", path.display()));
-    }
-    if pre.len() > max {
-        return Err(format!("{label} exceeds {max} bytes: {}", path.display()));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    if O_NOFOLLOW != 0 {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): bounded state-file reader opens with O_NOFOLLOW and verifies regular-file dev/ino"
-    )]
-    let file = opts
-        .open(path)
-        .map_err(|err| format!("open {}: {err}", path.display()))?;
-    let post = file
-        .metadata()
-        .map_err(|err| format!("fstat {}: {err}", path.display()))?;
-    if !post.file_type().is_file() || !same_file(&pre, &post) {
-        return Err(format!(
-            "refusing changed or non-regular {label}: {}",
-            path.display()
-        ));
-    }
-    if post.len() > max {
-        return Err(format!("{label} exceeds {max} bytes: {}", path.display()));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(post.len()).unwrap_or(0));
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("read {}: {err}", path.display()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
-        return Err(format!("{label} exceeds {max} bytes: {}", path.display()));
-    }
-    Ok(Some(bytes))
+    sw_store::durable::read_bounded_nofollow(path, max).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
