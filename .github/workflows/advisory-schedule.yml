@@ -1,0 +1,45 @@
+name: Somewhere advisory schedule
+
+# An advisory lands against a crate the lockfile already names, so CI over a change never sees
+# it. This job re-reads the advisory database daily and fails on an advisory the ignore list in
+# deny.toml still excuses after it stopped applying: `--deny advisory-not-detected` fails an
+# ignore no advisory matches, `--deny yanked-not-detected` a yank ignore that no longer bites,
+# and `--deny unnecessary-skip` a bans skip that matched nothing. A reason in deny.toml then
+# outlives its advisory by a day, not until the next dependency bump.
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOPRIVATE: github.com/fairly-certain/*
+
+jobs:
+  advisories:
+    runs-on: coreload-fast-2core-4thread-8gb
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read the pinned cargo-deny version
+        id: pins
+        run: |
+          echo "cargo-deny=$(sed -n 's/^CARGO_DENY_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }}
+          fallback: none
+      - name: Advisories, and every ignore still applies
+        run: >-
+          cargo deny --locked check
+          --deny advisory-not-detected
+          --deny yanked-not-detected
+          --deny unnecessary-skip

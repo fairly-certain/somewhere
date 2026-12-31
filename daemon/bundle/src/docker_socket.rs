@@ -47,6 +47,17 @@ pub(crate) enum SocketResolutionError {
     Unavailable { program: String, message: String },
 }
 
+/// Returns `true` when `requested` is the process's own broker socket (and not the daemon's own
+/// API socket), mirroring `role_http`'s confinement rule so confined compute providers can reach
+/// their broker via `deps.http` even under `forbidden.state`.
+pub(crate) fn is_own_broker_socket(
+    broker_socket: Option<&Path>,
+    requested: &Path,
+    forbidden: &Forbidden,
+) -> bool {
+    broker_socket.is_some_and(|s| s == requested) && forbidden.socket.as_deref() != Some(requested)
+}
+
 /// Checks `requested` against `forbidden` and `allowed`, returning the host socket path to
 /// connect to. When the instance omitted an explicit `socket` for a Docker default socket rule,
 /// resolves the live host Docker socket in the unconfined daemon (still enforcing `forbidden`).

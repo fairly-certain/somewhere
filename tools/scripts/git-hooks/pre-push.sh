@@ -45,7 +45,7 @@ skipped() { [[ "$skip" == *" $1 "* ]]; }
 say() { printf 'pre-push: %s\n' "$*" >&2; }
 zero=0000000000000000000000000000000000000000
 
-checks=(tidy-check dead-code skills-check names-check doc-links workflow-lint secret-scan drift-static go-boundary rust-boundary config-reference registers-check ast-grep)
+checks=(tidy-check dead-code skills-check names-check doc-links workflow-lint secret-scan path-deps drift-static go-boundary rust-boundary config-reference registers-check ast-grep)
 
 # --- the record and the clean-up -------------------------------------------------
 state="${SOMEWHERE_DEV_LOOP_STATE:-$HOME/.local/state/somewhere/dev-loop}"

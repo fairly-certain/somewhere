@@ -329,6 +329,41 @@ crates = ["sw-client-core", "sw-contract", "sw-core", "sw-kernel", "sw-kernel-ty
 [forks_guard]
 crates = ["swd", "sw-mobile-session", "sw-devices", "sw-web-proxy", "sw-vpn-host", "sw-updates"]
 
+# The fan-in ratchet: the crates most of the workspace depends on, each pinned to the number of
+# workspace packages whose resolved dependency graph names it in `cargo metadata`. A crate that
+# gains a dependant is a change to this file, so a new edge onto the kernel's shared types, the
+# digest helpers, the store or the driver loop is reviewed as what it is: one more crate that
+# rebuilds and re-reviews when those change. A listed crate fails when more packages depend on
+# it than its budget, and when fewer do while the budget stays, so a budget only falls: lower it
+# to the count in the same change that removes an edge.
+[fan_in]
+sw-compute = 40
+sw-kernel-types = 36
+sw-digest = 30
+sw-kernel = 22
+sw-core = 21
+sw-store = 15
+
+# The single-owner ratchet: each function below has one implementation in the workspace, in the
+# file named here, from the repository root. A second `fn <name>(` in another crate's non-test
+# src/ fails, so a helper that drifts is caught where it is written rather than where it is
+# called: the copy that runs would otherwise depend on which crate linked it. A copy that only
+# delegates, one expression calling the owner's canonical qualified path (as sw-vpn-host's
+# `replace_private` wrapper calls `sw_store::durable::replace_private`), is not a second owner.
+# A same-named call through any other path, or a second hand-rolled definition in the same file,
+# still fails.
+[single_owner]
+digest_value = "core/digest/src/lib.rs"
+replace_private = "core/store/src/durable.rs"
+strip_hop_by_hop = "daemon/web-proxy/src/host.rs"
+upgrading = "daemon/web-proxy/src/host.rs"
+
+# Copies that predate the owner, each by file and function with its reason. An entry fails when
+# the file no longer defines the function, so the table only shrinks: delete the entry with the
+# copy.
+[single_owner_exceptions]
+"daemon/swd/src/approvals.rs" = { replace_private = "debt(single-owner): approvals writes its own tempfile-and-persist copy, which skips the store's symlink and non-regular-target refusal; it moves to sw_store::durable::replace_private in its own review" }
+
 # Rule 12, the file-size ratchet: no Rust file under a member's src/ holds more than
 # max_file_lines lines counted as rule 10 counts them. A file over the limit when the ratchet
 # began, 17 November 2026, is listed with its count then as its own limit. A listed file fails
@@ -354,7 +389,7 @@ slack = 25
 "core/kernel/src/kernel.rs" = { limit = 3360, reason = "extracted composite child drive to kernel/composite_drive.rs, OperationIntent delivery to kernel/delivery.rs, and read-only queries to kernel/queries.rs" }
 "core/kernel/src/pipeline.rs" = { limit = 1320, reason = "extracted argument compaction and artifact hydration to pipeline/arguments.rs (Wave 1 Commit 0)" }
 "core/policy/src/lib.rs" = { limit = 819, reason = "moved from core/kernel/src/policy/mod.rs (804) plus crate-root extra_lints attributes" }
-"daemon/bundle/src/remote.rs" = { limit = 1073, reason = "extracted RunOutput to remote_output.rs, Executor impl to remote_stdin.rs, and transfer handle resolution to remote_exchange.rs" }
+"daemon/bundle/src/remote.rs" = { limit = 1042, reason = "extracted RunOutput to remote_output.rs, Executor impl to remote_stdin.rs, attach/swap to remote_swap.rs, and transfer handle resolution to remote_exchange.rs" }
 "daemon/extensions/src/host.rs" = { limit = 789, reason = "over 600 when the ratchet began" }
 "daemon/extensions/src/modules.rs" = { limit = 945, reason = "extracted Invoke, declarations, and submit helpers into modules_invoke.rs, modules_decl.rs, and modules_submit.rs" }
 "daemon/federation/src/proxy.rs" = { limit = 980, reason = "over 600 when the ratchet began" }

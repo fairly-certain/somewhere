@@ -1,0 +1,39 @@
+id: no-lazy-schema-compile
+valid:
+  - |
+    fn parse(text: &str, compiled: Compiled) -> SchemaDoc {
+        SchemaDoc {
+            text: text.to_owned(),
+            compiled: OnceLock::from(compiled),
+        }
+    }
+  - |
+    static CACHE: OnceLock<Mutex<HashMap<String, SchemaDoc>>> = OnceLock::new();
+  - |
+    fn parse_other(text: &str) -> Other {
+        Other {
+            validator: OnceLock::new(),
+        }
+    }
+invalid:
+  - |
+    fn parse(text: &str) -> SchemaDoc {
+        SchemaDoc {
+            text: text.to_owned(),
+            compiled: OnceLock::new(),
+        }
+    }
+  - |
+    fn parse_qualified(text: &str) -> SchemaDoc {
+        SchemaDoc {
+            text: text.to_owned(),
+            compiled: std::sync::OnceLock::new(),
+        }
+    }
+  - |
+    fn parse_default(text: &str) -> SchemaDoc {
+        SchemaDoc {
+            text: text.to_owned(),
+            compiled: OnceLock::default(),
+        }
+    }

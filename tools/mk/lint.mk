@@ -1,7 +1,7 @@
 # The workflow, shell, image, spelling, link, structural, dead-code and secret checks, and the
 # boundary, drift and configuration-reference checks. Included by root Makefile; recipes run at the repository root.
 
-.PHONY: ast-grep lint-planted go-boundary config-reference drift-static workflow-lint workflow-audit image-lint spellcheck doc-links dead-code shell-syntax shellcheck secret-scan
+.PHONY: ast-grep lint-planted go-boundary config-reference path-deps drift-static workflow-lint workflow-audit image-lint spellcheck doc-links dead-code shell-syntax shellcheck secret-scan
 
 # Whole-tree checks that smoke never selects, run by the pre-push hook beside tidy-check,
 # dead-code, skills-check, names-check, doc-links, workflow-lint, secret-scan and rust-boundary.
@@ -12,6 +12,13 @@ go-boundary:
 # config-reference: docs/cli/config.md's table matches the configuration's field metadata.
 config-reference:
 	cargo test --locked -p sw-client-cli-core reference_markdown_matches_docs_cli_config_byte_for_byte
+
+# path-deps: every Cargo path dependency and file:// git source stays inside this checkout, so
+# a manifest never builds against a sibling checkout's current contents. --self-test proves the
+# check fires before the tree is read.
+path-deps:
+	python3 tools/scripts/check-path-deps.py --self-test
+	python3 tools/scripts/check-path-deps.py
 
 # drift-static: the provisioning and documentation drift audit as CI's lint job runs it, with
 # the Go checks left to the test targets.

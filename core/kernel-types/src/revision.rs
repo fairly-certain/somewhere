@@ -184,7 +184,7 @@ pub(crate) fn revision_at(
         "provider_class": provider,
         "semantic": semantic,
     });
-    sw_digest::digest(&registration.to_string())
+    sw_digest::digest_value(&registration)
 }
 
 /// How a build's handler stands to the recovery revision an Operation pinned.

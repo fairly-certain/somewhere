@@ -1,0 +1,43 @@
+id: no-digest-of-serialised-value
+valid:
+  - |
+    fn digest_row(value: &Value) -> Result<Digest<Payload>> {
+        digest_value::<Payload>(value)
+    }
+  - |
+    fn digest_qualified(value: &Value) -> Result<Digest<Payload>> {
+        sw_digest::digest_value::<Payload>(value)
+    }
+  - |
+    fn digest_bytes(bytes: &[u8]) -> Result<Digest<Payload>> {
+        digest::<Payload>(bytes)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn compares(value: &Value) -> Result<Digest<Payload>> {
+            digest::<Payload>(&value.to_string())
+        }
+    }
+  - |
+    #[test]
+    fn agrees_with_the_serialised_form() {
+        let _ = sw_digest::digest::<Payload>(&value.to_string());
+    }
+invalid:
+  - |
+    fn digest_row(value: &Value) -> Result<Digest<Payload>> {
+        digest::<Payload>(&value.to_string())
+    }
+  - |
+    fn digest_qualified(value: &Value) -> Result<Digest<Payload>> {
+        sw_digest::digest::<Payload>(&value.to_string())
+    }
+  - |
+    fn digest_inferred(value: &Value) -> Result<Digest<Payload>> {
+        digest(&value.to_string())
+    }
+  - |
+    fn digest_inferred_qualified(value: &Value) -> Result<Digest<Payload>> {
+        sw_digest::digest(&value.to_string())
+    }

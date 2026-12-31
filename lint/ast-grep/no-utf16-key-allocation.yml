@@ -1,0 +1,20 @@
+# Sorting JSON object members by their names' UTF-16 code units (RFC 8785 section 3.2.3)
+# needs no `Vec<u16>` per member: `str::encode_utf16` is an iterator, so compare the two
+# iterators directly. Collecting one allocates a vector per key on every canonical write.
+#
+# canonical.rs is the one exception, and it is the reason the rule can be this narrow: it
+# builds the ordering vector once per object, for `sort_by` to compare, which the RFC's
+# code-unit order requires and which no borrowed comparator can supply in place.
+id: no-utf16-key-allocation
+language: rust
+severity: error
+message: collecting encode_utf16() into a buffer allocates a vector per canonical key
+note: Compare the `encode_utf16()` iterators instead of collecting them into a `Vec<u16>`.
+files:
+  - "core/digest/src/**/*.rs"
+ignores:
+  - "core/digest/src/canonical.rs"
+rule:
+  any:
+    - pattern: $X.encode_utf16().collect()
+    - pattern: $X.encode_utf16().collect::<$T>()

@@ -217,6 +217,33 @@ fn warn_upstream_bind_hint(state: &HttpForwardState, status: StatusCode) {
     }
 }
 
+/// Collects `body` up to `limit` bytes, mapping a breach to `413 Payload Too Large` and any
+/// other body failure to `400 Bad Request`. Split out from [`proxy_http_request`] so the size
+/// cap is testable without a live `Incoming` stream or a 64 MiB allocation.
+async fn collect_limited_body<B>(body: B, limit: usize) -> Result<Bytes, Response<ForwardBody>>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            let (status, message) = if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+            } else {
+                (StatusCode::BAD_REQUEST, "invalid request body")
+            };
+            Err(Response::builder()
+                .status(status)
+                .body(full_body(Bytes::from_static(message.as_bytes())))
+                .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))))
+        }
+    }
+}
+
 async fn proxy_http_request(
     mut req: Request<Incoming>,
     state: HttpForwardState,
@@ -240,25 +267,9 @@ async fn proxy_http_request(
     let body_bytes = if upgrade {
         Bytes::new()
     } else {
-        match Limited::new(req.into_body(), MAX_FORWARD_REQUEST_BYTES)
-            .collect()
-            .await
-        {
-            Ok(collected) => collected.to_bytes(),
-            Err(err) => {
-                let (status, message) = if err
-                    .downcast_ref::<http_body_util::LengthLimitError>()
-                    .is_some()
-                {
-                    (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
-                } else {
-                    (StatusCode::BAD_REQUEST, "invalid request body")
-                };
-                return Ok(Response::builder()
-                    .status(status)
-                    .body(full_body(Bytes::from_static(message.as_bytes())))
-                    .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))));
-            }
+        match collect_limited_body(req.into_body(), MAX_FORWARD_REQUEST_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(response) => return Ok(response),
         }
     };
 
@@ -1700,5 +1711,28 @@ mod tests {
 
         let (report, (), ()) = tokio::join!(forward, upstream_server, client);
         assert_eq!(report.expect("forward report").connections, 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_body_over_the_forward_cap_is_refused_with_413() {
+        // The production cap is 64 MiB, so the limit is injected here to keep the test fast
+        // and allocation-free while exercising the same `Limited` branch.
+        let limit = 16;
+        let over = Bytes::from_static(b"0123456789abcdefX");
+        let response = collect_limited_body(Full::new(over), limit)
+            .await
+            .expect_err("a body over the cap must be refused");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"request body too large");
+
+        let at_cap = Bytes::from_static(b"0123456789abcdef");
+        assert_eq!(
+            collect_limited_body(Full::new(at_cap.clone()), limit)
+                .await
+                .unwrap(),
+            at_cap,
+            "a body exactly at the cap must pass through unchanged"
+        );
     }
 }

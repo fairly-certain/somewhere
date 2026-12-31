@@ -1,0 +1,77 @@
+# `digest::<T>(&value.to_string())` serialises a `serde_json::Value` into a fresh `String`
+# only to hash its bytes, so every call allocates the whole canonical document. `digest_value`
+# walks the value and feeds the same bytes to the hasher with no document in between
+# (Round 3, zero-alloc digest path). The two agree byte for byte, which core/digest's own
+# tests hold, so a site moves to `digest_value` without changing a stored digest.
+#
+# The ratchet covers the whole tree from today. The debt list below is the sites that still
+# serialise: each moves to `digest_value` in its own lane's review, and its line leaves this
+# file with the site. A new site anywhere else fails, and a new site in a listed file passes
+# only until that file is migrated.
+id: no-digest-of-serialised-value
+language: rust
+severity: error
+message: digesting a temporary to_string() allocation of a serde_json::Value
+note: Use allocation-free `sw_digest::digest_value::<T>(&value)` instead of hashing `value.to_string()`.
+files:
+  - "**/*.rs"
+ignores:
+  # The digest crate owns both paths, and its tests compare them against each other.
+  - "core/digest/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/tests_*.rs"
+  - "**/*_tests.rs"
+  - "**/test_*.rs"
+  # Debt: still hashing a serialised value. Migrate each to `digest_value` and delete its line.
+  - "clients/core/src/fake.rs"
+  - "clients/core/src/intent_support.rs"
+  - "core/claims/src/registry.rs"
+  - "core/claims/src/row.rs"
+  - "core/config/src/lib.rs"
+  - "core/kernel/src/kernel.rs"
+  - "core/kernel/src/notify.rs"
+  - "core/kernel/src/registry.rs"
+  - "core/kernel/src/resume.rs"
+  - "core/kernel/src/describe.rs"
+  - "core/kernel/src/bundle_view.rs"
+  - "core/kernel/src/ledger.rs"
+  - "core/policy/src/eval_cache.rs"
+  - "core/policy/src/rules.rs"
+  - "daemon/bundle/src/role.rs"
+  - "daemon/extensions/src/lifecycle_proptests.rs"
+  - "daemon/extensions/src/lib.rs"
+  - "daemon/swd/src/access_sync.rs"
+  - "daemon/swd/src/gdocs.rs"
+  - "daemon/swd/src/serve.rs"
+  - "daemon/transport/src/mcp/tools.rs"
+  - "daemon/transport/src/views_args.rs"
+  - "daemon/transport/src/client_devices.rs"
+  - "daemon/transport/src/issues/mod.rs"
+  - "families/claims/src/walker/mod.rs"
+  - "families/compute/src/compute_brief.rs"
+  - "families/compute/src/placement.rs"
+  - "families/machines/src/build/run.rs"
+  - "families/machines/src/packet.rs"
+  - "testing/contract-guard/src/bp2_manifest.rs"
+  - "testing/scenario/src/documents.rs"
+  - "testing/scenario/src/namespace.rs"
+  - "testing/scenario/src/workspace.rs"
+  - "testing/scenario/src/bundles.rs"
+rule:
+  any:
+    - pattern: digest::<$T>(&$X.to_string())
+    - pattern: sw_digest::digest::<$T>(&$X.to_string())
+    - pattern: digest(&$X.to_string())
+    - pattern: sw_digest::digest(&$X.to_string())
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

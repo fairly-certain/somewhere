@@ -1,0 +1,23 @@
+id: no-utf16-key-allocation
+valid:
+  - |
+    fn order(a: &str, b: &str) -> std::cmp::Ordering {
+        a.encode_utf16().cmp(b.encode_utf16())
+    }
+  - |
+    fn units(name: &str) -> usize {
+        name.encode_utf16().count()
+    }
+  - |
+    fn owned(name: &str) -> Vec<u16> {
+        name.chars().map(|c| c as u16).collect()
+    }
+invalid:
+  - |
+    fn key(name: &str) -> Vec<u16> {
+        name.encode_utf16().collect()
+    }
+  - |
+    fn key_typed(name: &str) -> Vec<u16> {
+        name.encode_utf16().collect::<Vec<u16>>()
+    }

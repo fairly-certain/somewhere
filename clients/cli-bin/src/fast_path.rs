@@ -222,9 +222,9 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{STATIC_TOP_LEVEL_NAMES, build_root_command_for};
-    use crate::app::build_root_command;
-    use crate::registry::{TOP_LEVEL_COMMANDS, top_level_command_for};
+    use super::{STATIC_TOP_LEVEL_NAMES, build_root_command_for, extract_first_subcommand_token};
+    use crate::app::{build_root_command, build_root_shell};
+    use crate::registry::{TOP_LEVEL_COMMANDS, TopLevelBuild, top_level_command_for};
 
     #[derive(Debug, PartialEq, Eq)]
     struct CommandShape {
@@ -371,6 +371,101 @@ mod tests {
             actual_names, expected_names,
             "TOP_LEVEL_COMMANDS drifted from the upstream CLI command builders"
         );
+    }
+
+    #[test]
+    fn every_admin_legacy_entry_resolves_and_every_builder_names_its_spec() {
+        let mut admin_legacy = 0usize;
+        let mut fn_builders = 0usize;
+        for spec in TOP_LEVEL_COMMANDS {
+            match spec.build {
+                // A missing name in `cli-admin`'s legacy set panics inside the cached lookup.
+                TopLevelBuild::AdminLegacy(_) => {
+                    admin_legacy += 1;
+                    let cmd = spec.build();
+                    assert_eq!(
+                        cmd.get_name(),
+                        spec.name,
+                        "admin legacy entry {:?} resolved to a different command",
+                        spec.name
+                    );
+                }
+                TopLevelBuild::Fn(_) => {
+                    fn_builders += 1;
+                    assert_eq!(
+                        spec.build().get_name(),
+                        spec.name,
+                        "builder for {:?} named a different command",
+                        spec.name
+                    );
+                }
+            }
+        }
+        assert!(admin_legacy > 0, "no admin legacy entries left to cover");
+        assert!(fn_builders > 0, "no dedicated builders left to cover");
+    }
+
+    /// The hardcoded value-taking global flags in `extract_first_subcommand_token` must match
+    /// the value-taking global args the root shell actually declares, in both directions:
+    /// every value-taking global consumes its value, and every boolean global is skipped.
+    #[test]
+    fn value_taking_global_flags_match_the_root_shell() {
+        let root = build_root_shell("sw");
+        let mut value_flags = Vec::new();
+        let mut boolean_flags = Vec::new();
+        for arg in root.get_arguments().filter(|arg| arg.is_global_set()) {
+            let tokens: Vec<String> = arg
+                .get_long()
+                .map(|long| format!("--{long}"))
+                .into_iter()
+                .chain(arg.get_short().map(|short| format!("-{short}")))
+                .collect();
+            assert!(
+                !tokens.is_empty(),
+                "global arg {:?} has no flag",
+                arg.get_id()
+            );
+            if arg.get_action().takes_values() {
+                value_flags.extend(tokens);
+            } else {
+                boolean_flags.extend(tokens);
+            }
+        }
+        assert!(
+            value_flags.len() >= 4,
+            "root shell lost its value-taking globals"
+        );
+        assert!(
+            boolean_flags.len() >= 4,
+            "root shell lost its boolean globals"
+        );
+
+        for flag in &value_flags {
+            let args: Vec<String> = [flag.as_str(), "a-value", "deploy"]
+                .iter()
+                .map(|token| (*token).to_owned())
+                .collect();
+            assert_eq!(
+                extract_first_subcommand_token(&args),
+                Some("deploy"),
+                "value-taking global {flag:?} is not consumed by the fast path"
+            );
+            let trailing = vec![flag.clone()];
+            assert_eq!(
+                extract_first_subcommand_token(&trailing),
+                None,
+                "a trailing value-taking global {flag:?} must not be treated as a subcommand"
+            );
+        }
+
+        for flag in &boolean_flags {
+            let args = vec![flag.clone(), "deploy".to_owned()];
+            assert_eq!(
+                extract_first_subcommand_token(&args),
+                Some("deploy"),
+                "boolean global {flag:?} must be skipped without consuming the next token"
+            );
+        }
     }
 
     #[test]

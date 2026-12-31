@@ -40,7 +40,7 @@ use crate::availability::{
     AvailabilityCell, AvailabilityHandle, CallBudget, LinkFailure, map_link_failure,
 };
 pub use crate::docker_socket::Forbidden;
-use crate::docker_socket::{SocketResolutionError, resolve_allowed_socket};
+use crate::docker_socket::{SocketResolutionError, is_own_broker_socket, resolve_allowed_socket};
 use crate::frame::{CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError};
 use crate::limit::{Busy, Calls, Limit, READ_WAIT};
 use crate::role::{AllowedSocket, Provider};
@@ -234,54 +234,6 @@ impl Session {
             class: provider.class.clone(),
             build: Arc::new(move |factory, config, deps| build(&shared, factory, config, deps)),
         }
-    }
-
-    /// Serves through `conn`, a started process of the bundle's Generation `generation` with
-    /// its limit: every configured instance is configured on it first. Answers the link's
-    /// epoch, which [`Session::detach`] and [`Session::serve`] name, or why an instance's
-    /// configuration was refused.
-    pub async fn attach(
-        &self,
-        conn: Conn,
-        limit: Arc<Limit>,
-        generation: String,
-        end: Option<End>,
-    ) -> Result<u64, String> {
-        self.attach_with_broker(conn, limit, generation, end, None)
-            .await
-    }
-
-    /// Like [`Self::attach`], also recording the process's own broker socket announced in
-    /// `hello` so confined provider bundles (such as `[.Stdio]` Blood providers) can reach
-    /// their broker listener via `deps.http` without opening sockets directly.
-    pub async fn attach_with_broker(
-        &self,
-        conn: Conn,
-        limit: Arc<Limit>,
-        generation: String,
-        end: Option<End>,
-        broker_socket: Option<PathBuf>,
-    ) -> Result<u64, String> {
-        let epoch = self.shared.epochs.fetch_add(1, Ordering::SeqCst) + 1;
-        let link = Link {
-            conn,
-            limit,
-            generation,
-            epoch,
-            runtime: tokio::runtime::Handle::current(),
-            configured: Arc::default(),
-            end,
-            broker_socket,
-        };
-        let instances: Vec<InstanceId> = lock(&self.shared.instances).keys().cloned().collect();
-        for instance in instances {
-            self.shared
-                .configure(&link, &instance)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        self.shared.publish_link(link)?;
-        Ok(epoch)
     }
 
     pub fn availability(&self) -> AvailabilityHandle {
@@ -875,12 +827,11 @@ impl Shared {
             let configured = self
                 .configured(&instance)
                 .ok_or_else(|| deny(format!("the {instance} instance is not configured")))?;
-            let is_own_broker = link
-                .broker_socket
-                .as_ref()
-                .is_some_and(|s| s == &wire.socket)
-                && self.forbidden.socket.as_deref() != Some(wire.socket.as_path());
-            let socket = if is_own_broker {
+            let socket = if is_own_broker_socket(
+                link.broker_socket.as_deref(),
+                &wire.socket,
+                &self.forbidden,
+            ) {
                 wire.socket.clone()
             } else {
                 resolve_allowed_socket(

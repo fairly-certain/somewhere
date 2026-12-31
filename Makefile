@@ -167,7 +167,7 @@ smoke targeted:
 # the environment overrides it (docs/contributing/gates.md, "The harness cache").
 pre-push: export SOMEWHERE_HARNESS_PROFILE ?= dist
 PRE_PUSH_LINUX := $(if $(filter Linux,$(shell uname -s)),guestd-rust)
-pre-push: fmt tidy-check ast-grep contract-check compat-check skills-check names-check rust swd-rust client-core $(PRE_PUSH_LINUX) test-race test-installer vet lint workflow-lint workflow-audit image-lint spellcheck doc-links dead-code shell-syntax shellcheck secret-scan vulncheck drift-static statecharts scorecard-local registers-check build-all cli-smoke
+pre-push: fmt tidy-check ast-grep path-deps contract-check compat-check skills-check names-check rust swd-rust client-core $(PRE_PUSH_LINUX) test-race test-installer vet lint workflow-lint workflow-audit image-lint spellcheck doc-links dead-code shell-syntax shellcheck secret-scan vulncheck drift-static statecharts scorecard-local registers-check build-all cli-smoke
 
 clean:
 	rm -rf clients/bin clients/dist runtime/bin runtime/dist runtime/coverage.out tools/bin tools/dist tools/coverage.out dist

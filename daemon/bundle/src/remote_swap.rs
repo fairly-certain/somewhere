@@ -75,6 +75,54 @@ impl Session {
         lock(&self.shared.flights).len()
     }
 
+    /// Serves through `conn`, a started process of the bundle's Generation `generation` with
+    /// its limit: every configured instance is configured on it first. Answers the link's
+    /// epoch, which [`Session::detach`] and [`Session::serve`] name, or why an instance's
+    /// configuration was refused.
+    pub async fn attach(
+        &self,
+        conn: Conn,
+        limit: Arc<Limit>,
+        generation: String,
+        end: Option<End>,
+    ) -> Result<u64, String> {
+        self.attach_with_broker(conn, limit, generation, end, None)
+            .await
+    }
+
+    /// Like [`Self::attach`], also recording the process's own broker socket announced in
+    /// `hello` so confined provider bundles (such as `[.Stdio]` Blood providers) can reach
+    /// their broker listener via `deps.http` without opening sockets directly.
+    pub async fn attach_with_broker(
+        &self,
+        conn: Conn,
+        limit: Arc<Limit>,
+        generation: String,
+        end: Option<End>,
+        broker_socket: Option<PathBuf>,
+    ) -> Result<u64, String> {
+        let epoch = self.shared.epochs.fetch_add(1, Ordering::SeqCst) + 1;
+        let link = Link {
+            conn,
+            limit,
+            generation,
+            epoch,
+            runtime: tokio::runtime::Handle::current(),
+            configured: Arc::default(),
+            end,
+            broker_socket,
+        };
+        let instances: Vec<InstanceId> = lock(&self.shared.instances).keys().cloned().collect();
+        for instance in instances {
+            self.shared
+                .configure(&link, &instance)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.shared.publish_link(link)?;
+        Ok(epoch)
+    }
+
     /// Stages a new candidate process (`conn`, `limit`, `generation`, `end`) by configuring
     /// every configured instance and running a `probe` health check BEFORE touching the
     /// active [`Link`]. If any step fails, the active process continues uninterrupted.

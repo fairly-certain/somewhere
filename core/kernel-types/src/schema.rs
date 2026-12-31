@@ -59,35 +59,18 @@ impl SchemaDoc {
     /// as JSON Schema 2020-12 within the size and depth limits, with no reference outside
     /// itself. The compiled validator is kept and reused by every [`SchemaDoc::check`].
     pub fn parse(text: &str) -> Result<SchemaDoc, RegistryError> {
-        {
-            let cache = schema_cache()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(doc) = cache.get(text) {
-                return Ok(doc.clone());
-            }
-        }
-        let value: Value =
-            serde_json::from_str(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
-        let text_len = text.len();
-        let compiled = Compiled::compile(&value, text_len)
-            .map_err(|e| RegistryError::Schema(e.to_string()))?;
-        let digest =
-            sw_digest::digest::<Schema>(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
-        let doc = SchemaDoc {
-            inner: Arc::new(SchemaDocInner {
-                value,
-                text_len,
-                digest,
-                compiled: OnceLock::from(compiled),
-            }),
-        };
-        let mut cache = schema_cache()
+        if let Some(doc) = schema_cache()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if cache.len() < MAX_CACHED_SCHEMAS {
-            cache.insert(text.to_owned(), doc.clone());
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(text)
+        {
+            return Ok(doc);
         }
+        let doc = compile(text)?;
+        schema_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(text, doc.clone());
         Ok(doc)
     }
 
@@ -114,11 +97,58 @@ impl SchemaDoc {
     }
 }
 
+/// Parses and compiles `text` into a [`SchemaDoc`] without consulting a cache. The caller
+/// decides whether to retain it.
+fn compile(text: &str) -> Result<SchemaDoc, RegistryError> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
+    let text_len = text.len();
+    let compiled =
+        Compiled::compile(&value, text_len).map_err(|e| RegistryError::Schema(e.to_string()))?;
+    let digest =
+        sw_digest::digest::<Schema>(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
+    Ok(SchemaDoc {
+        inner: Arc::new(SchemaDocInner {
+            value,
+            text_len,
+            digest,
+            compiled: OnceLock::from(compiled),
+        }),
+    })
+}
+
 /// The most parsed schema documents retained in the process-wide cache.
 const MAX_CACHED_SCHEMAS: usize = 512;
 
-fn schema_cache() -> &'static Mutex<HashMap<String, SchemaDoc>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, SchemaDoc>>> = OnceLock::new();
+/// The parsed-schema cache: schema text to the `SchemaDoc` compiled from it, capped at
+/// [`MAX_CACHED_SCHEMAS`] entries. The production cache and the bounded-cache test both use
+/// these exact `get`/`insert` methods, so the test proves the shipped bound.
+#[derive(Debug, Default)]
+struct SchemaCache {
+    entries: HashMap<String, SchemaDoc>,
+}
+
+impl SchemaCache {
+    fn get(&self, text: &str) -> Option<SchemaDoc> {
+        self.entries.get(text).cloned()
+    }
+
+    /// Retains `doc` while the cache is under its bound; a full cache stops inserting, so the
+    /// entries already in it keep their compiled validators.
+    fn insert(&mut self, text: &str, doc: SchemaDoc) {
+        if self.entries.len() < MAX_CACHED_SCHEMAS {
+            self.entries.insert(text.to_owned(), doc);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn schema_cache() -> &'static Mutex<SchemaCache> {
+    static CACHE: OnceLock<Mutex<SchemaCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -298,6 +328,74 @@ mod tests {
 
     fn compiled(schema: &Value) -> Result<Compiled, SchemaError> {
         Compiled::compile(schema, schema.to_string().len())
+    }
+
+    /// Parses through an isolated cache, so this test never fills the process-wide one and
+    /// cannot poison another test that expects a cache hit.
+    fn parse_in(cache: &mut SchemaCache, text: &str) -> Result<SchemaDoc, RegistryError> {
+        if let Some(doc) = cache.get(text) {
+            return Ok(doc);
+        }
+        let doc = compile(text)?;
+        cache.insert(text, doc.clone());
+        Ok(doc)
+    }
+
+    fn cache_schema(i: usize) -> String {
+        format!(r#"{{"title":"s{i}","type":"object","properties":{{"k":{{"type":"string"}}}}}}"#)
+    }
+
+    /// The cache is strictly bounded: it keeps the entries already in it when full, a repeated
+    /// lookup returns the exact same `Arc`, and an entry the full cache refuses still parses
+    /// into a working validator.
+    #[test]
+    fn the_schema_cache_is_bounded_and_returns_valid_validators() {
+        let mut cache = SchemaCache::default();
+        let mut cached = Vec::new();
+        for i in 0..MAX_CACHED_SCHEMAS {
+            let text = cache_schema(i);
+            let doc = parse_in(&mut cache, &text).unwrap();
+            assert!(doc.check(&json!({"k": "ok"})).is_ok());
+            cached.push(doc);
+        }
+        assert_eq!(
+            cache.len(),
+            MAX_CACHED_SCHEMAS,
+            "the cache must hold exactly {MAX_CACHED_SCHEMAS} entries"
+        );
+        let first_again = parse_in(&mut cache, &cache_schema(0)).unwrap();
+        assert!(
+            Arc::ptr_eq(&cached[0].inner, &first_again.inner),
+            "a repeated lookup of a cached schema must return the same Arc"
+        );
+
+        for i in MAX_CACHED_SCHEMAS..MAX_CACHED_SCHEMAS + 32 {
+            let text = cache_schema(i);
+            let doc = parse_in(&mut cache, &text).unwrap();
+            assert!(
+                doc.check(&json!({"k": "ok"})).is_ok(),
+                "overflow schema {i} must still accept a matching instance"
+            );
+            assert!(
+                doc.check(&json!({"k": 1})).is_err(),
+                "overflow schema {i} must still reject a non-matching instance"
+            );
+            let again = parse_in(&mut cache, &text).unwrap();
+            assert!(
+                !Arc::ptr_eq(&doc.inner, &again.inner),
+                "overflow schema {i} must not be cached"
+            );
+        }
+        assert_eq!(
+            cache.len(),
+            MAX_CACHED_SCHEMAS,
+            "the cache must stay at {MAX_CACHED_SCHEMAS} entries after overflow parses"
+        );
+        let still_cached = parse_in(&mut cache, &cache_schema(0)).unwrap();
+        assert!(
+            Arc::ptr_eq(&cached[0].inner, &still_cached.inner),
+            "an entry inserted before the overflow must stay cached"
+        );
     }
 
     #[test]

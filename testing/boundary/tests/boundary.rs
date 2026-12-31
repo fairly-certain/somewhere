@@ -29,6 +29,16 @@ struct Boundary {
     api_listing: ApiListing,
     #[serde(default)]
     forks_guard: ForksGuard,
+    /// The fan-in ratchet: each crate and the number of `[allowed]` rows that may name it.
+    #[serde(default)]
+    fan_in: BTreeMap<String, usize>,
+    /// The single-owner ratchet: each function and the file, from the repository root, that
+    /// defines it.
+    #[serde(default)]
+    single_owner: BTreeMap<String, String>,
+    /// The copies that predate their owner, by file and function, each with its reason.
+    #[serde(default)]
+    single_owner_exceptions: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Cross-crate FORKS spawn ratchet covering `swd` and extracted in-process host crates.
@@ -2473,4 +2483,631 @@ fn planted_forks_guard_violation_fails() {
     "#;
     let ok = check_forks_guard_source("daemon/example/src/good.rs", good);
     assert!(ok.is_empty(), "expected clean guard usage to pass: {ok:?}");
+}
+
+/// The fan-in ratchet's findings: for each budgeted crate, the number of workspace packages
+/// whose resolved dependency graph names it against its budget. Over budget fails, and so does
+/// under: a budget that no longer matches its count is one nobody lowered, and the slack would
+/// hide the next new edge.
+fn fan_in_findings(
+    budgets: &BTreeMap<String, usize>,
+    counts: &BTreeMap<String, usize>,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (name, budget) in budgets {
+        let Some(count) = counts.get(name).copied() else {
+            findings.push(format!(
+                "[fan_in] names {name}, which no workspace package depends on in cargo metadata"
+            ));
+            continue;
+        };
+        if count > *budget {
+            findings.push(format!(
+                "{name} has {count} workspace dependants in cargo metadata, past its [fan_in] budget of {budget}; \
+                 a new edge onto it is a reviewed change to boundary.toml, so raise the budget only with its reason"
+            ));
+        } else if count < *budget {
+            findings.push(format!(
+                "{name} has {count} workspace dependants in cargo metadata, below its [fan_in] budget of {budget}; \
+                 lower the budget to {count}"
+            ));
+        }
+    }
+    findings
+}
+
+/// The number of workspace packages that name each member through a resolved dependency edge,
+/// counting each dependant once however many dependency kinds reach it.
+fn fan_in_counts(metadata: &Metadata) -> BTreeMap<String, usize> {
+    let members: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let names: BTreeMap<&str, &str> = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.as_str(), package.name.as_str()))
+        .collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for node in &metadata.resolve.nodes {
+        if !members.contains(node.id.as_str()) {
+            continue;
+        }
+        for dependency in &node.deps {
+            if !members.contains(dependency.pkg.as_str()) {
+                continue;
+            }
+            if let Some(name) = names.get(dependency.pkg.as_str()) {
+                *counts.entry((*name).to_owned()).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+#[test]
+fn every_budgeted_crate_keeps_its_fan_in() -> Result<()> {
+    let ws = Workspace::load()?;
+    let findings = fan_in_findings(&ws.boundary.fan_in, &fan_in_counts(&ws.metadata));
+    report("the fan-in ratchet", findings)
+}
+
+#[test]
+fn a_planted_fan_in_overrun_fails() {
+    let budgets = |pairs: &[(&str, usize)]| -> BTreeMap<String, usize> {
+        pairs
+            .iter()
+            .map(|(name, budget)| ((*name).to_owned(), *budget))
+            .collect()
+    };
+    let counts = |pairs: &[(&str, usize)]| -> BTreeMap<String, usize> {
+        pairs
+            .iter()
+            .map(|(name, count)| ((*name).to_owned(), *count))
+            .collect()
+    };
+    let actual = counts(&[("sw-digest", 2)]);
+
+    let exact = fan_in_findings(&budgets(&[("sw-digest", 2)]), &actual);
+    assert!(
+        exact.is_empty(),
+        "a budget at its count must pass: {exact:?}"
+    );
+
+    let grown = fan_in_findings(&budgets(&[("sw-digest", 1)]), &actual);
+    assert!(
+        grown.iter().any(|f| f.contains("past its [fan_in] budget")),
+        "a crate with more dependants than its budget must fail: {grown:?}"
+    );
+
+    let slack = fan_in_findings(&budgets(&[("sw-digest", 3)]), &actual);
+    assert!(
+        slack
+            .iter()
+            .any(|f| f.contains("below its [fan_in] budget")),
+        "a budget above its count must fail so the slack cannot hide a new edge: {slack:?}"
+    );
+
+    let unknown = fan_in_findings(&budgets(&[("sw-nowhere", 0)]), &actual);
+    assert!(
+        unknown
+            .iter()
+            .any(|f| f.contains("no workspace package depends on")),
+        "a budget for a crate no package depends on must fail: {unknown:?}"
+    );
+}
+
+/// Whether the item's attributes make it test-only: `#[cfg(test)]` or `#[cfg(all(test, ...))]`.
+/// `#[cfg(any(test, feature = "json"))]` is not one, since the item compiles whenever the
+/// other arm holds, and reading the words alone would call `digest_value` test-only.
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        list.parse_args::<syn::Meta>()
+            .is_ok_and(|meta| meta_is_test_only(&meta))
+    })
+}
+
+/// `test`, or `all(...)` with a `test` arm. `any(...)` and `not(...)` are not test-only.
+fn meta_is_test_only(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|metas| metas.iter().any(meta_is_test_only)),
+        _ => false,
+    }
+}
+
+/// The canonical qualified path of `symbol` from its owner file: the owning package's crate
+/// name and the module path under `src/`, as in `sw_store::durable::replace_private` or
+/// `sw_digest::digest_value` for a `src/lib.rs` owner.
+fn canonical_owner_path(ws: &Workspace, owner: &str, symbol: &str) -> String {
+    let mut segments = Vec::new();
+    let owner_path = Path::new(owner);
+    if let Some(package) = ws.members().find(|package| {
+        package
+            .manifest_path
+            .parent()
+            .and_then(|dir| dir.strip_prefix(&ws.root).ok())
+            .is_some_and(|dir| owner_path.starts_with(dir))
+    }) {
+        segments.push(package.name.replace('-', "_"));
+    }
+    if let Some((_, after_src)) = owner.split_once("/src/")
+        && let Some(stem) = after_src.strip_suffix(".rs")
+    {
+        let mut parts: Vec<&str> = stem.split('/').collect();
+        if matches!(parts.last(), Some(&"lib") | Some(&"mod")) {
+            parts.pop();
+        }
+        segments.extend(parts.into_iter().map(str::to_owned));
+    }
+    segments.push(symbol.to_owned());
+    segments.join("::")
+}
+
+/// Whether a copy's body only delegates to the owner: one expression, wrapping nothing but a
+/// call to the owner's canonical path, as sw-vpn-host's
+/// `sw_store::durable::replace_private(..).map_err(..)`. A call to an unrelated
+/// `other::replace_private(..)` or a chained `.replace_private()` is not the owner.
+fn delegates_to_owner(item: &syn::ItemFn, canonical: &str, name: &str, text: &str) -> bool {
+    let [syn::Stmt::Expr(expr, None)] = item.block.stmts.as_slice() else {
+        return false;
+    };
+    calls_the_owner(expr, canonical, name, text)
+}
+
+/// Whether `expr` is a call to exactly `canonical` (or to `name`, when the file imports
+/// `canonical`), wrapped in at most a conversion of its own result: a method call, a field
+/// access, `?`, `await` or parentheses.
+fn calls_the_owner(expr: &syn::Expr, canonical: &str, name: &str, text: &str) -> bool {
+    match expr {
+        syn::Expr::Call(call) => match call.func.as_ref() {
+            syn::Expr::Path(path) if path.qself.is_none() => {
+                let called = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                called == canonical || (called == name && imports_canonical(text, canonical))
+            }
+            _ => false,
+        },
+        syn::Expr::MethodCall(call) => calls_the_owner(&call.receiver, canonical, name, text),
+        syn::Expr::Field(field) => calls_the_owner(&field.base, canonical, name, text),
+        syn::Expr::Try(attempt) => calls_the_owner(&attempt.expr, canonical, name, text),
+        syn::Expr::Await(awaited) => calls_the_owner(&awaited.base, canonical, name, text),
+        syn::Expr::Paren(paren) => calls_the_owner(&paren.expr, canonical, name, text),
+        syn::Expr::Group(group) => calls_the_owner(&group.expr, canonical, name, text),
+        syn::Expr::Reference(reference) => calls_the_owner(&reference.expr, canonical, name, text),
+        _ => false,
+    }
+}
+
+/// Whether `text` imports `canonical` by name, so a bare call to the function is still the
+/// owner's.
+fn imports_canonical(text: &str, canonical: &str) -> bool {
+    text.contains(&format!("use {canonical};")) || text.contains(&format!("use {canonical} as "))
+}
+
+/// One `fn <owned name>` definition found in a file, and whether that definition only delegates
+/// to the owner. Each definition is judged on its own, so a delegating wrapper does not exempt
+/// a second hand-rolled copy in the same file.
+struct OwnerDefinition {
+    rel: String,
+    delegates: bool,
+}
+
+/// The single-owner ratchet's findings over `(relative path, source)` pairs: a function the
+/// owner file does not define, a copy of it anywhere else that neither delegates nor is listed
+/// as debt, and an exception whose copy is gone.
+fn single_owner_findings(
+    owners: &BTreeMap<String, String>,
+    canonicals: &BTreeMap<String, String>,
+    exceptions: &BTreeMap<String, BTreeMap<String, String>>,
+    files: &[(String, String)],
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let mut definitions: BTreeMap<String, Vec<OwnerDefinition>> = BTreeMap::new();
+    for (rel, text) in files {
+        // A cheap prefilter: the AST walk below decides, and generics make `fn f(` miss.
+        if !owners
+            .keys()
+            .any(|name| text.contains(&format!("fn {name}")))
+        {
+            continue;
+        }
+        let Ok(parsed) = syn::parse_file(text) else {
+            findings.push(format!("{rel} failed to parse for the single-owner audit"));
+            continue;
+        };
+        for item in &parsed.items {
+            collect_owner_definitions(rel, text, item, owners, canonicals, &mut definitions);
+        }
+    }
+    for (name, owner) in owners {
+        let Some(found) = definitions.get(name.as_str()) else {
+            findings.push(format!(
+                "[single_owner] says {name} lives in {owner}, which defines no `fn {name}(`"
+            ));
+            continue;
+        };
+        if !found.iter().any(|definition| definition.rel == *owner) {
+            let defining = found
+                .iter()
+                .map(|definition| definition.rel.as_str())
+                .collect::<BTreeSet<_>>();
+            findings.push(format!(
+                "[single_owner] says {name} lives in {owner}, but only {} defines it",
+                defining.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    for (name, found) in &definitions {
+        let Some(owner) = owners.get(name) else {
+            continue;
+        };
+        for definition in found.iter().filter(|definition| definition.rel != *owner) {
+            if exceptions
+                .get(&definition.rel)
+                .is_some_and(|by_name| by_name.contains_key(name))
+            {
+                continue;
+            }
+            if definition.delegates {
+                continue;
+            }
+            findings.push(format!(
+                "{} defines `fn {name}(`, which {owner} owns; call the owner's copy, or \
+                 delegate to it in one expression",
+                definition.rel
+            ));
+        }
+    }
+    for (rel, by_name) in exceptions {
+        for name in by_name.keys() {
+            let stale = !definitions
+                .get(name)
+                .is_some_and(|found| found.iter().any(|definition| definition.rel == *rel));
+            if stale {
+                findings.push(format!(
+                    "[single_owner_exceptions] lists {name} in {rel}, which defines no such copy; \
+                     delete the entry"
+                ));
+            }
+        }
+    }
+    findings
+}
+
+/// Adds the free functions `item` and its nested modules define, skipping test-only items. Each
+/// definition records whether its own body delegates to the canonical owner.
+fn collect_owner_definitions(
+    rel: &str,
+    text: &str,
+    item: &syn::Item,
+    owners: &BTreeMap<String, String>,
+    canonicals: &BTreeMap<String, String>,
+    definitions: &mut BTreeMap<String, Vec<OwnerDefinition>>,
+) {
+    match item {
+        syn::Item::Fn(function) => {
+            let name = function.sig.ident.to_string();
+            if owners.contains_key(&name) && !is_test_only(&function.attrs) {
+                let delegates = canonicals
+                    .get(&name)
+                    .is_some_and(|canonical| delegates_to_owner(function, canonical, &name, text));
+                definitions.entry(name).or_default().push(OwnerDefinition {
+                    rel: rel.to_owned(),
+                    delegates,
+                });
+            }
+        }
+        syn::Item::Mod(module) => {
+            if is_test_only(&module.attrs) {
+                return;
+            }
+            if let Some((_, items)) = &module.content {
+                for sub in items {
+                    collect_owner_definitions(rel, text, sub, owners, canonicals, definitions);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_owned_function_has_one_owner() -> Result<()> {
+    let ws = Workspace::load()?;
+    ensure!(
+        !ws.boundary.single_owner.is_empty(),
+        "[single_owner] is empty, so the check proves nothing"
+    );
+    let mut files = Vec::new();
+    for package in ws.members() {
+        let Some(dir) = package.manifest_path.parent() else {
+            continue;
+        };
+        let src = dir.join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for path in rust_files(&src)? {
+            let rel = path
+                .strip_prefix(&ws.root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            files.push((rel, text));
+        }
+    }
+    let canonicals: BTreeMap<String, String> = ws
+        .boundary
+        .single_owner
+        .iter()
+        .map(|(symbol, owner)| (symbol.clone(), canonical_owner_path(&ws, owner, symbol)))
+        .collect();
+    let findings = single_owner_findings(
+        &ws.boundary.single_owner,
+        &canonicals,
+        &ws.boundary.single_owner_exceptions,
+        &files,
+    );
+    report("the single-owner ratchet", findings)
+}
+
+#[test]
+fn a_planted_single_owner_duplicate_fails() {
+    let owners = BTreeMap::from([(
+        "replace_private".to_owned(),
+        "core/store/src/durable.rs".to_owned(),
+    )]);
+    let exceptions = BTreeMap::new();
+    let canonicals = BTreeMap::from([(
+        "replace_private".to_owned(),
+        "sw_store::durable::replace_private".to_owned(),
+    )]);
+    let files = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+            .collect()
+    };
+
+    let owner_only = files(&[(
+        "core/store/src/durable.rs",
+        "pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> { write(path, bytes) }",
+    )]);
+    let clean = single_owner_findings(&owners, &canonicals, &exceptions, &owner_only);
+    assert!(clean.is_empty(), "the owner alone must pass: {clean:?}");
+
+    let delegating = files(&[
+        (
+            "core/store/src/durable.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> { write(path, bytes) }",
+        ),
+        (
+            "daemon/vpn-host/src/io.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {\n    sw_store::durable::replace_private(path, bytes).map_err(std::io::Error::other)\n}",
+        ),
+    ]);
+    let wrapper = single_owner_findings(&owners, &canonicals, &exceptions, &delegating);
+    assert!(
+        wrapper.is_empty(),
+        "a one-expression delegating wrapper must pass: {wrapper:?}"
+    );
+
+    let duplicated = files(&[
+        (
+            "core/store/src/durable.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> { write(path, bytes) }",
+        ),
+        (
+            "daemon/swd/src/approvals.rs",
+            "pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {\n    let mut temporary = NamedTempFile::new_in(dir)?;\n    temporary.persist(path)\n}",
+        ),
+    ]);
+    let copies = single_owner_findings(&owners, &canonicals, &exceptions, &duplicated);
+    assert!(
+        copies
+            .iter()
+            .any(|f| f.contains("daemon/swd/src/approvals.rs") && f.contains("replace_private")),
+        "a second implementation must fail: {copies:?}"
+    );
+
+    let tests_only = files(&[
+        (
+            "core/store/src/durable.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> { write(path, bytes) }",
+        ),
+        (
+            "daemon/swd/src/approvals.rs",
+            "#[cfg(test)]\nmod tests {\n    fn replace_private(path: &Path) {}\n}",
+        ),
+    ]);
+    let tests = single_owner_findings(&owners, &canonicals, &exceptions, &tests_only);
+    assert!(
+        tests.is_empty(),
+        "a copy inside #[cfg(test)] is not an owner: {tests:?}"
+    );
+
+    let missing = files(&[("daemon/swd/src/approvals.rs", "pub fn other() {}")]);
+    let absent = single_owner_findings(&owners, &canonicals, &exceptions, &missing);
+    assert!(
+        absent.iter().any(|f| f.contains("defines no `fn")),
+        "a listed owner that defines nothing must fail: {absent:?}"
+    );
+
+    let listed = BTreeMap::from([(
+        "daemon/swd/src/approvals.rs".to_owned(),
+        BTreeMap::from([("replace_private".to_owned(), "debt".to_owned())]),
+    )]);
+    let excused = single_owner_findings(&owners, &canonicals, &listed, &duplicated);
+    assert!(
+        excused.is_empty(),
+        "a listed debt copy passes until it is migrated: {excused:?}"
+    );
+
+    let stale = single_owner_findings(&owners, &canonicals, &listed, &owner_only);
+    assert!(
+        stale.iter().any(|f| f.contains("defines no such copy")),
+        "an exception whose copy is gone must fail: {stale:?}"
+    );
+
+    // One delegating wrapper must not exempt a second hand-rolled copy in the same file.
+    let mixed = files(&[
+        (
+            "core/store/src/durable.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> { write(path, bytes) }",
+        ),
+        (
+            "daemon/vpn-host/src/io.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {\n    sw_store::durable::replace_private(path, bytes).map_err(std::io::Error::other)\n}\n\npub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {\n    let mut temporary = NamedTempFile::new_in(dir)?;\n    temporary.persist(path)\n}",
+        ),
+    ]);
+    let mixed_findings = single_owner_findings(&owners, &canonicals, &exceptions, &mixed);
+    assert!(
+        mixed_findings
+            .iter()
+            .any(|f| f.contains("daemon/vpn-host/src/io.rs") && f.contains("replace_private")),
+        "a delegating wrapper must not exempt a second hand-rolled copy: {mixed_findings:?}"
+    );
+
+    // A same-named call through a non-canonical path is not delegation.
+    let fake = files(&[
+        (
+            "core/store/src/durable.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> { write(path, bytes) }",
+        ),
+        (
+            "daemon/vpn-host/src/io.rs",
+            "pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {\n    other::replace_private(path, bytes)\n}",
+        ),
+    ]);
+    let fake_findings = single_owner_findings(&owners, &canonicals, &exceptions, &fake);
+    assert!(
+        fake_findings
+            .iter()
+            .any(|f| f.contains("daemon/vpn-host/src/io.rs") && f.contains("replace_private")),
+        "a call to other::replace_private must not count as delegation: {fake_findings:?}"
+    );
+}
+
+/// Checks a manifest's shipped profile: `[profile.dist]` (with what it inherits) must stay
+/// stripped, optimised and symbol-free, and no `[profile.dist.package.*]` override may put
+/// symbols back or turn optimisation off.
+fn check_dist_profile(manifest_src: &str) -> Result<(), String> {
+    let manifest: toml::Table = toml::from_str(manifest_src).map_err(|e| e.to_string())?;
+    let profiles = manifest
+        .get("profile")
+        .and_then(|profile| profile.as_table())
+        .ok_or_else(|| "Cargo.toml has no [profile] table".to_owned())?;
+    let dist = profiles
+        .get("dist")
+        .and_then(|profile| profile.as_table())
+        .ok_or_else(|| "Cargo.toml has no [profile.dist] table".to_owned())?;
+    let mut settings: BTreeMap<&str, &toml::Value> = BTreeMap::new();
+    if let Some(base) = dist.get("inherits").and_then(|value| value.as_str())
+        && let Some(table) = profiles.get(base).and_then(|profile| profile.as_table())
+    {
+        for (key, value) in table {
+            settings.insert(key.as_str(), value);
+        }
+    }
+    for (key, value) in dist {
+        settings.insert(key.as_str(), value);
+    }
+    let mut findings = Vec::new();
+    for (key, want) in [
+        ("strip", toml::Value::Boolean(true)),
+        ("lto", toml::Value::Boolean(true)),
+        ("debug", toml::Value::Boolean(false)),
+    ] {
+        match settings.get(key) {
+            Some(found) if **found == want => {}
+            Some(found) => findings.push(format!(
+                "[profile.dist] sets {key} = {found}, not {want}: the shipped profile must keep it"
+            )),
+            None => findings.push(format!(
+                "[profile.dist] sets no {key}, and neither does the profile it inherits; it must be {want}"
+            )),
+        }
+    }
+    if let Some(packages) = dist.get("package").and_then(|packages| packages.as_table()) {
+        for (package, override_table) in packages {
+            let Some(override_table) = override_table.as_table() else {
+                findings.push(format!("[profile.dist.package.{package}] is not a table"));
+                continue;
+            };
+            for (key, value) in override_table {
+                let weakened = match key.as_str() {
+                    "strip" => value.as_bool() == Some(false) || value.as_str() == Some("none"),
+                    "debug" => match value {
+                        toml::Value::Boolean(flag) => *flag,
+                        toml::Value::Integer(level) => *level != 0,
+                        toml::Value::String(level) => level == "full" || level == "limited",
+                        _ => false,
+                    },
+                    "opt-level" => value.as_integer() == Some(0) || value.as_str() == Some("0"),
+                    _ => false,
+                };
+                if weakened {
+                    findings.push(format!(
+                        "[profile.dist.package.{package}] sets {key} = {value}: a package override must not weaken the shipped profile"
+                    ));
+                }
+            }
+        }
+    }
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(findings.join("; "))
+    }
+}
+
+/// The shipped profile's settings a dev shortcut must never weaken: `strip` and `debug` decide
+/// whether symbols ship, and `lto` decides whether the release is optimised across crates.
+/// `[profile.dist]` inherits `[profile.release]`, so a setting it does not repeat comes from
+/// there.
+#[test]
+fn the_dist_profile_stays_stripped_optimised_and_symbol_free() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().context("the repository root")?;
+    let src =
+        std::fs::read_to_string(root.join("Cargo.toml")).context("reading the root Cargo.toml")?;
+    report(
+        "the dist profile",
+        check_dist_profile(&src).err().into_iter().collect(),
+    )
+}
+
+#[test]
+fn a_dist_package_override_cannot_put_symbols_back() {
+    let planted = "[profile.dist]\nstrip = true\nlto = true\ndebug = false\n\n\
+                   [profile.dist.package.sw-guestd]\nstrip = false\n";
+    let err = check_dist_profile(planted)
+        .expect_err("a package override that sets strip = false must fail");
+    assert!(
+        err.contains("sw-guestd"),
+        "the finding must name the package: {err}"
+    );
+    assert!(
+        err.contains("strip"),
+        "the finding must name the setting: {err}"
+    );
 }

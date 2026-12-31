@@ -93,3 +93,36 @@ fix = "Pass --yes for intentional non-interactive destructive sw machine operati
 error_code = "SW_MACHINE_CONFIRMATION_REQUIRED"
 path_globs = ["clients/cli-compute/**"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "sw_digest::digest_value streams RFC 8785 canonical bytes into SHA-256 and must stay byte-identical to digest::<K>() of the same text; it is cfg(any(test, feature = \"json\")) and on TooDeep returns the text digest's error."
+fix = "Route canonical hashing through sw_digest::digest or digest_value; never add a second canonicaliser or re-serialise before hashing, and keep digest_value's TooDeep path returning the text digest's error."
+error_needle = "jcs: nesting deeper than 1000"
+path_globs = ["core/digest/**", "**/digest*.rs"]
+trust = "observed-verified"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "SchemaDoc::parse caches at most MAX_CACHED_SCHEMAS (512) documents keyed by exact text; past the bound a new schema compiles but is not cached, and an evicted schema must still parse and validate from text alone."
+fix = "Never rely on the cache for correctness: an evicted schema must still compile and check. Do not add a second schema cache or raise MAX_CACHED_SCHEMAS without a measurement."
+error_needle = "schema: the schema does not compile"
+path_globs = ["core/kernel-types/src/schema.rs", "core/kernel-types/**"]
+trust = "observed-verified"
+
+[[notes]]
+target = "repo:somewhere@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "sw_store::durable's replace_private_with_tmp recovers a stale regular .tmp left by a crash but refuses a symlink or non-regular temp file; replace_private refuses a symlink target, replace_pointer_with_tmp may replace a validated one."
+fix = "Let durable create the .tmp sibling exclusively (0600, O_CREAT|O_EXCL); never pre-create or symlink it, and call replace_pointer_with_tmp only after validating the pointer target is contained."
+error_needle = "refusing symlink temp file"
+path_globs = ["core/store/src/durable.rs", "core/store/**"]
+trust = "observed-verified"

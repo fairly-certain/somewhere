@@ -1,0 +1,37 @@
+id: no-stat-in-pool-checkin
+valid:
+  - |
+    fn checkout_conn(socket: &Path) -> Option<PooledConn> {
+        let current_id = socket_id(socket);
+        let _ = std::fs::metadata(socket);
+        None
+    }
+  - |
+    fn checkin_conn(socket: &Path, mut conn: PooledConn) {
+        if conn.sender.is_closed() {
+            return;
+        }
+        let now = monotonic_now();
+        conn.idle_since = now;
+    }
+  - |
+    fn socket_id(socket: &Path) -> Option<SocketId> {
+        let meta = std::fs::metadata(socket).ok()?;
+        Some(SocketId::of(&meta))
+    }
+invalid:
+  - |
+    fn checkin_conn(socket: &Path, mut conn: PooledConn) {
+        let id = socket_id(socket);
+        conn.socket_id = id;
+    }
+  - |
+    fn checkin_conn(socket: &Path, mut conn: PooledConn) {
+        let meta = std::fs::metadata(socket).ok();
+        conn.idle_since = monotonic_now();
+    }
+  - |
+    fn checkin_conn(socket: &Path, mut conn: PooledConn) {
+        let meta = socket.metadata().ok();
+        conn.idle_since = monotonic_now();
+    }

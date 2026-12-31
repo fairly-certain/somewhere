@@ -1,0 +1,26 @@
+# stream.rs writes each SSE frame once, straight into the response buffer with
+# `serde_json::to_writer`. `serde_json::to_vec` builds the whole frame in a fresh `Vec` and
+# copies it into that buffer, so every event is serialised twice and allocated once.
+id: no-double-buffer-sse-frame
+language: rust
+severity: error
+message: an SSE frame is serialised into a temporary Vec and copied into the response
+note: Write the frame with `serde_json::to_writer` straight into the response buffer instead of `to_vec`.
+files:
+  - "daemon/transport/src/stream.rs"
+rule:
+  any:
+    - pattern: serde_json::to_vec($$$A)
+    - pattern: to_vec($$$A)
+    - pattern: serde_json::to_string($$$A)
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

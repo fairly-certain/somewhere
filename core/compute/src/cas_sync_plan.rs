@@ -262,6 +262,50 @@ mod tests {
         }
     }
 
+    /// The collision check makes a single input pass: 50k unique paths cost one visit each,
+    /// and a collision planted at the very last index is still detected on that same pass.
+    ///
+    /// Counting iterator `.next()` calls proves the input is read once; it does not prove the
+    /// hash-table work inside the check is O(n).
+    #[test]
+    fn cas_sync_plan_handles_50k_paths_in_a_single_input_pass_and_detects_late_case_collision() {
+        const N: usize = 50_000;
+        let paths: Vec<String> = (0..N).map(|i| format!("f{i:05}.txt")).collect();
+
+        let mut visited = 0usize;
+        check_tree_path_collisions(
+            paths.iter().map(String::as_str).inspect(|_| visited += 1),
+            "m1",
+        )
+        .expect("50k unique paths must be accepted");
+        assert_eq!(
+            visited, N,
+            "the check visited {visited} of {N} unique paths"
+        );
+
+        let mut with_duplicate = paths.clone();
+        with_duplicate[N - 1] = paths[0].clone();
+        let mut visited = 0usize;
+        let err = check_tree_path_collisions(
+            with_duplicate
+                .iter()
+                .map(String::as_str)
+                .inspect(|_| visited += 1),
+            "m1",
+        )
+        .expect_err("a duplicate path must be refused");
+        assert!(
+            err.to_string().contains("duplicate tree sync path"),
+            "{err}"
+        );
+        assert_eq!(
+            visited,
+            N,
+            "a collision at index {} was only caught after {visited} visits",
+            N - 1
+        );
+    }
+
     #[test]
     fn refuses_case_and_unicode_nfc_nfd_collisions() {
         assert!(check_tree_path_collisions(["Readme.md", "readme.md"], "m1").is_err());

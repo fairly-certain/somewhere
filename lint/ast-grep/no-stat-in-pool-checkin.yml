@@ -1,0 +1,25 @@
+# `checkin_conn` returns a pooled connection to the pool without touching the filesystem.
+# `checkout_conn` already validated the socket path's current `(dev, ino)` against the
+# connection's recorded id, so a path rebound before check-in was discarded before reuse. A
+# `socket_id` or `std::fs::metadata` call here would stat the socket on every check-in, inside
+# the pool's mutex, for an answer the checkout already has.
+id: no-stat-in-pool-checkin
+language: rust
+severity: error
+message: checkin_conn stats the pool socket, which checkout_conn already validated
+note: Drop the stat; checkout_conn compares the path's `(dev, ino)` against the connection's recorded id.
+files:
+  - "daemon/swd/src/http_pool.rs"
+rule:
+  any:
+    - pattern: socket_id($P)
+    - pattern: std::fs::metadata($P)
+    - pattern: fs::metadata($P)
+    - pattern: $P.metadata()
+    - pattern: $P.symlink_metadata()
+  inside:
+    stopBy: end
+    kind: function_item
+    has:
+      field: name
+      regex: '^checkin_conn$'

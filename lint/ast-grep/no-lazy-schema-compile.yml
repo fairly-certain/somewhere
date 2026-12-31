@@ -1,0 +1,14 @@
+# A schema document's validator is compiled when the document is parsed and carried in the
+# `SchemaDoc`, so a later lookup never recompiles it. `compiled: OnceLock::new()` reopens the
+# lazy path: the validator would be built on the first request that happens to need it, inside
+# whatever lock or driver turn that is, and every other reader would wait on it.
+id: no-lazy-schema-compile
+language: rust
+severity: error
+message: a schema document stores its validator in a lazily filled OnceLock
+note: Compile the validator at parse time and store it with `OnceLock::from(compiled)`, so no request pays for it.
+files:
+  - "core/kernel-types/src/schema.rs"
+rule:
+  kind: field_initializer
+  regex: '^compiled: (std::sync::)?OnceLock::(new|default)\(\)$'

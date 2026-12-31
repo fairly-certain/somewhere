@@ -1,0 +1,30 @@
+id: no-double-buffer-sse-frame
+valid:
+  - |
+    fn write_frame(out: &mut Vec<u8>, entry: &Entry) -> serde_json::Result<()> {
+        serde_json::to_writer(out, entry)
+    }
+  - |
+    fn write_snapshot(out: &mut Vec<u8>, snapshot: &Snapshot) -> serde_json::Result<()> {
+        serde_json::to_writer(out, snapshot)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn frame(entry: &Entry) -> Vec<u8> {
+            serde_json::to_vec(entry).unwrap()
+        }
+    }
+invalid:
+  - |
+    fn write_frame(entry: &Entry) -> Vec<u8> {
+        serde_json::to_vec(entry).unwrap()
+    }
+  - |
+    fn write_snapshot(snapshot: &Snapshot) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(snapshot)
+    }
+  - |
+    fn write_frame_temporary(entry: &Entry) -> serde_json::Result<String> {
+        serde_json::to_string(entry)
+    }
