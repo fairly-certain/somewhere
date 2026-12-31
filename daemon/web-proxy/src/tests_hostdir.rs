@@ -10,7 +10,7 @@ use sw_ingress_types::{
     AttachRequest, DetachRequest, HostRewrite, IngressError, IngressRuntime, ShareRequest,
     ShareScope,
 };
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 use tokio::net::TcpListener;
 
 use super::ingress_runtime::WebProxyIngress;

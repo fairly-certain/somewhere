@@ -48,7 +48,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sw_compute::Clock;
 use sw_federation::{Federation, PeerSeatBackend, PeerSeatCaller};
-use sw_kernel::{EffectError, EffectFuture};
+use sw_kernel_types::{EffectError, EffectFuture};
 use sw_transport::seat_wire::SeatAdminOp;
 use sw_transport::{DeviceSeats, ScreenReplaceParams, ScreenStartParams, SeatAttachment};
 use tokio::sync::Mutex as AsyncMutex;

@@ -211,7 +211,7 @@ async fn finding4_access_request_transactional_check_and_atomic_dismissal_on_gra
         .expect("client devices"),
     );
     let devices: Arc<dyn ClientDevices> = cd_store;
-    let owner: sw_kernel::Principal = "me@studio".parse().expect("principal");
+    let owner: sw_kernel_types::Principal = "me@studio".parse().expect("principal");
     coord.attach(sw_transport::SeatAttachment::ClientDevices(devices, owner));
     let now = clock.now().as_second();
 

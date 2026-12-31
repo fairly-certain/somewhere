@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rusqlite::{OptionalExtension, params};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_store::{Catalogue, RecordType, Store, StoreError};
 use sw_transport::seat_wire::SeatCapabilities;
 use tokio::sync::Notify;

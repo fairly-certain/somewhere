@@ -8,7 +8,7 @@ use jiff::SignedDuration;
 use serde_json::json;
 use sw_compute::Clock as _;
 use sw_federation::{PeerSeatAccessRequest, PeerSeatBackend as _};
-use sw_kernel::{Code, EffectError, EffectFuture, Reason};
+use sw_kernel_types::{Code, EffectError, EffectFuture, Reason};
 use sw_transport::seat_wire::{
     SeatAccessRequestDismiss, SeatAccessRequestSubmit, SeatAdminOp, SeatCapabilities,
     SeatRevokeRequest,
@@ -108,7 +108,7 @@ fn attach_flaky_devices(
         fail_enroll: AtomicBool::new(false),
     });
     let devices: Arc<dyn ClientDevices> = flaky.clone();
-    let owner: sw_kernel::Principal = "me@studio".parse().expect("principal");
+    let owner: sw_kernel_types::Principal = "me@studio".parse().expect("principal");
     coord.attach(sw_transport::SeatAttachment::ClientDevices(devices, owner));
     (store, flaky)
 }

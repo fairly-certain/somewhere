@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::SignedDuration;
 use serde_json::json;
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 use sw_vpn_types::gateway_ledger::{GATEWAY_STATE_SCHEMA_VERSION, allocate_local_gateway_slot};
 use sw_vpn_types::{
     BridgeSyncOptions, GatewayBridgeStatus, GatewayCapabilityCheck, GatewayHostSnapshot,

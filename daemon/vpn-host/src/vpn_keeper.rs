@@ -13,7 +13,7 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use sw_compute::{Clock, SecretKind, SecretReader};
 use sw_core::Daemon;
-use sw_kernel::Principal;
+use sw_kernel_types::Principal;
 use sw_vpn_types::{
     BridgeSyncOptions, GatewayPlacement, LiveProfileStatus, ProfileConnectRequest,
     VpnGatewayController as _, VpnProfileStore as _,
@@ -467,7 +467,7 @@ mod tests {
         HttpRequest, HttpResponse, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner,
         UnixHttp,
     };
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
     use sw_vpn_types::{NetdClient, ProfileUpsertRequest, VpnDriver};
 
     use super::*;

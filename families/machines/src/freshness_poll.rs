@@ -20,11 +20,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+type FlightOutcome = (u64, PollDecision, Arc<[MachineRow]>, Vec<ResurrectionAlert>);
+
 #[derive(Debug, Default)]
 struct InstancePollState {
     generation: u64,
     publish_seq: u64,
-    last_flight_outcome: Option<(u64, PollDecision, Vec<MachineRow>, Vec<ResurrectionAlert>)>,
+    last_flight_outcome: Option<FlightOutcome>,
+    last_observed_rows: Option<Arc<[MachineRow]>>,
     recovering: u32,
     etag: Option<String>,
     last_hash: Option<String>,
@@ -38,6 +41,7 @@ impl InstancePollState {
         self.generation = self.generation.wrapping_add(1);
         self.publish_seq = self.publish_seq.wrapping_add(1);
         self.last_flight_outcome = None;
+        self.last_observed_rows = None;
         self.etag = None;
         self.last_hash = None;
         self.last_rows = None;
@@ -323,73 +327,119 @@ impl InventoryFreshness {
         let has_running = rows
             .iter()
             .any(|r| !crate::AT_REST.contains(&r.observed.as_str()));
-        let hash = canonical_inventory_hash(rows);
-        let mut map = lock(&self.instances);
-        let state = map.entry(instance.to_owned()).or_default();
-        if expected_gen.is_some() && state.recovering > 0 {
-            return PollFence::Invalidated;
-        }
-        if let Some(expected) = expected_gen
-            && state.generation != expected
-        {
-            return PollFence::Invalidated;
-        }
-        if let Some(expected_seq) = expected_pub_seq
-            && state.publish_seq != expected_seq
-        {
-            if let Some(fid) = flight_id
-                && let Some((last_fid, ref last_decision, ref last_rows, ref last_resurrected)) =
-                    state.last_flight_outcome
-                && last_fid == fid
-            {
-                return PollFence::Coalesced {
-                    decision: last_decision.clone(),
-                    rows: last_rows.clone(),
-                    resurrected: last_resurrected.clone(),
-                };
-            }
-            return PollFence::Superseded;
-        }
-        let committed_alerts = commit_alerts();
-        let alerting = explicit_alerting.unwrap_or(!committed_alerts.is_empty());
-        if let Some(etag) = &page.etag {
-            state.etag = Some(etag.clone());
-        } else if !page.not_modified {
-            state.etag = None;
-        }
-        let alert_changed = alerting || state.last_alerting != alerting;
-        let unchanged = !alert_changed && state.last_hash.as_deref() == Some(hash.as_str());
-        state.last_alerting = alerting;
-        if !unchanged || state.last_hash.is_none() {
-            state.last_hash = Some(hash.clone());
-            // Hash the full view, but never replay a host-only simulator as a provider guest.
-            state.last_rows = Some(rows[..provider_rows].to_vec());
-        }
-        state.publish_seq = state.publish_seq.wrapping_add(1);
-        let regime = if has_moving {
-            let max_idx = MOVING_BACKOFF_STEPS_SECS.len() - 1;
-            let step = state.moving_step.min(max_idx);
-            state.moving_step = (state.moving_step + 1).min(max_idx);
-            PollRegime::Moving { step }
+        // Compute the full canonical hash outside the shared `instances` mutex so large
+        // inventories never serialise unrelated providers. Only skip hashing when the
+        // provider reported `not_modified`; if the cache misses under the lock we drop
+        // the lock, hash outside it, and retry the fenced commit.
+        let mut precomputed_hash = if page.not_modified {
+            None
         } else {
-            state.moving_step = 0;
-            if has_running {
-                PollRegime::Active
-            } else {
-                PollRegime::Quiescent
+            Some(canonical_inventory_hash(rows))
+        };
+        let mut commit_alerts = Some(commit_alerts);
+        loop {
+            let mut map = lock(&self.instances);
+            let state = map.entry(instance.to_owned()).or_default();
+            if expected_gen.is_some() && state.recovering > 0 {
+                return PollFence::Invalidated;
             }
-        };
-        let decision = PollDecision {
-            regime,
-            delay: regime.delay(),
-            unchanged,
-            hash,
-        };
-        if let Some(fid) = flight_id {
-            state.last_flight_outcome =
-                Some((fid, decision.clone(), rows.to_vec(), committed_alerts));
+            if let Some(expected) = expected_gen
+                && state.generation != expected
+            {
+                return PollFence::Invalidated;
+            }
+            if let Some(expected_seq) = expected_pub_seq
+                && state.publish_seq != expected_seq
+            {
+                if let Some(fid) = flight_id
+                    && let Some((last_fid, ref last_decision, ref last_rows, ref last_resurrected)) =
+                        state.last_flight_outcome
+                    && last_fid == fid
+                {
+                    return PollFence::Coalesced {
+                        decision: last_decision.clone(),
+                        rows: last_rows.to_vec(),
+                        resurrected: last_resurrected.clone(),
+                    };
+                }
+                return PollFence::Superseded;
+            }
+            let reused_rows = if page.not_modified {
+                state
+                    .last_observed_rows
+                    .as_ref()
+                    .filter(|cached| cached.as_ref() == rows)
+                    .cloned()
+            } else {
+                None
+            };
+            let hash = match precomputed_hash.take() {
+                Some(h) => h,
+                None => match (reused_rows.is_some(), state.last_hash.as_ref()) {
+                    (true, Some(cached)) => cached.clone(),
+                    _ => {
+                        // Drop `map` before hashing so unrelated instances never wait.
+                        drop(map);
+                        precomputed_hash = Some(canonical_inventory_hash(rows));
+                        continue;
+                    }
+                },
+            };
+            let committed_alerts = commit_alerts
+                .take()
+                .expect("commit_alerts runs at most once per poll commit")(
+            );
+            let alerting = explicit_alerting.unwrap_or(!committed_alerts.is_empty());
+            if let Some(etag) = &page.etag {
+                state.etag = Some(etag.clone());
+            } else if !page.not_modified {
+                state.etag = None;
+            }
+            let alert_changed = alerting || state.last_alerting != alerting;
+            let unchanged = !alert_changed && state.last_hash.as_deref() == Some(hash.as_str());
+            state.last_alerting = alerting;
+            if !unchanged || state.last_hash.is_none() {
+                state.last_hash = Some(hash.clone());
+                // Hash the full view, but never replay a host-only simulator as a provider guest.
+                state.last_rows = Some(rows[..provider_rows].to_vec());
+            }
+            let observed_rows = match reused_rows {
+                Some(cached) => Some(cached),
+                None if flight_id.is_none() && unchanged && state.last_observed_rows.is_some() => {
+                    None
+                }
+                None => {
+                    let shared: Arc<[MachineRow]> = Arc::from(rows);
+                    state.last_observed_rows = Some(shared.clone());
+                    Some(shared)
+                }
+            };
+            state.publish_seq = state.publish_seq.wrapping_add(1);
+            let regime = if has_moving {
+                let max_idx = MOVING_BACKOFF_STEPS_SECS.len() - 1;
+                let step = state.moving_step.min(max_idx);
+                state.moving_step = (state.moving_step + 1).min(max_idx);
+                PollRegime::Moving { step }
+            } else {
+                state.moving_step = 0;
+                if has_running {
+                    PollRegime::Active
+                } else {
+                    PollRegime::Quiescent
+                }
+            };
+            let decision = PollDecision {
+                regime,
+                delay: regime.delay(),
+                unchanged,
+                hash,
+            };
+            if let Some(fid) = flight_id {
+                let shared = observed_rows.unwrap_or_else(|| Arc::from(rows));
+                state.last_flight_outcome = Some((fid, decision.clone(), shared, committed_alerts));
+            }
+            return PollFence::Committed(decision);
         }
-        PollFence::Committed(decision)
     }
 }
 

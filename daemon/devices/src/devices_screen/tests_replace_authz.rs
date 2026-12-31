@@ -186,7 +186,7 @@ async fn replace_racing(
     coord: &Coordinator,
     agent: &MockSeatAgent,
     race: impl FnOnce(&Coordinator),
-) -> Result<Value, sw_kernel::EffectError> {
+) -> Result<Value, sw_kernel_types::EffectError> {
     let gate = Arc::new(tokio::sync::Notify::new());
     *locked(&agent.state.hold_replace) = Some(gate.clone());
     let replacing = coord.accept_screen_replace_impl(owner_caller(VIEWER), replace_body(SID, 2));
@@ -313,7 +313,7 @@ async fn a_recorded_stop_refuses_the_replacement_before_its_remote_ack() {
     let (ack, acked) = tokio::sync::oneshot::channel::<()>();
     let stop = coord.stop_viewed_link_with(&link, async move {
         let _ = acked.await;
-        Ok::<Value, sw_kernel::EffectError>(json!({"kind": "ok"}))
+        Ok::<Value, sw_kernel_types::EffectError>(json!({"kind": "ok"}))
     });
     tokio::pin!(stop);
     tokio::select! {

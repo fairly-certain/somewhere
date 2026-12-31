@@ -8,7 +8,7 @@
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_store::{Store, StoreError};
 
 use super::super::seat_model::{HOST_SEAT, PrincipalKind};

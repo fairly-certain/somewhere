@@ -3,12 +3,12 @@
 //! validation has size, depth and time limits; the contract's `SchemaDocument.limits`).
 //!
 //! A schema is validated synchronously when it is parsed, as a JSON Schema 2020-12 document
-//! with `jsonschema`, and the temporary validator is dropped immediately. Every reference
-//! outside the document is refused while it compiles, so a registered schema never fetches
-//! anything: a `$ref` to a URL fails the registration, and one into the document's own
-//! `$defs` resolves as written. A document over [`MAX_BYTES`] or nested deeper than
+//! with `jsonschema`, and the compiled validator is retained for later checks. Every
+//! reference outside the document is refused while it compiles, so a registered schema never
+//! fetches anything: a `$ref` to a URL fails the registration, and one into the document's
+//! own `$defs` resolves as written. A document over [`MAX_BYTES`] or nested deeper than
 //! [`MAX_DEPTH`] is refused before it compiles. Formats are annotations only, as 2020-12
-//! says. The validator is lazily compiled and cached inside a [`OnceLock`] on first
+//! says. The validator is compiled once, at parse time, and stored inside a [`OnceLock`] for
 //! [`SchemaDoc::check`].
 //!
 //! The readings picked where the design is open:
@@ -20,8 +20,9 @@
 //! - A refusal names the first error by its place in the arguments, `/expect_status`, or
 //!   `the arguments` at the top.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::Value;
 use sw_digest::{Digest, Schema};
@@ -29,8 +30,8 @@ use sw_digest::{Digest, Schema};
 use crate::registry::RegistryError;
 
 /// A JSON Schema document and its digest, the schema Generation an Operation pins.
-/// Internally `Arc`-shared so cloning is O(1); validated synchronously at parse time and
-/// lazily compiled for full validation on first [`SchemaDoc::check`] ([`crate::schema`]).
+/// Internally `Arc`-shared so cloning is O(1); compiled synchronously at parse time and
+/// reused by every [`SchemaDoc::check`] ([`crate::schema`]).
 #[derive(Debug, Clone)]
 pub struct SchemaDoc {
     inner: Arc<SchemaDocInner>,
@@ -56,24 +57,38 @@ impl Eq for SchemaDoc {}
 impl SchemaDoc {
     /// A schema from its JSON text. It must be an object with a canonical form that compiles
     /// as JSON Schema 2020-12 within the size and depth limits, with no reference outside
-    /// itself. The compiled validator is dropped after validation and rebuilt lazily on the
-    /// first [`SchemaDoc::check`].
+    /// itself. The compiled validator is kept and reused by every [`SchemaDoc::check`].
     pub fn parse(text: &str) -> Result<SchemaDoc, RegistryError> {
+        {
+            let cache = schema_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(doc) = cache.get(text) {
+                return Ok(doc.clone());
+            }
+        }
         let value: Value =
             serde_json::from_str(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
         let text_len = text.len();
-        let _ = Compiled::compile(&value, text_len)
+        let compiled = Compiled::compile(&value, text_len)
             .map_err(|e| RegistryError::Schema(e.to_string()))?;
         let digest =
             sw_digest::digest::<Schema>(text).map_err(|e| RegistryError::Schema(e.to_string()))?;
-        Ok(SchemaDoc {
+        let doc = SchemaDoc {
             inner: Arc::new(SchemaDocInner {
                 value,
                 text_len,
                 digest,
-                compiled: OnceLock::new(),
+                compiled: OnceLock::from(compiled),
             }),
-        })
+        };
+        let mut cache = schema_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() < MAX_CACHED_SCHEMAS {
+            cache.insert(text.to_owned(), doc.clone());
+        }
+        Ok(doc)
     }
 
     pub fn digest(&self) -> Digest<Schema> {
@@ -97,6 +112,14 @@ impl SchemaDoc {
         };
         compiled.check(arguments)
     }
+}
+
+/// The most parsed schema documents retained in the process-wide cache.
+const MAX_CACHED_SCHEMAS: usize = 512;
+
+fn schema_cache() -> &'static Mutex<HashMap<String, SchemaDoc>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SchemaDoc>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 /// The largest schema document the kernel compiles, in bytes of its text.
@@ -353,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_doc_validates_synchronously_shares_arc_and_compiles_lazily() {
+    fn schema_doc_validates_synchronously_shares_arc_and_keeps_the_compiled_validator() {
         // Parse-time rejection matches Compiled::compile rules synchronously.
         assert!(SchemaDoc::parse("not-json").is_err());
         assert!(SchemaDoc::parse("[]").is_err());
@@ -374,27 +397,64 @@ mod tests {
             "clone must share Arc"
         );
         assert_eq!(doc, clone);
-        assert!(
-            doc.inner.compiled.get().is_none(),
-            "parse must drop temporary validator instead of retaining it"
-        );
+        let parsed = doc
+            .inner
+            .compiled
+            .get()
+            .expect("parse must retain the compiled validator");
+        let parsed_ptr = Arc::as_ptr(&parsed.0);
 
         assert!(doc.check(&json!({"name": "alice"})).is_ok());
         let first = doc
             .inner
             .compiled
             .get()
-            .expect("first check must compile validator");
-        let first_ptr = Arc::as_ptr(&first.0);
+            .expect("validator stays cached after check");
+        assert_eq!(
+            parsed_ptr,
+            Arc::as_ptr(&first.0),
+            "check must reuse the validator compiled at parse"
+        );
 
         let err = clone.check(&json!({"name": ""})).unwrap_err();
         assert_eq!(err, "/name: 0 characters, under the minimum of 1 by 1");
         let second = clone.inner.compiled.get().expect("validator stays cached");
-        assert_eq!(first_ptr, Arc::as_ptr(&second.0));
+        assert_eq!(parsed_ptr, Arc::as_ptr(&second.0));
         assert!(
             doc.check(&json!({}))
                 .unwrap_err()
                 .starts_with("the arguments: ")
+        );
+    }
+
+    #[test]
+    fn schema_doc_parse_compiles_once_and_check_validates_without_recompiling() {
+        let text = r#"{"type":"object","required":["count"],"properties":{"count":{"type":"integer","minimum":1}}}"#;
+        let doc = SchemaDoc::parse(text).unwrap();
+        let compiled = doc
+            .inner
+            .compiled
+            .get()
+            .expect("parse must compile and store the validator");
+        let before = Arc::as_ptr(&compiled.0);
+        assert!(doc.check(&json!({"count": 3})).is_ok());
+        assert!(doc.check(&json!({"count": 0})).is_err());
+        let after = doc.inner.compiled.get().expect("validator stays stored");
+        assert_eq!(
+            before,
+            Arc::as_ptr(&after.0),
+            "check must not compile a second validator"
+        );
+    }
+
+    #[test]
+    fn repeated_parse_of_the_same_text_shares_the_cached_arc() {
+        let text = r#"{"type":"object","properties":{"cached_probe":{"type":"string"}}}"#;
+        let first = SchemaDoc::parse(text).expect("first parse");
+        let second = SchemaDoc::parse(text).expect("second parse");
+        assert!(
+            Arc::ptr_eq(&first.inner, &second.inner),
+            "repeated parse of identical schema text must reuse the cached SchemaDoc Arc"
         );
     }
 }

@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{Value, json};
 use sw_federation::{PeerSeatAnswer, PeerSeatCaller};
-use sw_kernel::EffectError;
+use sw_kernel_types::EffectError;
 use sw_transport::ScreenReplaceParams;
 
 use super::super::replace::{ReplaceRequest, SW_DEVICE_SESSION_NOT_FOUND, SW_SEAT_GRANT_REVOKED};
@@ -443,8 +443,8 @@ async fn viewer_maps_an_unsupported_host_and_a_stop_in_flight() {
     let req = ReplaceRequest::from_params(replace_params("dmn_host", SID)).unwrap();
 
     let unsupported = std::future::ready(Err(EffectError::new(
-        sw_kernel::Code::Failed,
-        sw_kernel::Reason::new(sw_federation::seat::SW_UNSUPPORTED),
+        sw_kernel_types::Code::Failed,
+        sw_kernel_types::Reason::new(sw_federation::seat::SW_UNSUPPORTED),
         "old host",
     )));
     let result = coord

@@ -9,7 +9,7 @@ use sw_bundle::ingress_role::{
     IngressExposeRequest, IngressExposure, IngressRevokeRequest, IngressScope,
 };
 use sw_ingress_types::{IngressError, ShareRequest, ShareScope};
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 

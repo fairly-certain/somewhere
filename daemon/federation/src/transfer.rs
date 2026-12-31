@@ -25,6 +25,7 @@ use rand::Rng as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use sw_kernel::{Code, EffectError, Reason, Refusal};
+use sw_store::constant_time_eq;
 use sw_transport::errors;
 use tokio::sync::watch;
 
@@ -75,19 +76,6 @@ fn random_hex(num_bytes: usize) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
-}
-
-fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn transfer_refusal(status: StatusCode, reason_code: Reason, msg: impl Into<String>) -> Response {
@@ -165,7 +153,9 @@ fn authorize_session(
             "transfer session expired",
         )));
     }
-    if session.peer_daemon != peer_daemon || !ct_eq(&session.proof, proof) {
+    if session.peer_daemon != peer_daemon
+        || !constant_time_eq(session.proof.as_bytes(), proof.as_bytes())
+    {
         return Err(Box::new(transfer_refusal(
             StatusCode::FORBIDDEN,
             reason::SW_TRANSFER_REVOKED,

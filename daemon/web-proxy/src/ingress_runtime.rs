@@ -19,7 +19,7 @@ use sw_ingress_types::{
     PortPin, RebindOutcome, RebindRequest, RevokeOutcome, ServiceWitness, ShareOutcome,
     ShareRequest, SweepOutcome, UnbindOutcome, UnbindRequest, UnpinOutcome, WitnessRequest,
 };
-use sw_kernel::{
+use sw_kernel_types::{
     Attempt, CapabilityName, DaemonId, DaemonIdentity, EffectFuture, Fence, OperationId,
     RestartCount,
 };

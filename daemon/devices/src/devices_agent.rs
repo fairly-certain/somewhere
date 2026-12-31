@@ -9,7 +9,7 @@ use std::time::Duration;
 use rand::Rng as _;
 use serde_json::{Value, json};
 use sw_federation::Peer;
-use sw_kernel::{Code, EffectError, Reason};
+use sw_kernel_types::{Code, EffectError, Reason};
 use sw_transport::{ScreenPifsCapabilities, ScreenStartParams, ScreenVideoChromaCapabilities};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;

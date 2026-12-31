@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use jiff::SignedDuration;
 use sw_compute::{ProcessRequest, ProcessRunner};
-use sw_kernel::{Code, EffectError, Reason};
+use sw_kernel_types::{Code, EffectError, Reason};
 
 const LABEL: &str = "dev.fairlycertain.somewhere.apple-proxy";
 const REASON_UNINSTALL_FAILED: Reason = Reason::new("SW_APPLE_PROXY_UNINSTALL_FAILED");
@@ -160,7 +160,7 @@ mod tests {
     use std::sync::Mutex;
 
     use sw_compute::{ProcessError, ProcessOutput};
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
 
     use super::*;
 

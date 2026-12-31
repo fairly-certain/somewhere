@@ -11,7 +11,7 @@ use sw_compute::{
     Executor, InstanceId, Inventory, InventoryQuery, MachineState, OperationContext, RunReply,
     RunRequest,
 };
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 
 use super::routes;
 
@@ -145,7 +145,8 @@ impl Machines for Instances {
                                 .coverage
                                 .iter()
                                 .filter(|c| {
-                                    c.status != sw_kernel::CoverageStatus::Checked || !c.complete
+                                    c.status != sw_kernel_types::CoverageStatus::Checked
+                                        || !c.complete
                                 })
                                 .filter_map(|c| c.detail.as_deref())
                                 .collect::<Vec<_>>()
@@ -306,7 +307,7 @@ mod tests {
             Allocation, Constraints, Factory, Instance, InstanceId, InventoryPage, Isolation,
             Persistence, ProviderError, ProviderKind,
         };
-        use sw_kernel::{ProviderClass, SchemaDoc};
+        use sw_kernel_types::{ProviderClass, SchemaDoc};
 
         struct EmptyInventory;
         impl Inventory for EmptyInventory {
@@ -369,7 +370,7 @@ mod tests {
             Allocation, Constraints, CoverageScope, Factory, Instance, InstanceId, InventoryPage,
             Isolation, PageCoverage, Persistence, ProviderError, ProviderKind,
         };
-        use sw_kernel::{CoverageStatus, ProviderClass, SchemaDoc};
+        use sw_kernel_types::{CoverageStatus, ProviderClass, SchemaDoc};
 
         struct DownDocker;
         impl Inventory for DownDocker {
@@ -432,7 +433,7 @@ mod tests {
             LookupContext, Persistence, Platform, ProviderError, ProviderKind, Resource,
             ResourceGeneration, ResourceId,
         };
-        use sw_kernel::{Disposition, ProviderClass, SchemaDoc};
+        use sw_kernel_types::{Disposition, ProviderClass, SchemaDoc};
 
         struct OneResourceInventory {
             name: &'static str,
@@ -537,14 +538,15 @@ mod tests {
         assert!(vm.routes_file.is_none());
 
         let at = jiff::Timestamp::UNIX_EPOCH;
-        let fence: sw_kernel::Fence = serde_json::from_value(serde_json::json!(1)).unwrap();
-        let identity = sw_kernel::DaemonIdentity::alone(sw_kernel::DaemonId::from_parts(at, 0));
-        let attempt = sw_kernel::Attempt {
-            operation: sw_kernel::OperationId::from_parts(at, 1),
-            restart: sw_kernel::RestartCount::ZERO,
+        let fence: sw_kernel_types::Fence = serde_json::from_value(serde_json::json!(1)).unwrap();
+        let identity =
+            sw_kernel_types::DaemonIdentity::alone(sw_kernel_types::DaemonId::from_parts(at, 0));
+        let attempt = sw_kernel_types::Attempt {
+            operation: sw_kernel_types::OperationId::from_parts(at, 1),
+            restart: sw_kernel_types::RestartCount::ZERO,
             fence,
         };
-        let capability = sw_kernel::CapabilityName::new("ingress.observe.v1").unwrap();
+        let capability = sw_kernel_types::CapabilityName::new("ingress.observe.v1").unwrap();
         let op = OperationContext::new(attempt, identity, capability, None);
         let reader = instances.reader(&op);
 

@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::seat_crypto;
 use sw_transport::seat_wire::{RelayDescriptor, SeatCapabilities, validate_relay_url};
 

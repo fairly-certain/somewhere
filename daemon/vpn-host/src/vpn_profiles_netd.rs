@@ -589,7 +589,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, UnixHttp};
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
     use sw_vpn_types::{
         NETD_PROTOCOL, NetdChallenge, NetdClient, NetdProfileStatus, NetdStatus,
         NetdUpsertProfileRequest, ProfileConnectRequest, ProfileUpsertRequest, VpnDriver,
@@ -1404,14 +1404,14 @@ profiles:
                     .expect("connect");
             }
             store
-                .finish_connection(first, sw_kernel::TerminalKind::Cancelled)
+                .finish_connection(first, sw_kernel_types::TerminalKind::Cancelled)
                 .await;
             assert_eq!(
                 store.poll_profile(id).await.expect("status").state,
                 expected
             );
             store
-                .finish_connection(retry, sw_kernel::TerminalKind::Cancelled)
+                .finish_connection(retry, sw_kernel_types::TerminalKind::Cancelled)
                 .await;
             let state = store.poll_profile(id).await.expect("status").state;
             if id == "direct-vpn" {

@@ -1,55 +1,12 @@
 //! Durable `0600` file writes and (under tests) a minimal HTTP/1.1-over-Unix-socket helper
 //! so `sw-vpn-host` stays free of `swd`'s `approvals` and `http` modules.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempUnlink(Option<PathBuf>);
-
-impl Drop for TempUnlink {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
+use std::path::Path;
 
 /// Atomically replaces `path` via an exclusive `0600` sibling temporary file (`O_CREAT | O_EXCL`),
 /// fsyncs the file, atomically renames it into place, and fsyncs the parent directory.
 pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let pid = std::process::id();
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("private");
-    let (mut file, tmp_path) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{base}.{pid}.{seq}.tmp"));
-        match sw_store::durable::create_private(&candidate) {
-            Ok(file) => break (file, candidate),
-            Err(sw_store::StoreError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::AlreadyExists =>
-            {
-                continue;
-            }
-            Err(err) => return Err(std::io::Error::other(err)),
-        }
-    };
-    let mut guard = TempUnlink(Some(tmp_path.clone()));
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    sw_store::durable::rename(&tmp_path, path).map_err(std::io::Error::other)?;
-    guard.0 = None;
-    Ok(())
+    sw_store::durable::replace_private(path, bytes).map_err(std::io::Error::other)
 }
 
 /// Minimal HTTP/1.1-over-Unix-socket client used exclusively by `sw-vpn-host` unit tests that
@@ -63,7 +20,7 @@ impl sw_compute::UnixHttp for TestUnixHttp {
     fn request(
         &self,
         req: sw_compute::HttpRequest,
-    ) -> sw_kernel::EffectFuture<'_, Result<sw_compute::HttpResponse, sw_compute::ProcessError>>
+    ) -> sw_kernel_types::EffectFuture<'_, Result<sw_compute::HttpResponse, sw_compute::ProcessError>>
     {
         Box::pin(async move {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

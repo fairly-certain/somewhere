@@ -122,7 +122,7 @@ impl ScreenPair {
         self
     }
 
-    async fn stop(&self) -> Result<Value, sw_kernel::EffectError> {
+    async fn stop(&self) -> Result<Value, sw_kernel_types::EffectError> {
         // With federation off, the real viewer stop persists its retry without dialing.
         let error = self
             .viewer

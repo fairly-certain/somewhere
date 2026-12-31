@@ -79,11 +79,10 @@ impl Default for StreamConfig {
 /// The text of an entry's frame.
 pub fn entry_frame(at: &Cursor, entry: &Entry) -> Result<Vec<u8>, serde_json::Error> {
     // Compact JSON escapes every line break inside a string, so the data is one line.
-    let data = serde_json::to_vec(entry)?;
-    let mut frame = Vec::with_capacity(data.len() + 96);
+    let mut frame = Vec::with_capacity(128);
     // Writing to a Vec cannot fail.
     let _ = write!(frame, "id: {at}\nevent: {}\ndata: ", entry.kind().as_str());
-    frame.extend_from_slice(&data);
+    serde_json::to_writer(&mut frame, entry)?;
     frame.extend_from_slice(b"\n\n");
     Ok(frame)
 }
@@ -106,21 +105,21 @@ pub struct Resnapshot {
 
 /// The text of a resnapshot frame naming `at` and `view`.
 pub fn resnapshot_frame(at: &Cursor, view: &str) -> Result<Vec<u8>, serde_json::Error> {
-    let data = serde_json::to_vec(&Resnapshot {
+    let snapshot = Resnapshot {
         cursor: at.to_string(),
         view: view.to_owned(),
         budget: Budget {
             rows: None,
             bytes: Some(SNAPSHOT_BYTES),
         },
-    })?;
-    let mut frame = Vec::with_capacity(data.len() + 96);
+    };
+    let mut frame = Vec::with_capacity(128);
     let _ = write!(
         frame,
         "id: {at}\nevent: {}\ndata: ",
         EntryKind::Resnapshot.as_str()
     );
-    frame.extend_from_slice(&data);
+    serde_json::to_writer(&mut frame, &snapshot)?;
     frame.extend_from_slice(b"\n\n");
     Ok(frame)
 }
@@ -658,6 +657,30 @@ mod tests {
         assert!(frame.ends_with("}\n\n"));
         assert!(frame.contains(r#""view":"machines","budget":{"bytes":16384}"#));
         assert_eq!(comment_frame("a\r\nb\rc\nd"), b": a b c d\n\n");
+    }
+
+    #[test]
+    fn entry_frame_matches_manual_sse_encoding_byte_for_byte() {
+        let at = Cursor {
+            authority: DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+            epoch: Epoch::new(3),
+            seq: Seq::new(40),
+        };
+        let entry = Entry {
+            seq: Seq::new(40),
+            operation: OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 9),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            body: EntryBody::Published(sw_kernel::Published {
+                views: vec!["machines".into()],
+            }),
+        };
+        let frame = entry_frame(&at, &entry).expect("entry encodes");
+        let expected = format!(
+            "id: {at}\nevent: {}\ndata: {}\n\n",
+            entry.kind().as_str(),
+            serde_json::to_string(&entry).expect("entry json"),
+        );
+        assert_eq!(frame, expected.as_bytes());
     }
 
     #[tokio::test]

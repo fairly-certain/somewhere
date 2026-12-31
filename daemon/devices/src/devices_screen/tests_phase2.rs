@@ -4,7 +4,7 @@ use super::{MockSeatAgent, StatusFault, grant_client_devices, remote_self_params
 use crate::devices::seat_model::PrincipalKind;
 use serde_json::json;
 use std::sync::Arc;
-use sw_kernel::Code;
+use sw_kernel_types::Code;
 
 #[tokio::test(start_paused = true)]
 async fn restart_worker_retries_one_exact_agent_stop_and_shuts_down() {
@@ -58,7 +58,7 @@ mod edge;
 
 const VIEWER: &str = "dmn_viewer";
 
-async fn accept(coord: &Coordinator) -> Result<serde_json::Value, sw_kernel::EffectError> {
+async fn accept(coord: &Coordinator) -> Result<serde_json::Value, sw_kernel_types::EffectError> {
     coord
         .accept_screen_offer_impl(
             owner_caller(VIEWER),

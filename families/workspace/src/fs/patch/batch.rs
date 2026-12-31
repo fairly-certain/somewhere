@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sw_compute::workspace_fs::{
@@ -59,12 +61,20 @@ pub(crate) fn refused(problem: Option<PatchProblem>, otherwise: &str) -> Workspa
 pub(crate) fn patch_snapshot(workspace: &str, label: &str, reply: &PatchReply) -> Snapshot {
     let mut over = false;
     let mut unreported = Vec::new();
+    let mut before_by_path = HashMap::with_capacity(reply.before_snapshots.len());
+    for before in &reply.before_snapshots {
+        before_by_path.entry(before.path.as_str()).or_insert(before);
+    }
+    let mut after_by_path = HashMap::with_capacity(reply.after_digests.len());
+    for after in &reply.after_digests {
+        after_by_path.entry(after.path.as_str()).or_insert(after);
+    }
     let files = reply
         .touched
         .iter()
         .map(|path| {
-            let before = reply.before_snapshots.iter().find(|b| &b.path == path);
-            let after = reply.after_digests.iter().find(|a| &a.path == path);
+            let before = before_by_path.get(path.as_str()).copied();
+            let after = after_by_path.get(path.as_str()).copied();
             if before.is_some_and(|b| b.omitted) {
                 over = true;
             } else if !(before.is_some_and(|b| b.content.is_some() || !b.existed)
@@ -243,6 +253,22 @@ pub(super) async fn check_anchors(
     Ok(problems)
 }
 
+/// Groups edits by path in first-seen order, keeping each group's edits in original order.
+fn group_edits_by_path(edits: Vec<PatchEdit>) -> Vec<(String, Vec<(usize, PatchEdit)>)> {
+    let mut groups: Vec<(String, Vec<(usize, PatchEdit)>)> = Vec::new();
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+    for (index, edit) in edits.into_iter().enumerate() {
+        if let Some(&group) = by_path.get(&edit.path) {
+            groups[group].1.push((index, edit));
+        } else {
+            let group = groups.len();
+            by_path.insert(edit.path.clone(), group);
+            groups.push((edit.path.clone(), vec![(index, edit)]));
+        }
+    }
+    groups
+}
+
 /// What a best-effort batch did, one file at a time: the files it changed, merged into one
 /// reply, and why each refused file was left as it was.
 pub(super) async fn patch_each_file(
@@ -253,13 +279,7 @@ pub(super) async fn patch_each_file(
     refused_files: Vec<PatchProblem>,
     fsync: bool,
 ) -> Result<(PatchReply, Vec<PatchProblem>), WorkspaceFailure> {
-    let mut groups: Vec<(String, Vec<(usize, PatchEdit)>)> = Vec::new();
-    for (index, edit) in edits.into_iter().enumerate() {
-        match groups.iter_mut().find(|(path, _)| *path == edit.path) {
-            Some((_, group)) => group.push((index, edit)),
-            None => groups.push((edit.path.clone(), vec![(index, edit)])),
-        }
-    }
+    let groups = group_edits_by_path(edits);
     let mut merged = PatchReply::default();
     let mut failed = refused_files;
     for (path, group) in groups {
@@ -351,5 +371,116 @@ pub(super) async fn fresh_digests(
                 .collect(),
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::engine::general_purpose::STANDARD;
+    use sw_compute::workspace_fs::{AfterDigest, BeforeSnapshot, EditOp, PatchReply};
+
+    use super::*;
+    use crate::step::SnapshotAt;
+
+    fn edit(path: &str) -> PatchEdit {
+        PatchEdit {
+            path: path.to_owned(),
+            expected_sha256: None,
+            op: EditOp::DeleteFile,
+        }
+    }
+
+    #[test]
+    fn patch_snapshot_preserves_touched_order_and_first_match_for_many_files() {
+        let count = 512usize;
+        let touched: Vec<String> = (0..count).map(|i| format!("dir/{i:04}.txt")).collect();
+        let mut before_snapshots = Vec::new();
+        let mut after_digests = Vec::new();
+        for (i, path) in touched.iter().enumerate() {
+            before_snapshots.push(BeforeSnapshot {
+                path: path.clone(),
+                existed: true,
+                sha256: None,
+                mode: Some(0o644),
+                content: Some(format!("before-{i}").into_bytes()),
+                omitted: false,
+            });
+            after_digests.push(AfterDigest {
+                path: path.clone(),
+                exists: true,
+                sha256: Some(format!("after-{i}")),
+            });
+        }
+        before_snapshots.push(BeforeSnapshot {
+            path: touched[0].clone(),
+            existed: true,
+            sha256: None,
+            mode: Some(0o600),
+            content: Some(b"duplicate".to_vec()),
+            omitted: false,
+        });
+        after_digests.push(AfterDigest {
+            path: touched[0].clone(),
+            exists: true,
+            sha256: Some("duplicate".into()),
+        });
+        let reply = PatchReply {
+            applied: true,
+            touched: touched.clone(),
+            before_snapshots,
+            after_digests,
+            error: None,
+        };
+        let snapshot = patch_snapshot("ws", "repo", &reply);
+        assert_eq!(snapshot.at, SnapshotAt::Complete);
+        assert_eq!(snapshot.files.len(), count);
+        for (i, file) in snapshot.files.iter().enumerate() {
+            assert_eq!(file.path, touched[i]);
+            let decoded = file
+                .content
+                .as_deref()
+                .map(|content| STANDARD.decode(content).expect("base64"));
+            assert_eq!(decoded, Some(format!("before-{i}").into_bytes()));
+            assert_eq!(file.sha256_after, Some(format!("after-{i}")));
+            assert_eq!(file.mode, Some(0o644));
+        }
+    }
+
+    #[test]
+    fn grouping_edits_deduplicates_paths_and_preserves_first_seen_order() {
+        let count = 512usize;
+        let mut edits: Vec<PatchEdit> = (0..count)
+            .map(|i| edit(&format!("dir/{i:04}.txt")))
+            .collect();
+        for i in (0..count).step_by(3) {
+            edits.push(edit(&format!("dir/{i:04}.txt")));
+        }
+        for i in (0..count).step_by(5).rev() {
+            edits.push(edit(&format!("dir/{i:04}.txt")));
+        }
+        let expected_total = edits.len();
+        let groups = group_edits_by_path(edits);
+        let expected_paths: Vec<String> = (0..count).map(|i| format!("dir/{i:04}.txt")).collect();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            expected_paths
+        );
+        for (i, (path, group)) in groups.iter().enumerate() {
+            assert_eq!(path, &expected_paths[i]);
+            let indices: Vec<usize> = group.iter().map(|(index, _)| *index).collect();
+            let mut deduplicated = indices.clone();
+            deduplicated.sort_unstable();
+            deduplicated.dedup();
+            assert_eq!(
+                indices, deduplicated,
+                "group {i} keeps original edit order without duplicates"
+            );
+            assert!(group.iter().all(|(_, edit)| edit.path == *path));
+        }
+        let total: usize = groups.iter().map(|(_, group)| group.len()).sum();
+        assert_eq!(total, expected_total);
     }
 }

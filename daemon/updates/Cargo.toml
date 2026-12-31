@@ -14,14 +14,12 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sw-compose = { path = "../../core/compose" }
 sw-compute = { path = "../../core/compute" }
 sw-config = { path = "../../core/config" }
 sw-core = { path = "../../core/driver" }
 sw-digest = { path = "../../core/digest" }
 sw-federation = { path = "../federation" }
 sw-kernel = { path = "../../core/kernel" }
-sw-kernel-types = { path = "../../core/kernel-types" }
 sw-names = { path = "../../core/names" }
 sw-store = { path = "../../core/store" }
 thiserror.workspace = true

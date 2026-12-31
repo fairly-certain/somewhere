@@ -77,7 +77,6 @@ sw-family-workspace = { path = "../../families/workspace" }
 sw-federation = { path = "../../daemon/federation" }
 sw-federation-iroh = { path = "../../daemon/federation-iroh", optional = true }
 sw-kernel = { path = "../../core/kernel" }
-sw-kernel-types = { path = "../../core/kernel-types" }
 sw-names = { path = "../../core/names" }
 sw-provider-fake = { path = "../../testing/provider-fake", optional = true }
 sw-provider-apple = { path = "../../providers/compute/apple" }

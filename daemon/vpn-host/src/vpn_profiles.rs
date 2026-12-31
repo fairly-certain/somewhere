@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sw_compute::Clock;
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 use sw_vpn_types::{
     LiveProfileStatus, NetdClient, ProfileConnectRequest, ProfileUpsertRequest, StoredProfileRow,
     VpnDriver, VpnMfaMode, VpnProfileStore, VpnRoutingMode, parse_ovpn_config,
@@ -35,7 +35,7 @@ pub struct HostVpnProfileStore {
     pub(crate) declarative_profiles: Vec<StoredConfigProfile>,
     pub(crate) allow_host_root_socket: bool,
     write_lock: Mutex<()>,
-    connect_owners: Arc<Mutex<BTreeMap<String, sw_kernel::OperationId>>>,
+    connect_owners: Arc<Mutex<BTreeMap<String, sw_kernel_types::OperationId>>>,
     connect_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     connect_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     pub(crate) local_watchdog: Arc<local::LocalWatchdogState>,
@@ -507,7 +507,7 @@ impl VpnProfileStore for HostVpnProfileStore {
 
     fn connect_for(
         self: Arc<Self>,
-        operation: sw_kernel::OperationId,
+        operation: sw_kernel_types::OperationId,
         req: ProfileConnectRequest,
     ) -> EffectFuture<'static, Result<(StoredProfileRow, Vec<StoredProfileRow>), String>> {
         Box::pin(async move {
@@ -533,8 +533,8 @@ impl VpnProfileStore for HostVpnProfileStore {
 
     fn connect_settled(
         self: Arc<Self>,
-        operation: sw_kernel::OperationId,
-        state: sw_kernel::TerminalKind,
+        operation: sw_kernel_types::OperationId,
+        state: sw_kernel_types::TerminalKind,
     ) {
         if let Some(runtime) = self.connect_runtime.get() {
             let store = self.clone();

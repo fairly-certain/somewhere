@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 use sw_federation::PeerSeatCaller;
-use sw_kernel::{Code, EffectError, Principal};
+use sw_kernel_types::{Code, EffectError, Principal};
 use sw_transport::ClientDevices;
 use sw_transport::seat_crypto::NonceCache;
 use sw_transport::seat_wire::{

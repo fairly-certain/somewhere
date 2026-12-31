@@ -114,8 +114,8 @@ impl HostVpnProfileStore {
 
     pub(crate) async fn finish_connection(
         &self,
-        operation: sw_kernel::OperationId,
-        state: sw_kernel::TerminalKind,
+        operation: sw_kernel_types::OperationId,
+        state: sw_kernel_types::TerminalKind,
     ) {
         let mut owners = self.connect_owners.lock().await;
         let Some(id) = owners
@@ -126,7 +126,7 @@ impl HostVpnProfileStore {
         };
         owners.remove(&id);
         self.note_phase(&id, None);
-        if state != sw_kernel::TerminalKind::Succeeded
+        if state != sw_kernel_types::TerminalKind::Succeeded
             && self
                 .live_profile(&id)
                 .await

@@ -31,11 +31,9 @@ sw-extensions = { path = "../extensions" }
 sw-federation = { path = "../federation" }
 sw-forks = { path = "../forks" }
 sw-ingress-types = { path = "../../core/ingress-types" }
-sw-kernel = { path = "../../core/kernel" }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-names = { path = "../../core/names" }
 sw-store = { path = "../../core/store" }
-sw-transport = { path = "../transport" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
@@ -45,6 +43,7 @@ proptest.workspace = true
 sw-family-ingress = { path = "../../families/ingress" }
 sw-family-machines = { path = "../../families/machines" }
 sw-forks = { path = "../forks", features = ["test-forks"] }
+sw-kernel = { path = "../../core/kernel" }
 sw-provider-fake = { path = "../../testing/provider-fake" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

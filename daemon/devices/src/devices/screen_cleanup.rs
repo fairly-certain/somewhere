@@ -1,6 +1,6 @@
 //! Serialise viewer cleanup with new offers. A delayed peer never holds the host lock.
 use super::{Arc, Coordinator, Duration, ViewedScreenLink, locked};
-use sw_kernel::EffectError;
+use sw_kernel_types::EffectError;
 
 pub const SCREEN_CLEANUP_TIMEOUT: Duration =
     sw_federation::seat::SEAT_STOP_TIMEOUT.saturating_add(Duration::from_secs(2));

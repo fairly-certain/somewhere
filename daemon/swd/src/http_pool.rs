@@ -147,9 +147,9 @@ pub(super) fn checkin_conn(socket: &Path, mut conn: PooledConn) {
     let Some(expected) = conn.socket_id else {
         return;
     };
-    if socket_id(socket) != Some(expected) {
-        return;
-    }
+    // No stat here: checkout validates the path's current `(dev, ino)` against the
+    // connection's recorded id, so a socket rebound before check-in is still discarded
+    // before reuse.
     let now = monotonic_now();
     conn.idle_since = now;
     let mut guard = conn_pool()
@@ -172,12 +172,16 @@ pub(super) fn checkin_conn(socket: &Path, mut conn: PooledConn) {
 }
 
 pub(super) async fn dial_conn(socket: &Path) -> Result<PooledConn, std::io::Error> {
-    let before = socket_id(socket);
+    // Compare the socket's identity before and after connecting. If the path was rebound
+    // during connect, the connection belongs to the old listener, so leave its id unset and
+    // never pool it under the new inode.
+    let pre_connect = socket_id(socket);
     let stream = UnixStream::connect(socket).await?;
-    let after = socket_id(socket);
-    let id = match (before, after) {
-        (Some(b), Some(a)) if b == a => Some(b),
-        _ => None,
+    let post_connect = socket_id(socket);
+    let socket_id = if pre_connect.is_some() && pre_connect == post_connect {
+        pre_connect
+    } else {
+        None
     };
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -193,7 +197,32 @@ pub(super) async fn dial_conn(socket: &Path) -> Result<PooledConn, std::io::Erro
     Ok(PooledConn {
         sender,
         driver,
-        socket_id: id,
+        socket_id,
         idle_since: monotonic_now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pooled_connection_is_rejected_after_socket_rebind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("pool.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
+        let conn = dial_conn(&sock).await.expect("dial");
+        assert_eq!(conn.socket_id, socket_id(&sock));
+        checkin_conn(&sock, conn);
+        let conn = checkout_conn(&sock).expect("matching socket identity reuses pooled conn");
+        checkin_conn(&sock, conn);
+
+        drop(listener);
+        std::fs::remove_file(&sock).expect("unlink");
+        let _listener2 = tokio::net::UnixListener::bind(&sock).expect("rebind");
+        assert!(
+            checkout_conn(&sock).is_none(),
+            "rebound socket must invalidate pooled conn"
+        );
+    }
 }

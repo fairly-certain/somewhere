@@ -19,13 +19,11 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sw-contract = { path = "../../core/contract" }
 sw-core = { path = "../../core/driver" }
 sw-federation = { path = "../../daemon/federation" }
-sw-kernel = { path = "../../core/kernel" }
+sw-kernel-types = { path = "../../core/kernel-types" }
 sw-peer-transport = { path = "../../core/peer-transport" }
 sw-sovereign = { path = "../../core/sovereign" }
-sw-store = { path = "../../core/store" }
 sw-transport = { path = "../../daemon/transport" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
@@ -33,6 +31,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+sw-kernel = { path = "../../core/kernel" }
 noq-proto.workspace = true
 sw-client-core = { path = "../../clients/core" }
 sw-client-remote = { path = "../../clients/remote" }

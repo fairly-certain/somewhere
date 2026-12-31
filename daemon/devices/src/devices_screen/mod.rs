@@ -25,7 +25,7 @@ pub(super) mod tests_self;
 
 use serde_json::{Value, json};
 use sw_federation::PeerSeatCaller;
-use sw_kernel::{Code, EffectError, EffectFuture};
+use sw_kernel_types::{Code, EffectError, EffectFuture};
 use tokio::sync::OwnedMutexGuard;
 
 use super::devices::Coordinator;

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use sw_federation::{PeerSeatAccessRequest, PeerSeatCaller};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::seat_crypto::{self, ControllerKey, MAX_SIGNED_TIMESTAMP_AGE_S};
 use sw_transport::seat_wire::{SeatAccessRequestDismiss, SeatAccessRequestSubmit};
 

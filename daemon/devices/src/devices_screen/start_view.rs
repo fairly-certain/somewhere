@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use sw_federation::{Peer, PeerSeatAnswer};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 
 use super::super::devices::Coordinator;
 use super::super::devices::sanitize::{self, VIEWER_DIALS_HOST};

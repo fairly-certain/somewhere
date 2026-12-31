@@ -72,8 +72,8 @@ use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
 use sw_compute::{Clock, Instance, OperationContext, ProcessRunner};
 use sw_core::{Composer, StartRead};
-use sw_kernel::describe::{CliHint, Describe};
-use sw_kernel::{
+use sw_kernel_types::describe::{CliHint, Describe};
+use sw_kernel_types::{
     CapabilityDecl, CapabilityName, Code, Effect, EffectCall, EffectError, EffectFuture, Execute,
     Rate, Reason, Receipt, Recurrence, SchemaDoc, SourceBudget,
 };

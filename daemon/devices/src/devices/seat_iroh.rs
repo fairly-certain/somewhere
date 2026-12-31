@@ -7,7 +7,7 @@
 //! carrying a valid block may name no LAN or tailnet candidate at all.
 
 use serde_json::Value;
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::seat_wire::{IrohMediaEndpointsWire, validate_relay_url};
 
 use crate::devices_agent::fail;

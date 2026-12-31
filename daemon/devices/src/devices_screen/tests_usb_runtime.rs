@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use sw_federation::PeerSeatAnswer;
-use sw_kernel::Principal;
+use sw_kernel_types::Principal;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;

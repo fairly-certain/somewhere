@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sw_compute::ManualClock;
 use sw_federation::{Federation, Listener, Peer, PeerSeatCaller};
-use sw_kernel::Code;
+use sw_kernel_types::Code;
 use sw_transport::{ScreenPifsCapabilities, ScreenStartParams};
 
 use super::*;

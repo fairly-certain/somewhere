@@ -307,7 +307,7 @@ async fn a_slow_listing_is_stamped_after_it_finishes_and_coalesces_concurrent_re
 
     use jiff::SignedDuration;
     use sw_compute::ManualClock;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
 
     use super::machines::{Listed, Listing, Machines};
     use super::proxy::WebProxy;
@@ -410,7 +410,7 @@ async fn cold_cache_timeout_burst_coalesces_with_cooldown_and_no_convoy() {
     use std::sync::atomic::AtomicUsize;
 
     use sw_compute::ManualClock;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
 
     use super::machines::{Listing, Machines};
     use super::proxy::{Refusal, WebProxy};
@@ -464,7 +464,7 @@ async fn cold_cache_timeout_burst_coalesces_with_cooldown_and_no_convoy() {
 #[tokio::test(start_paused = true)]
 async fn stale_fallback_preserves_orig_at_and_enforces_60s_max_stale_age() {
     use jiff::SignedDuration;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
 
     use super::machines::{Listed, Listing, Machines};
     use super::proxy::{Refusal, WebProxy};
@@ -566,7 +566,7 @@ async fn slow_refresh_does_not_overwrite_newer_listed_cache_entry() {
 
     use jiff::SignedDuration;
     use sw_compute::ManualClock;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
 
     use super::machines::{Listed, Listing, Machines, ReadRoutes};
     use super::proxy::WebProxy;

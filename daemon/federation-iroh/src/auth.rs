@@ -19,7 +19,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, VarInt};
 use sw_federation::peers::{self, Peer, PeerIdentity, Session, Standing};
 use sw_federation::{Federation, PeerEvidence};
-use sw_kernel::{Code, Reason, Refusal};
+use sw_kernel_types::{Code, Reason, Refusal};
 use sw_transport::{ClientDevices, EnrolledClientDevice, RemoteClientEvidence};
 
 use crate::{

@@ -17,10 +17,8 @@ sw-bundle = { path = "../bundle" }
 sw-compute = { path = "../../core/compute" }
 sw-config = { path = "../../core/config" }
 sw-core = { path = "../../core/driver" }
-sw-digest = { path = "../../core/digest" }
 sw-extensions = { path = "../extensions" }
 sw-forks = { path = "../forks" }
-sw-kernel = { path = "../../core/kernel" }
 sw-kernel-types = { path = "../../core/kernel-types" }
 sw-store = { path = "../../core/store" }
 sw-vpn-types = { path = "../../core/vpn-types" }

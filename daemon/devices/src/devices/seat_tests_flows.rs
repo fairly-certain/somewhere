@@ -32,7 +32,7 @@ fn attach_client_devices(
         .expect("client devices"),
     );
     let devices: Arc<dyn sw_transport::ClientDevices> = store.clone();
-    let owner: sw_kernel::Principal = "me@studio".parse().expect("principal");
+    let owner: sw_kernel_types::Principal = "me@studio".parse().expect("principal");
     sw_transport::DeviceSeats::attach(
         coord,
         sw_transport::SeatAttachment::ClientDevices(devices, owner),

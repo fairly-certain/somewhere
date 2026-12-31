@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sw_kernel::{Code, EffectError, Reason};
+use sw_kernel_types::{Code, EffectError, Reason};
 
 use super::super::devices::Coordinator;
 use super::super::devices_agent::{ViewedScreenLink, fail, locked};

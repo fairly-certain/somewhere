@@ -6,8 +6,10 @@
 //! - [`replace`] writes a temporary sibling, syncs it, renames it over the target and syncs
 //!   the folder. A power loss leaves the old file or the new one whole, never a part.
 //! - [`create`] writes a new file and syncs it, [`create_private`] opens a new `0600` file
-//!   for a caller to stream into, and [`sync`] syncs a file someone else wrote,
-//!   such as a checkpoint export's capture.
+//!   for a caller to stream into, [`replace_private`] publishes `0600` state files through
+//!   an exclusive sibling temp file, and [`read_bounded_nofollow`] reads a bounded regular
+//!   file while refusing symlinks.
+//! - [`sync`] syncs a file someone else wrote, such as a checkpoint export's capture.
 //! - [`rename`] and [`remove`] sync the folder after the change.
 //! - [`sync_folder`] syncs a folder, which `File::sync_all` on its handle does on Linux and the
 //!   Mac without unsafe code.
@@ -18,9 +20,12 @@
 
 use std::fs::File;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::StoreError;
+
+static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The folder a path lives in: its parent, or the current folder for a bare name.
 pub(crate) fn folder_of(path: &Path) -> &Path {
@@ -120,6 +125,273 @@ pub fn create_private(path: &Path) -> Result<File, StoreError> {
     let file = options.open(path).map_err(|e| StoreError::io(path, e))?;
     Ok(file)
 }
+
+/// Atomically and durably replaces `path` with `bytes` through a fresh `0600` sibling temp file
+/// created with `O_CREAT | O_EXCL` (`create_new`), refusing an existing symlink or non-regular
+/// target. Writes all bytes, syncs the file, atomically renames it over `path`, and syncs the
+/// parent directory.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    check_private_target(path, false)?;
+    let parent = folder_of(path);
+    std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let pid = std::process::id();
+    let mut tmp = None;
+    for _ in 0..1024 {
+        let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
+        match create_private(&candidate) {
+            Ok(file) => {
+                tmp = Some((candidate, file));
+                break;
+            }
+            Err(StoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((tmp_path, file)) = tmp else {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a unique private temp file",
+            ),
+        ));
+    };
+    let mut cleanup = TempCleanup(Some(tmp_path.clone()));
+    let result = finish_private_replace(path, &tmp_path, file, bytes);
+    if result.is_ok() {
+        cleanup.0 = None;
+    }
+    result
+}
+
+/// Like [`replace_private`], staging through an explicit sibling temporary path `tmp`.
+///
+/// Used by lock-exclusive state-file publication so stale regular temp files from a prior crash
+/// are cleaned up safely while non-regular obstacles (directories, symlinks) fail closed via
+/// `create_new`.
+pub fn replace_private_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    check_private_target(path, false)?;
+    let parent = folder_of(path);
+    std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
+    let file = create_private(tmp)?;
+    let mut cleanup = TempCleanup(Some(tmp.to_path_buf()));
+    let result = finish_private_replace(path, tmp, file, bytes);
+    if result.is_ok() {
+        cleanup.0 = None;
+    }
+    result
+}
+
+/// Atomically replaces `path` with `bytes` through an explicit sibling temporary path `tmp`,
+/// permitting an existing symlink entry at `path` only after the caller has validated it is a
+/// safe contained pointer target.
+///
+/// Still refuses non-regular non-symlink obstacles (such as directories) at `path`, creates
+/// `tmp` exclusively with `O_CREAT | O_EXCL` (`0600`), syncs, atomically renames over `path`
+/// without following any symlink at `path`, and syncs the parent directory.
+pub fn replace_pointer_with_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    check_private_target(path, true)?;
+    let parent = folder_of(path);
+    std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
+    let file = create_private(tmp)?;
+    let mut cleanup = TempCleanup(Some(tmp.to_path_buf()));
+    let result = finish_private_replace(path, tmp, file, bytes);
+    if result.is_ok() {
+        cleanup.0 = None;
+    }
+    result
+}
+
+struct TempCleanup(Option<PathBuf>);
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn check_private_target(path: &Path, allow_symlink: bool) -> Result<(), StoreError> {
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state file");
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if allow_symlink {
+                Ok(())
+            } else {
+                Err(StoreError::io(
+                    path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing symlink {label}: {}", path.display()),
+                    ),
+                ))
+            }
+        }
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular {label}: {}", path.display()),
+            ),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StoreError::io(path, err)),
+    }
+}
+
+fn finish_private_replace(
+    path: &Path,
+    tmp: &Path,
+    mut file: File,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    file.write_all(bytes).map_err(|e| StoreError::io(tmp, e))?;
+    sync_file(&file, tmp)?;
+    drop(file);
+    rename(tmp, path)
+}
+
+/// Reads `path` safely with a hard upper bound of `max` bytes, returning `Ok(None)` when absent.
+///
+/// Refuses symlinks (via `symlink_metadata` and `O_NOFOLLOW`), non-regular files, concurrent
+/// file replacement (via dev/ino re-check), and files larger than `max`.
+pub fn read_bounded_nofollow(path: &Path, max: u64) -> Result<Option<Vec<u8>>, StoreError> {
+    use std::io::Read as _;
+
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state file");
+    let pre = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(StoreError::io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink {label}: {}", path.display()),
+                ),
+            ));
+        }
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(StoreError::io(path, err)),
+    };
+    if !pre.file_type().is_file() {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular {label}: {}", path.display()),
+            ),
+        ));
+    }
+    if pre.len() > max {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{label} exceeds {max} bytes: {}", path.display()),
+            ),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    if O_NOFOLLOW != 0 {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(files): bounded state-file reader opens with O_NOFOLLOW and verifies regular-file dev/ino"
+    )]
+    let file = opts.open(path).map_err(|err| StoreError::io(path, err))?;
+    let post = file.metadata().map_err(|err| StoreError::io(path, err))?;
+    if !post.file_type().is_file() || !same_file(&pre, &post) {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing changed or non-regular {label}: {}",
+                    path.display()
+                ),
+            ),
+        ));
+    }
+    if post.len() > max {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{label} exceeds {max} bytes: {}", path.display()),
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(post.len()).unwrap_or(0));
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| StoreError::io(path, err))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{label} exceeds {max} bytes: {}", path.display()),
+            ),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len() && a.file_type() == b.file_type()
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0x8000;
+
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0x20000;
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "linux"
+)))]
+const O_NOFOLLOW: i32 = 0;
 
 /// Syncs the file at `path`, which someone else wrote, and answers its size in bytes. Its
 /// name is durable only once its folder is synced.
@@ -330,6 +602,84 @@ mod report {
     }
     pub(super) fn take_next_folder_sync_error(folder: &Path) -> Option<io::Error> {
         take_matching_error(&NEXT_FOLDER_SYNC_ERRORS, folder)
+    }
+}
+
+#[cfg(test)]
+mod private_replace_tests {
+    use super::*;
+
+    #[test]
+    fn replace_private_writes_0600_atomically_without_leaking_temps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secret.conf");
+        replace_private(&path, b"first").expect("first replace");
+        assert_eq!(std::fs::read(&path).expect("read"), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        replace_private(&path, b"second").expect("second replace");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
+        let temps: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "temp files leaked: {temps:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_private_refuses_symlinks_but_pointer_replace_replaces_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"secret").expect("write target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let err = replace_private(&link, b"overwrite").expect_err("must refuse symlink");
+        assert!(err.to_string().contains("refusing symlink"), "{err}");
+        assert_eq!(std::fs::read(&target).expect("read"), b"secret");
+
+        let tmp = dir.path().join("ptr.tmp");
+        replace_pointer_with_tmp(&link, &tmp, b"next").expect("pointer replace");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("meta")
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(&link).expect("read"), b"next");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_nofollow_refuses_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"secret").expect("write");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+        let err = read_bounded_nofollow(&link, 64).expect_err("must refuse symlink");
+        assert!(err.to_string().contains("refusing symlink"), "{err}");
+        assert_eq!(
+            read_bounded_nofollow(&dir.path().join("missing"), 64).expect("missing"),
+            None
+        );
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b'x'; 129]).expect("write big");
+        let err = read_bounded_nofollow(&big, 128).expect_err("must enforce bound");
+        assert!(err.to_string().contains("exceeds 128 bytes"), "{err}");
+        assert_eq!(
+            read_bounded_nofollow(&outside, 64)
+                .expect("read")
+                .as_deref(),
+            Some(b"secret".as_slice())
+        );
     }
 }
 

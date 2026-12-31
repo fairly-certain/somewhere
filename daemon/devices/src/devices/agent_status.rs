@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use serde_json::{Value, json};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 
 use super::super::devices_agent::{ScreenCapabilities, fail};
 

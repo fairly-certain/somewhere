@@ -9,7 +9,7 @@ use jiff::SignedDuration;
 use serde_json::json;
 use sw_compute::Clock as _;
 use sw_federation::{ClientDeviceStore, PeerSeatAccessRequest, PeerSeatBackend as _};
-use sw_kernel::ContextId;
+use sw_kernel_types::ContextId;
 use sw_transport::seat_crypto;
 use sw_transport::seat_wire::{
     SeatAccessRequestSubmit, SeatAdminOp, SeatCapabilities, SeatRevokeRequest,

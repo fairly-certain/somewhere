@@ -50,7 +50,7 @@ mod tests {
     use std::sync::Arc;
 
     use sw_compute::Clock;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
     use sw_vpn_types::{ProfileUpsertRequest, VpnDriver, VpnProfileStore, VpnRoutingMode};
 
     use super::super::HostVpnProfileStore;

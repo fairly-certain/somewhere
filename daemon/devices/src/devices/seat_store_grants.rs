@@ -3,7 +3,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest as _, Sha256};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::seat_crypto;
 use sw_transport::seat_wire::SeatCapabilities;
 

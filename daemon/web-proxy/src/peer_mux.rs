@@ -7,7 +7,7 @@ use axum::body::Body;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use sw_federation::Federation;
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 
 use super::host::ParsedHost;
 use super::proxy::{MuxTarget, WebProxy};
@@ -253,14 +253,14 @@ mod tests {
         port: u16,
         instance: Option<&str>,
         generation: Option<&str>,
-        daemon: sw_kernel::DaemonIdentity,
+        daemon: sw_kernel_types::DaemonIdentity,
         now: jiff::Timestamp,
-    ) -> Result<(String, u16), sw_kernel::EffectError> {
+    ) -> Result<(String, u16), sw_kernel_types::EffectError> {
         let trimmed_instance = instance.map(str::trim).filter(|s| !s.is_empty());
         if trimmed_instance == Some(crate::observed::OBSERVED_PROVIDER) {
             if generation.is_some_and(|g| !g.trim().is_empty()) {
-                return Err(sw_kernel::EffectError::failed(
-                    sw_kernel::Reason::new("SW_INGRESS_PIN_STALE"),
+                return Err(sw_kernel_types::EffectError::failed(
+                    sw_kernel_types::Reason::new("SW_INGRESS_PIN_STALE"),
                     format!(
                         "observed endpoint {machine} does not carry a machine generation; refusing pinned tunnel request"
                     ),
@@ -268,8 +268,8 @@ mod tests {
                 ));
             }
             if port == 0 || !proxy.has_observed_port(machine, port) {
-                return Err(sw_kernel::EffectError::failed(
-                    sw_kernel::Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
+                return Err(sw_kernel_types::EffectError::failed(
+                    sw_kernel_types::Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
                     format!("observed endpoint {machine} has no attached listener on port {port}"),
                     false,
                 ));
@@ -289,8 +289,8 @@ mod tests {
                 .verify_host_tunnel_port(&lookup, resolved_port)
                 .await
                 .map_err(|msg| {
-                    sw_kernel::EffectError::failed(
-                        sw_kernel::Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
+                    sw_kernel_types::EffectError::failed(
+                        sw_kernel_types::Reason::new("SW_INGRESS_ROUTE_UNDECLARED"),
                         msg,
                         false,
                     )
@@ -374,8 +374,10 @@ mod tests {
         fn observe(
             &self,
             _query: sw_compute::InventoryQuery,
-        ) -> sw_kernel::EffectFuture<'_, Result<sw_compute::InventoryPage, sw_compute::ProviderError>>
-        {
+        ) -> sw_kernel_types::EffectFuture<
+            '_,
+            Result<sw_compute::InventoryPage, sw_compute::ProviderError>,
+        > {
             let resources = self.0.clone();
             Box::pin(async move {
                 Ok(sw_compute::InventoryPage {
@@ -390,7 +392,7 @@ mod tests {
 
     struct SingleHostdirListing(crate::machines::Listed);
     impl crate::machines::Machines for SingleHostdirListing {
-        fn list(&self) -> sw_kernel::EffectFuture<'_, crate::machines::Listing> {
+        fn list(&self) -> sw_kernel_types::EffectFuture<'_, crate::machines::Listing> {
             let m = self.0.clone();
             Box::pin(async move {
                 crate::machines::Listing {
@@ -409,7 +411,7 @@ mod tests {
         Arc<sw_family_machines::PreviewUrlSlot>,
         Arc<crate::WebProxy>,
         jiff::Timestamp,
-        sw_kernel::DaemonIdentity,
+        sw_kernel_types::DaemonIdentity,
     ) {
         use std::collections::{BTreeMap, BTreeSet};
         use sw_compute::{
@@ -417,7 +419,7 @@ mod tests {
             Persistence, Platform, ProviderKind, Resource, ResourceGeneration, ResourceId,
         };
         use sw_family_machines::{ContextOptions, DurabilityOptions, PreviewUrlSlot, Settings};
-        use sw_kernel::{DaemonId, DaemonIdentity, ProviderClass, SchemaDoc};
+        use sw_kernel_types::{DaemonId, DaemonIdentity, ProviderClass, SchemaDoc};
 
         let mut metadata = BTreeMap::new();
         metadata.insert("routes_file".into(), routes_file.display().to_string());
@@ -647,7 +649,7 @@ mod tests {
         slot: Arc<sw_family_machines::PreviewUrlSlot>,
         remote_proxy: Arc<crate::WebProxy>,
         now: jiff::Timestamp,
-        daemon: sw_kernel::DaemonIdentity,
+        daemon: sw_kernel_types::DaemonIdentity,
         target: PeerEndpointTarget,
     }
 
@@ -655,7 +657,7 @@ mod tests {
         fn resolve_peer(
             &self,
             label: &str,
-        ) -> sw_kernel::EffectFuture<'_, Option<(String, String)>> {
+        ) -> sw_kernel_types::EffectFuture<'_, Option<(String, String)>> {
             let hit = label.eq_ignore_ascii_case("actuallymaybe-linux");
             Box::pin(async move { hit.then(|| ("dmn_linux".into(), "actuallymaybe-linux".into())) })
         }
@@ -691,7 +693,7 @@ mod tests {
             port: u16,
             instance: Option<&str>,
             generation: Option<&str>,
-        ) -> sw_kernel::EffectFuture<'_, Result<crate::upstream::BoxStream, String>> {
+        ) -> sw_kernel_types::EffectFuture<'_, Result<crate::upstream::BoxStream, String>> {
             let slot = self.slot.clone();
             let remote_proxy = self.remote_proxy.clone();
             let machine = machine.to_owned();

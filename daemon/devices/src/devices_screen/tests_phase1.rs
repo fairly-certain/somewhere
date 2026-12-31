@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sw_kernel::Code;
+use sw_kernel_types::Code;
 use tokio::sync::Notify;
 
 use super::super::tests::{grant_daemon, owner_caller, test_coordinator, v2_offer};
@@ -189,7 +189,10 @@ async fn remote_stop_has_its_full_deadline_even_with_a_stuck_local_viewer() {
     );
 }
 
-async fn start_host(coord: &Coordinator, local: bool) -> Result<Value, sw_kernel::EffectError> {
+async fn start_host(
+    coord: &Coordinator,
+    local: bool,
+) -> Result<Value, sw_kernel_types::EffectError> {
     if local {
         coord
             .screen_start_impl(remote_self_params("local", None))

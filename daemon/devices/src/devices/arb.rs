@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 use sw_federation::{Peer, PeerSeatCaller};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 
 use super::{Coordinator, sanitize};
 use crate::devices_agent::{call_local_agent, fail};

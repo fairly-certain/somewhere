@@ -53,9 +53,9 @@ sw-forks = []
 sw-mobile-session = ["sw-bundle", "sw-compute", "sw-kernel-types", "sw-store"]
 sw-devices-usb = []
 sw-devices = ["sw-compute", "sw-core", "sw-devices-usb", "sw-digest", "sw-federation", "sw-kernel", "sw-kernel-types", "sw-store", "sw-transport"]
-sw-web-proxy = ["sw-bundle", "sw-compute", "sw-core", "sw-digest", "sw-extensions", "sw-family-ingress", "sw-family-machines", "sw-federation", "sw-forks", "sw-ingress-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-provider-fake", "sw-store", "sw-transport"]
-sw-vpn-host = ["sw-bundle", "sw-compute", "sw-config", "sw-core", "sw-digest", "sw-extensions", "sw-family-vpn", "sw-forks", "sw-kernel", "sw-kernel-types", "sw-store", "sw-vpn-types"]
-sw-updates = ["sw-compose", "sw-compute", "sw-config", "sw-core", "sw-digest", "sw-federation", "sw-forks", "sw-kernel", "sw-kernel-types", "sw-names", "sw-store"]
+sw-web-proxy = ["sw-bundle", "sw-compute", "sw-core", "sw-digest", "sw-extensions", "sw-family-ingress", "sw-family-machines", "sw-federation", "sw-forks", "sw-ingress-types", "sw-kernel", "sw-kernel-types", "sw-names", "sw-provider-fake", "sw-store"]
+sw-vpn-host = ["sw-bundle", "sw-compute", "sw-config", "sw-core", "sw-extensions", "sw-family-vpn", "sw-forks", "sw-kernel-types", "sw-store", "sw-vpn-types"]
+sw-updates = ["sw-compute", "sw-config", "sw-core", "sw-digest", "sw-federation", "sw-forks", "sw-kernel", "sw-names", "sw-store"]
 # The runner behind forge provider conform (K3): it hosts a kind's bundle with the module
 # host's own spawn and box, runs sw-broker as forged does, and runs the conformance suite
 # through the adapter under the pipe's faults. A binary that nothing depends on, so the suite's
@@ -128,7 +128,7 @@ sw-family-workspace = ["sw-claims", "sw-compose", "sw-compute", "sw-core", "sw-d
 sw-federation = ["sw-contract", "sw-core", "sw-kernel", "sw-peer-transport", "sw-store", "sw-transport"]
 # Opt-in sovereign iroh 1.6 carrier (Track E / W4-03): linked only by swd behind the `iroh`
 # feature, never by sw-federation, sw-client-core or somewhere-desktop.
-sw-federation-iroh = ["sw-client-core", "sw-client-remote", "sw-contract", "sw-core", "sw-federation", "sw-kernel", "sw-peer-transport", "sw-sovereign", "sw-store", "sw-transport"]
+sw-federation-iroh = ["sw-client-core", "sw-client-remote", "sw-core", "sw-federation", "sw-kernel", "sw-kernel-types", "sw-peer-transport", "sw-sovereign", "sw-transport"]
 # sw-power-loss is a development edge only: the identity through a power loss.
 sw-kernel = ["sw-digest", "sw-kernel-types", "sw-policy", "sw-power-loss", "sw-store"]
 # The kernel's pure vocabulary, contract, effect, lease and declaration types: runtime-free
@@ -187,7 +187,7 @@ sw-golden = []
 sw-harness = ["sw-client-core"]
 # Test only: the cut gates suite against the Rust swd (ported from tools/internal/gates).
 sw-gates = ["sw-client-core", "sw-contract", "sw-names", "sw-scorecard", "sw-testconn", "sw-tools-core"]
-swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-devices", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-forks", "sw-harness", "sw-ident", "sw-kernel", "sw-kernel-types", "sw-mobile-session", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-provider-hostdir", "sw-store", "sw-transport", "sw-updates", "sw-verb", "sw-vpn-host", "sw-web-proxy"]
+swd = ["sw-broker", "sw-bundle", "sw-claims", "sw-compute", "sw-conditions", "sw-config", "sw-contract", "sw-core", "sw-devices", "sw-digest", "sw-extensions", "sw-family-access", "sw-family-accounts", "sw-family-claims", "sw-family-compute", "sw-family-ingress", "sw-family-machines", "sw-family-network", "sw-family-pools", "sw-family-secrets", "sw-family-vpn", "sw-family-work", "sw-family-workspace", "sw-federation", "sw-federation-iroh", "sw-forks", "sw-harness", "sw-ident", "sw-kernel", "sw-mobile-session", "sw-names", "sw-provider-apple", "sw-provider-fake", "sw-provider-firecracker", "sw-provider-hostdir", "sw-store", "sw-transport", "sw-updates", "sw-verb", "sw-vpn-host", "sw-web-proxy"]
 # Repository tooling crates (tools/crates/*): thin, synchronous, runtime-free tools (except sw-testcloud's HTTPS server).
 sw-tools-core = ["sw-compute"]
 sw-lane = ["sw-tools-core"]

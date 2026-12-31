@@ -33,7 +33,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, Endpoint, RecvStream, SendStream};
-use sw_kernel::{Code, Reason, Refusal};
+use sw_kernel_types::{Code, Reason, Refusal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 

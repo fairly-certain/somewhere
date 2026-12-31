@@ -362,7 +362,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::json;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
     use sw_vpn_types::{GatewayVerifyOptions, VpnGatewayController};
 
     use super::*;

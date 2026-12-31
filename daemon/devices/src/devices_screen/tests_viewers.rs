@@ -4,7 +4,7 @@ use super::super::{Coordinator, ViewedScreenLink, fail, locked};
 use super::{MockSeatAgent, grant_client_devices, remote_self_params};
 use crate::devices::seat_model::PrincipalKind;
 use serde_json::json;
-use sw_kernel::Code;
+use sw_kernel_types::Code;
 
 const PEERS: [&str; 2] = ["dmn_mac", "dmn_laptop"];
 

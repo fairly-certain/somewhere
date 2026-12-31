@@ -16,7 +16,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use sha2::{Digest as _, Sha256};
 use sw_compute::Clock;
 use sw_core::DaemonSlot;
-use sw_kernel::{CapabilityName, EffectFuture, Intent, IntentKey, Principal};
+use sw_kernel_types::{CapabilityName, EffectFuture, Intent, IntentKey, Principal};
+use sw_store::constant_time_eq;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::host::{ParsedHost, strip_broad_cookie_domains};
@@ -442,17 +443,6 @@ pub(crate) fn wake_csrf_token(secret: &[u8; 32], hostname: &str, machine: &str) 
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// True when the client accepts HTML (e.g. a browser navigation rather than curl/API JSON).

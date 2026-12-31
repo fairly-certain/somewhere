@@ -17,7 +17,7 @@ use std::net::IpAddr;
 
 use serde_json::{Value, json};
 use sw_federation::PeerSeatCaller;
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 
 use super::super::devices::Coordinator;
 use super::super::devices::sanitize;

@@ -1014,8 +1014,10 @@ Link 3 (tailscale0)
         fn run(
             &self,
             _req: ProcessRequest,
-        ) -> sw_kernel::EffectFuture<'_, Result<sw_compute::ProcessOutput, sw_compute::ProcessError>>
-        {
+        ) -> sw_kernel_types::EffectFuture<
+            '_,
+            Result<sw_compute::ProcessOutput, sw_compute::ProcessError>,
+        > {
             let stdout = self.stdout.clone().into_bytes();
             Box::pin(async move {
                 Ok(sw_compute::ProcessOutput {

@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use sw_kernel::{Code, ContextId, EffectError};
+use sw_kernel_types::{Code, ContextId, EffectError};
 use sw_transport::client_devices::{SEAT_OWNER_GRANT_PREFIX, SW_CLIENT_DEVICE_UNKNOWN};
 use sw_transport::{ClientDevices, EnrollClientDeviceRequest};
 

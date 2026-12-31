@@ -7,7 +7,7 @@ use sw_ingress_types::{
     AttachRequest, GrantRequest, HostRewrite, IngressError, IngressRuntime, ShareRequest,
     ShareScope,
 };
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 
 use super::grant::GrantManager;
 use super::ingress_runtime::WebProxyIngress;
@@ -26,7 +26,7 @@ async fn invalidate_listing_forces_immediate_observe_refresh() {
         InventoryQuery, Isolation, MachineState, Persistence, Platform, ProviderError,
         ProviderKind, Resource, ResourceGeneration, ResourceId,
     };
-    use sw_kernel::{ProviderClass, SchemaDoc};
+    use sw_kernel_types::{ProviderClass, SchemaDoc};
 
     use super::ingress_runtime::InstancesRouteReader;
     use super::machines::Instances;
@@ -69,7 +69,7 @@ async fn invalidate_listing_forces_immediate_observe_refresh() {
                     resources,
                     coverage: vec![sw_compute::PageCoverage {
                         scope: sw_compute::CoverageScope::Inventory,
-                        status: sw_kernel::CoverageStatus::Checked,
+                        status: sw_kernel_types::CoverageStatus::Checked,
                         complete: true,
                         detail: None,
                     }],

@@ -14,7 +14,7 @@ use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
 use sw_federation::Peer;
 use sw_federation::localapi::{BackendState, Status};
-use sw_kernel::EffectError;
+use sw_kernel_types::EffectError;
 use tokio::sync::Semaphore;
 
 use super::super::devices_agent::{

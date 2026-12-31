@@ -81,6 +81,21 @@ pub use maintenance::ReclaimReport;
 /// refused before anything in it is read.
 pub const APPLICATION_ID: i32 = 0x5357_4442;
 
+/// Compares two byte slices without short-circuiting on their contents.
+///
+/// Unequal lengths return early; equal-length inputs are folded with a constant-time XOR
+/// loop, with no unsafe code.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// How long a connection waits on SQLite's own lock before it reports busy.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -708,6 +723,20 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod constant_time_eq_tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn matches_only_equal_bytes() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"token", b"token"));
+        assert!(!constant_time_eq(b"token", b"tokeN"));
+        assert!(!constant_time_eq(b"token", b"token!"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
 }
 
 #[cfg(test)]

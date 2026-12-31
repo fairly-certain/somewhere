@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sw_compute::Clock as _;
-use sw_kernel::{Code, EffectError, EffectFuture, Reason};
+use sw_kernel_types::{Code, EffectError, EffectFuture, Reason};
 use sw_transport::seat_crypto;
 use sw_transport::seat_wire::{SeatAdminOp, SeatCapabilities, SeatPairRequest, SeatRedeemRequest};
 use sw_transport::{
@@ -101,7 +101,7 @@ pub(super) fn attach_faulty_devices(
         enroll_delay_ms: AtomicUsize::new(0),
     });
     let devices: Arc<dyn ClientDevices> = faulty.clone();
-    let owner: sw_kernel::Principal = "me@studio".parse().expect("principal");
+    let owner: sw_kernel_types::Principal = "me@studio".parse().expect("principal");
     coord.attach(sw_transport::SeatAttachment::ClientDevices(devices, owner));
     (store, faulty)
 }
@@ -131,7 +131,7 @@ pub(super) fn enroll_directly_with_grant(
     label: &str,
 ) -> EnrolledClientDevice {
     let contexts =
-        std::collections::BTreeSet::from([sw_kernel::ContextId::new("default").unwrap()]);
+        std::collections::BTreeSet::from([sw_kernel_types::ContextId::new("default").unwrap()]);
     store
         .enroll(EnrollClientDeviceRequest {
             device_id: None,
@@ -429,7 +429,7 @@ async fn finding1a_reconciliation_revokes_uncommitted_reenrolment_even_with_acti
 
     let (reopened, _) = coordinator(dir.path());
     let devices: Arc<dyn ClientDevices> = store.clone();
-    let owner: sw_kernel::Principal = "me@studio".parse().expect("principal");
+    let owner: sw_kernel_types::Principal = "me@studio".parse().expect("principal");
     reopened.attach(sw_transport::SeatAttachment::ClientDevices(devices, owner));
     let mut tasks = std::mem::take(&mut *crate::devices_agent::locked(
         &reopened.seat.enrolment_reconciles,

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use sw_kernel::{Code, ContextId, EffectError};
+use sw_kernel_types::{Code, ContextId, EffectError};
 use sw_transport::EnrollClientDeviceRequest;
 use sw_transport::seat_crypto::{self, ControllerKey, MAX_SIGNED_TIMESTAMP_AGE_S};
 use sw_transport::seat_wire::{

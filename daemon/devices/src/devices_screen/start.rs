@@ -2,7 +2,7 @@
 //! ID / local hostname) and federated remote peers.
 
 use serde_json::{Value, json};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::ScreenStartParams;
 
 use super::super::devices::Coordinator;

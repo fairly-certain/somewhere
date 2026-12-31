@@ -201,6 +201,11 @@ codegen-units = 1
 # perf, heaptrack and dhat runs need symbols.
 debug = "line-tables-only"
 
+# Build scripts and proc macros run on the host and never need optimisation or symbols.
+[profile.release.build-override]
+opt-level = 0
+debug = false
+
 # Dev and test builds keep line tables only, and optimise external dependencies at level 2
 # without debug info: workspace crates stay unoptimised so incremental edits link quickly,
 # backtraces still name the file and line, and SQLite/serde/proptest-heavy test loops run
@@ -245,9 +250,13 @@ debug = false
 opt-level = 3
 debug = false
 
-# Every shipped binary: sw-guestd today, forged from R2.
+# Every shipped binary: sw-guestd today, forged from R2. `strip = true` discards all debug
+# info, so `debug = false` avoids generating line tables only to throw them away. Panic stays
+# `unwind`: sw-guestd's worker catches per-call panics with `catch_unwind` to reply with an
+# internal error instead of aborting the guest agent.
 [profile.dist]
 inherits = "release"
+debug = false
 strip = true
 # The guest agent's size is budgeted: it lives inside every machine. Its two crates optimise
 # for size; after Wave 4 the stripped static musl binary measures 1,045,856 bytes (1,021 KiB)

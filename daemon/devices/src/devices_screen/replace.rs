@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sw_federation::{Peer, PeerSeatAnswer};
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::ScreenReplaceParams;
 
 use super::super::devices::Coordinator;

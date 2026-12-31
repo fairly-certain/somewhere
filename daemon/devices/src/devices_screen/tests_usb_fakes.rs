@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use sw_kernel::{Code, EffectError, EffectFuture, Principal, Reason};
+use sw_kernel_types::{Code, EffectError, EffectFuture, Principal, Reason};
 use sw_transport::{ClientDevices, EnrollClientDeviceRequest, EnrolledClientDevice};
 
 use super::super::super::devices::Coordinator;
@@ -27,7 +27,7 @@ impl FakeClientDevices {
     ) -> Self {
         let mut allowed_contexts = BTreeSet::new();
         if let Some(ctx) = context {
-            allowed_contexts.insert(sw_kernel::ContextId::new(ctx).unwrap());
+            allowed_contexts.insert(sw_kernel_types::ContextId::new(ctx).unwrap());
         }
         Self {
             device: Mutex::new(Some(EnrolledClientDevice {

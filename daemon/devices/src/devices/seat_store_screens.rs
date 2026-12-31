@@ -5,7 +5,7 @@ use crate::devices_agent::HostedScreenLink;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sw_kernel::EffectError;
+use sw_kernel_types::EffectError;
 
 /// The key of the one host record a daemon kept before a host could show several devices its
 /// screen. Still read, and removed with its session. Each record now has its own key.

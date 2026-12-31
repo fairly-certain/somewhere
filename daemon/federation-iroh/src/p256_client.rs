@@ -20,7 +20,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use sw_federation::tailnet_clients::{SpkiResolver, UnixNow, verify_client_binding};
-use sw_kernel::{Code, Reason, Refusal};
+use sw_kernel_types::{Code, Reason, Refusal};
 use sw_transport::devices_seat::SEAT_REDEEM_PATH;
 
 use crate::router::call_axum;

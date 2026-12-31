@@ -620,7 +620,7 @@ mod tests {
         IngressExposeRequest, IngressExposure, IngressRevokeRequest, IngressScope,
     };
     use sw_ingress_types::ShareScope;
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
     use tokio::sync::Notify;
 
     use super::*;

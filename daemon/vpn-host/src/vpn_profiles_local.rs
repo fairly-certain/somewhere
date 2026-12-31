@@ -1045,7 +1045,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_local_layer1_dns_ip_rejects_failed_watchdog_probe() {
-        use sw_kernel::EffectFuture;
+        use sw_kernel_types::EffectFuture;
 
         #[derive(Debug)]
         struct FixedClock;
@@ -1092,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_local_gateway_distinguishes_404_200_500_and_invalid_json() {
         use sw_compute::{HttpResponse, ProcessError, UnixHttp};
-        use sw_kernel::EffectFuture;
+        use sw_kernel_types::EffectFuture;
 
         #[derive(Debug)]
         struct FixedClock;

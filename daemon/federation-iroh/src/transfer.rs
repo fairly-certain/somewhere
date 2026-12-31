@@ -11,7 +11,7 @@ use iroh::endpoint::{Connection, ConnectionError};
 use sw_federation::client::CLAIM_HEADER;
 use sw_federation::transfer::reason as transfer_reason;
 use sw_federation::{PeerTransferHttpRequest, PeerTransferHttpResponse, PeerTransferTransport};
-use sw_kernel::{Code, EffectError, EffectFuture, Reason};
+use sw_kernel_types::{Code, EffectError, EffectFuture, Reason};
 use sw_peer_transport::{
     PeerIdentity, PeerRequest, PeerResponse, PeerStream, PeerTransport, RawIo,
 };

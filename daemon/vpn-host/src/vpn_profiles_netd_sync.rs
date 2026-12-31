@@ -541,7 +541,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use sw_compute::{Clock, HttpRequest, HttpResponse, ProcessError, UnixHttp};
-    use sw_kernel::EffectFuture;
+    use sw_kernel_types::EffectFuture;
     use sw_vpn_types::{
         NETD_PROTOCOL, NetdClient, NetdProfileMeta, NetdProfileStatus, NetdStatus,
         ProfileConnectRequest, VpnDriver,

@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use serde_json::{Map, Value, json};
 use sw_federation::Peer;
-use sw_kernel::{Code, EffectError};
+use sw_kernel_types::{Code, EffectError};
 use sw_transport::{ScreenPifsCapabilities, ScreenVideoChromaCapabilities};
 
 use crate::devices_agent::{fail, generate_session_id};

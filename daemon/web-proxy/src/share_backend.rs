@@ -15,7 +15,7 @@ use sw_bundle::ingress_role::{
 use sw_compute::{ProcessRequest, ProcessRunner};
 use sw_extensions::Roles;
 use sw_ingress_types::IngressError;
-use sw_kernel::EffectFuture;
+use sw_kernel_types::EffectFuture;
 
 const MIN_TAILSCALE_HTTPS_PORT: u16 = 8443;
 const MAX_TAILSCALE_HTTPS_PORT: u16 = 8499;
