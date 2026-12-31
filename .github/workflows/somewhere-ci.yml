@@ -52,7 +52,7 @@ jobs:
     runs-on: coreload-fast-2core-4thread-8gb
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
@@ -62,7 +62,7 @@ jobs:
           # setup-go caches GOMODCACHE and GOCACHE into the base-branch cache readable by PRs.
           cache: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: mold@2.42.1
           fallback: none
@@ -81,12 +81,12 @@ jobs:
     runs-on: coreload-lite-4vcpu-8gb
     timeout-minutes: 3
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
       # Pinned by commit: zizmor requires it for actions outside actions/*.
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: mold@2.42.1
           fallback: none
@@ -107,7 +107,7 @@ jobs:
       code: ${{ steps.scope.outputs.code || steps.base.outputs.code }}
       mac: ${{ steps.scope.outputs.mac || steps.base.outputs.mac }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -137,7 +137,7 @@ jobs:
           cache: ${{ github.event_name != 'push' && !inputs.release_build }} # zizmor: ignore[cache-poisoning] -- disabled on tag/release_build signing runs; read-only CI otherwise
       # sw-checks reads the workspace's crates with cargo metadata and builds with mold on Linux.
       # Pinned by commit: zizmor requires it for actions outside actions/*.
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         if: steps.base.outputs.base != ''
         with:
           tool: mold@2.42.1
@@ -162,7 +162,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends zsh shellcheck
           command -v uvx >/dev/null || pipx install uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Documentation links and spelling
@@ -183,7 +183,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap dnsmasq-base mold musl-tools zsh
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
@@ -290,7 +290,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap mold musl-tools ripgrep zsh
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -310,7 +310,7 @@ jobs:
           shim_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/mbx/bin"
           test -x "${shim_dir}/cargo"
           echo "${shim_dir}" >> "${GITHUB_PATH}"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
@@ -326,7 +326,7 @@ jobs:
         run: |
           echo "cargo-deny=$(sed -n 's/^CARGO_DENY_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
           echo "cargo-nextest=$(sed -n 's/^NEXTEST_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }},cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
           fallback: none
@@ -369,7 +369,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap mold
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -390,7 +390,7 @@ jobs:
       - name: Read the cargo-nextest pin
         id: pins
         run: echo "cargo-nextest=$(sed -n 's/^NEXTEST_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-nextest@${{ steps.pins.outputs.cargo-nextest }}
           fallback: none
@@ -423,7 +423,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap mold
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -486,11 +486,11 @@ jobs:
     timeout-minutes: 20
     steps:
       # mold alone, as a checksummed binary: apt takes about 19 s, most of it package lists.
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: mold@2.42.1
           fallback: none
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -525,7 +525,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap mold musl-tools ripgrep zsh
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Pinned by commit: zizmor requires it for actions outside actions/*.
@@ -558,11 +558,11 @@ jobs:
     timeout-minutes: 50
     steps:
       # mold alone, as a checksummed binary: apt takes about 19 s, most of it package lists.
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: mold@2.42.1
           fallback: none
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
@@ -617,7 +617,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends mold zsh
           command -v uvx >/dev/null || pipx install uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
