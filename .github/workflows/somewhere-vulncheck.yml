@@ -17,7 +17,7 @@ jobs:
   govulncheck:
     runs-on: coreload-fast-2core-4thread-8gb
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7

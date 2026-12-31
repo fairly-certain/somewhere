@@ -26,14 +26,14 @@ jobs:
     runs-on: coreload-fast-2core-4thread-8gb
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Read the pinned cargo-deny version
         id: pins
         run: |
           echo "cargo-deny=$(sed -n 's/^CARGO_DENY_VERSION ?= //p' Makefile)" >> "${GITHUB_OUTPUT}"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny@${{ steps.pins.outputs.cargo-deny }}
           fallback: none
