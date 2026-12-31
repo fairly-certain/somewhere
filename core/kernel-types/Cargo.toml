@@ -15,7 +15,7 @@ fuzz = []
 faults = []
 
 [dependencies]
-sw-digest = { path = "../../core/digest" }
+sw-digest = { path = "../../core/digest", features = ["json"] }
 sw-ident = { path = "../ident" }
 jiff.workspace = true
 jsonschema.workspace = true

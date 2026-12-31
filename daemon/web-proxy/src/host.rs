@@ -22,7 +22,7 @@ const HOP_BY_HOP: [&str; 9] = [
 ];
 
 /// Whether a request asks to upgrade its connection, as a WebSocket does.
-pub(crate) fn upgrading(headers: &HeaderMap) -> bool {
+pub fn upgrading(headers: &HeaderMap) -> bool {
     headers.contains_key(header::UPGRADE)
         && headers
             .get_all(header::CONNECTION)
@@ -34,7 +34,7 @@ pub(crate) fn upgrading(headers: &HeaderMap) -> bool {
 
 /// Removes the hop-by-hop headers and the ones `Connection` names. An upgrade keeps
 /// `Connection: upgrade` and its `Upgrade` header, which the guest must see.
-pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, upgrade: bool) {
+pub fn strip_hop_by_hop(headers: &mut HeaderMap, upgrade: bool) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -439,6 +439,39 @@ mod tests {
         assert_eq!(parse_mux_host("-bad--int-9327.sw.localhost:7480"), None);
         assert_eq!(parse_mux_host("web---bad.sw.localhost:7480"), None);
         assert_eq!(parse_mux_host("web--a.b.c.d.sw.localhost:7480"), None);
+    }
+
+    #[test]
+    fn hop_by_hop_and_connection_named_headers_are_stripped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-custom"),
+        );
+        headers.insert("x-custom", HeaderValue::from_static("secret"));
+        headers.insert(header::TE, HeaderValue::from_static("trailers"));
+        headers.insert(header::HOST, HeaderValue::from_static("int-1.sw.localhost"));
+        strip_hop_by_hop(&mut headers, false);
+        assert!(!headers.contains_key("x-custom"));
+        assert!(!headers.contains_key(header::TE));
+        assert!(!headers.contains_key(header::CONNECTION));
+        assert!(headers.contains_key(header::HOST));
+    }
+
+    #[test]
+    fn upgrade_preserves_connection_and_upgrade_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("Upgrade, x-custom"),
+        );
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert("x-custom", HeaderValue::from_static("drop"));
+        assert!(upgrading(&headers));
+        strip_hop_by_hop(&mut headers, true);
+        assert_eq!(headers.get(header::CONNECTION).unwrap(), "upgrade");
+        assert_eq!(headers.get(header::UPGRADE).unwrap(), "websocket");
+        assert!(!headers.contains_key("x-custom"));
     }
 
     #[test]

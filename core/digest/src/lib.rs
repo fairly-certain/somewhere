@@ -95,6 +95,115 @@ pub fn digest<K: DigestKind>(text: &str) -> Result<Digest<K>, CanonicalError> {
     Ok(Digest::of_canonical(canonicalize(text)?.as_bytes()))
 }
 
+/// The [`Digest`] of a `serde_json::Value`: SHA-256 over its RFC 8785 canonical form,
+/// streamed into the hasher without serialising the value to a JSON text first.
+///
+/// The canonical bytes and refusals match [`digest`] on the value's serialised text:
+/// members sort by their names' UTF-16 code units, strings take minimal escapes, numbers
+/// are IEEE 754 doubles in ECMAScript's shortest round-trip form, and nesting deeper than
+/// 1000 is refused.
+#[cfg(any(test, feature = "json"))]
+pub fn digest_value<K: DigestKind>(value: &serde_json::Value) -> Result<Digest<K>, CanonicalError> {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+    let mut hasher = Sha256::new();
+    write_value(value, &mut hasher, 0)?;
+    let bytes: [u8; 32] = hasher.finalize().into();
+    Ok(Digest {
+        bytes,
+        kind: PhantomData,
+    })
+}
+
+#[cfg(any(test, feature = "json"))]
+const MAX_DEPTH: usize = 1000;
+
+#[cfg(any(test, feature = "json"))]
+fn write_value(
+    value: &serde_json::Value,
+    out: &mut Sha256,
+    depth: usize,
+) -> Result<(), CanonicalError> {
+    if depth > MAX_DEPTH {
+        return Err(CanonicalError::TooDeep { at: 0 });
+    }
+    match value {
+        serde_json::Value::Null => {
+            out.update(b"null");
+        }
+        serde_json::Value::Bool(true) => {
+            out.update(b"true");
+        }
+        serde_json::Value::Bool(false) => {
+            out.update(b"false");
+        }
+        serde_json::Value::Number(number) => {
+            let text = number.to_string();
+            let x = match text.parse::<f64>() {
+                Ok(x) if x.is_finite() => x,
+                _ => return Err(CanonicalError::NotFinite { text }),
+            };
+            out.update(format_number(x)?.as_bytes());
+        }
+        serde_json::Value::String(text) => write_string(text, out),
+        serde_json::Value::Array(items) => {
+            out.update(b"[");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.update(b",");
+                }
+                write_value(item, out, depth + 1)?;
+            }
+            out.update(b"]");
+        }
+        serde_json::Value::Object(members) => {
+            // Members sort by their names' UTF-16 code units (RFC 8785 section 3.2.3).
+            let mut sorted: Vec<(Vec<u16>, &str, &serde_json::Value)> = members
+                .iter()
+                .map(|(name, value)| (name.encode_utf16().collect(), name.as_str(), value))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            out.update(b"{");
+            for (i, (_, name, value)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.update(b",");
+                }
+                write_string(name, out);
+                out.update(b":");
+                write_value(value, out, depth + 1)?;
+            }
+            out.update(b"}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "json"))]
+fn write_string(s: &str, out: &mut Sha256) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.update(b"\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.update(b"\\\""),
+            '\\' => out.update(b"\\\\"),
+            '\u{8}' => out.update(b"\\b"),
+            '\u{c}' => out.update(b"\\f"),
+            '\n' => out.update(b"\\n"),
+            '\r' => out.update(b"\\r"),
+            '\t' => out.update(b"\\t"),
+            c if u32::from(c) < 0x20 => {
+                let byte = u32::from(c) as usize;
+                out.update(b"\\u00");
+                out.update([HEX[byte >> 4], HEX[byte & 15]]);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.update(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.update(b"\"");
+}
+
 /// The 32-byte SHA-256 digest of raw `bytes`.
 #[must_use]
 pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -273,5 +382,81 @@ mod tests {
         let a = digest::<Fold>(r#"{"b":[1,2],"a":"x"}"#).unwrap();
         let b = digest::<Fold>(" { \"a\" : \"x\" , \"b\" : [ 1.0 , 2e0 ] } ").unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn digest_value_matches_digest_of_serialised_text_byte_for_byte() {
+        use serde_json::{Value, json};
+
+        let mut values: Vec<Value> = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            json!([]),
+            json!({}),
+            json!([
+                1,
+                -1,
+                0,
+                1.0,
+                1.5,
+                -0.0,
+                1e21,
+                1e-7,
+                0.000001,
+                5e-324,
+                f64::MAX
+            ]),
+            json!({"b": [1, 2], "a": "x", "nested": {"z": null, "y": true, "x": false}}),
+            json!({"arguments": {"machine": "local/int-1", "force": false}, "capability": "machine.start.v1"}),
+            // UTF-16 code unit order differs from scalar/UTF-8 order here: the emoji's
+            // surrogate starts with 0xD83D, before U+E000.
+            json!({"a": 1, "\u{e000}": 2, "😀": 3}),
+            json!({"é": "héllo", "😀": "😀", "escapes": "\"\\/\u{8}\u{c}\n\r\t"}),
+            json!({"control": "\u{0}\u{1f}\u{7f}", "line": "a\u{2028}b", "tab": "\t"}),
+            json!({"array": [{"b": [1, {"z": "last", "a": "first"}]}, "x", null, false]}),
+            json!({"empty_object": {}, "empty_array": [], "zero": 0, "neg_zero": -0.0}),
+            json!({"big_u64": u64::MAX, "min_i64": i64::MIN, "max_i64": i64::MAX}),
+        ];
+        // Exactly at the nesting limit: 1000 arrays around null.
+        let mut at_limit = Value::Null;
+        for _ in 0..1000 {
+            at_limit = Value::Array(vec![at_limit]);
+        }
+        values.push(at_limit);
+
+        for value in values {
+            let text = serde_json::to_string(&value).unwrap();
+            let by_value = digest_value::<Payload>(&value).unwrap();
+            let by_text = digest::<Payload>(&text).unwrap();
+            assert_eq!(by_value, by_text, "{text}");
+            assert_eq!(
+                digest_value::<Fold>(&value),
+                digest::<Fold>(&text),
+                "{text}"
+            );
+            assert_eq!(
+                digest_value::<Schema>(&value),
+                digest::<Schema>(&text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_value_refuses_nesting_past_the_limit_like_digest() {
+        let mut value = serde_json::Value::Null;
+        for _ in 0..=1000 {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(matches!(
+            digest_value::<Payload>(&value),
+            Err(CanonicalError::TooDeep { .. })
+        ));
+        assert!(matches!(
+            digest::<Payload>(&text),
+            Err(CanonicalError::TooDeep { .. })
+        ));
     }
 }

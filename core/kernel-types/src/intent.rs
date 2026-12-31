@@ -43,7 +43,7 @@ impl Intent {
             "capability": self.capability.as_str(),
             "arguments": self.arguments,
         });
-        sw_digest::digest::<Payload>(&payload.to_string())
+        sw_digest::digest_value::<Payload>(&payload)
     }
 }
 
@@ -97,6 +97,32 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_digest_matches_digest_of_the_serialised_payload() {
+        let intent = Intent {
+            principal: "example@mac".parse().unwrap(),
+            delegation: None,
+            parent: None,
+            key: IntentKey::new("key-1").unwrap(),
+            capability: CapabilityName::new("machine.start.v1").unwrap(),
+            arguments: json!({
+                "machine": "local/int-1",
+                "force": false,
+                "labels": {"z": "last", "a": "first"},
+                "emoji": "😀",
+            }),
+            expires: None,
+            preconditions: Vec::new(),
+            context: ContextId::default(),
+        };
+        let payload = json!({
+            "capability": intent.capability.as_str(),
+            "arguments": intent.arguments.clone(),
+        });
+        let expected = sw_digest::digest::<Payload>(&payload.to_string()).unwrap();
+        assert_eq!(intent.payload_digest().unwrap(), expected);
+    }
 
     #[test]
     fn scope_storage_key_is_injective_and_zero_migration() {

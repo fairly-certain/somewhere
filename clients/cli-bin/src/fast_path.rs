@@ -1,83 +1,26 @@
 //! Zero-clap version fast paths and lazy single-command clap tree assembly.
 
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use clap::Command;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::{Format, encode};
 use sw_client_cli_core::version;
 
-use crate::app::{build_root_shell, internal_command, version_command};
+use crate::app::build_root_shell;
+use crate::registry::{TOP_LEVEL_COMMANDS, top_level_command_for};
 
-/// Every static top-level command name and alias (verified against `build_root_command` in tests).
-pub(crate) const STATIC_TOP_LEVEL_NAMES: &[&str] = &[
-    "access",
-    "accounts",
-    "admin",
-    "agent",
-    "artifact",
-    "artifacts",
-    "attach",
-    "auth",
-    "aws",
-    "bundle",
-    "claim",
-    "completion",
-    "compute",
-    "config",
-    "connect",
-    "context",
-    "daemon",
-    "dashboard",
-    "dev",
-    "devices",
-    "doctor",
-    "down",
-    "exec",
-    "fanout",
-    "fleet",
-    "fs",
-    "gateway",
-    "generations",
-    "help",
-    "host",
-    "ingress",
-    "init",
-    "internal",
-    "logs",
-    "ls",
-    "machine",
-    "mcp",
-    "mobile",
-    "network",
-    "offload",
-    "open",
-    "operation",
-    "ownership",
-    "pipelines",
-    "pool",
-    "provider",
-    "ps",
-    "readiness",
-    "rollback",
-    "run",
-    "seat",
-    "secrets",
-    "sh",
-    "skills",
-    "ssh",
-    "status",
-    "transfer",
-    "transfers",
-    "uninstall",
-    "up",
-    "update",
-    "url",
-    "version",
-    "view",
-    "vpn",
-];
+/// Every static top-level command name and alias, derived from [`TOP_LEVEL_COMMANDS`].
+pub(crate) static STATIC_TOP_LEVEL_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut names = Vec::new();
+    names.push("help");
+    for spec in TOP_LEVEL_COMMANDS {
+        names.push(spec.name);
+        names.extend(spec.aliases.iter().copied());
+    }
+    names
+});
 
 /// Returns the canonical static binary name for clap and `--version`.
 pub(crate) fn static_bin_name(binary_name: &str) -> &'static str {
@@ -120,69 +63,15 @@ pub(crate) fn write_version(
     }
 }
 
-fn find_command_matching(commands: Vec<Command>, target: &str) -> Option<Command> {
-    commands
-        .into_iter()
-        .find(|cmd| cmd.get_name() == target || cmd.get_all_aliases().any(|alias| alias == target))
-}
-
 /// Builds a minimal root [`Command`] containing only the single targeted static subcommand,
 /// avoiding constructing the entire multicall tree on hot invocations. Returns `None` for
 /// `"help"`, `"completion"`, and unknown targets so callers fall back to `build_root_command`.
 pub(crate) fn build_root_command_for(binary_name: &str, target: &str) -> Option<Command> {
-    let single = match target {
-        "help" | "completion" => return None,
-        "version" => version_command(),
-        "internal" => internal_command(),
-        "update" => sw_client_cli_updater::update_command().hide(true),
-        "rollback" => sw_client_cli_updater::rollback_command().hide(true),
-        "dev" => sw_client_cli_workspace::dev::command()
-            .subcommand(sw_client_cli_updater::dev_push_command())
-            .subcommand(sw_client_cli_updater::dev_reset_command()),
-        "admin" => {
-            let mut admin =
-                find_command_matching(sw_client_cli_admin::plumbing_commands(), "admin")?;
-            if let Some(fleet) =
-                find_command_matching(sw_client_cli_compute::legacy_commands(), "fleet")
-            {
-                admin = admin.subcommand(fleet.hide(false));
-            }
-            admin
-                .subcommand(sw_client_cli_updater::update_command().hide(false))
-                .subcommand(sw_client_cli_updater::rollback_command().hide(false))
-        }
-        "init" => sw_client_cli_workspace::init::command(),
-        "up" => sw_client_cli_workspace::up::command(),
-        "down" => sw_client_cli_workspace::down::command(),
-        "status" | "ps" => sw_client_cli_workspace::status::command(),
-        "sh" | "ssh" => sw_client_cli_workspace::sh::command(),
-        "run" => sw_client_cli_workspace::run::command(),
-        "logs" => sw_client_cli_workspace::logs::command(),
-        "open" | "url" => sw_client_cli_workspace::open::command(),
-        "fs" => sw_client_cli_workspace::fs::command(),
-        "context" => sw_client_cli_workspace::context_cmd::command(),
-        "doctor" => sw_client_cli_workspace::doctor::command(),
-        "fanout" => sw_client_cli_workspace::fanout::command(),
-        "attach" => sw_client_cli_workspace::attach::command(),
-        "connect" => sw_client_cli_workspace::legacy::connect_command(),
-        "exec" => sw_client_cli_workspace::exec::command(),
-        "offload" => sw_client_cli_workspace::offload::command(),
-        "readiness" => sw_client_cli_workspace::legacy::readiness_command(),
-        "transfer" | "transfers" => {
-            sw_client_cli_workspace::transfer_artifacts::transfer_command().hide(true)
-        }
-        "artifacts" | "artifact" => {
-            sw_client_cli_workspace::transfer_artifacts::artifacts_command().hide(true)
-        }
-        "provider" => find_command_matching(sw_client_cli_compute::core_commands(), "provider")?,
-        "mobile" => find_command_matching(sw_client_cli_compute::plumbing_commands(), "mobile")?,
-        "machine" | "fleet" | "ls" | "compute" => {
-            find_command_matching(sw_client_cli_compute::legacy_commands(), target)?
-        }
-        "network" => find_command_matching(sw_client_cli_admin::plumbing_commands(), "network")?,
-        other => find_command_matching(sw_client_cli_admin::legacy_commands(), other)?,
-    };
-    Some(build_root_shell(binary_name).subcommand(single))
+    let spec = top_level_command_for(target)?;
+    if spec.name == "completion" {
+        return None;
+    }
+    Some(build_root_shell(binary_name).subcommand(spec.build()))
 }
 
 /// Extracts the first positional subcommand token before `--`, returning `None` if a root
@@ -327,4 +216,142 @@ pub(crate) fn try_fast_version(args: &[String]) -> Option<(String, bool)> {
     }
 
     saw_version.then_some((output.unwrap_or_default(), saw_quiet))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{STATIC_TOP_LEVEL_NAMES, build_root_command_for};
+    use crate::app::build_root_command;
+    use crate::registry::{TOP_LEVEL_COMMANDS, top_level_command_for};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CommandShape {
+        name: String,
+        visible_aliases: Vec<String>,
+        all_aliases: Vec<String>,
+        arg_ids: Vec<String>,
+        subcommands: Vec<CommandShape>,
+    }
+
+    fn sorted(mut values: Vec<String>) -> Vec<String> {
+        values.sort();
+        values
+    }
+
+    fn command_fingerprint(cmd: &clap::Command) -> CommandShape {
+        CommandShape {
+            name: cmd.get_name().to_owned(),
+            visible_aliases: sorted(cmd.get_visible_aliases().map(str::to_owned).collect()),
+            all_aliases: sorted(cmd.get_all_aliases().map(str::to_owned).collect()),
+            arg_ids: sorted(
+                cmd.get_arguments()
+                    .map(|arg| arg.get_id().as_str().to_owned())
+                    .collect(),
+            ),
+            subcommands: cmd.get_subcommands().map(command_fingerprint).collect(),
+        }
+    }
+
+    #[test]
+    fn every_root_subcommand_and_alias_is_recognised_and_built_identically_by_fast_path() {
+        let root = build_root_command("sw", Vec::new());
+        let static_names: BTreeSet<&str> = STATIC_TOP_LEVEL_NAMES.iter().copied().collect();
+        assert!(static_names.contains("help"));
+
+        for sub in root.get_subcommands() {
+            let name = sub.get_name();
+            for token in std::iter::once(name).chain(sub.get_all_aliases()) {
+                assert!(
+                    top_level_command_for(token).is_some(),
+                    "fast-path lookup missed static token {token:?}"
+                );
+                assert!(
+                    static_names.contains(token),
+                    "STATIC_TOP_LEVEL_NAMES missed static token {token:?}"
+                );
+
+                let Some(fast_root) = build_root_command_for("sw", token) else {
+                    assert_eq!(
+                        token, "completion",
+                        "unexpected fallback to full root for static token {token:?}"
+                    );
+                    continue;
+                };
+                let fast_sub = fast_root
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("fast path for {token:?} lacked {name:?}"));
+                assert_eq!(
+                    command_fingerprint(sub),
+                    command_fingerprint(fast_sub),
+                    "fast path tree for {token:?} differs from root subcommand {name:?}"
+                );
+            }
+        }
+
+        assert!(build_root_command_for("sw", "help").is_none());
+        assert!(build_root_command_for("sw", "completion").is_none());
+        assert!(build_root_command_for("sw", "not-a-command").is_none());
+    }
+
+    #[test]
+    fn top_level_table_has_zero_drift_from_root_command_tree() {
+        let root = build_root_command("sw", Vec::new());
+        assert_eq!(
+            root.get_subcommands().count(),
+            TOP_LEVEL_COMMANDS.len(),
+            "root subcommand count drifted from TOP_LEVEL_COMMANDS"
+        );
+
+        let mut seen_names = BTreeSet::new();
+        for (spec, cmd) in TOP_LEVEL_COMMANDS.iter().zip(root.get_subcommands()) {
+            assert_eq!(spec.name, cmd.get_name(), "root subcommand order drifted");
+            assert!(
+                seen_names.insert(spec.name),
+                "duplicate top-level table name {:?}",
+                spec.name
+            );
+
+            let expected_aliases: BTreeSet<&str> = spec.aliases.iter().copied().collect();
+            let actual_aliases: BTreeSet<&str> = cmd.get_all_aliases().collect();
+            assert_eq!(
+                expected_aliases, actual_aliases,
+                "alias drift for top-level command {:?}",
+                spec.name
+            );
+            assert_eq!(
+                command_fingerprint(&spec.build()),
+                command_fingerprint(cmd),
+                "table builder drift for top-level command {:?}",
+                spec.name
+            );
+        }
+
+        let mut expected_static = BTreeSet::new();
+        expected_static.insert("help");
+        for spec in TOP_LEVEL_COMMANDS {
+            assert!(
+                expected_static.insert(spec.name),
+                "duplicate top-level static token {:?}",
+                spec.name
+            );
+            for alias in spec.aliases {
+                assert!(
+                    expected_static.insert(*alias),
+                    "duplicate top-level static alias {alias:?}"
+                );
+            }
+        }
+        let actual_static: BTreeSet<&str> = STATIC_TOP_LEVEL_NAMES.iter().copied().collect();
+        assert_eq!(
+            expected_static, actual_static,
+            "STATIC_TOP_LEVEL_NAMES drifted from TOP_LEVEL_COMMANDS"
+        );
+        assert_eq!(
+            STATIC_TOP_LEVEL_NAMES.len(),
+            actual_static.len(),
+            "STATIC_TOP_LEVEL_NAMES contains duplicate entries"
+        );
+    }
 }

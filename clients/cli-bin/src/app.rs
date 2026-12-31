@@ -31,6 +31,7 @@ use crate::fast_path::{
     STATIC_TOP_LEVEL_NAMES, build_root_command_for, cli_version_str,
     extract_first_subcommand_token, static_bin_name, try_fast_version, write_version,
 };
+use crate::registry::{TOP_LEVEL_COMMANDS, TopLevelDispatch, top_level_command_for};
 use crate::registry_mount::{
     collect_command_path, mount_dynamic_registry, resolve_startup_context, walk_subcommand_path,
 };
@@ -135,97 +136,14 @@ pub(crate) struct AppDeps {
 pub(crate) fn build_root_command(binary_name: &str, dynamic_commands: Vec<Command>) -> Command {
     let mut root = build_root_shell(binary_name);
 
-    for cmd in sw_client_cli_workspace::core_commands() {
-        root = root.subcommand(cmd);
-    }
-    for cmd in sw_client_cli_compute::core_commands() {
-        root = root.subcommand(cmd);
-    }
-
-    let mut compute_legacy = Vec::new();
-    let mut admin_fleet: Option<Command> = None;
-    for cmd in sw_client_cli_compute::legacy_commands() {
-        if cmd.get_name() == "fleet" {
-            admin_fleet = Some(cmd.clone().hide(false));
-        }
-        compute_legacy.push(cmd);
-    }
-
-    for mut cmd in sw_client_cli_admin::plumbing_commands() {
-        if cmd.get_name() == "admin" {
-            if let Some(fleet) = admin_fleet.take() {
-                cmd = cmd.subcommand(fleet);
-            }
-            cmd = cmd
-                .subcommand(sw_client_cli_updater::update_command().hide(false))
-                .subcommand(sw_client_cli_updater::rollback_command().hide(false));
-        }
-        root = root.subcommand(cmd);
-    }
-    for cmd in sw_client_cli_compute::plumbing_commands() {
-        root = root.subcommand(cmd);
-    }
-    for cmd in sw_client_cli_workspace::plumbing_commands() {
-        root = root.subcommand(cmd);
-    }
-
-    root = root
-        .subcommand(version_command())
-        .subcommand(completion_command())
-        .subcommand(internal_command())
-        .subcommand(sw_client_cli_updater::update_command().hide(true))
-        .subcommand(sw_client_cli_updater::rollback_command().hide(true));
-
-    for mut cmd in sw_client_cli_workspace::legacy_commands() {
-        if cmd.get_name() == "dev" {
-            cmd = cmd
-                .subcommand(sw_client_cli_updater::dev_push_command())
-                .subcommand(sw_client_cli_updater::dev_reset_command());
-        }
-        root = root.subcommand(cmd);
-    }
-    for cmd in compute_legacy {
-        root = root.subcommand(cmd);
-    }
-    for cmd in sw_client_cli_admin::legacy_commands() {
-        root = root.subcommand(cmd);
+    for spec in TOP_LEVEL_COMMANDS {
+        root = root.subcommand(spec.build());
     }
     for cmd in dynamic_commands {
         root = root.subcommand(cmd);
     }
     root
 }
-
-pub(crate) fn version_command() -> Command {
-    Command::new("version").about("Show Somewhere build and runtime identity")
-}
-
-fn completion_command() -> Command {
-    Command::new("completion")
-        .about("Generate shell completion")
-        .arg(
-            Arg::new("shell")
-                .required(true)
-                .value_name("SHELL")
-                .help("Target shell: bash, zsh, or fish"),
-        )
-}
-
-pub(crate) fn internal_command() -> Command {
-    let mut cmd = Command::new("internal")
-        .hide(true)
-        .about("Internal release verification, host role, and code generation helpers")
-        .subcommand_required(true)
-        .arg_required_else_help(true);
-    for sub in sw_client_cli_admin::internal_admin_subcommands() {
-        cmd = cmd.subcommand(sub);
-    }
-    for sub in sw_client_cli_updater::internal_updater_commands() {
-        cmd = cmd.subcommand(sub);
-    }
-    cmd
-}
-
 /// Runs a full CLI invocation and returns the process exit status.
 pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> i32 {
     if matches!(raw_args, [flag] if flag == "--version" || flag == "-V") {
@@ -256,8 +174,8 @@ pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> 
     }
 
     let pre = prescan_global_flags(&rewritten);
-    let skip_registry =
-        !deps.mount_registry || should_skip_registry_mount(&rewritten, STATIC_TOP_LEVEL_NAMES);
+    let skip_registry = !deps.mount_registry
+        || should_skip_registry_mount(&rewritten, STATIC_TOP_LEVEL_NAMES.as_slice());
 
     let (mut root, mut dynamic_map, startup_ctx) = if skip_registry {
         let cmd = extract_first_subcommand_token(&rewritten)
@@ -463,17 +381,37 @@ fn dispatch_root(
         return run_dynamic_capability(ctx, entry, leaf_matches);
     }
 
-    match cmd_name {
-        "version" => run_version(ctx),
-        "completion" => run_completion(ctx, root, sub_m),
-        "update" => run_updater_with(ctx, sub_m, home_override, sw_client_cli_updater::run_update),
-        "rollback" => run_updater_with(
+    let Some(spec) = top_level_command_for(cmd_name) else {
+        if sw_client_cli_workspace::dispatch(ctx, cmd_name, sub_m)? {
+            return Ok(());
+        }
+        if sw_client_cli_compute::dispatch(ctx, cmd_name, sub_m)? {
+            return Ok(());
+        }
+        if sw_client_cli_admin::dispatch(ctx, cmd_name, sub_m)? {
+            return Ok(());
+        }
+        let candidates = collect_subcommand_names(root);
+        return Err(unknown_command_error(
+            &ctx.opts.binary_name,
+            cmd_name,
+            &candidates,
+        ));
+    };
+
+    match spec.dispatch {
+        TopLevelDispatch::Version => run_version(ctx),
+        TopLevelDispatch::Completion => run_completion(ctx, root, sub_m),
+        TopLevelDispatch::Update => {
+            run_updater_with(ctx, sub_m, home_override, sw_client_cli_updater::run_update)
+        }
+        TopLevelDispatch::Rollback => run_updater_with(
             ctx,
             sub_m,
             home_override,
             sw_client_cli_updater::run_rollback,
         ),
-        "dev" => match sub_m.subcommand() {
+        TopLevelDispatch::Dev => match sub_m.subcommand() {
             Some(("push", s)) => {
                 run_updater_with(ctx, s, home_override, sw_client_cli_updater::run_dev_push)
             }
@@ -485,7 +423,7 @@ fn dispatch_root(
                 Ok(())
             }
         },
-        "admin" => match sub_m.subcommand() {
+        TopLevelDispatch::Admin => match sub_m.subcommand() {
             Some(("update", s)) => {
                 run_updater_with(ctx, s, home_override, sw_client_cli_updater::run_update)
             }
@@ -501,7 +439,7 @@ fn dispatch_root(
                 Ok(())
             }
         },
-        "internal" => {
+        TopLevelDispatch::Internal => {
             if sw_client_cli_admin::dispatch(ctx, "internal", sub_m)? {
                 return Ok(());
             }
@@ -518,22 +456,17 @@ fn dispatch_root(
                 "unknown internal subcommand",
             ))
         }
-        other => {
-            if sw_client_cli_workspace::dispatch(ctx, other, sub_m)? {
-                return Ok(());
-            }
-            if sw_client_cli_compute::dispatch(ctx, other, sub_m)? {
-                return Ok(());
-            }
-            if sw_client_cli_admin::dispatch(ctx, other, sub_m)? {
-                return Ok(());
-            }
-            let candidates = collect_subcommand_names(root);
-            Err(unknown_command_error(
-                &ctx.opts.binary_name,
-                other,
-                &candidates,
-            ))
+        TopLevelDispatch::Workspace => {
+            let _ = sw_client_cli_workspace::dispatch(ctx, spec.name, sub_m)?;
+            Ok(())
+        }
+        TopLevelDispatch::Compute => {
+            let _ = sw_client_cli_compute::dispatch(ctx, spec.name, sub_m)?;
+            Ok(())
+        }
+        TopLevelDispatch::AdminLeaf => {
+            let _ = sw_client_cli_admin::dispatch(ctx, spec.name, sub_m)?;
+            Ok(())
         }
     }
 }

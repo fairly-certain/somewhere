@@ -20,7 +20,7 @@ mod binding_proxy;
 mod binding_rebind;
 mod endpoints;
 pub mod grant;
-mod host;
+pub mod host;
 mod incarnation;
 mod ingress_runtime;
 mod known;

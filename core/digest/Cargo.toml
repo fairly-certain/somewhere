@@ -11,10 +11,13 @@ publish.workspace = true
 # The fuzz targets as plain functions, for the cargo-fuzz crate in fuzz/. Their seeds replay
 # in this crate's tests without the feature.
 fuzz = []
+# Digest a serde_json::Value directly, without serialising it to a JSON text first.
+json = ["dep:serde_json"]
 
 [dependencies]
 sha2.workspace = true
 thiserror.workspace = true
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde.workspace = true

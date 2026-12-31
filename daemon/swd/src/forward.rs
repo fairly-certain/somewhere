@@ -17,9 +17,10 @@ use crate::web_proxy::BoxStream;
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{self, HeaderMap};
+use hyper::header;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -29,25 +30,22 @@ use sw_family_machines::{
     ForwardReport, ForwardSpec, PeerForwardTarget, PortForwarder, UpstreamHttp,
 };
 use sw_kernel::{Code, EffectError, EffectFuture, OperationId, Reason};
+use sw_web_proxy::host::{strip_hop_by_hop, upgrading};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 const FORWARD_FAILED: Reason = Reason::new("SW_FORWARD_FAILED");
 const FORWARD_HINT_HEADER: &str = "x-somewhere-forward-hint";
-
-const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "content-length",
-];
+const MAX_FORWARD_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
 type Bindings = BTreeMap<OperationId, (SocketAddr, bool)>;
+type ForwardBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+fn full_body(bytes: Bytes) -> ForwardBody {
+    Full::new(bytes)
+        .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+        .boxed()
+}
 
 pub(crate) trait PeerTunnelDialer: Send + Sync + std::fmt::Debug {
     fn open_peer_tunnel<'a>(
@@ -112,20 +110,6 @@ impl Drop for Binding<'_> {
             bindings.remove(&self.1);
         }
     }
-}
-
-fn is_hop_by_hop(name: &str) -> bool {
-    HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
-}
-
-fn is_upgrade_request(headers: &HeaderMap) -> bool {
-    headers.contains_key(header::UPGRADE)
-        && headers
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 
 fn upstream_origin(url: &str) -> Option<String> {
@@ -236,26 +220,45 @@ fn warn_upstream_bind_hint(state: &HttpForwardState, status: StatusCode) {
 async fn proxy_http_request(
     mut req: Request<Incoming>,
     state: HttpForwardState,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<ForwardBody>, Infallible> {
     let target_url = build_target_url(&state.upstream.url, req.uri());
     let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
         Ok(m) => m,
         Err(_) => {
             return Ok(Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(b"invalid HTTP method")))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+                .body(full_body(Bytes::from_static(b"invalid HTTP method")))
+                .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))));
         }
     };
-    let upgrade = is_upgrade_request(req.headers());
+    let upgrade = upgrading(req.headers());
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
-    let in_headers = req.headers().clone();
+    let mut in_headers = req.headers().clone();
+    strip_hop_by_hop(&mut in_headers, upgrade);
+    in_headers.remove(header::HOST);
+    in_headers.remove(header::CONTENT_LENGTH);
     let body_bytes = if upgrade {
         Bytes::new()
     } else {
-        match req.into_body().collect().await {
+        match Limited::new(req.into_body(), MAX_FORWARD_REQUEST_BYTES)
+            .collect()
+            .await
+        {
             Ok(collected) => collected.to_bytes(),
-            Err(_) => Bytes::new(),
+            Err(err) => {
+                let (status, message) = if err
+                    .downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                } else {
+                    (StatusCode::BAD_REQUEST, "invalid request body")
+                };
+                return Ok(Response::builder()
+                    .status(status)
+                    .body(full_body(Bytes::from_static(message.as_bytes())))
+                    .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))));
+            }
         }
     };
 
@@ -268,17 +271,6 @@ async fn proxy_http_request(
     let mut existing_cookie: Option<String> = None;
     for (name, value) in &in_headers {
         let key = name.as_str();
-        if upgrade
-            && (key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("upgrade"))
-        {
-            if let Ok(v) = value.to_str() {
-                builder = builder.header(key, v);
-            }
-            continue;
-        }
-        if is_hop_by_hop(key) {
-            continue;
-        }
         if key.eq_ignore_ascii_case("cookie") {
             if let Ok(v) = value.to_str() {
                 existing_cookie = Some(v.to_owned());
@@ -322,46 +314,30 @@ async fn proxy_http_request(
             return Ok(Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .header(FORWARD_HINT_HEADER, hint)
-                .body(Full::new(Bytes::from(msg)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+                .body(full_body(Bytes::from(msg)))
+                .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))));
         }
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut out = Response::builder().status(status);
     let upgraded = upgrade && status == StatusCode::SWITCHING_PROTOCOLS;
     let is_gateway_unavailable =
         status == StatusCode::BAD_GATEWAY || status == StatusCode::SERVICE_UNAVAILABLE;
-    let mut has_hint_header = false;
-    let mut has_content_encoding = false;
-    let mut content_type: Option<String> = None;
-    for (name, value) in resp.headers() {
-        let key = name.as_str();
-        if upgraded
-            && (key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("upgrade"))
-        {
-            if let Ok(v) = value.to_str() {
-                out = out.header(key, v);
-            }
-            continue;
-        }
-        if is_hop_by_hop(key)
-            || key.eq_ignore_ascii_case("x-frame-options")
-            || key.eq_ignore_ascii_case("content-security-policy")
-        {
-            continue;
-        }
-        if key.eq_ignore_ascii_case(FORWARD_HINT_HEADER) {
-            has_hint_header = true;
-        } else if key.eq_ignore_ascii_case("content-encoding") {
-            has_content_encoding = true;
-        } else if key.eq_ignore_ascii_case("content-type")
-            && let Ok(v) = value.to_str()
-        {
-            content_type = Some(v.to_owned());
-        }
+    let mut resp_headers = resp.headers().clone();
+    strip_hop_by_hop(&mut resp_headers, upgraded);
+    resp_headers.remove(header::CONTENT_LENGTH);
+    resp_headers.remove("x-frame-options");
+    resp_headers.remove("content-security-policy");
+    let has_hint_header = resp_headers.contains_key(FORWARD_HINT_HEADER);
+    let has_content_encoding = resp_headers.contains_key(header::CONTENT_ENCODING);
+    let content_type = resp_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let mut out = Response::builder().status(status);
+    for (name, value) in &resp_headers {
         if let Ok(v) = value.to_str() {
-            out = out.header(key, v);
+            out = out.header(name.as_str(), v);
         }
     }
     let hint = if is_gateway_unavailable {
@@ -384,16 +360,18 @@ async fn proxy_http_request(
             }
         }));
         return Ok(out
-            .body(Full::new(Bytes::new()))
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))));
+            .body(full_body(Bytes::new()))
+            .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))));
     }
-    let mut resp_bytes = resp.bytes().await.unwrap_or_default();
-    if !has_hint_header && let Some(hint) = hint {
-        let is_plain_text = content_type
+    let rewrite_hint = hint.is_some()
+        && !has_hint_header
+        && !has_content_encoding
+        && content_type
             .as_deref()
             .is_none_or(|ct| ct.to_ascii_lowercase().starts_with("text/plain"));
-        if !has_content_encoding
-            && is_plain_text
+    let body = if rewrite_hint {
+        let mut resp_bytes = resp.bytes().await.unwrap_or_default();
+        if let Some(hint) = hint
             && let Ok(text) = std::str::from_utf8(&resp_bytes)
         {
             let mut body = text.to_owned();
@@ -405,10 +383,15 @@ async fn proxy_http_request(
             body.push('\n');
             resp_bytes = Bytes::from(body);
         }
-    }
+        full_body(resp_bytes)
+    } else {
+        let body: reqwest::Body = resp.into();
+        body.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })
+            .boxed()
+    };
     Ok(out
-        .body(Full::new(resp_bytes))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))))
+        .body(body)
+        .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))))
 }
 
 impl PortForwarder for TcpForwarder {
@@ -1417,5 +1400,204 @@ mod tests {
             let (report, ()) = tokio::join!(forward, client);
             assert_eq!(report.expect("forward report").connections, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn streams_upstream_response_body_without_buffering() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream_server = async move {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                req_buf.push(byte[0]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            stream.write_all(b"5\r\nfirst\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the client releases the second upstream chunk
+            let _ = tokio::time::timeout(Duration::from_secs(5), release_rx)
+                .await
+                .expect("upstream release timed out");
+            stream.write_all(b"6\r\nsecond\r\n0\r\n\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+        };
+
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let forwarder = TcpForwarder::new(clock.clone());
+        let upstream_url = format!("http://127.0.0.1:{upstream_port}");
+        let forward = forwarder.forward(
+            "op_01J00000000000000000000008".parse().unwrap(),
+            ForwardSpec {
+                listen_host: "127.0.0.1".into(),
+                listen_port,
+                target_host: upstream_url.clone(),
+                target_port: 30000,
+                duration: Some(jiff::SignedDuration::from_millis(800)),
+                simulator: None,
+                peer: None,
+                upstream_http: Some(UpstreamHttp {
+                    url: upstream_url,
+                    headers: BTreeMap::new(),
+                    cookie_exchange_url: None,
+                }),
+            },
+        );
+
+        let client_clock = clock.clone();
+        let client = async move {
+            let http = reqwest::Client::new();
+            let mut resp = loop {
+                match http
+                    .get(format!("http://127.0.0.1:{listen_port}/stream"))
+                    .header("Connection", "close")
+                    .send()
+                    .await
+                {
+                    Ok(r) => break r,
+                    Err(_) => {
+                        client_clock
+                            .sleep(jiff::SignedDuration::from_millis(15))
+                            .await
+                    }
+                }
+            };
+            assert_eq!(resp.status(), 200);
+            // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): the first upstream chunk arrives
+            let first = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+                .await
+                .expect("first chunk timed out")
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.as_ref(), b"first");
+            release_tx.send(()).unwrap();
+            let mut rest = Vec::new();
+            while let Some(chunk) = resp.chunk().await.unwrap() {
+                rest.extend_from_slice(&chunk);
+            }
+            assert_eq!(rest, b"second");
+        };
+
+        let (report, (), ()) = tokio::join!(forward, upstream_server, client);
+        assert_eq!(report.expect("forward report").connections, 1);
+    }
+
+    #[tokio::test]
+    async fn strips_hop_by_hop_headers_in_both_directions() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let expected_host = format!("127.0.0.1:{upstream_port}");
+        let upstream_server = async move {
+            let (stream, _) = upstream_listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let expected_host = expected_host.clone();
+                async move {
+                    assert!(req.headers().get("x-remove-me").is_none());
+                    assert!(req.headers().get("proxy-authorization").is_none());
+                    assert!(req.headers().get("keep-alive").is_none());
+                    assert_eq!(
+                        req.headers()
+                            .get(header::HOST)
+                            .and_then(|v| v.to_str().ok()),
+                        Some(expected_host.as_str())
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Connection", "x-response-hop")
+                            .header("x-response-hop", "secret")
+                            .header("Keep-Alive", "timeout=5")
+                            .header("Proxy-Authenticate", "Basic")
+                            .body(Full::new(Bytes::from_static(b"ok")))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(io, svc)
+                .await;
+        };
+
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let forwarder = TcpForwarder::new(clock.clone());
+        let upstream_url = format!("http://127.0.0.1:{upstream_port}");
+        let forward = forwarder.forward(
+            "op_01J00000000000000000000009".parse().unwrap(),
+            ForwardSpec {
+                listen_host: "127.0.0.1".into(),
+                listen_port,
+                target_host: upstream_url.clone(),
+                target_port: 30000,
+                duration: Some(jiff::SignedDuration::from_millis(600)),
+                simulator: None,
+                peer: None,
+                upstream_http: Some(UpstreamHttp {
+                    url: upstream_url,
+                    headers: BTreeMap::new(),
+                    cookie_exchange_url: None,
+                }),
+            },
+        );
+
+        let client_clock = clock.clone();
+        let client = async move {
+            let mut stream = loop {
+                match TcpStream::connect(("127.0.0.1", listen_port)).await {
+                    Ok(s) => break s,
+                    Err(_) => {
+                        client_clock
+                            .sleep(jiff::SignedDuration::from_millis(15))
+                            .await
+                    }
+                }
+            };
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{listen_port}\r\nConnection: x-remove-me, keep-alive\r\nx-remove-me: secret\r\nProxy-Authorization: Basic secret\r\nKeep-Alive: timeout=5\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let mut byte = [0u8; 1];
+            while !response.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                response.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+            assert!(head.starts_with("http/1.1 200"), "{head}");
+            assert!(
+                !head.lines().any(|line| line.starts_with("x-response-hop:")),
+                "{head}"
+            );
+            assert!(
+                !head.lines().any(|line| line.starts_with("keep-alive:")),
+                "{head}"
+            );
+            assert!(
+                !head
+                    .lines()
+                    .any(|line| line.starts_with("proxy-authenticate:")),
+                "{head}"
+            );
+        };
+
+        let (report, (), ()) = tokio::join!(forward, upstream_server, client);
+        assert_eq!(report.expect("forward report").connections, 1);
     }
 }
