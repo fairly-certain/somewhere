@@ -214,6 +214,6 @@ pub fn reload_leases(
     kernel: &mut crate::Kernel,
     connection: &rusqlite::Connection,
 ) -> Result<(), crate::error::KernelError> {
-    kernel.core.leases = crate::lease::LeaseTable::load(connection)?;
+    kernel.core.leases.reload(connection)?;
     Ok(())
 }

@@ -183,6 +183,17 @@ pub trait Catalogue: Send + Sync + fmt::Debug {
         Box::pin(async { None })
     }
 
+    /// Like [`Catalogue::remote`], forwarding an optional `hydrate_max_bytes` ceiling to the
+    /// owner when reading a remote Operation. Defaults to [`Catalogue::remote`].
+    fn remote_with_hydrate<'a>(
+        &'a self,
+        daemon: &'a Daemon,
+        id: OperationId,
+        _hydrate_max_bytes: Option<usize>,
+    ) -> RemoteFuture<'a> {
+        self.remote(daemon, id)
+    }
+
     /// The Operation `owner` admitted for `intent`'s key, parent, principal and Context, as
     /// [`Catalogue::carry`] would have carried it there, found without carrying anything:
     /// what a caller that lost the owner's answer cancels. A catalogue that carries nothing

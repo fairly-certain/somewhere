@@ -486,6 +486,24 @@ impl Execute for HangFirstThenSucceed {
     }
 }
 
+// A quiet queue can still have an effect in flight. Wait for a new committed
+// result before checking its state, even when the previous sample also succeeded.
+async fn sample(daemon: &Daemon, id: OperationId, expected: u64) -> sw_core::OperationRead {
+    let mut changes = daemon.feed().changes();
+    super::within(&format!("sample {expected} of {id}"), async {
+        loop {
+            changes.borrow_and_update();
+            let read = daemon.operation(id).await.expect("op").expect("rec");
+            if read.record.runs >= expected || read.record.settled() {
+                assert_eq!(read.record.runs, expected);
+                return read;
+            }
+            changes.changed().await.expect("driver feed");
+        }
+    })
+    .await
+}
+
 /// Phase 3 (I3): A recurring `RepeatableRead` sample that times out records a transient
 /// `SW_EFFECT_TIMEOUT` failure with zero restarts, keeps the schedule alive, succeeds on the
 /// next sample, and survives store reopen.
@@ -552,14 +570,7 @@ async fn p3_recurring_read_timeout_fails_only_sample_as_transient_and_schedules_
     // Sample 1 times out after 10 s -> transient failure, schedule stays open, zero restarts.
     clock.advance(SignedDuration::from_secs(11));
     started.daemon.tick();
-    wait_for_rest(&started.daemon).await;
-
-    let after_first = started
-        .daemon
-        .operation(id)
-        .await
-        .expect("op")
-        .expect("rec");
+    let after_first = sample(&started.daemon, id, 1).await;
     assert!(
         !after_first.record.settled(),
         "recurring read must stay alive after transient timeout"
@@ -580,14 +591,7 @@ async fn p3_recurring_read_timeout_fails_only_sample_as_transient_and_schedules_
     // Advance past the 30 s recurrence interval -> sample 2 runs and succeeds.
     clock.advance(SignedDuration::from_secs(31));
     started.daemon.tick();
-    wait_for_rest(&started.daemon).await;
-
-    let after_second = started
-        .daemon
-        .operation(id)
-        .await
-        .expect("op")
-        .expect("rec");
+    let after_second = sample(&started.daemon, id, 2).await;
     assert!(!after_second.record.settled());
     assert_eq!(after_second.record.restarts.get(), 0);
     assert_eq!(
@@ -605,7 +609,10 @@ async fn p3_recurring_read_timeout_fails_only_sample_as_transient_and_schedules_
     );
 
     started.daemon.stop();
-    let _ = started.thread.join();
+    assert_eq!(
+        started.thread.join().expect("driver stopped"),
+        sw_core::Exit::Stopped
+    );
 
     // Reopen the store and verify the recurring schedule survived cleanly.
     let composition2 = make_composition(Arc::clone(&calls), Arc::new(tokio::sync::Notify::new()));
@@ -624,18 +631,18 @@ async fn p3_recurring_read_timeout_fails_only_sample_as_transient_and_schedules_
     .expect("reopen driver");
     clock.advance(SignedDuration::from_secs(31));
     reopened.daemon.tick();
-    wait_for_rest(&reopened.daemon).await;
-    let after_reopen = reopened
-        .daemon
-        .operation(id)
-        .await
-        .expect("op")
-        .expect("rec");
+    let after_reopen = sample(&reopened.daemon, id, 3).await;
     assert!(!after_reopen.record.settled());
-    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    let third = after_reopen.record.result.as_ref().expect("third result");
+    assert_eq!(third.state, sw_kernel::TerminalKind::Succeeded);
+    assert_eq!(third.output["sample"], 3);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
     reopened.daemon.stop();
-    let _ = reopened.thread.join();
+    assert_eq!(
+        reopened.thread.join().expect("driver stopped"),
+        sw_core::Exit::Stopped
+    );
 }
 
 /// Phase 3 crash-recovery regression: a one-shot `RepeatableRead` that times out while holding a

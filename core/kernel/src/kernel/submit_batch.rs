@@ -9,7 +9,6 @@ use super::{Abort, Core, Kernel, Submitted};
 use crate::bucket::Buckets;
 use crate::error::{Code, KernelError, Refusal};
 use crate::intent::{Intent, Scope};
-use crate::lease::LeaseTable;
 use crate::reason;
 
 /// Saved lengths of in-memory transaction buffers for savepoint rollback inside an open
@@ -51,7 +50,7 @@ impl Core {
         {
             self.ephemeral_arguments.remove(&op_id);
         }
-        self.leases = LeaseTable::load(tx)?;
+        self.leases.reload(tx)?;
         self.buckets = Buckets::load(tx)?;
         Ok(())
     }

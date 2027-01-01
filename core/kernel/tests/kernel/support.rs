@@ -358,6 +358,9 @@ pub(crate) enum NextBuild {
     /// The recurring pipelines read with another output schema, which moves its recovery
     /// revision.
     ReadChanged,
+    /// The same machine kind served by the supplied instance IDs after an upgrade.
+    MachineInstances(&'static [&'static str]),
+    UnrelatedInstance,
 }
 
 /// The fake providers, shared across restarts: their ledgers are the provider's world.
@@ -431,6 +434,14 @@ impl Fakes {
             )
         };
         let mut builder = RegistryBuilder::new(27);
+        if *build == NextBuild::UnrelatedInstance {
+            builder.machine_instance("builder", "boat");
+        }
+        if let NextBuild::MachineInstances(instances) = build {
+            for id in *instances {
+                builder.machine_instance(id, "apple");
+            }
+        }
         let mut start = CapabilityDecl::new(
             name("machine.start.v1"),
             input(),

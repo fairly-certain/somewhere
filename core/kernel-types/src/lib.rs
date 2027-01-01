@@ -126,8 +126,9 @@ pub use registry::{
     ArgumentsCheck, ArgumentsCheckFn, ArgumentsFacts, ArgumentsFactsFn, ArgumentsRedact,
     ArgumentsRedactFn, AsWritten, CLEANUP_KEY, Cancelled, CapabilityDecl, ChildOnly, ChildPlan,
     ChildPlanBuilder, ChildSpec, Cleanup, CleanupPlan, Composite, DeriveFn, DeriveLease,
-    Dispatched, FollowUp, FollowUpDecl, LeaseDecl, LeaseOn, MachineNames, Pin, Planned,
-    QualifiedBulkhead, RegistryError, ResourceAt, TriggerScope, find_dispatched,
+    Dispatched, FollowUp, FollowUpDecl, LeaseDecl, LeaseOn, MachineBinding, MachineBindingFn,
+    MachineNames, Pin, Planned, QualifiedBulkhead, RegistryError, ResourceAt, TriggerScope,
+    find_dispatched,
 };
 pub use resource::{ResourceRecord, ResourceRows};
 pub use revision::{CannotPerform, HistoryOf, InterruptedHistory, Interruption, RecoveryDecl};

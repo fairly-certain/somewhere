@@ -26,7 +26,6 @@ use crate::output::OutputReader;
 use crate::plan::Planner;
 use crate::steps::{StepTimes, Steps};
 
-pub(crate) use crate::output::qualified;
 pub use sw_compose::DaemonInfo;
 
 /// One Operation as the log holds it: its record, its journal and every Decision recorded

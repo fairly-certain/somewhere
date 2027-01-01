@@ -191,7 +191,7 @@ pub(crate) fn establish(core: &Core, record: &Operation) -> Result<(), Unestabli
 /// qualifies, while the owner holds the qualified one, so the declared resource member
 /// alone misses it (F44's kind of mismatch).
 fn composite_on<'a>(core: &'a Core, record: &Operation, resource: &str) -> Option<&'a Operation> {
-    let machines = crate::pipeline::machine_names(&core.views);
+    let machines = crate::pipeline::machine_names(core);
     let mut ancestors = Vec::new();
     let mut parent = record.parent;
     while let Some(id) = parent {

@@ -1,6 +1,10 @@
 //! SQLite-backed Lease table wrapping [`sw_kernel_types::LeaseState`].
 
+mod upgrade;
+pub(crate) use upgrade::workspaces::WorkspaceNames;
+
 use jiff::{SignedDuration, Timestamp};
+use std::sync::Arc;
 use sw_store::{Full, StoreError, Txn};
 
 use sw_kernel_types::{Fence, LeaseId, LeaseState, LeaseStore, OperationId};
@@ -17,18 +21,37 @@ fn corrupt(e: impl std::error::Error + Send + Sync + 'static) -> StoreError {
     ))
 }
 
-struct TxnLeaseStore<'a, 'b>(&'a mut Txn<'b, Full>);
+// A prior build may have advanced either spelling of a machine key. Use
+// the same durable high-water mark on boot, after rollback and on a cache miss.
+fn stored_fence(
+    connection: &rusqlite::Connection,
+    kind: &str,
+    id: &str,
+    other: Option<&str>,
+) -> Result<Option<u64>, StoreError> {
+    use rusqlite::OptionalExtension;
+    let fence: Option<i64> = if let Some(other) = other {
+        connection
+            .prepare_cached("SELECT MAX(fence) FROM fences WHERE kind=?1 AND id IN (?2,?3)")?
+            .query_row((kind, id, other), |r| r.get(0))?
+    } else {
+        connection
+            .prepare_cached("SELECT fence FROM fences WHERE kind = ?1 AND id = ?2")?
+            .query_row((kind, id), |r| r.get(0))
+            .optional()?
+    };
+    Ok(fence.map(|f| u64::try_from(f).unwrap_or(0)))
+}
+
+struct TxnLeaseStore<'a, 'b>(&'a mut Txn<'b, Full>, &'a upgrade::Instances);
 
 impl LeaseStore for TxnLeaseStore<'_, '_> {
     type Error = StoreError;
 
     fn read_fence(&self, kind: &str, id: &str) -> Result<Option<u64>, StoreError> {
-        use rusqlite::OptionalExtension;
-        let mut statement = self
-            .0
-            .prepare_cached("SELECT fence FROM fences WHERE kind = ?1 AND id = ?2")?;
-        let fence: Option<i64> = statement.query_row((kind, id), |r| r.get(0)).optional()?;
-        Ok(fence.map(|f| u64::try_from(f).unwrap_or(0)))
+        let former = upgrade::previous(self.1, kind, id)
+            .or_else(|| upgrade::exact_alias(self.1, kind, id));
+        stored_fence(self.0, kind, id, former.as_deref())
     }
 
     fn write_lease(&mut self, id: LeaseId, body: &str) -> Result<(), StoreError> {
@@ -64,37 +87,45 @@ impl LeaseStore for TxnLeaseStore<'_, '_> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeaseTable {
     state: LeaseState,
+    aliases: upgrade::Aliases,
+    pub(crate) workspace_names: Arc<WorkspaceNames>,
+    instances: Arc<upgrade::Instances>,
 }
 
 impl LeaseTable {
     /// The table a store holds. Only fences for currently active Leases are loaded into
     /// memory; historical fences remain in SQLite and are queried by primary key on demand.
     pub fn load(connection: &rusqlite::Connection) -> Result<LeaseTable, StoreError> {
-        use rusqlite::OptionalExtension;
-        let mut state = LeaseState::default();
+        Self::load_bound(connection, None, &mut Vec::new())
+    }
+
+    fn load_bound(
+        connection: &rusqlite::Connection,
+        instances: Option<&Arc<upgrade::Instances>>,
+        pins: &mut Vec<(LeaseId, String, String)>,
+    ) -> Result<Self, StoreError> {
+        let mut table = Self::default();
         let mut statement = connection.prepare("SELECT body FROM leases")?;
         for body in statement.query_map([], |r| r.get::<_, String>(0))? {
-            state.load_lease_json(&body?).map_err(corrupt)?;
+            table.state.load_lease_json(&body?).map_err(corrupt)?;
         }
-        let active: std::collections::BTreeSet<(ResourceKind, String)> =
-            state.active_keys().collect();
-        if !active.is_empty() {
-            let mut fence_stmt = connection
-                .prepare_cached("SELECT fence FROM fences WHERE kind = ?1 AND id = ?2")?;
-            for (kind, id) in active {
-                let kind_str = serde_json::to_value(kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                let fence: Option<i64> = fence_stmt
-                    .query_row((kind_str.as_str(), id.as_str()), |r| r.get(0))
-                    .optional()?;
-                if let Some(fence) = fence {
-                    state.load_fence(kind, id, u64::try_from(fence).unwrap_or(0));
-                }
+        if let Some(instances) = instances.filter(|ids| !ids.is_empty()) {
+            table.bind(connection, instances, pins)?;
+        }
+        let active: std::collections::BTreeSet<_> = table.state.active_keys().collect();
+        for (kind, id) in active {
+            let kind_str = serde_json::to_value(kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let former = upgrade::previous(&table.instances, &kind_str, &id)
+                .or_else(|| upgrade::exact_alias(&table.instances, &kind_str, &id));
+            let other = former.as_deref().or_else(|| table.active_alias(kind, &id));
+            if let Some(fence) = stored_fence(connection, &kind_str, &id, other)? {
+                table.state.load_fence(kind, id, fence);
             }
         }
-        Ok(LeaseTable { state })
+        Ok(table)
     }
 
     /// Gives `request.holder` the resource until `now + ttl`, with the next fence.
@@ -105,7 +136,25 @@ impl LeaseTable {
         request: LeaseRequest,
         now: Timestamp,
     ) -> Result<Result<Held, LeaseError>, StoreError> {
-        self.state.acquire(&mut TxnLeaseStore(tx), id, request, now)
+        if let Some(error) = self.aliases.conflict(&request.resource) {
+            return Ok(Err(error));
+        }
+        let mut request = request;
+        request.resource.id = self.held_key_owned(request.resource.kind, request.resource.id);
+        let stamp = if request.under.is_none() && request.mode != Mode::CompatibleRead {
+            upgrade::identity(&self.instances, &request.resource)
+        } else {
+            None
+        };
+        let result =
+            self.state
+                .acquire(&mut TxnLeaseStore(tx, &self.instances), id, request, now)?;
+        if result.is_ok()
+            && let Some((instance, provider)) = stamp
+        {
+            upgrade::remember(tx, id, instance, provider)?;
+        }
+        Ok(result)
     }
 
     /// The effect worker's gate, run before `effect_begun`.
@@ -130,7 +179,8 @@ impl LeaseTable {
 
     /// Marks the holder as unable to act: from now on its fence is refused.
     pub fn fence(&mut self, tx: &mut Txn<'_, Full>, id: LeaseId) -> Result<(), StoreError> {
-        self.state.fence(&mut TxnLeaseStore(tx), id)
+        self.state
+            .fence(&mut TxnLeaseStore(tx, &self.instances), id)
     }
 
     /// Records that `waiter` waits for the Lease's release.
@@ -140,7 +190,8 @@ impl LeaseTable {
         id: LeaseId,
         waiter: OperationId,
     ) -> Result<(), StoreError> {
-        self.state.wait(&mut TxnLeaseStore(tx), id, waiter)
+        self.state
+            .wait(&mut TxnLeaseStore(tx, &self.instances), id, waiter)
     }
 
     /// Binds the holder's Lease to the Generation its own write moved the resource to.
@@ -150,7 +201,8 @@ impl LeaseTable {
         id: LeaseId,
         generation: u64,
     ) -> Result<(), StoreError> {
-        self.state.advance(&mut TxnLeaseStore(tx), id, generation)
+        self.state
+            .advance(&mut TxnLeaseStore(tx, &self.instances), id, generation)
     }
 
     /// Moves an unfenced Lease's expiry to `now + ttl`.
@@ -161,7 +213,8 @@ impl LeaseTable {
         now: Timestamp,
         ttl: SignedDuration,
     ) -> Result<(), StoreError> {
-        self.state.renew(&mut TxnLeaseStore(tx), id, now, ttl)
+        self.state
+            .renew(&mut TxnLeaseStore(tx, &self.instances), id, now, ttl)
     }
 
     /// Frees the resource. The holder releases its own Lease, as a clean exit does; anyone
@@ -172,7 +225,13 @@ impl LeaseTable {
         id: LeaseId,
         by: OperationId,
     ) -> Result<Result<Lease, LeaseError>, StoreError> {
-        self.state.release(&mut TxnLeaseStore(tx), id, by)
+        let result = self
+            .state
+            .release(&mut TxnLeaseStore(tx, &self.instances), id, by)?;
+        if let Ok(held) = &result {
+            self.aliases.released(held);
+        }
+        Ok(result)
     }
 
     /// The expiry sweep at `now`: an expired Lease that another Operation waits for is
@@ -182,7 +241,8 @@ impl LeaseTable {
         tx: &mut Txn<'_, Full>,
         now: Timestamp,
     ) -> Result<Vec<Fenced>, StoreError> {
-        self.state.sweep(&mut TxnLeaseStore(tx), now)
+        self.state
+            .sweep(&mut TxnLeaseStore(tx, &self.instances), now)
     }
 
     /// The Leases the expiry sweep fences at `now`, holders and sub-Leases alike.
@@ -203,12 +263,12 @@ impl LeaseTable {
 
     /// Where the resource's Lease stands at `now`.
     pub fn standing(&self, kind: ResourceKind, id: &str, now: Timestamp) -> LeaseAt<'_> {
-        self.state.standing(kind, id, now)
+        self.state.standing(kind, self.held_key(kind, id), now)
     }
 
     /// Where the sub-Lease under the owner of a resource stands at `now`.
     pub fn sub_standing(&self, kind: ResourceKind, id: &str, now: Timestamp) -> LeaseAt<'_> {
-        self.state.sub_standing(kind, id, now)
+        self.state.sub_standing(kind, self.held_key(kind, id), now)
     }
 
     /// Takes `waiter` off every Lease it waited for, as it settles.
@@ -217,7 +277,8 @@ impl LeaseTable {
         tx: &mut Txn<'_, Full>,
         waiter: OperationId,
     ) -> Result<(), StoreError> {
-        self.state.forget(&mut TxnLeaseStore(tx), waiter)
+        self.state
+            .forget(&mut TxnLeaseStore(tx, &self.instances), waiter)
     }
 
     /// Renews each unfenced Lease `holder` holds for its own length from `now`.
@@ -227,7 +288,8 @@ impl LeaseTable {
         holder: OperationId,
         now: Timestamp,
     ) -> Result<(), StoreError> {
-        self.state.renew_held(&mut TxnLeaseStore(tx), holder, now)
+        self.state
+            .renew_held(&mut TxnLeaseStore(tx, &self.instances), holder, now)
     }
 
     /// How each of `held`, the Leases an Operation records in its declarations' order,
@@ -242,7 +304,7 @@ impl LeaseTable {
 
     /// The holder of a resource, if any (not a compatible reader).
     pub fn holder(&self, kind: ResourceKind, id: &str) -> Option<&Lease> {
-        self.state.holder(kind, id)
+        self.state.holder(kind, self.held_key(kind, id))
     }
 
     /// One Lease by ID.
@@ -258,12 +320,12 @@ impl LeaseTable {
     /// Gives every Lease the next fence of its resource, as a restore does before its
     /// new incarnation acts.
     pub fn reissue(&mut self, tx: &mut Txn<'_, Full>) -> Result<usize, StoreError> {
-        self.state.reissue(&mut TxnLeaseStore(tx))
+        self.state.reissue(&mut TxnLeaseStore(tx, &self.instances))
     }
 
     /// The last fence a resource took (when currently cached for an active Lease).
     pub fn last_fence(&self, kind: ResourceKind, id: &str) -> Option<Fence> {
-        self.state.last_fence(kind, id)
+        self.state.last_fence(kind, self.held_key(kind, id))
     }
 
     /// Number of fence entries currently held in memory.

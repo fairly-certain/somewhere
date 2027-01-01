@@ -101,12 +101,59 @@ impl KeyedLatest<String, Value> {
             .get_or_init_with(|| build_subject_index(&self.rows))
     }
 
+    // Only colliding inventory IDs need separate storage slots. The prefix is
+    // reserved even when a provider's opaque ID happens to start with it.
+    fn scoped_slots(&self) -> impl Iterator<Item = (&String, &Latest<Value>)> {
+        use std::ops::Bound::{Included, Unbounded};
+        self.rows
+            .range::<str, _>((Included("::"), Unbounded))
+            .take_while(|(k, _)| k.starts_with("::"))
+    }
+
+    /// Keep a machine's storage slot and write fence stable after a sibling vanishes.
+    /// Instance IDs cannot contain ':'. Other Views use their declared key unchanged.
+    pub fn scope_row_key(&self, spec: &FoldSpec, key: &mut String, row: &Value) {
+        if spec.view != "machines" || spec.key != "/resource/id" {
+            return;
+        }
+        let Some(instance) = row.get("provider_instance").and_then(Value::as_str) else {
+            return;
+        };
+        let owner = self.get(key).map(|r| {
+            r.current
+                .get("provider_instance")
+                .and_then(Value::as_str)
+                .unwrap_or(&r.source)
+        });
+        if !key.starts_with("::")
+            && (owner == Some(instance)
+                || (owner.is_none() && self.scoped_slots().next().is_none()))
+        {
+            return;
+        }
+        let scoped = format!("::{instance}::{key}");
+        if owner.is_some() || key.starts_with("::") || self.get(&scoped).is_some() {
+            *key = scoped;
+        }
+    }
+
     fn latest_row<'a>(
         &'a self,
+        inventory: bool,
         key: &'a str,
         row: &'a Latest<Value>,
         now: Timestamp,
     ) -> (LatestRow<'a>, &'a CachedSize) {
+        // A storage slot is never a public resource ID. The source distinguishes
+        // equal keys from different instances in pages and filtered lookups.
+        let key = if inventory && key.starts_with("::") {
+            row.current
+                .pointer("/resource/id")
+                .and_then(Value::as_str)
+                .unwrap_or(key)
+        } else {
+            key
+        };
         let effective_observed = self
             .verified_at
             .get(&row.source)
@@ -154,6 +201,7 @@ impl KeyedLatest<String, Value> {
         now: Timestamp,
     ) -> Result<ViewPage, sw_digest::CanonicalError> {
         let fold = spec.digest()?;
+        let inventory = spec.view == "machines" && spec.key == "/resource/id";
         let active_filters: Vec<(&str, &str)> = arguments
             .iter()
             .filter(|(k, v)| !is_meta_view_arg(k) && !v.is_empty())
@@ -166,10 +214,16 @@ impl KeyedLatest<String, Value> {
         };
         let rows: Vec<(LatestRow<'_>, &CachedSize)> =
             if let Some((_, expected_key)) = active_filters.iter().find(|(k, _)| *k == "key") {
-                self.rows
+                // Keep direct key lookups logarithmic. Only inspect the reserved
+                // collision range for a machine key, never the entire fleet.
+                let direct = self
+                    .rows
                     .get_key_value(*expected_key)
-                    .map(|(k, row)| self.latest_row(k, row, now))
+                    .filter(|(k, _)| !inventory || !k.starts_with("::"));
+                direct
                     .into_iter()
+                    .chain(inventory.then(|| self.scoped_slots()).into_iter().flatten())
+                    .map(|(k, row)| self.latest_row(inventory, k, row, now))
                     .filter(|(row, _)| matches_all(row))
                     .collect()
             } else if let Some((_, expected_subject)) =
@@ -180,7 +234,7 @@ impl KeyedLatest<String, Value> {
                     .map(|keys| {
                         keys.iter()
                             .filter_map(|k| self.rows.get_key_value(k))
-                            .map(|(k, row)| self.latest_row(k, row, now))
+                            .map(|(k, row)| self.latest_row(inventory, k, row, now))
                             .filter(|(row, _)| matches_all(row))
                             .collect()
                     })
@@ -188,7 +242,7 @@ impl KeyedLatest<String, Value> {
             } else {
                 self.rows(now)
                     .into_iter()
-                    .map(|(key, row, _)| self.latest_row(key, row, now))
+                    .map(|(key, row, _)| self.latest_row(inventory, key, row, now))
                     .filter(|(row, _)| matches_all(row))
                     .collect()
             };

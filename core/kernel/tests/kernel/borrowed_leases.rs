@@ -177,6 +177,9 @@ fn refused(res: Result<Submitted, KernelError>) -> sw_kernel::Refusal {
     }
 }
 
+#[path = "workspace_upgrade.rs"]
+mod workspace_upgrade;
+
 /// Parent holds an exclusive write Lease on workspace `ws-alpha`; child and grandchild borrow
 /// it without deadlocking, child commits a workspace step advancing the borrowed Lease's
 /// generation, child settlement never releases parent's Lease, and parent completes cleanly.

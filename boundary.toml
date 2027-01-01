@@ -382,7 +382,7 @@ slack = 25
 "clients/core/src/fake.rs" = { limit = 1467, reason = "over 600 when the ratchet began" }
 "clients/core/src/intents.rs" = { limit = 652, reason = "over 600 when the ratchet began" }
 "testing/conformance/src/lib.rs" = { limit = 2972, reason = "moved from core/compute/src/conformance.rs; over 600 when the ratchet began" }
-"core/kernel/src/bundle.rs" = { limit = 935, reason = "over 600 when the ratchet began" }
+"core/kernel/src/bundle.rs" = { limit = 860, reason = "over 600 when the ratchet began" }
 "core/kernel/src/delegation.rs" = { limit = 846, reason = "over 600 when the ratchet began" }
 "core/kernel/src/describe.rs" = { limit = 665, reason = "over 600 when the ratchet began" }
 "core/kernel/src/entry.rs" = { limit = 755, reason = "over 600 when the ratchet began" }

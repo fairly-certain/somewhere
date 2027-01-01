@@ -347,7 +347,7 @@ pub(crate) fn scoped_borrowed_advances(
     let target: Option<(ResourceKind, String)> = if let Some(ws) = stepped_workspace {
         Some((ResourceKind::Workspace, ws.to_owned()))
     } else if let Some(decl) = core.decl_for(record) {
-        let machines = crate::pipeline::machine_names(&core.views);
+        let machines = crate::pipeline::machine_names(core);
         let mut targets: Vec<(ResourceKind, String)> = Vec::new();
         for lease_decl in &decl.leases {
             if lease_decl.mode == Mode::CompatibleRead {
@@ -356,7 +356,10 @@ pub(crate) fn scoped_borrowed_advances(
             if let Some(id) =
                 lease_decl.resource_in_context(&record.arguments, &machines, &record.context)
             {
-                let key = (lease_decl.kind, id);
+                let key = (
+                    lease_decl.kind,
+                    core.leases.held_key_owned(lease_decl.kind, id),
+                );
                 if !targets.contains(&key) {
                     targets.push(key);
                 }
@@ -370,8 +373,10 @@ pub(crate) fn scoped_borrowed_advances(
             let named =
                 crate::pipeline::resources_in(&machines, &decl, &record.arguments, &record.context);
             if let [single] = named.as_slice() {
-                let matching: Vec<(ResourceKind, String)> =
-                    targets.into_iter().filter(|(_, id)| id == single).collect();
+                let matching: Vec<(ResourceKind, String)> = targets
+                    .into_iter()
+                    .filter(|(kind, id)| id == core.leases.held_key(*kind, single))
+                    .collect();
                 if matching.len() == 1 {
                     matching.into_iter().next()
                 } else {

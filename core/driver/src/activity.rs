@@ -58,12 +58,20 @@ pub(crate) fn emit(
 /// Extracts the target machine identifier from an Operation's arguments, if any.
 pub(crate) fn target_machine_from(arguments: &Value) -> Option<String> {
     let obj = arguments.as_object()?;
+    let instance = obj
+        .get("instance")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     for key in ["machine", "target"] {
         if let Some(val) = obj
             .get(key)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
+            if let Some(id) = instance {
+                let name = val.split_once('/').map_or(val, |(_, bare)| bare);
+                return Some(format!("{id}/{name}"));
+            }
             return Some(val.to_owned());
         }
     }
@@ -72,11 +80,11 @@ pub(crate) fn target_machine_from(arguments: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        if let Some(provider) = obj
-            .get("provider")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(provider) = instance.or_else(|| {
+            obj.get("provider")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        }) {
             return Some(format!("{provider}/{name}"));
         }
         return Some(name.to_owned());
@@ -122,6 +130,13 @@ mod tests {
             target_machine_from(&json!({"workspace": {"machine": "firecracker/ws-1"}})),
             Some("firecracker/ws-1".into())
         );
+        for machine in ["dev-1", "boat/dev-1", "boat-android-emu/dev-1"] {
+            assert_eq!(
+                target_machine_from(&json!({"machine":machine, "instance":"boat-android-emu"}))
+                    .as_deref(),
+                Some("boat-android-emu/dev-1")
+            );
+        }
         assert_eq!(target_machine_from(&json!({})), None);
     }
 }

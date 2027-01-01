@@ -119,14 +119,14 @@ pub(crate) fn check_host_invoke_lease(
     if parent_writes.is_empty() {
         return Ok(());
     }
-    let machines = crate::pipeline::machine_names(&core.views);
+    let machines = crate::pipeline::machine_names(core);
     let child_writes: Vec<(ResourceKind, String)> = decl
         .leases
         .iter()
         .filter(|l| l.mode != Mode::CompatibleRead)
         .filter_map(|l| {
             l.resource_in_context(arguments, &machines, context)
-                .map(|id| (l.kind, id))
+                .map(|id| (l.kind, core.leases.held_key_owned(l.kind, id)))
         })
         .collect();
     if child_writes.is_empty() {
@@ -241,6 +241,7 @@ pub(crate) fn resource_for_lease(
     pinned_resource: Option<u64>,
 ) -> Option<ResourceRef> {
     let id = lease.resource_in_context(arguments, machines, context)?;
+    let id = core.leases.held_key_owned(lease.kind, id);
     let generation = match lease.kind {
         ResourceKind::Workspace => core.workspaces.generation(&id),
         ResourceKind::Device

@@ -14,6 +14,8 @@
 //! delegated run's fast read is charged when it is recorded on its grant, as a `Read` whose
 //! `acting` is `Sending`.
 
+use std::borrow::Cow;
+
 use jiff::Timestamp;
 use serde_json::Value;
 
@@ -40,6 +42,30 @@ pub(crate) fn checked(
             .map_err(|refused| Refusal::new(Code::Failed, refused.reason, refused.message))?;
     }
     Ok(())
+}
+
+/// Only the selector changes. The idempotence key continues to cover the
+/// caller's submitted payload even when the owner changes before a retry.
+pub(crate) fn binding(
+    core: &crate::kernel::Core,
+    decl: &crate::registry::CapabilityDecl,
+    arguments: &Value,
+) -> Result<Option<String>, Refusal> {
+    let Some(bind) = &decl.bind_machine else {
+        return Ok(None);
+    };
+    let Some(machine) = arguments.get("machine").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let bound = (bind.0)(arguments, &crate::pipeline::machine_names(core))
+        .map_err(|refused| Refusal::new(Code::Failed, refused.reason, refused.message))?;
+    Ok(bound.filter(|name| name != machine))
+}
+
+pub(crate) fn apply_binding(arguments: &mut Value, name: String) {
+    if let Some(machine) = arguments.get_mut("machine") {
+        *machine = Value::String(name);
+    }
 }
 
 impl Kernel {
@@ -75,6 +101,26 @@ impl Kernel {
         context: crate::context::ContextId,
         now: Timestamp,
     ) -> Result<(Effect, EffectClass), Refusal> {
+        self.preview_bound_in(
+            principal,
+            delegation,
+            capability,
+            &mut Cow::Borrowed(arguments),
+            context,
+            now,
+        )
+    }
+
+    /// Keep the exact selector policy considered for a read served outside an Operation.
+    pub fn preview_bound_in(
+        &self,
+        principal: &Principal,
+        delegation: Option<&Delegation>,
+        capability: &CapabilityName,
+        arguments: &mut Cow<'_, Value>,
+        context: crate::context::ContextId,
+        now: Timestamp,
+    ) -> Result<(Effect, EffectClass), Refusal> {
         let core = &self.core;
         let decl = core.registry.get(capability).ok_or_else(|| {
             Refusal::new(
@@ -95,6 +141,9 @@ impl Kernel {
             return Err(refusal);
         }
         checked(decl, arguments)?;
+        if let Some(bound) = binding(core, decl, arguments)? {
+            apply_binding(arguments.to_mut(), bound);
+        }
         if let Some(delegation) = delegation
             && delegation.proxy.is_none()
         {

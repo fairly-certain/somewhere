@@ -125,7 +125,7 @@ fn observed(core: &Core) -> HashMap<&str, Observed<'_>> {
                 continue;
             };
             seen.insert(
-                name,
+                core.leases.held_key(ResourceKind::Resource, name),
                 observed_from_row(named, &row.current, row.observed_at),
             );
         }
@@ -454,7 +454,9 @@ fn collect_entries(core: &Core) -> (Vec<LedgerEntry<'_>>, BTreeMap<String, u64>)
     }
 
     for (name, record) in core.resources.iter() {
-        if !record.unaccounted() || owned_names.contains(name) {
+        if !record.unaccounted()
+            || owned_names.contains(core.leases.held_key(ResourceKind::Resource, name))
+        {
             continue;
         }
         bump(Standing::Unaccounted);

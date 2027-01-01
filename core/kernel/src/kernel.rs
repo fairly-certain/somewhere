@@ -501,6 +501,8 @@ pub(crate) fn fold_views(
             }
             continue;
         }
+        let read_rows =
+            |rows: &[Value]| crate::views::read_rows(&decl.fold, latest, &source, at, rows);
         if let Some(update) = matched_update {
             let Some(rows) = rows_named(result, &update.rows, artifact) else {
                 continue;
@@ -508,7 +510,7 @@ pub(crate) fn fold_views(
             if let (Some(fold), Some(named)) = (resources.as_deref_mut(), &decl.resources) {
                 fold.observe(named, &rows);
             }
-            if let Ok(read) = decl.fold.read(&source, at, at, &rows) {
+            if let Some(read) = read_rows(&rows) {
                 if update.whole {
                     latest.replace(read, seq, began);
                     reconcile_resources |= decl.resources.is_some();
@@ -527,16 +529,14 @@ pub(crate) fn fold_views(
                 .iter()
                 .filter(|row| {
                     !began.is_some_and(|began| {
-                        decl.fold
-                            .key_of(row)
-                            .is_some_and(|key| latest.written_after(&key, began))
+                        crate::views::written_after(&decl.fold, latest, row, began)
                     })
                 })
                 .cloned()
                 .collect();
             fold.observe(named, &current);
         }
-        if let Ok(mut read) = decl.fold.read(&source, at, at, &rows) {
+        if let Some(mut read) = read_rows(&rows) {
             if let Some(shape) = &decl.completeness {
                 let evidence = registry.get(&record.capability).is_some_and(|d| d.evidence);
                 let output = output_of(result, evidence, artifact);
@@ -1089,6 +1089,7 @@ impl Kernel {
         if let Some(limit) = config.settled_limit {
             retention.settled_limit = limit;
         }
+        let leases = LeaseTable::open(&mut store, &reader, &registry.machine_instances)?;
         let mut core = Core {
             daemon,
             epoch,
@@ -1102,7 +1103,7 @@ impl Kernel {
             unreadable: BTreeMap::new(),
             retention,
             wake: Default::default(),
-            leases: LeaseTable::load(&reader)?,
+            leases,
             workspaces: Default::default(),
             buckets: Buckets::load(&reader)?,
             tail,
@@ -1167,6 +1168,7 @@ impl Kernel {
         }
         let log = LogReader::new(reader, daemon);
         core.replay_log(&log)?;
+        core.workspaces.bind(&mut store, &mut core.leases)?;
         // Capture the committed log's latest entry timestamp BEFORE `lifetime::begin` appends
         // epoch-start entries at wall-clock `now`, so `Kernel::open` pruning depends strictly
         // on the committed log and never drifts with wall-clock time.

@@ -1,11 +1,11 @@
 //! Raw output seam re-exports and machine output resolution on [`Daemon`].
 
 use sw_compute::InstanceId;
-use sw_kernel::{Budget, Code, Refusal, ViewPage, ViewRequest};
+use sw_kernel::{Code, Refusal};
 
 use crate::Daemon;
 use crate::error::{CoreError, reason};
-use crate::target::{Target, resolve};
+use crate::target::{Target, resolve_in};
 
 pub use sw_compose::{
     OutputBatch, OutputCursor, OutputFuture, OutputLine, OutputReader, OutputRequest, OutputSource,
@@ -26,24 +26,11 @@ impl Daemon {
     }
 
     async fn output_of(&self, machine: &str, relay: Relay) -> Result<OutputSource, CoreError> {
-        let request = ViewRequest {
-            view: "machines".into(),
-            operation: None,
-            budget: Budget {
-                rows: None,
-                bytes: None,
-            },
-            offset: 0,
-            principal: None,
-            delegation: None,
-            arguments: Default::default(),
-            context: Default::default(),
-        };
+        let request = crate::target::machines_request();
         let page = match relay {
             Relay::Owners => self.catalogue_view(request).await?,
             Relay::Never => self.view(request).await?,
         };
-        let name = qualified(&page, machine);
         let unread = |detail: String| {
             Refusal::new(
                 Code::CapabilityUnsupported,
@@ -58,7 +45,9 @@ impl Daemon {
             _ => InstanceId::new("local").map_err(|e| unread(e.to_string()))?,
         };
         let me = self.shared.info.id;
-        match resolve(&page, &name, None, &host, me)? {
+        let target = resolve_in(&page, machine, None, &host, me, Some(self.registry()))?
+            .ok_or_else(|| crate::target::unknown(machine))?;
+        match target {
             Target::Local { name, instance, .. } => {
                 let reader = self.shared.outputs.get(&instance).cloned().ok_or_else(|| {
                     unread(format!(
@@ -100,19 +89,4 @@ impl Daemon {
 enum Relay {
     Owners,
     Never,
-}
-
-/// `name` as a `machines` row's key: itself when a row has it, or the one key ending with
-/// `/name`.
-pub(crate) fn qualified(page: &ViewPage, name: &str) -> String {
-    let keys = || page.rows.iter().filter_map(crate::target::machine_of);
-    if keys().any(|key| key == name) {
-        return name.to_owned();
-    }
-    let suffix = format!("/{name}");
-    let mut ending = keys().filter(|key| key.ends_with(&suffix));
-    match (ending.next(), ending.next()) {
-        (Some(only), None) => only.to_owned(),
-        _ => name.to_owned(),
-    }
 }

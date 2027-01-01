@@ -71,6 +71,7 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         pins,
         recovery,
         admits,
+        bind_machine,
         redact,
         redact_journal,
         redact_result_journal,
@@ -119,6 +120,11 @@ pub fn declaration(decl: &CapabilityDecl) -> Value {
         && let Some(members) = row.as_object_mut()
     {
         members.insert("trigger_scope".into(), debug(trigger_scope));
+    }
+    if bind_machine.is_some()
+        && let Some(members) = row.as_object_mut()
+    {
+        members.insert("bind_machine".into(), json!(true));
     }
     if admits.is_some()
         && let Some(members) = row.as_object_mut()
@@ -191,9 +197,8 @@ pub fn derivations(
         )
     };
     let mut derived = Map::new();
-    if let Some(ResourceAt::Derived(derive)) = &decl.resource {
+    if let Some(resource @ (ResourceAt::Derived(_) | ResourceAt::Machine(_))) = &decl.resource {
         // The resource as the kernel reads it, an empty answer none.
-        let resource = ResourceAt::Derived(derive.clone());
         derived.insert(
             "resource".into(),
             answers(&|arguments| resource.find(arguments, machines)),

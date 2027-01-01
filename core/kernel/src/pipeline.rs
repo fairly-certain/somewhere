@@ -276,6 +276,11 @@ pub(crate) fn admit_with_cause(
     }
     crate::composite::admit_child_only(core, tx, &decl, intent.parent)?;
     crate::preview::checked(&decl, &intent.arguments).map_err(|r| Abort::Refused(Box::new(r)))?;
+    if let Some(bound) = crate::preview::binding(core, &decl, &intent.arguments)
+        .map_err(|r| Abort::Refused(Box::new(r)))?
+    {
+        crate::preview::apply_binding(&mut intent.arguments, bound);
+    }
     // A recurring read whose arguments name no source it can read, such as an instance the
     // daemon does not have, is refused here with the family's reason: admitted, it would
     // fail every read alike.
@@ -315,15 +320,16 @@ pub(crate) fn resources(
     arguments: &Value,
     context: &ContextId,
 ) -> Vec<String> {
-    resources_in(&machine_names(&core.views), decl, arguments, context)
+    resources_in(&machine_names(core), decl, arguments, context)
 }
 
-/// How the kernel names machines now: through its `machines` View.
-pub(crate) fn machine_names(views: &crate::kernel::Views) -> crate::workspace::ViewMachines<'_> {
+/// Match exact IDs against the configured instances, even before inventory arrives.
+pub(crate) fn machine_names(core: &Core) -> crate::workspace::ViewMachines<'_> {
     crate::workspace::ViewMachines(
-        views
+        core.views
             .get(crate::workspace::MACHINES_VIEW)
             .map(|folded| &folded.default),
+        &core.registry.machine_instances,
     )
 }
 
@@ -789,11 +795,7 @@ pub(crate) fn plan_leases(
     parent: Option<OperationId>,
     now: Timestamp,
 ) -> Result<LeasePlan, Refusal> {
-    let machines = crate::workspace::ViewMachines(
-        core.views
-            .get(crate::workspace::MACHINES_VIEW)
-            .map(|folded| &folded.default),
-    );
+    let machines = machine_names(core);
     let ancestor_chain = borrow::ancestors(core, conn, parent);
     let borrower = borrow::Borrower::new(holder, borrower_principal, &ancestor_chain);
     let mut requests = Vec::new();
@@ -804,6 +806,7 @@ pub(crate) fn plan_leases(
         else {
             continue;
         };
+        core.leases.check_legacy(&resource)?;
         let mut owner = OwnerPlan::None;
         let mut under = None;
         if lease.mode != Mode::CompatibleRead {

@@ -33,6 +33,8 @@ use sw_kernel::{
 };
 use tokio::sync::watch;
 
+use super::within;
+
 const RULES: &str =
     include_str!("../../../../docs/proposals/forge/core-platform/fixtures/policy-rules.yaml");
 const MACHINE_INPUT: &str =
@@ -43,8 +45,6 @@ const ANY: &str = r#"{"type":"object"}"#;
 const AGENTS: usize = 7;
 /// Each fake start runs for 3 s on the manual clock (F30).
 const START_DURATION: SignedDuration = SignedDuration::from_secs(3);
-/// Bounds a hang; no wait runs it out because each ends on its event.
-const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 struct ClockState {
@@ -332,13 +332,6 @@ fn policy() -> Policy {
         .digest()
         .expect("digest"),
     }
-}
-
-async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
-    // ast-grep-ignore: no-real-timeout-in-test-files -- bound(timeout): an event on the driver or simulated clock
-    tokio::time::timeout(WAIT, future)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
 async fn settled(daemon: &Daemon, id: OperationId) -> OperationState {

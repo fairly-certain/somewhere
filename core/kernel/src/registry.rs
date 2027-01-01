@@ -81,6 +81,7 @@ fn ownership_problem(decl: &CapabilityDecl) -> Option<&'static str> {
 #[derive(Debug)]
 pub struct RegistryBuilder {
     generation: u64,
+    machine_instances: BTreeMap<String, String>,
     decls: BTreeMap<CapabilityName, Arc<CapabilityDecl>>,
 }
 
@@ -90,7 +91,15 @@ impl RegistryBuilder {
         Self {
             generation,
             decls: BTreeMap::new(),
+            machine_instances: BTreeMap::new(),
         }
+    }
+
+    /// A machine instance and its provider kind. This is runtime routing data,
+    /// separate from the digest of the registered capability schemas.
+    pub fn machine_instance(&mut self, id: &str, kind: &str) {
+        self.machine_instances
+            .insert(id.to_owned(), kind.to_owned());
     }
 
     pub fn register(&mut self, decl: CapabilityDecl) -> Result<&mut Self, RegistryError> {
@@ -206,6 +215,7 @@ impl RegistryBuilder {
             generation: self.generation,
             digest,
             decls: self.decls,
+            machine_instances: Arc::new(self.machine_instances),
         })
     }
 }
@@ -214,11 +224,17 @@ impl RegistryBuilder {
 #[derive(Debug, Clone)]
 pub struct Registry {
     generation: u64,
+    pub(crate) machine_instances: Arc<BTreeMap<String, String>>,
     digest: Digest<RegistryKind>,
     decls: BTreeMap<CapabilityName, Arc<CapabilityDecl>>,
 }
 
 impl Registry {
+    /// An exact instance ID takes precedence over any provider kind alias.
+    pub fn has_machine_instance(&self, id: &str) -> bool {
+        self.machine_instances.contains_key(id)
+    }
+
     pub fn get(&self, name: &CapabilityName) -> Option<&Arc<CapabilityDecl>> {
         self.decls.get(name)
     }

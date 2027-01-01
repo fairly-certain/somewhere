@@ -79,6 +79,7 @@ sw_verb::NonReplayable: impl sealed::Sealed for NonReplayable
 sw_verb::NotCompleted: struct NotCompleted(..)  #[derive(Debug)]
 sw_verb::Options.admits: Option<ArgumentsCheck>
 sw_verb::Options.adopts: bool
+sw_verb::Options.bind_machine: Option<sw_kernel_types::MachineBinding>
 sw_verb::Options.bulk: Vec<String>
 sw_verb::Options.bulkhead: Option<QualifiedBulkhead>
 sw_verb::Options.checkpoint: bool
@@ -275,5 +276,10 @@ sw_verb::snapshot::derivations: fn derivations(decl: &CapabilityDecl, cases: &[(
 sw_verb::snapshot::reasons: fn reasons(classes: &[Class], hints: &[Hint]) -> Result<Value, String>
 sw_verb::snapshot::schema: fn schema(decl: &CapabilityDecl) -> Result<Value, serde_json::Error>
 sw_verb::text: mod
+sw_verb::text::StreamError: enum StreamError<'a>  #[derive(Debug, thiserror::Error)]
+sw_verb::text::StreamError::Invalid: Invalid(&'a str)
+sw_verb::text::StreamError::Retained: Retained { member: &'a str, artifact: &'a str, omitted: u64, tail: &'a str }
 sw_verb::text::clip_utf8: fn clip_utf8(s: &str, max_bytes: usize) -> String
+sw_verb::text::exec_diagnostic: fn exec_diagnostic(output: &serde_json::Map<String, serde_json::Value>, member: &str) -> Option<String>
+sw_verb::text::exec_stream: fn exec_stream<'a>(output: &'a serde_json::Map<String, serde_json::Value>, member: &'a str) -> Result<&'a str, StreamError<'a>>
 sw_verb::text::truncate_utf8: fn truncate_utf8(s: &str, max_bytes: usize) -> String

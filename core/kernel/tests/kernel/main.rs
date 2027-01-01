@@ -18,6 +18,7 @@ mod generations;
 #[cfg(feature = "faults")]
 mod invariant;
 mod lent_approval;
+mod machine_upgrade;
 mod model;
 mod operations_view;
 mod operations_view_newest;

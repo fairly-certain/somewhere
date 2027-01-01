@@ -87,6 +87,8 @@ pub struct Registered {
     pub packets: Vec<PacketDecl>,
     pub family_slot: FamilyDaemonSlot,
     pub instances: BTreeMap<InstanceId, Instance>,
+    /// Instances the machine family actually serves, including ones yet to be polled.
+    pub machine_instances: BTreeSet<InstanceId>,
     pub adapters: BTreeSet<String>,
     pub outputs: BTreeMap<InstanceId, Arc<dyn OutputReader>>,
     pub planner: Option<Arc<dyn Planner>>,
@@ -109,6 +111,7 @@ pub struct FamilyRegistrar {
     packets: Vec<PacketDecl>,
     slot: FamilyDaemonSlot,
     instances: BTreeMap<InstanceId, Instance>,
+    machine_instances: BTreeSet<InstanceId>,
     adapters: BTreeSet<String>,
     outputs: BTreeMap<InstanceId, Arc<dyn OutputReader>>,
     planner: Option<Arc<dyn Planner>>,
@@ -139,6 +142,7 @@ impl FamilyRegistrar {
             packets: self.packets,
             family_slot: self.slot,
             instances: self.instances,
+            machine_instances: self.machine_instances,
             adapters: self.adapters,
             outputs: self.outputs,
             planner: self.planner,
@@ -304,6 +308,12 @@ impl FamilyRegistrar {
         }
         self.instances.insert(instance.id.clone(), instance);
         self
+    }
+
+    /// Register the instances eligible for machine name resolution. Non-machine
+    /// adapters must not shadow a provider kind merely by sharing its name.
+    pub fn machine_instances(&mut self, ids: impl IntoIterator<Item = InstanceId>) {
+        self.machine_instances.extend(ids);
     }
 
     /// A family's own adapter, such as the account stores and services.

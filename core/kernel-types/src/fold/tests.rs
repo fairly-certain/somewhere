@@ -664,3 +664,4 @@ fn view_filtered_subject_index_avoids_full_scan_and_stays_in_sync_across_mutatio
 }
 
 mod batch;
+mod inventory;

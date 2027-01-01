@@ -139,6 +139,11 @@ impl Composer {
             return Err(duplicate);
         }
         let mut builder = RegistryBuilder::new(generation);
+        for id in &reg.machine_instances {
+            if let Some(instance) = reg.instances.get(id) {
+                builder.machine_instance(id.as_str(), instance.kind.as_str());
+            }
+        }
         let mut names = Vec::new();
         for decl in reg.capabilities {
             if decl.provider != DAEMON_PROVIDER

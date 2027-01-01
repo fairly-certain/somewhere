@@ -121,7 +121,7 @@ pub(super) fn rollback_core(
         core.ephemeral_arguments.remove(&op_id);
     }
     store.with_reader(|conn| {
-        core.leases = crate::lease::LeaseTable::load(conn)?;
+        core.leases.reload(conn)?;
         core.buckets = crate::bucket::Buckets::load(conn)?;
         Ok(())
     })

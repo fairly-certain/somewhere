@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::context::ContextId;
 use crate::cursor::Seq;
 use crate::error::{Code, Refusal};
-use crate::fold::KeyedLatest;
+use crate::fold::{FoldSpec, KeyedLatest, SourceRead};
 use crate::kernel::{Core, ViewDecl};
 use crate::packet::ViewArgument;
 use crate::reason;
@@ -322,6 +322,34 @@ pub(crate) fn began(journal: &[crate::entry::Entry]) -> Option<crate::cursor::Se
         } else {
             None
         }
+    })
+}
+
+/// The inventory fold and the resource write fence must use the same key.
+/// Other Views retain the key and row semantics of their own fold declaration.
+pub(crate) fn read_rows(
+    spec: &FoldSpec,
+    latest: &KeyedLatest<String, Value>,
+    source: &str,
+    at: jiff::Timestamp,
+    rows: &[Value],
+) -> Option<SourceRead<String, Value>> {
+    let mut read = spec.read(source, at, at, rows).ok()?;
+    for (key, row) in &mut read.rows {
+        latest.scope_row_key(spec, key, row);
+    }
+    Some(read)
+}
+
+pub(crate) fn written_after(
+    spec: &FoldSpec,
+    latest: &KeyedLatest<String, Value>,
+    row: &Value,
+    began: Seq,
+) -> bool {
+    spec.key_of(row).is_some_and(|mut key| {
+        latest.scope_row_key(spec, &mut key, row);
+        latest.written_after(&key, began)
     })
 }
 

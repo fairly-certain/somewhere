@@ -381,6 +381,7 @@ sw_kernel::Kernel: impl Kernel :: fn operations(&self) -> impl Iterator<Item = &
 sw_kernel::Kernel: impl Kernel :: fn owed(&self, now: Timestamp) -> BTreeSet<Wake>  #[cfg(any(test, feature = "faults"))]
 sw_kernel::Kernel: impl Kernel :: fn policy(&self) -> &Policy
 sw_kernel::Kernel: impl Kernel :: fn preview(&self, principal: &Principal, delegation: Option<&Delegation>, capability: &CapabilityName, arguments: &Value, now: Timestamp) -> Result<(Effect, EffectClass), Refusal>
+sw_kernel::Kernel: impl Kernel :: fn preview_bound_in(&self, principal: &Principal, delegation: Option<&Delegation>, capability: &CapabilityName, arguments: &mut Cow<'_, Value>, context: crate::context::ContextId, now: Timestamp) -> Result<(Effect, EffectClass), Refusal>
 sw_kernel::Kernel: impl Kernel :: fn preview_in(&self, principal: &Principal, delegation: Option<&Delegation>, capability: &CapabilityName, arguments: &Value, context: crate::context::ContextId, now: Timestamp) -> Result<(Effect, EffectClass), Refusal>
 sw_kernel::Kernel: impl Kernel :: fn proxied(&self, record: OperationId) -> Vec<crate::proxy::ProxiedRef>
 sw_kernel::Kernel: impl Kernel :: fn read(&mut self, request: ViewRequest, now: Timestamp) -> Result<ViewPage, Refusal>
@@ -520,6 +521,7 @@ sw_kernel::MAX_FLIGHT_EVIDENCE_BYTES: pub use sw_kernel_types::MAX_FLIGHT_EVIDEN
 sw_kernel::MAX_HYDRATE_BYTES: const MAX_HYDRATE_BYTES: usize = 16 * 1024 * 1024
 sw_kernel::MAX_NOTIFICATION_ROWS: const MAX_NOTIFICATION_ROWS: usize = 1_024
 sw_kernel::MAX_PAYLOAD: const MAX_PAYLOAD: usize = 4 <<10
+sw_kernel::MachineBinding: pub use sw_kernel_types::MachineBinding
 sw_kernel::MachineNames: pub use sw_kernel_types::MachineNames
 sw_kernel::Mode: pub use sw_kernel_types::Mode
 sw_kernel::ModuleHandlers.drain: Arc<dyn Execute>
@@ -708,9 +710,11 @@ sw_kernel::Registry: impl Registry :: fn decls(&self) -> impl Iterator<Item = &A
 sw_kernel::Registry: impl Registry :: fn digest(&self) -> Digest<RegistryKind>
 sw_kernel::Registry: impl Registry :: fn generation(&self) -> u64
 sw_kernel::Registry: impl Registry :: fn get(&self, name: &CapabilityName) -> Option<&Arc<CapabilityDecl>>
+sw_kernel::Registry: impl Registry :: fn has_machine_instance(&self, id: &str) -> bool
 sw_kernel::Registry: struct Registry {..}  #[derive(Clone, Debug)]
 sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn approvals(&mut self, store: Arc<dyn crate::approval::ApprovalStore>) -> Result<&mut Self, RegistryError>
 sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn build(mut self) -> Result<Registry, RegistryError>
+sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn machine_instance(&mut self, id: &str, kind: &str)
 sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn modules(&mut self, handlers: &crate::bundle::ModuleHandlers) -> Result<&mut Self, RegistryError>
 sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn new(generation: u64) -> Self
 sw_kernel::RegistryBuilder: impl RegistryBuilder :: fn register(&mut self, decl: CapabilityDecl) -> Result<&mut Self, RegistryError>

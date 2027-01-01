@@ -48,6 +48,21 @@ impl fmt::Debug for DeriveLease {
     }
 }
 
+/// Resolve the machine selector once, after idempotence lookup and before policy.
+/// None leaves the original arguments intact, including a workspace with no inventory.
+pub type MachineBindingFn = dyn Fn(&Value, &dyn MachineNames) -> Result<Option<String>, crate::schedule::SourceRefused>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+pub struct MachineBinding(pub Arc<MachineBindingFn>);
+
+impl fmt::Debug for MachineBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MachineBinding")
+    }
+}
+
 /// A check of a capability's arguments that its schema cannot state, as one member agreeing
 /// with another: admission runs it right after the schema check, and a preview runs it too,
 /// before any policy is read, any Lease derived or any effect run, so a contradiction is
@@ -101,6 +116,9 @@ impl fmt::Debug for ArgumentsFacts {
 #[derive(Clone)]
 pub enum ResourceAt {
     Member(String),
+    /// The call is routed by `/machine`. Its Decision names the instance
+    /// resolved by the family, even when the caller supplied a kind alias.
+    Machine(DeriveLease),
     Derived(DeriveLease),
 }
 
@@ -109,6 +127,7 @@ impl ResourceAt {
     pub fn pointer(&self) -> Option<&str> {
         match self {
             ResourceAt::Member(pointer) => Some(pointer),
+            ResourceAt::Machine(_) => Some("/machine"),
             ResourceAt::Derived(_) => None,
         }
     }
@@ -120,7 +139,7 @@ impl ResourceAt {
                 .pointer(pointer)
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            ResourceAt::Derived(derive) => {
+            ResourceAt::Machine(derive) | ResourceAt::Derived(derive) => {
                 (derive.0)(arguments, machines).filter(|s| !s.is_empty())
             }
         }
@@ -143,6 +162,7 @@ impl fmt::Debug for ResourceAt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ResourceAt::Member(pointer) => write!(f, "Member({pointer:?})"),
+            ResourceAt::Machine(_) => f.write_str("Machine"),
             ResourceAt::Derived(_) => f.write_str("Derived"),
         }
     }
@@ -164,6 +184,11 @@ impl fmt::Debug for LeaseOn {
 /// no row carries is kept as written.
 pub trait MachineNames {
     fn machine(&self, name: &str) -> String;
+
+    /// A selector used for execution must distinguish ambiguity from a missing row.
+    fn unique_machine(&self, name: &str) -> Result<String, String> {
+        Ok(self.machine(name))
+    }
 }
 
 /// Names every machine as written: what a reader with no `machines` View reads.
@@ -673,6 +698,8 @@ pub struct CapabilityDecl {
     pub recovery: crate::revision::RecoveryDecl,
     /// The check of its arguments beyond the schema, run at admission and in a preview.
     pub admits: Option<ArgumentsCheck>,
+    /// Freeze a mutable machine alias for policy, leases and delayed execution.
+    pub bind_machine: Option<MachineBinding>,
     /// Redacts sensitive members from its arguments before admission hashes, checks, or persists them.
     pub redact: Option<ArgumentsRedact>,
     /// Redacts sensitive members from its arguments before writing them to the journal or
@@ -766,6 +793,7 @@ impl CapabilityDecl {
             pins: None,
             recovery: crate::revision::RecoveryDecl::default(),
             admits: None,
+            bind_machine: None,
             redact: None,
             redact_journal: None,
             redact_result_journal: None,

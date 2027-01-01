@@ -119,6 +119,7 @@ sw_kernel_types::CannotPerform::NeverFinishes: NeverFinishes
 sw_kernel_types::CannotPerform::ScriptedLookups: ScriptedLookups
 sw_kernel_types::CapabilityDecl.admits: Option<ArgumentsCheck>
 sw_kernel_types::CapabilityDecl.adopts: bool
+sw_kernel_types::CapabilityDecl.bind_machine: Option<MachineBinding>
 sw_kernel_types::CapabilityDecl.bulk: Vec<String>
 sw_kernel_types::CapabilityDecl.bulkhead: Option<QualifiedBulkhead>
 sw_kernel_types::CapabilityDecl.checkpoint: bool
@@ -690,6 +691,7 @@ sw_kernel_types::Interruption::NothingDone: NothingDone { answers: DispositionKi
 sw_kernel_types::InvalidCapability: struct InvalidCapability(..)  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 sw_kernel_types::InvalidKey: struct InvalidKey(..)  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 sw_kernel_types::InvalidPrincipal: struct InvalidPrincipal(..)  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+sw_kernel_types::KeyedLatest: impl KeyedLatest<String, Value> :: fn scope_row_key(&self, spec: &FoldSpec, key: &mut String, row: &Value)
 sw_kernel_types::KeyedLatest: impl KeyedLatest<String, Value> :: fn view(&self, spec: &FoldSpec, cursor: Cursor, budget: Budget, offset: usize, now: Timestamp) -> Result<ViewPage, sw_digest::CanonicalError>
 sw_kernel_types::KeyedLatest: impl KeyedLatest<String, Value> :: fn view_filtered(&self, spec: &FoldSpec, cursor: Cursor, budget: Budget, offset: usize, arguments: &BTreeMap<String, String>, now: Timestamp) -> Result<ViewPage, sw_digest::CanonicalError>
 sw_kernel_types::KeyedLatest: impl<K: Ord + Clone, V: Clone + PartialEq> KeyedLatest<K, V> :: fn apply(&mut self, read: SourceRead<K, V>)
@@ -858,8 +860,13 @@ sw_kernel_types::Live::Running: Running
 sw_kernel_types::Live::Waiting: Waiting
 sw_kernel_types::MAX_CAUSAL_HOPS: const MAX_CAUSAL_HOPS: u8 = 2
 sw_kernel_types::MAX_FLIGHT_EVIDENCE_BYTES: const MAX_FLIGHT_EVIDENCE_BYTES: usize = 16 <<10
+sw_kernel_types::MachineBinding.0: Arc<MachineBindingFn>
+sw_kernel_types::MachineBinding: impl fmt::Debug for MachineBinding
+sw_kernel_types::MachineBinding: struct MachineBinding()  #[derive(Clone)]
+sw_kernel_types::MachineBindingFn: type MachineBindingFn = dyn Fn(&Value, &dyn MachineNames) -> Result<Option<String>, crate::schedule::SourceRefused> + Send + Sync
 sw_kernel_types::MachineNames: trait MachineNames
 sw_kernel_types::MachineNames: trait item fn machine(&self, name: &str) -> String
+sw_kernel_types::MachineNames: trait item fn unique_machine(&self, name: &str) -> Result<String, String> (provided)
 sw_kernel_types::Mode: enum Mode  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 sw_kernel_types::Mode::Busy: Busy
 sw_kernel_types::Mode::CompatibleRead: CompatibleRead
@@ -1087,6 +1094,7 @@ sw_kernel_types::ResourceAt: impl ResourceAt :: fn find(&self, arguments: &Value
 sw_kernel_types::ResourceAt: impl ResourceAt :: fn pointer(&self) -> Option<&str>
 sw_kernel_types::ResourceAt: impl fmt::Debug for ResourceAt
 sw_kernel_types::ResourceAt::Derived: Derived(DeriveLease)
+sw_kernel_types::ResourceAt::Machine: Machine(DeriveLease)
 sw_kernel_types::ResourceAt::Member: Member(String)
 sw_kernel_types::ResourceKind: enum ResourceKind  #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 sw_kernel_types::ResourceKind::Busy: Busy

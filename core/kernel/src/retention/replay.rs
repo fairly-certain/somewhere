@@ -300,7 +300,7 @@ impl Core {
                     if let Some(generation) = settled.resource_generation
                         && let Some(decl) = self.registry.get(&record.capability).cloned()
                     {
-                        let machines = pipeline::machine_names(&self.views);
+                        let machines = pipeline::machine_names(self);
                         for resource in pipeline::resources_in(
                             &machines,
                             &decl,
