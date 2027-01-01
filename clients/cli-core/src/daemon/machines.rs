@@ -273,33 +273,116 @@ fn resolve_in_view(
         }
     }
     let host = host_filter.map(str::trim).filter(|s| !s.is_empty());
-    let matches = candidates
+    let allowed = |m: &ResolvedMachine| {
+        host.is_none_or(|h| m.host.eq_ignore_ascii_case(h) || m.owner.eq_ignore_ascii_case(h))
+            && qualifier.is_none_or(|q| {
+                let key = if exact {
+                    &m.provider_instance
+                } else {
+                    &m.provider
+                };
+                key.eq_ignore_ascii_case(q)
+            })
+    };
+    let mut matches: Vec<&ResolvedMachine> = candidates
         .iter()
         .filter(|m| {
-            host.is_none_or(|h| m.host.eq_ignore_ascii_case(h) || m.owner.eq_ignore_ascii_case(h))
-                && qualifier.is_none_or(|q| {
-                    let key = if exact {
-                        &m.provider_instance
-                    } else {
-                        &m.provider
-                    };
-                    key.eq_ignore_ascii_case(q)
-                })
+            allowed(m)
                 && match &ticket {
                     Some(ticket) => {
                         m.name.eq_ignore_ascii_case(ticket)
                             || m.machine.eq_ignore_ascii_case(trimmed)
                     }
                     None => {
-                        m.name == bare
-                            || (qualifier.is_none()
-                                && m.raw.pointer("/resource/id").and_then(Value::as_str)
-                                    == Some(trimmed))
+                        m.name == bare || (qualifier.is_none() && matches_raw_id(m, trimmed))
                     }
                 }
         })
         .collect();
+    // A raw resource ID (`bx_...`, UUID) never parses as a ticket, so look it up when no
+    // name matched.
+    if matches.is_empty() && matches!(names, Names::Machine) {
+        matches = candidates
+            .iter()
+            .filter(|m| allowed(m) && matches_raw_id(m, trimmed))
+            .collect();
+    }
     one_machine(matches, trimmed, candidates)
+}
+
+fn is_local_machine(m: &ResolvedMachine) -> bool {
+    m.owner.is_empty()
+        || m.owner.eq_ignore_ascii_case("local")
+        || m.host.eq_ignore_ascii_case("local")
+}
+
+fn is_cloud_provider(m: &ResolvedMachine) -> bool {
+    !m.provider.is_empty()
+        && !["hostdir", "apple", "firecracker", "docker"]
+            .iter()
+            .any(|kind| m.provider.eq_ignore_ascii_case(kind))
+}
+
+fn mirror_id<'a>(m: &'a ResolvedMachine, key: &str, ptr: &str) -> Option<&'a str> {
+    m.raw
+        .pointer(ptr)
+        .or_else(|| m.raw.get(key))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (key == "external_id" && !m.external_id.is_empty())
+                .then_some(m.external_id.as_str())
+        })
+}
+
+fn mirror_ids(m: &ResolvedMachine) -> [Option<&str>; 3] {
+    [
+        mirror_id(m, "external_id", "/resource/external_id"),
+        mirror_id(m, "provider_id", "/resource/provider_id"),
+        mirror_id(m, "id", "/resource/id")
+            .or_else(|| mirror_id(m, "resource_id", "/resource/id")),
+    ]
+}
+
+/// True when two rows are the same cloud machine mirrored across daemons.
+fn same_cloud_mirror(a: &ResolvedMachine, b: &ResolvedMachine) -> bool {
+    if !is_cloud_provider(a)
+        || !is_cloud_provider(b)
+        || a.provider_instance != b.provider_instance
+        || a.name != b.name
+    {
+        return false;
+    }
+    let (x, y) = (mirror_ids(a), mirror_ids(b));
+    x.iter().zip(y).any(|(a, b)| a.is_some() && *a == b)
+        && x.iter()
+            .zip(y)
+            .all(|(a, b)| a.is_none() || b.is_none() || *a == b)
+}
+
+/// When exactly one matched row is local and every other row is a pairwise-consistent
+/// mirror of the same cloud machine, the local row answers.
+fn shared_mirror_local<'a>(matches: &[&'a ResolvedMachine]) -> Option<&'a ResolvedMachine> {
+    let mut locals = matches.iter().copied().filter(|m| is_local_machine(m));
+    let local = locals.next()?;
+    if locals.next().is_some() {
+        return None;
+    }
+    matches
+        .iter()
+        .all(|a| matches.iter().all(|b| same_cloud_mirror(a, b)))
+        .then_some(local)
+}
+
+/// Matches a row's resource or external ID without assuming where the daemon put it.
+fn matches_raw_id(m: &ResolvedMachine, id: &str) -> bool {
+    let is = |value: Option<&str>| value.is_some_and(|s| s == id);
+    is(m.raw.get("id").and_then(Value::as_str))
+        || is(m.raw.get("resource_id").and_then(Value::as_str))
+        || is(m.raw.get("external_id").and_then(Value::as_str))
+        || is(m.raw.pointer("/resource/id").and_then(Value::as_str))
+        || is(m.raw.pointer("/resource/external_id").and_then(Value::as_str))
+        || is((!m.external_id.is_empty()).then_some(m.external_id.as_str()))
 }
 
 /// The one machine `matches` names, or the refusal naming every candidate.
@@ -316,6 +399,9 @@ fn one_machine(
         .with_hint(unknown_qualifier_hint(candidates)));
     }
     if matches.len() > 1 {
+        if let Some(local) = shared_mirror_local(&matches) {
+            return Ok(local.clone());
+        }
         matches.sort_by(|a, b| a.machine.cmp(&b.machine).then_with(|| a.host.cmp(&b.host)));
         let names: Vec<String> = matches
             .iter()
@@ -578,6 +664,48 @@ mod tests {
         assert_eq!(current.owner, "catalogue");
     }
 
+    #[test]
+    fn shared_account_mirrors_prefer_the_local_row_but_host_local_and_distinct_rows_stay_ambiguous() {
+        let row = |instance: &str, kind: &str, name: &str, owner: &str, host: &str, ext: &str| {
+            ResolvedMachine::from_view_row(&json!({
+                "owner": owner,
+                "current": {
+                    "machine": format!("{instance}/{name}"),
+                    "provider_instance": instance,
+                    "external_id": ext,
+                    "resource": {"id": format!("res_{name}"), "external_id": ext},
+                    "fleet": {"name": name, "provider": kind},
+                    "host": host,
+                    "observed": "running",
+                }
+            }))
+            .expect("row")
+        };
+
+        for (instance, kind, ext) in [("boat", "boat", "sbx_123"), ("daytona", "daytona", "sbx_456")] {
+            let local = row(instance, kind, "cloud-1", "local", "local", ext);
+            let peer = row(instance, kind, "cloud-1", "dmn_peer", "host-b", ext);
+            for rows in [
+                vec![local.clone(), peer.clone()],
+                vec![peer, local.clone()],
+            ] {
+                let found = resolve_rows(&rows, "cloud-1", None).expect("mirror resolves local");
+                assert_eq!(found.owner, "local");
+                assert_eq!(found.machine, format!("{instance}/cloud-1"));
+            }
+        }
+
+        let hlocal = row("hostdir", "hostdir", "app", "local", "local", "app-1");
+        let hpeer = row("hostdir", "hostdir", "app", "dmn_peer", "host-b", "app-1");
+        let err = resolve_rows(&[hlocal, hpeer], "hostdir/app", None).unwrap_err();
+        assert_eq!(err.code, "SW_MACHINE_AMBIGUOUS");
+
+        let local = row("boat", "boat", "cloud-1", "local", "local", "sbx_1");
+        let distinct = row("boat", "boat", "cloud-1", "dmn_peer", "host-b", "sbx_2");
+        let err = resolve_rows(&[local, distinct], "cloud-1", None).unwrap_err();
+        assert_eq!(err.code, "SW_MACHINE_AMBIGUOUS");
+    }
+
     fn machine_row(instance: &str, kind: &str, name: &str, host: &str) -> ResolvedMachine {
         ResolvedMachine {
             machine: format!("{instance}/{name}"),
@@ -747,6 +875,45 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn raw_resource_ids_resolve_when_no_name_matches() {
+        let row = |machine: &str, name: &str, extra: Value| {
+            let mut current = json!({
+                "machine": machine,
+                "provider_instance": "boat",
+                "fleet": {"provider": "boat", "name": name},
+                "host": "host-a",
+                "observed": "running",
+            });
+            if let Some(extra) = extra.as_object() {
+                for (key, value) in extra {
+                    current[key] = value.clone();
+                }
+            }
+            ResolvedMachine::from_view_row(&current).expect("row")
+        };
+        let rows = [
+            row(
+                "boat/sandbox-1",
+                "sandbox-1",
+                json!({"external_id": "bx_123", "resource": {"id": "res_9"}}),
+            ),
+            row("boat/sandbox-2", "sandbox-2", json!({"id": "uuid-456"})),
+        ];
+        for target in ["bx_123", "res_9", "uuid-456"] {
+            let found = resolve_rows(&rows, target, None).expect(target);
+            assert!(!found.name.is_empty(), "{target}");
+        }
+        assert_eq!(
+            resolve_rows(&rows, "bx_123", None).unwrap().machine,
+            "boat/sandbox-1"
+        );
+        assert_eq!(
+            resolve_rows(&rows, "uuid-456", None).unwrap().machine,
+            "boat/sandbox-2"
+        );
     }
 
     #[test]

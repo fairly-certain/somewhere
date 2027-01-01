@@ -47,6 +47,15 @@ fn full_body(bytes: Bytes) -> ForwardBody {
         .boxed()
 }
 
+/// Formats a host and port for `TcpStream::connect`, bracketing IPv6 literals.
+fn target_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 pub(crate) trait PeerTunnelDialer: Send + Sync + std::fmt::Debug {
     fn open_peer_tunnel<'a>(
         &'a self,
@@ -504,7 +513,7 @@ impl PortForwarder for TcpForwarder {
                 None
             };
 
-            let target_addr = format!("{}:{}", spec.target_host, spec.target_port);
+            let target_addr = target_addr(&spec.target_host, spec.target_port);
             let mut active: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
             let mut connections: u64 = 0;
 
@@ -606,6 +615,18 @@ mod tests {
                 Ok(Box::pin(client) as BoxStream)
             })
         }
+    }
+
+    #[test]
+    fn target_addr_brackets_ipv6_literals() {
+        assert_eq!(
+            target_addr("2001:41d0:620:8b00:100::28", 8080),
+            "[2001:41d0:620:8b00:100::28]:8080"
+        );
+        assert_eq!(target_addr("::1", 443), "[::1]:443");
+        assert_eq!(target_addr("[::1]", 443), "[::1]:443");
+        assert_eq!(target_addr("127.0.0.1", 5555), "127.0.0.1:5555");
+        assert_eq!(target_addr("mac", 27183), "mac:27183");
     }
 
     #[tokio::test]

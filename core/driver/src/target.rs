@@ -12,17 +12,8 @@ use crate::error::reason;
 /// Lookup must see all owners. A paginated result could hide a second match.
 pub(crate) fn machines_request() -> ViewRequest {
     ViewRequest {
-        view: "machines".into(),
-        operation: None,
-        budget: Budget {
-            rows: None,
-            bytes: None,
-        },
-        offset: 0,
-        principal: None,
-        delegation: None,
-        arguments: Default::default(),
-        context: Default::default(),
+        view: "machines".into(), operation: None, budget: Budget::default(), offset: 0,
+        principal: None, delegation: None, arguments: Default::default(), context: Default::default(),
     }
 }
 
@@ -30,12 +21,7 @@ pub(crate) fn machines_request() -> ViewRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// On this daemon, on `instance`.
-    Local {
-        name: String,
-        instance: InstanceId,
-        /// The provider's ID for it, when the View has read one.
-        resource: Option<ResourceId>,
-    },
+    Local { name: String, instance: InstanceId, resource: Option<ResourceId> },
     /// Another daemon owns it.
     Remote { name: String, owner: String },
 }
@@ -44,12 +30,8 @@ pub enum Target {
 /// The row published before instance-qualified names used its kind as prefix.
 #[derive(Clone, Copy)]
 struct Listed<'a> {
-    row: &'a Value,
-    current: &'a Value,
-    machine: &'a str,
-    bare: &'a str,
-    instance: Option<&'a str>,
-    kind: Option<&'a str>,
+    row: &'a Value, current: &'a Value, machine: &'a str, bare: &'a str,
+    instance: Option<&'a str>, kind: Option<&'a str>,
 }
 
 impl<'a> Listed<'a> {
@@ -58,148 +40,117 @@ impl<'a> Listed<'a> {
         let text = |member: &str| current.get(member).and_then(Value::as_str);
         let machine = text("machine").or_else(|| row.get("key")?.as_str())?;
         let (prefix, bare) = split(machine);
-        Some(Self {
-            row,
-            current,
-            machine,
-            bare,
-            instance: text("provider_instance").or_else(|| text("instance")),
-            kind: current
-                .pointer("/fleet/provider")
-                .and_then(Value::as_str)
-                .or_else(|| text("provider"))
-                .or(prefix),
-        })
+        let instance = text("provider_instance").or_else(|| text("instance"));
+        let kind = current.pointer("/fleet/provider").and_then(Value::as_str)
+            .or_else(|| text("provider")).or(prefix);
+        Some(Self { row, current, machine, bare, instance, kind })
     }
 
     fn owner(self) -> Option<&'a str> {
-        self.row
-            .get("owner")
-            .and_then(Value::as_str)
+        self.row.get("owner").and_then(Value::as_str)
             .or_else(|| self.current.get("owner")?.as_str())
     }
 
     fn canonical(self) -> String {
-        match self.instance {
-            Some(id) => format!("{id}/{}", self.bare),
-            None => self.machine.to_owned(),
-        }
+        self.instance.map_or_else(|| self.machine.to_owned(), |id| format!("{id}/{}", self.bare))
+    }
+
+    fn id_field(self, key: &str, ptr: &str) -> Option<&'a str> {
+        self.current.pointer(ptr).or_else(|| self.current.get(key))
+            .or_else(|| self.row.get(key)).and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn resource_id(self) -> Option<&'a str> {
+        self.id_field("id", "/resource/id").or_else(|| self.id_field("resource_id", "/resource/id"))
+    }
+
+    fn ids(self) -> [Option<&'a str>; 3] {
+        [self.id_field("external_id", "/resource/external_id"),
+         self.id_field("provider_id", "/resource/provider_id"), self.resource_id()]
+    }
+
+    /// Host-local providers are never mirrors of another daemon's machine.
+    fn cloud_mirror(self) -> bool {
+        !matches!(self.kind, Some("hostdir" | "apple" | "firecracker" | "docker") | None)
+    }
+
+    /// True when two rows mirror the same cloud machine across federated daemons.
+    fn same_machine(self, other: Listed<'a>) -> bool {
+        if !self.cloud_mirror() || !other.cloud_mirror()
+            || self.instance != other.instance || self.bare != other.bare
+        { return false; }
+        let (a, b) = (self.ids(), other.ids());
+        a.iter().zip(b).any(|(x, y)| x.is_some() && *x == y)
+            && a.iter().zip(b).all(|(x, y)| x.is_none() || y.is_none() || *x == y)
     }
 
     fn target(self, host: &InstanceId, me: DaemonId) -> Result<Target, Refusal> {
         let listed = match self.instance {
-            Some(id) => InstanceId::new(id).map_err(|e| {
-                Refusal::new(Code::Failed, reason::SW_TARGET_UNKNOWN, e.to_string())
-            })?,
+            Some(id) => InstanceId::new(id)
+                .map_err(|e| Refusal::new(Code::Failed, reason::SW_TARGET_UNKNOWN, e.to_string()))?,
             None => host.clone(),
         };
-        if let Some(owner) = self.owner()
-            && owner != me.to_string()
-        {
+        if let Some(owner) = self.owner() && owner != me.to_string() {
             // Relay by the exact instance. Replaying a legacy kind could
             // select another machine if the peer has since added a sibling.
-            return Ok(Target::Remote {
-                name: self.canonical(),
-                owner: owner.to_owned(),
-            });
+            return Ok(Target::Remote { name: self.canonical(), owner: owner.to_owned() });
         }
         Ok(Target::Local {
-            name: self.machine.to_owned(),
-            instance: listed,
-            resource: self
-                .current
-                .pointer("/resource/id")
-                .and_then(Value::as_str)
-                .or_else(|| self.current.get("id")?.as_str())
-                .map(|id| ResourceId(id.to_owned())),
+            name: self.machine.to_owned(), instance: listed,
+            resource: self.resource_id().map(|id| ResourceId(id.to_owned())),
         })
     }
 }
 
 fn split(name: &str) -> (Option<&str>, &str) {
-    name.split_once('/')
-        .map_or((None, name), |(q, n)| (Some(q), n))
+    name.split_once('/').map_or((None, name), |(q, n)| (Some(q), n))
 }
 
 /// Resolves a canonical name, unique kind alias, bare name or resource key.
 /// An explicit instance applies equally to local and replicated rows.
-pub fn resolve(
-    machines: &ViewPage,
-    name: &str,
-    instance: Option<&InstanceId>,
-    host: &InstanceId,
-    me: DaemonId,
-) -> Result<Target, Refusal> {
+pub fn resolve(machines: &ViewPage, name: &str, instance: Option<&InstanceId>, host: &InstanceId, me: DaemonId) -> Result<Target, Refusal> {
     resolve_in(machines, name, instance, host, me, None)?.ok_or_else(|| unknown(name))
 }
 
 pub(crate) fn unknown(name: &str) -> Refusal {
-    Refusal::new(
-        Code::Failed,
-        reason::SW_TARGET_UNKNOWN,
-        format!("no machine is named {name}"),
-    )
-    .with_hint("Read the machines View and name one machine as instance/name.")
+    Refusal::new(Code::Failed, reason::SW_TARGET_UNKNOWN, format!("no machine is named {name}"))
+        .with_hint("Read the machines View and name one machine as instance/name.")
 }
 
 /// Configured instance IDs reserve their own prefix even before the first
 /// inventory poll. Older peers only supply the IDs present on their rows.
-pub(crate) fn resolve_in(
-    machines: &ViewPage,
-    name: &str,
-    instance: Option<&InstanceId>,
-    host: &InstanceId,
-    me: DaemonId,
-    registry: Option<&sw_kernel::Registry>,
-) -> Result<Option<Target>, Refusal> {
+pub(crate) fn resolve_in(machines: &ViewPage, name: &str, instance: Option<&InstanceId>, host: &InstanceId, me: DaemonId, registry: Option<&sw_kernel::Registry>) -> Result<Option<Target>, Refusal> {
     let (qualifier, bare) = split(name);
     let rows = || machines.rows.iter().filter_map(Listed::read);
     let exact = qualifier.is_some_and(|q| {
         registry.is_some_and(|r| r.has_machine_instance(q)) || rows().any(|r| r.instance == Some(q))
     });
-    let mut matches = rows().filter(|r| {
+    let matches: Vec<Listed> = rows().filter(|r| {
         let id = r.instance.unwrap_or(host.as_str());
-        if let Some(asked) = instance
-            && asked.as_str() != id
-        {
-            return false;
-        }
-        if qualifier.is_none() && r.row.get("key").and_then(Value::as_str) == Some(name) {
-            return true;
-        }
+        if let Some(asked) = instance && asked.as_str() != id { return false; }
+        if qualifier.is_none() && r.row.get("key").and_then(Value::as_str) == Some(name) { return true; }
         // A legacy row with no ID has only its literal prefix. The host
         // fallback chooses a reader, never an alias for a remote machine.
-        if r.instance.is_none() && qualifier.is_some() {
-            return r.machine == name;
+        if r.instance.is_none() && qualifier.is_some() { return r.machine == name; }
+        r.bare == bare && qualifier.is_none_or(|q| q == id || (r.kind == Some(q) && (instance.is_some() || !exact)))
+    }).collect();
+    let Some(row) = matches.first().copied() else { return Ok(None); };
+    if matches.len() > 1 {
+        let me_text = me.to_string();
+        let mut locals = matches.iter().copied().filter(|r| r.owner().is_none_or(|o| o == me_text));
+        if let (Some(local), None) = (locals.next(), locals.next())
+            && matches.iter().all(|a| matches.iter().all(|b| a.same_machine(*b)))
+        {
+            return local.target(host, me).map(Some);
         }
-        r.bare == bare
-            && qualifier
-                .is_none_or(|q| q == id || (r.kind == Some(q) && (instance.is_some() || !exact)))
-    });
-    let Some(row) = matches.next() else {
-        return Ok(None);
-    };
-    if let Some(second) = matches.next() {
-        let mut candidates: Vec<_> = [row, second]
-            .into_iter()
-            .chain(matches)
-            .map(|r| {
-                format!(
-                    "{} on {}",
-                    r.canonical(),
-                    r.owner().unwrap_or("this daemon")
-                )
-            })
+        let mut candidates: Vec<_> = matches.iter()
+            .map(|r| format!("{} on {}", r.canonical(), r.owner().unwrap_or("this daemon")))
             .collect();
         candidates.sort_unstable();
-        return Err(Refusal::new(
-            Code::Failed,
-            sw_kernel::Reason::new("SW_MACHINE_AMBIGUOUS"),
-            format!("multiple machines match {name}: {}", candidates.join(", ")),
-        )
-        .with_hint(
-            "Read the machines View for the exact instance and contact its owner directly.",
-        ));
+        return Err(Refusal::new(Code::Failed, sw_kernel::Reason::new("SW_MACHINE_AMBIGUOUS"),
+            format!("multiple machines match {name}: {}", candidates.join(", ")))
+            .with_hint("Read the machines View for the exact instance and contact its owner directly."));
     }
     row.target(host, me).map(Some)
 }
@@ -207,10 +158,7 @@ pub(crate) fn resolve_in(
 /// A remote target as the refusal names it, for a caller that forwards.
 impl Target {
     pub fn owner(&self) -> Option<&str> {
-        match self {
-            Target::Remote { owner, .. } => Some(owner),
-            Target::Local { .. } => None,
-        }
+        match self { Target::Remote { owner, .. } => Some(owner), Target::Local { .. } => None }
     }
 }
 
@@ -356,14 +304,65 @@ mod tests {
         }
     }
 
+    fn mirrored(owner: Option<&str>, external_id: &str) -> Value {
+        let mut row = json!({
+            "key": "res_shared",
+            "current": {
+                "machine": "boat/cloud-1",
+                "provider_instance": "boat",
+                "external_id": external_id,
+                "resource": {"id": "res_shared", "external_id": external_id},
+                "fleet": {"provider": "boat", "name": "cloud-1"}
+            }
+        });
+        if let Some(owner) = owner {
+            row["owner"] = json!(owner);
+        }
+        row
+    }
+
     #[test]
-    fn catalogue_resolution_requires_one_owner_even_for_an_exact_name() {
+    fn a_local_and_peer_mirror_of_one_cloud_machine_resolves_to_the_local_row() {
         let host = InstanceId::new("local").unwrap();
-        let mut second = sibling("emu", false);
-        second.as_object_mut().unwrap().remove("owner");
-        let machines = page(vec![sibling("emu", false), second]);
-        let me = machines.cursor.authority;
-        let err = resolve(&machines, "emu/dup", None, &host, me).unwrap_err();
+        let me: DaemonId = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9".parse().unwrap();
+        let me_text = me.to_string();
+        let local = mirrored(Some(&me_text), "sbx_123");
+        let peer = mirrored(Some(OTHER), "sbx_123");
+        let boat = InstanceId::new("boat").unwrap();
+        for rows in [
+            vec![local.clone(), peer.clone()],
+            vec![peer.clone(), local.clone()],
+        ] {
+            let machines = page(rows);
+            for name in ["boat/cloud-1", "cloud-1"] {
+                assert_eq!(
+                    resolve(&machines, name, None, &host, me),
+                    Ok(Target::Local {
+                        name: "boat/cloud-1".into(),
+                        instance: boat.clone(),
+                        resource: Some(ResourceId("res_shared".into())),
+                    }),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_rows_with_the_same_bare_or_exact_name_stay_ambiguous() {
+        let host = InstanceId::new("local").unwrap();
+        let me: DaemonId = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9".parse().unwrap();
+        let me_text = me.to_string();
+        let mut local_emu = sibling("emu", false);
+        local_emu.as_object_mut().unwrap().remove("owner");
+        let machines = page(vec![sibling("boat", false), local_emu]);
+        let err = resolve(&machines, "dup", None, &host, me).unwrap_err();
+        assert_eq!(err.reason.as_str(), "SW_MACHINE_AMBIGUOUS");
+        let machines = page(vec![
+            mirrored(Some(&me_text), "sbx_1"),
+            mirrored(Some(OTHER), "sbx_2"),
+        ]);
+        let err = resolve(&machines, "boat/cloud-1", None, &host, me).unwrap_err();
         assert_eq!(err.reason.as_str(), "SW_MACHINE_AMBIGUOUS");
         let alone = page(vec![sibling("emu", false)]);
         assert_eq!(
@@ -372,6 +371,51 @@ mod tests {
                 .owner(),
             Some(OTHER)
         );
+    }
+
+    #[test]
+    fn host_local_providers_never_collapse_as_shared_account_mirrors() {
+        let host = InstanceId::new("local").unwrap();
+        let me: DaemonId = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9".parse().unwrap();
+        let me_text = me.to_string();
+        let row = |owner: &str| {
+            json!({
+                "key": "res_app",
+                "owner": owner,
+                "current": {
+                    "machine": "hostdir/app",
+                    "provider_instance": "hostdir",
+                    "external_id": "app-1",
+                    "resource": {"id": "res_app", "external_id": "app-1"},
+                    "fleet": {"provider": "hostdir", "name": "app"}
+                }
+            })
+        };
+        let machines = page(vec![row(&me_text), row(OTHER)]);
+        let err = resolve(&machines, "hostdir/app", None, &host, me).unwrap_err();
+        assert_eq!(err.reason.as_str(), "SW_MACHINE_AMBIGUOUS");
+    }
+
+    #[test]
+    fn cloud_mirrors_must_agree_pairwise_not_only_with_the_local_row() {
+        let host = InstanceId::new("local").unwrap();
+        let me: DaemonId = "dmn_01JBQ8K3N2Z5X7Y9W1V385T7R9".parse().unwrap();
+        let me_text = me.to_string();
+        let with_provider_id = |owner: &str, provider_id: Option<&str>| {
+            let mut row = mirrored(Some(owner), "sbx_123");
+            if let Some(provider_id) = provider_id {
+                row["current"]["provider_id"] = json!(provider_id);
+                row["current"]["resource"]["provider_id"] = json!(provider_id);
+            }
+            row
+        };
+        let machines = page(vec![
+            with_provider_id(&me_text, None),
+            with_provider_id(OTHER, Some("p1")),
+            with_provider_id("dmn_01JBQ8K3N2Z5X7Y9W1V385T7R7", Some("p2")),
+        ]);
+        let err = resolve(&machines, "boat/cloud-1", None, &host, me).unwrap_err();
+        assert_eq!(err.reason.as_str(), "SW_MACHINE_AMBIGUOUS");
     }
 
     #[test]
