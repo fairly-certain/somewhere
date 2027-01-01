@@ -104,7 +104,7 @@ registers-lint:
 registers-check:
 	$(CARGO) run --quiet --locked -p sw-register -- check
 
-.PHONY: remote-stress remote-targeted provider-matrix provider-roundtrip remote-dev-up remote-dev-run remote-dev-status remote-dev-down
+.PHONY: remote-stress remote-targeted provider-matrix provider-roundtrip provider-qualify remote-dev-up remote-dev-run remote-dev-status remote-dev-down
 PROVIDER ?= boat-dev
 POOL ?=
 RUNS ?= 200
@@ -113,6 +113,9 @@ CMD ?=
 MODE ?= bench
 BENCH_MODE ?= generic
 PROVIDERS ?=
+OUT ?=
+PROJECT_DIR ?=
+PREFIX ?=
 REMOTE_TARGET_FLAGS = $(if $(POOL),--pool "$(POOL)",--provider "$(PROVIDER)")
 
 # `sw provider conform` takes a bundle directory, not a configured instance name.
@@ -144,6 +147,8 @@ provider-matrix:
 	bash tools/scripts/provider-matrix.sh --mode "$(MODE)" --bench-mode "$(BENCH_MODE)" $(if $(PROVIDER_MATRIX_TARGETS),--providers "$(PROVIDER_MATRIX_TARGETS)")
 provider-roundtrip:
 	bash tools/scripts/provider-roundtrip.sh $(if $(PROVIDERS),--providers "$(PROVIDERS)")
+provider-qualify:
+	bash tools/scripts/provider-qualify.sh --provider "$(PROVIDER)" --tier "$(TIER)" $(if $(OUT),--out "$(OUT)") $(if $(PROJECT_DIR),--project-dir "$(PROJECT_DIR)") $(if $(PREFIX),--prefix "$(PREFIX)") $(if $(filter 1,$(DRY_RUN)),--dry-run)
 remote-dev-up:
 	bash tools/scripts/remote-dev.sh up --provider "$(PROVIDER)" $(if $(NAME),--name "$(NAME)")
 remote-dev-run:

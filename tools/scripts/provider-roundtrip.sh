@@ -65,8 +65,9 @@ if [ -n "$PROVIDERS_CSV" ]; then
     [ -n "$trimmed" ] && PROVIDERS+=("$trimmed")
   done
 else
+  seen_kinds=" "
   if command -v jq >/dev/null 2>&1; then
-    list_json="$("$SOMEWHERE_BIN" provider list --format json 2>/dev/null || true)"
+    list_json="$("$SOMEWHERE_BIN" provider list --output json 2>/dev/null || true)"
     while IFS=$'\t' read -r inst kind health; do
       case "$inst" in
         ""|local|local\*) continue ;;
@@ -81,15 +82,15 @@ else
       seen_kinds="${seen_kinds}${kind} "
       PROVIDERS+=("$inst")
     done < <(printf '%s' "$list_json" | jq -r '
-      (if type == "array" then . else (.providers // .rows // []) end)[]
-      | [(.instance // ""), (.kind // ""), (.health // "")]
+      (if type == "array" then . else (.rows // []) end)[]
+      | [(.key // ""), (.current.kind // ""), (.current.health // "")]
       | @tsv' 2>/dev/null || true)
   else
     list_out="$("$SOMEWHERE_BIN" provider list 2>/dev/null || true)"
     seen_kinds=" "
     while IFS= read -r line; do
       inst="$(printf '%s\n' "$line" | awk '{print $1}')"
-      kind="$(printf '%s\n' "$line" | awk '{print $2}')"
+      kind="$(printf '%s\n' "$line" | awk '{print $(NF-1)}')"
       health="$(printf '%s\n' "$line" | awk '{print $NF}')"
       case "$inst" in
         ""|INSTANCE|local|local\*) continue ;;
@@ -144,6 +145,21 @@ hash_file() {
   fi
 }
 
+destroy_machine() {
+  local target="$1"
+  local attempt=1
+  while [ "$attempt" -le 3 ]; do
+    if "$SOMEWHERE_BIN" machine destroy "$target" --yes --force >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      sleep 2
+    fi
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
 # shellcheck disable=SC2317,SC2329 # invoked via trap
 cleanup() {
   local rc=$?
@@ -153,8 +169,8 @@ cleanup() {
     echo "provider-roundtrip: destroying test machines..." >&2
     while IFS= read -r target; do
       [ -n "$target" ] || continue
-      if ! "$SOMEWHERE_BIN" machine destroy "$target" --yes --force >/dev/null 2>&1; then
-        echo "provider-roundtrip: error: failed to destroy $target" >&2
+      if ! destroy_machine "$target"; then
+        echo "provider-roundtrip: error: failed to destroy $target after 3 attempts" >&2
         cleanup_rc=1
       fi
     done <"$machines_file"

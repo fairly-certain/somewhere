@@ -46,12 +46,33 @@ case "$cmd" in
     sub="${args[$idx]:-}"
     if [ "$sub" = "list" ]; then
       check_fail list
-      cat <<'OUT'
+      output_json=0
+      while [ "$idx" -lt "${#args[@]}" ]; do
+        case "${args[$idx]}" in
+          --output|-o)
+            [ "${args[$((idx + 1))]:-}" = "json" ] && output_json=1
+            idx=$((idx + 2))
+            ;;
+          --format)
+            idx=$((idx + 2))
+            ;;
+          *)
+            idx=$((idx + 1))
+            ;;
+        esac
+      done
+      if [ "$output_json" -eq 1 ]; then
+        cat <<'OUT'
+{"contract_version":1,"view":"providers","rows":[{"key":"local*","current":{"kind":"firecracker","health":"ok"}},{"key":"boat","current":{"kind":"boat","health":"ok"}},{"key":"boat-small","current":{"kind":"boat","health":"ok"}},{"key":"exe","current":{"kind":"exe","health":"ok"}},{"key":"daytona","current":{"kind":"daytona","health":"down"}}]}
+OUT
+      else
+        cat <<'OUT'
 INSTANCE  OWNER  KIND  HEALTH  LOCALITY  MEMORY  BILLING  ECONOMICS
 local*    local  firecracker  ok  local  57344  local  $0
 boat      local  boat   ok  us  8192   pool  $0.036/h
 exe       local  exe    ok  eu  65536  pool  $0.000/h
 OUT
+      fi
     fi
     ;;
   machine)
@@ -103,6 +124,11 @@ OUT
         check_fail destroy
         target="${args[$idx]:-}"
         [ -n "$target" ]
+        if [ -n "${FAKE_SW_DESTROY_FAIL_ONCE:-}" ] && [ ! -f "${state}/destroy-failed-once" ]; then
+          : >"${state}/destroy-failed-once"
+          echo "fake sw: transient destroy failure" >&2
+          exit 1
+        fi
         rm -rf "${state}/home/${target}" "${state}/remote/${target}"
         ;;
       *)
@@ -185,5 +211,40 @@ set -e
 grep -q '^machine destroy boat/' "$FAKE_SW_LOG"
 grep -q '^machine destroy exe/' "$FAKE_SW_LOG"
 unset FAKE_SW_FAIL_ON
+
+# 3. Auto-discovery uses `provider list --output json` and reads key/current.kind/current.health.
+export FAKE_SW_STATE="${tmp}/state-auto"
+export FAKE_SW_LOG="${tmp}/log-auto"
+: >"$FAKE_SW_LOG"
+PATH="${fakebin}:$PATH" "$roundtrip" --dry-run >"${tmp}/auto.out" 2>"${tmp}/auto.err" || {
+  cat "${tmp}/auto.out" >&2
+  cat "${tmp}/auto.err" >&2
+  exit 1
+}
+grep -q 'providers=2' "${tmp}/auto.out"
+grep -q 'boat: .*machine create .* --instance boat' "${tmp}/auto.out"
+grep -q 'exe: .*machine create .* --instance exe' "${tmp}/auto.out"
+if grep -q 'daytona' "${tmp}/auto.out"; then
+  echo "auto-discovery included unhealthy daytona" >&2
+  exit 1
+fi
+grep -q '^provider list --output json$' "$FAKE_SW_LOG"
+if grep -q -- '--format json' "$FAKE_SW_LOG"; then
+  echo "provider list still used --format json" >&2
+  exit 1
+fi
+
+# 4. Cleanup retries a transient destroy failure and still succeeds.
+export FAKE_SW_STATE="${tmp}/state-retry"
+export FAKE_SW_LOG="${tmp}/log-retry"
+export FAKE_SW_DESTROY_FAIL_ONCE=1
+: >"$FAKE_SW_LOG"
+PATH="${fakebin}:$PATH" "$roundtrip" --providers boat >"${tmp}/retry.out" 2>"${tmp}/retry.err" || {
+  cat "${tmp}/retry.out" >&2
+  cat "${tmp}/retry.err" >&2
+  exit 1
+}
+[ "$(grep -c '^machine destroy boat/' "$FAKE_SW_LOG")" -eq 3 ]
+unset FAKE_SW_DESTROY_FAIL_ONCE
 
 echo "provider-roundtrip.sh: ok"
