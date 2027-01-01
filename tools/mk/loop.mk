@@ -104,7 +104,7 @@ registers-lint:
 registers-check:
 	$(CARGO) run --quiet --locked -p sw-register -- check
 
-.PHONY: remote-stress remote-targeted provider-matrix remote-dev-up remote-dev-run remote-dev-status remote-dev-down
+.PHONY: remote-stress remote-targeted provider-matrix provider-roundtrip remote-dev-up remote-dev-run remote-dev-status remote-dev-down
 PROVIDER ?= boat-dev
 POOL ?=
 RUNS ?= 200
@@ -114,13 +114,36 @@ MODE ?= bench
 BENCH_MODE ?= generic
 PROVIDERS ?=
 REMOTE_TARGET_FLAGS = $(if $(POOL),--pool "$(POOL)",--provider "$(PROVIDER)")
+
+# `sw provider conform` takes a bundle directory, not a configured instance name.
+PROVIDER_MATRIX_COMMA := ,
+PROVIDER_MATRIX_EMPTY :=
+PROVIDER_MATRIX_SPACE := $(PROVIDER_MATRIX_EMPTY) $(PROVIDER_MATRIX_EMPTY)
+define provider_matrix_conform_bundle
+$(strip $(if $(wildcard $(1)/conform.yaml),$(1),$(if $(wildcard providers/compute/$(1)/conform.yaml),providers/compute/$(1),$(error provider-matrix: MODE=conform expects a bundle directory containing conform.yaml, got '$(1)'))))
+endef
+ifeq ($(strip $(MODE)),conform)
+  ifeq ($(strip $(PROVIDERS)),)
+    PROVIDER_MATRIX_CONFORM_BUNDLES := $(patsubst %/conform.yaml,%,$(wildcard providers/compute/*/conform.yaml))
+  else
+    PROVIDER_MATRIX_CONFORM_BUNDLES := $(foreach p,$(subst $(PROVIDER_MATRIX_COMMA),$(PROVIDER_MATRIX_SPACE),$(strip $(PROVIDERS))),$(call provider_matrix_conform_bundle,$(strip $(p))))
+  endif
+  ifeq ($(strip $(PROVIDER_MATRIX_CONFORM_BUNDLES)),)
+    $(error provider-matrix: MODE=conform found no provider bundles with conform.yaml)
+  endif
+  PROVIDER_MATRIX_TARGETS := $(subst $(PROVIDER_MATRIX_SPACE),$(PROVIDER_MATRIX_COMMA),$(strip $(PROVIDER_MATRIX_CONFORM_BUNDLES)))
+else
+  PROVIDER_MATRIX_TARGETS := $(PROVIDERS)
+endif
 remote-stress:
 	@test -n "$(CMD)" || { echo "remote-stress: set CMD='...'"; exit 2; }
 	bash tools/scripts/remote-fanout.sh $(REMOTE_TARGET_FLAGS) --preset stress --runs "$(RUNS)" --shards "$(SHARDS)" --cmd "$(CMD)"
 remote-targeted:
 	bash tools/scripts/remote-fanout.sh $(REMOTE_TARGET_FLAGS) --preset targeted
 provider-matrix:
-	bash tools/scripts/provider-matrix.sh --mode "$(MODE)" --bench-mode "$(BENCH_MODE)" $(if $(PROVIDERS),--providers "$(PROVIDERS)")
+	bash tools/scripts/provider-matrix.sh --mode "$(MODE)" --bench-mode "$(BENCH_MODE)" $(if $(PROVIDER_MATRIX_TARGETS),--providers "$(PROVIDER_MATRIX_TARGETS)")
+provider-roundtrip:
+	bash tools/scripts/provider-roundtrip.sh $(if $(PROVIDERS),--providers "$(PROVIDERS)")
 remote-dev-up:
 	bash tools/scripts/remote-dev.sh up --provider "$(PROVIDER)" $(if $(NAME),--name "$(NAME)")
 remote-dev-run:
