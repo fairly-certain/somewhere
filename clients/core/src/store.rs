@@ -5,11 +5,12 @@
 //! it becomes an Intent only when the host submits it. The file opens through `forge-store`,
 //! which holds its advisory lock while the core lives and types each write's durability.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use sw_store::{Catalogue, Opening, Reader, RecordType};
+use sw_store::{Catalogue, Contents, Opening, RecordType};
 
 use crate::error::{CoreError, Result};
 
@@ -254,17 +255,115 @@ const DAEMON: RecordType = RecordType {
     body_schema: None,
 };
 
-/// The size past which the client's file is rebuilt without its cached pages. A full cache of every
-/// View's latest pages is a few megabytes.
-const CACHE_LIMIT_BYTES: u64 = 256 << 20;
-
-/// The client's store: one read-only connection and the `sw-store` writer.
+/// The client's store: one read-only connection and one writer connection, both in WAL
+/// mode so concurrent `sw` processes can share the file without a process-lifetime lock.
 #[derive(Debug)]
 pub struct Store {
     // Drop the read-only connection before the writer so SQLite sees no other
     // connection attached to the WAL when the writer closes and auto-checkpoints.
-    reader: Reader,
-    store: sw_store::Store,
+    reader: Connection,
+    writer: Connection,
+    synchronous: &'static str,
+    path: PathBuf,
+}
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const INIT_LOCK_RETRY: Duration = Duration::from_millis(25);
+const INIT_LOCK_ATTEMPTS: u32 = 400;
+const WRITER_CACHE_KIB: u32 = 2048;
+const READER_CACHE_KIB: u32 = 1024;
+
+fn sqlite_error(path: &Path, e: rusqlite::Error) -> CoreError {
+    let locked = matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    );
+    let reason = if locked { " (SW_STORE_LOCKED)" } else { "" };
+    CoreError::Store {
+        detail: format!("{}: {}{reason}", path.display(), e),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "debt(time): client store init lock backoff"
+)]
+fn sleep_init_retry() {
+    std::thread::sleep(INIT_LOCK_RETRY);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(files): client store SQLite connections"
+)]
+fn open_connection(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags).map_err(|e| sqlite_error(path, e))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| sqlite_error(path, e))?;
+    Ok(conn)
+}
+
+fn set_pragma<V: rusqlite::types::ToSql>(
+    conn: &Connection,
+    path: &Path,
+    name: &str,
+    value: V,
+) -> Result<()> {
+    conn.pragma_update(None, name, value)
+        .map_err(|e| sqlite_error(path, e))
+}
+
+fn open_writer(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = open_connection(path, flags)?;
+    set_pragma(&conn, path, "temp_store", "DEFAULT")?;
+    set_pragma(&conn, path, "cache_size", -i64::from(WRITER_CACHE_KIB))?;
+    set_pragma(&conn, path, "journal_mode", "WAL")?;
+    set_pragma(&conn, path, "fullfsync", true)?;
+    Ok(conn)
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let conn = open_connection(path, flags)?;
+    set_pragma(&conn, path, "temp_store", "DEFAULT")?;
+    set_pragma(&conn, path, "cache_size", -i64::from(READER_CACHE_KIB))?;
+    set_pragma(&conn, path, "query_only", true)?;
+    Ok(conn)
+}
+
+/// Validates an existing store without taking its writer lock or rebuilding it underneath
+/// live WAL handles. Only a new database or one from an older schema goes through
+/// `sw-store`'s schema initialisation under its file lock; the returned store is dropped as
+/// soon as the long-lived WAL connections are open, releasing the lock before any request or
+/// stream runs.
+fn open_initialized(path: &Path) -> Result<Option<sw_store::Store>> {
+    match sw_store::contents(path, &CATALOGUE) {
+        Ok(Contents::Ours) => return Ok(None),
+        Ok(_) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut attempt = 0;
+    loop {
+        match sw_store::Store::open(path, &CATALOGUE) {
+            Ok((store, opening)) => {
+                if let Opening::Replaced { aside } = &opening {
+                    tracing::warn!(
+                        aside = %aside.display(),
+                        "the client store was unreadable to this core; it was renamed aside and a new one created"
+                    );
+                }
+                return Ok(Some(store));
+            }
+            Err(sw_store::StoreError::Locked { .. }) if attempt < INIT_LOCK_ATTEMPTS => {
+                attempt += 1;
+                sleep_init_retry();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 const COLUMNS: &str = "parent, key, capability, authority, epoch, payload_digest, schema_digest, arguments, state, created_ms, sent_ms, expires_ms, operation, detail";
@@ -273,11 +372,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntentRecord> {
     let parent: String = r.get(0)?;
     let state: String = r.get(8)?;
     Ok(IntentRecord {
-        parent: if parent.is_empty() {
-            None
-        } else {
-            Some(parent)
-        },
+        parent: (!parent.is_empty()).then_some(parent),
         key: r.get(1)?,
         capability: r.get(2)?,
         authority: r.get(3)?,
@@ -296,78 +391,119 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntentRecord> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        // Cached pages can always be fetched again, so an overgrown file sheds them and keeps the
-        // Intents. A failure here costs only disk space; the open below decides what matters.
-        match sw_store::Store::rebuild_without(path, &CATALOGUE, &[VIEWS.name], CACHE_LIMIT_BYTES) {
-            Ok(Some(before)) => {
-                tracing::info!(
-                    before,
-                    "the client store had outgrown its cache and was rebuilt"
-                );
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "the client store could not be rebuilt smaller"),
-        }
-        let (store, opening) = sw_store::Store::open(path, &CATALOGUE)?;
-        if let Opening::Replaced { aside } = &opening {
-            tracing::warn!(
-                aside = %aside.display(),
-                "the client store was unreadable to this core; it was renamed aside and a new one created"
-            );
-        }
-        let reader = store.reader()?;
-        Ok(Self { store, reader })
+        let init = open_initialized(path)?;
+        let writer = open_writer(path)?;
+        let reader = open_reader(path)?;
+        drop(init);
+        Ok(Self {
+            reader,
+            writer,
+            synchronous: "",
+            path: path.to_path_buf(),
+        })
     }
 
-    /// Writes a new Intent row, or replaces a draft under the same key. It is the persist
-    /// before a send, so it commits at `synchronous=FULL`. Rejects arguments exceeding
-    /// [`PersistedArguments::MAX`] before opening a write transaction.
+    fn transact<T>(
+        &mut self,
+        synchronous: &'static str,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        if self.synchronous != synchronous {
+            set_pragma(&self.writer, &self.path, "synchronous", synchronous)?;
+            self.synchronous = synchronous;
+        }
+        let tx = self
+            .writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| sqlite_error(&self.path, e))?;
+        let out = f(&tx).map_err(|e| sqlite_error(&self.path, e))?;
+        tx.commit().map_err(|e| sqlite_error(&self.path, e))?;
+        Ok(out)
+    }
+
+    /// Writes a new Intent row, or updates an existing row under the same key when its
+    /// capability and payload digest match. It is the persist before a send, so it commits at
+    /// `synchronous=FULL`. Rejects arguments exceeding [`PersistedArguments::MAX`] before
+    /// opening a write transaction.
     pub fn put(&mut self, r: &IntentRecord) -> Result<()> {
         PersistedArguments::check(&r.arguments)?;
-        self.store.full(|tx| {
-            tx.execute(
-                &format!("INSERT OR REPLACE INTO intents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
-                params![
-                    r.parent.clone().unwrap_or_default(),
-                    r.key,
-                    r.capability,
-                    r.authority,
-                    r.epoch,
-                    r.payload_digest,
-                    r.schema,
-                    r.arguments,
-                    r.state.as_str(),
-                    r.created_ms,
-                    r.sent_ms,
-                    r.expires_ms,
-                    r.operation,
-                    r.detail,
-                ],
+        let parent = r.parent.as_deref().unwrap_or_default();
+        let conflict = self.transact("FULL", |tx| {
+            let args = params![
+                parent,
+                r.key,
+                r.capability,
+                r.authority,
+                r.epoch,
+                r.payload_digest,
+                r.schema,
+                r.arguments,
+                r.state.as_str(),
+                r.created_ms,
+                r.sent_ms,
+                r.expires_ms,
+                r.operation,
+                r.detail,
+            ];
+            let inserted = tx.execute(
+                &format!("INSERT OR IGNORE INTO intents ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+                args,
             )?;
-            Ok(())
+            if inserted > 0 {
+                return Ok(None);
+            }
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT capability, payload_digest FROM intents WHERE parent = ?1 AND key = ?2",
+                    params![parent, r.key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((capability, digest)) = existing else {
+                return Ok(None);
+            };
+            if capability != r.capability || digest != r.payload_digest {
+                return Ok(Some(capability));
+            }
+            tx.execute(
+                "UPDATE intents SET capability = ?3, authority = ?4, epoch = ?5, payload_digest = ?6, schema_digest = ?7, arguments = ?8, state = ?9, created_ms = ?10, sent_ms = ?11, expires_ms = ?12, operation = ?13, detail = ?14 WHERE parent = ?1 AND key = ?2",
+                args,
+            )?;
+            Ok(None)
         })?;
+        if let Some(capability) = conflict {
+            return Err(CoreError::KeyReused {
+                key: r.key.clone(),
+                capability,
+            });
+        }
         Ok(())
     }
 
     pub fn get(&self, parent: Option<&str>, key: &str) -> Result<Option<IntentRecord>> {
-        Ok(self
-            .reader
+        self.reader
             .query_row(
                 &format!("SELECT {COLUMNS} FROM intents WHERE parent = ?1 AND key = ?2"),
                 params![parent.unwrap_or_default(), key],
                 row,
             )
-            .optional()?)
+            .optional()
+            .map_err(|e| sqlite_error(&self.path, e))
     }
 
     /// Every Intent, oldest first.
     pub fn all(&self) -> Result<Vec<IntentRecord>> {
-        let mut statement = self.reader.prepare(&format!(
-            "SELECT {COLUMNS} FROM intents ORDER BY created_ms, rowid"
-        ))?;
+        let mut statement = self
+            .reader
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM intents ORDER BY created_ms, rowid"
+            ))
+            .map_err(|e| sqlite_error(&self.path, e))?;
         let rows = statement
-            .query_map([], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .query_map([], row)
+            .map_err(|e| sqlite_error(&self.path, e))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| sqlite_error(&self.path, e))?;
         Ok(rows)
     }
 
@@ -388,11 +524,11 @@ impl Store {
         operation: Option<&str>,
         detail: Option<&str>,
     ) -> Result<()> {
-        let changed = self.store.full(|tx| {
-            Ok(tx.execute(
+        let changed = self.transact("FULL", |tx| {
+            tx.execute(
                 "UPDATE intents SET state = ?3, operation = COALESCE(?4, operation), detail = ?5 WHERE parent = ?1 AND key = ?2",
                 params![parent.unwrap_or_default(), key, state.as_str(), operation, detail],
-            )?)
+            )
         })?;
         if changed == 0 {
             return Err(CoreError::UnknownIntent {
@@ -403,11 +539,11 @@ impl Store {
     }
 
     pub fn delete_draft(&mut self, key: &str) -> Result<bool> {
-        let deleted = self.store.full(|tx| {
-            Ok(tx.execute(
+        let deleted = self.transact("FULL", |tx| {
+            tx.execute(
                 "DELETE FROM intents WHERE parent = '' AND key = ?1 AND state = 'draft'",
                 params![key],
-            )?)
+            )
         })?;
         Ok(deleted > 0)
     }
@@ -426,7 +562,7 @@ impl Store {
         body: &str,
         now: i64,
     ) -> Result<()> {
-        self.store.normal(|tx| {
+        self.transact("NORMAL", |tx| {
             if page.is_empty() {
                 tx.execute(
                     "DELETE FROM views WHERE name = ?1 AND page <> ''",
@@ -443,8 +579,7 @@ impl Store {
     }
 
     pub fn cached_view(&self, name: &str, page: &str) -> Result<Option<CachedView>> {
-        Ok(self
-            .reader
+        self.reader
             .query_row(
                 "SELECT body, fetched_ms FROM views WHERE name = ?1 AND page = ?2",
                 params![name, page],
@@ -455,12 +590,13 @@ impl Store {
                     })
                 },
             )
-            .optional()?)
+            .optional()
+            .map_err(|e| sqlite_error(&self.path, e))
     }
 
     /// Drops a View's cached pages, when its fold Generation changed.
     pub fn forget_view(&mut self, name: &str) -> Result<()> {
-        self.store.normal(|tx| {
+        self.transact("NORMAL", |tx| {
             tx.execute("DELETE FROM views WHERE name = ?1", params![name])?;
             Ok(())
         })?;
@@ -468,19 +604,19 @@ impl Store {
     }
 
     pub fn cached_fold(&self, name: &str) -> Result<Option<String>> {
-        Ok(self
-            .reader
+        self.reader
             .query_row(
                 "SELECT fold FROM views WHERE name = ?1 AND page = '' AND fold IS NOT NULL",
                 params![name],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()
+            .map_err(|e| sqlite_error(&self.path, e))
     }
 
     /// Remembers the daemon negotiated on a socket: a cache, at `synchronous=NORMAL`.
     pub fn put_daemon(&mut self, socket: &str, d: &DaemonInfo) -> Result<()> {
-        self.store.normal(|tx| {
+        self.transact("NORMAL", |tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO daemon (socket, id, epoch, contract, build, api_min, api_max, negotiated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![socket, d.id, d.epoch, d.contract, d.build, d.api_min, d.api_max, d.negotiated_ms],
@@ -491,8 +627,7 @@ impl Store {
     }
 
     pub fn daemon(&self, socket: &str) -> Result<Option<DaemonInfo>> {
-        Ok(self
-            .reader
+        self.reader
             .query_row(
                 "SELECT id, epoch, contract, build, api_min, api_max, negotiated_ms FROM daemon WHERE socket = ?1",
                 params![socket],
@@ -508,7 +643,8 @@ impl Store {
                     })
                 },
             )
-            .optional()?)
+            .optional()
+            .map_err(|e| sqlite_error(&self.path, e))
     }
 }
 
@@ -659,10 +795,71 @@ mod tests {
     }
 
     #[test]
-    fn a_store_in_use_is_never_rebuilt_underneath_its_owner() {
-        let (dir, _store) = temp();
+    fn concurrent_handles_share_the_store_without_locking() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client.db");
-        assert!(sw_store::Store::rebuild_without(&path, &CATALOGUE, &["views"], 0).is_err());
+        let mut first = Store::open(&path).unwrap();
+        let mut second = Store::open(&path).unwrap();
+        first.put(&record("a", IntentState::Sent)).unwrap();
+        assert_eq!(
+            second.get(None, "a").unwrap().unwrap().state,
+            IntentState::Sent
+        );
+        second.put(&record("b", IntentState::Sent)).unwrap();
+        assert_eq!(
+            first.get(None, "b").unwrap().unwrap().state,
+            IntentState::Sent
+        );
+
+        let handles: Vec<Store> = (0..4).map(|_| Store::open(&path).unwrap()).collect();
+        std::thread::scope(|scope| {
+            for (worker, mut store) in handles.into_iter().enumerate() {
+                scope.spawn(move || {
+                    for n in 0..10 {
+                        let key = format!("worker-{worker}-{n}");
+                        store.put(&record(&key, IntentState::Sent)).unwrap();
+                        assert!(store.get(None, &key).unwrap().is_some());
+                    }
+                });
+            }
+        });
+        let check = Store::open(&path).unwrap();
+        assert_eq!(check.all().unwrap().len(), 42);
+    }
+
+    #[test]
+    fn concurrent_put_with_same_key_and_different_payloads_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.db");
+        let mut first = Store::open(&path).unwrap();
+        let mut second = Store::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let mut one = record("same", IntentState::Sent);
+        one.payload_digest = "sha256:one".into();
+        let mut two = record("same", IntentState::Sent);
+        two.payload_digest = "sha256:two".into();
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                first.put(&one)
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                second.put(&two)
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let winner = match results {
+            (Ok(()), Err(CoreError::KeyReused { key, .. })) if key == "same" => "sha256:one",
+            (Err(CoreError::KeyReused { key, .. }), Ok(())) if key == "same" => "sha256:two",
+            other => panic!("expected exactly one key conflict, got {other:?}"),
+        };
+        let stored = Store::open(&path)
+            .unwrap()
+            .get(None, "same")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.payload_digest, winner);
     }
 
     #[test]
@@ -695,16 +892,6 @@ mod tests {
             })
             .count();
         assert_eq!(aside, 1);
-    }
-
-    #[test]
-    fn a_second_core_on_the_same_store_is_refused() {
-        let (dir, _store) = temp();
-        let refused = Store::open(&dir.path().join("client.db")).unwrap_err();
-        assert!(
-            matches!(&refused, CoreError::Store { detail } if detail.contains("SW_STORE_LOCKED")),
-            "{refused}"
-        );
     }
 
     #[test]
