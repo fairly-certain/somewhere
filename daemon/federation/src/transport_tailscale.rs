@@ -470,7 +470,7 @@ mod tests {
         let n2 = stream.body.read(&mut small).await.unwrap();
         assert_eq!(&small[..n2], b"o ");
         let n3 = stream.body.read(&mut small).await.unwrap();
-        assert_eq!(&small[..n3], b"worl");
+        assert_eq!(&small[..n3], &b"world"[..4]);
         let n4 = stream.body.read(&mut small).await.unwrap();
         assert_eq!(&small[..n4], b"d");
         let err = stream

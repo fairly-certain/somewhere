@@ -1,0 +1,24 @@
+# A settled `machine.exec.v1` result keeps its `stdout`/`stderr` inline only while they fit the
+# kernel's 2,048-byte bulk threshold; past it the member is a compact stub
+# `{"head", "tail", "omitted_bytes", "artifact", "selector"}` (pipeline/arguments.rs, decision
+# 25). Reading that stub with `as_str` yields `None`, so `unwrap_or("")` reports a command that
+# printed kilobytes as a command that printed nothing: a silent empty parse in a caller that
+# decides from the text. `sw_client_core::exec_output` is the one reader that rehydrates a stub
+# through a `BulkArtifactReader` or names it as `ExecOutputError::UnhydratedBulkStub`.
+id: no-raw-exec-stdout-as-str
+language: rust
+severity: error
+message: a machine.exec.v1 stream is read with `as_str`, so a spilled bulk stub reads as no output
+note: "Read it through `sw_client_core::exec_output` (`hydrate_exec_output`, `parse_exec_stream_field`) with a `BulkArtifactReader`, which rehydrates the stub or returns `ExecOutputError::UnhydratedBulkStub`. A site that deliberately holds only the stub may mark the line above with `// ast-grep-ignore: no-raw-exec-stdout-as-str -- <why>`."
+files:
+  - "clients/cli-*/src/**/*.rs"
+rule:
+  any:
+    - pattern: $VALUE["stdout"].as_str()
+    - pattern: $VALUE["stderr"].as_str()
+    - pattern: $VALUE.get("stdout").and_then(Value::as_str)
+    - pattern: $VALUE.get("stdout").and_then(serde_json::Value::as_str)
+    - pattern: $VALUE.get("stdout").and_then(|$MEMBER| $MEMBER.as_str())
+    - pattern: $VALUE.get("stderr").and_then(Value::as_str)
+    - pattern: $VALUE.get("stderr").and_then(serde_json::Value::as_str)
+    - pattern: $VALUE.get("stderr").and_then(|$MEMBER| $MEMBER.as_str())

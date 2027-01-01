@@ -335,7 +335,7 @@ pub(crate) fn parse_operation(id: &str) -> Result<sw_kernel::OperationId, Refusa
     })
 }
 
-pub(crate) fn parse_hydrate_max_bytes(raw: Option<i64>) -> Result<Option<usize>, Refusal> {
+pub fn parse_hydrate_max_bytes(raw: Option<i64>) -> Result<Option<usize>, Refusal> {
     let Some(value) = raw else {
         return Ok(None);
     };

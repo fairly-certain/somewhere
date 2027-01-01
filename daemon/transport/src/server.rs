@@ -239,13 +239,15 @@ impl Transport {
     }
 
     /// An Operation another daemon owns that this daemon carried there, as its wire type
-    /// with its owner as its authority, enforcing `context` isolation.
+    /// with its owner as its authority, enforcing `context` isolation. `hydrate_max_bytes`
+    /// bounds the rehydration of a replicated read's spilled output, as it bounds a local one.
     async fn remote(
         &self,
         id: OperationId,
         context: &sw_kernel::ContextId,
+        hydrate_max_bytes: Option<usize>,
     ) -> Option<Result<wire::Operation, serde_json::Error>> {
-        crate::context::remote_wire(&self.daemon, id, context).await
+        crate::context::remote_wire(&self.daemon, id, context, hydrate_max_bytes).await
     }
 
     /// An Operation as its wire type.
@@ -359,7 +361,11 @@ impl Api for Transport {
         }
         // An Intent whose machine another daemon owns is carried there under a proxy, and
         // the client is answered with the Operation the owner admitted.
-        if let Some(owner) = self.daemon.owner_of(&intent).await {
+        let owner = match self.daemon.owner_of(&intent).await {
+            Ok(owner) => owner,
+            Err(refusal) => return refuse!(SubmitIntentResponse, refusal),
+        };
+        if let Some(owner) = owner {
             let _exchange = self.streams.exchanges.track();
             return match self.daemon.carry(&owner, intent).await {
                 Ok(carried) => match serde_json::from_value::<wire::Operation>(carried.operation) {
@@ -500,7 +506,7 @@ impl Api for Transport {
                 GetOperationResponse::Status200(Box::new(self.with_live_forward(&caller, id, wire)))
             }
             Err(Ok(refusal)) if refusal.reason == kernel_reason::SW_OPERATION_UNKNOWN => {
-                match self.remote(id, &caller.context).await {
+                match self.remote(id, &caller.context, hydrate_max_bytes).await {
                     Some(Ok(wire)) => GetOperationResponse::Status200(Box::new(wire)),
                     Some(Err(error)) => GetOperationResponse::Raw(Box::new(unmapped(error))),
                     None => refuse!(GetOperationResponse, refusal),

@@ -167,25 +167,28 @@ pub(crate) async fn serve(
         return Fast::Declined;
     }
     // An Intent of a machine another daemon owns is carried there: so is this read.
-    if daemon.owner_of_call(&name, arguments).await.is_some() {
-        return Fast::Declined;
+    match daemon.owner_of_call(&name, arguments).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Fast::Declined,
+        Err(refusal) => return Fast::Refused(refusal),
     }
     let preview = daemon
-        .preview(
+        .preview_read(
             reader.principal.clone(),
             reader.delegation.clone(),
             name.clone(),
             arguments.clone(),
+            context.clone(),
         )
         .await;
-    match preview {
-        Ok((Effect::Allow, EffectClass::RepeatableRead)) => {}
+    let bound = match preview {
+        Ok((Effect::Allow, EffectClass::RepeatableRead, bound)) => bound,
         Ok(_) => return Fast::Declined,
         Err(error) => return Fast::Refused(errors::refusal_of(&error)),
-    }
+    };
     let call = FastCall {
         capability: name,
-        arguments: arguments.clone(),
+        arguments: bound,
         daemon: DaemonIdentity::alone(daemon.info().id),
         now: daemon.now(),
     };

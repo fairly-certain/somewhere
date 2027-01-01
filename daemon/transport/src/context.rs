@@ -547,12 +547,16 @@ pub(crate) fn remote_visible(remote: &sw_core::Remote, context: &ContextId) -> b
 }
 
 /// Maps a remote/replicated Operation to its wire type after enforcing `context` isolation.
+///
+/// Forward the requested ceiling to the catalogue. Remote references belong to
+/// their authority and must never be resolved through the local journal.
 pub(crate) async fn remote_wire(
     daemon: &sw_core::Daemon,
     id: sw_kernel::OperationId,
     context: &ContextId,
+    hydrate_max_bytes: Option<usize>,
 ) -> Option<Result<sw_contract::Operation, serde_json::Error>> {
-    let remote = daemon.remote(id).await?;
+    let remote = daemon.remote_with_hydrate(id, hydrate_max_bytes).await?;
     if !remote_visible(&remote, context) {
         return None;
     }

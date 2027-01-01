@@ -524,3 +524,321 @@ async fn fast_route_and_mcp_share_bounded_hydration_and_hydrate_bulk_spilled_mem
         json!(format!("ERR-{}-END", "B".repeat(3_500)))
     );
 }
+
+/// A catalogue with one remote Operation, set after the daemon is open so the test can read
+/// the local spill's artifact first.
+#[derive(Debug, Default)]
+struct StubRemoteCatalogue {
+    budgets: std::sync::Mutex<Vec<Option<usize>>>,
+    remote: std::sync::Mutex<Option<(sw_kernel::OperationId, sw_core::Remote)>>,
+}
+
+impl sw_core::Catalogue for StubRemoteCatalogue {
+    fn part<'a>(
+        &'a self,
+        _daemon: &'a sw_core::Daemon,
+        _view: &'a str,
+        _now: jiff::Timestamp,
+    ) -> sw_core::PartFuture<'a> {
+        Box::pin(async { None })
+    }
+
+    fn relay(&self, _owner: &str) -> Result<Arc<dyn sw_core::OutputReader>, sw_kernel::Refusal> {
+        Err(sw_kernel::Refusal::new(
+            sw_kernel::Code::Failed,
+            sw_kernel::Reason::new("SW_OUTPUT_UNAVAILABLE"),
+            "no relay in test",
+        ))
+    }
+
+    fn remote_with_hydrate<'a>(
+        &'a self,
+        daemon: &'a sw_core::Daemon,
+        id: sw_kernel::OperationId,
+        budget: Option<usize>,
+    ) -> sw_core::RemoteFuture<'a> {
+        self.budgets.lock().expect("recorded budgets").push(budget);
+        self.remote(daemon, id)
+    }
+
+    fn remote<'a>(
+        &'a self,
+        _daemon: &'a sw_core::Daemon,
+        id: sw_kernel::OperationId,
+    ) -> sw_core::RemoteFuture<'a> {
+        let found = self.remote.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(remote_id, _)| *remote_id == id)
+                .map(|(_, remote)| remote.clone())
+        });
+        Box::pin(async move { found })
+    }
+}
+
+/// A rig whose daemon consults [`StubRemoteCatalogue`] for one Operation it did not run.
+async fn remote_rig() -> (Rig, Arc<StubRemoteCatalogue>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let uid = std::fs::metadata(dir.path()).expect("meta").uid();
+    let mut composer = Composer::new();
+    composer.adapter("fake");
+    let mut spill_decl = CapabilityDecl::new(
+        CapabilityName::new("test.spill.v1").expect("cap"),
+        SchemaDoc::parse(
+            r#"{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]}"#,
+        )
+        .expect("in"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("out"),
+        Effect::RepeatableRead(Arc::new(SpillHandler)),
+        "fake",
+    );
+    spill_decl.bulk = vec!["stdout".into(), "stderr".into()];
+    composer.capability(spill_decl);
+    let catalogue = Arc::new(StubRemoteCatalogue::default());
+    composer.catalogue(catalogue.clone());
+    let comp = composer.compose(1).expect("compose");
+    let clock = Arc::new(ManualClock::new(
+        "2026-12-06T12:00:00Z".parse().expect("ts"),
+    ));
+    let started = driver::open(
+        &comp,
+        Open {
+            path: &dir.path().join("store.db"),
+            policy: allow_all_policy(),
+            kernel: KernelConfig::default(),
+            ids: Box::new(RngIds::seeded(42)),
+            clock,
+            runtime: tokio::runtime::Handle::current(),
+            driver: DriverConfig::default(),
+        },
+    )
+    .expect("open");
+    let socket = dir.path().join("sw-hydrate-remote.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    let router = app(
+        Transport::new(started.daemon.clone()),
+        Owner {
+            uid,
+            principal: Principal::Person("example@mac".into()),
+        },
+    );
+    tokio::spawn(sw_transport::serve(
+        listener,
+        router,
+        std::future::pending(),
+    ));
+    (
+        Rig {
+            _dir: dir,
+            socket,
+            daemon: started.daemon,
+        },
+        catalogue,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_reads_forward_the_budget_without_substituting_a_local_artifact() {
+    // All refs also exist in the local journal under a different Operation.
+    let (rig, catalogue, id, raw) = replicated_rig().await;
+    for suffix in ["", "?hydrate_max_bytes=65536"] {
+        let (status, kept) = send(
+            &rig.socket,
+            "GET",
+            &format!("/v1/operations/{id}{suffix}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{kept}");
+        assert_eq!(
+            kept["result"], raw["result"],
+            "only the remote owner can hydrate this result"
+        );
+    }
+    assert_eq!(
+        *catalogue.budgets.lock().expect("recorded budgets"),
+        [None, Some(65_536)]
+    );
+}
+
+/// A rig with one settled `double_spill` Operation the daemon ran, and a second ID naming the
+/// same record that only the replica knows, so `GET` answers it through the replicated path.
+async fn replicated_rig() -> (Rig, Arc<StubRemoteCatalogue>, sw_kernel::OperationId, Value) {
+    let (rig, catalogue) = remote_rig().await;
+    let intent = intent_body(&rig.daemon, "hydrate-remote-bounds", "double_spill");
+    let (status, accepted) = send(&rig.socket, "POST", "/v1/intents", Some(&intent)).await;
+    assert_eq!(status, 202, "{accepted}");
+    let local_id = accepted["id"].as_str().expect("op id").to_owned();
+    let raw = wait_settled(&rig.daemon, &rig.socket, &local_id).await;
+    let local = rig
+        .daemon
+        .operation(local_id.parse().expect("operation id"))
+        .await
+        .expect("read")
+        .expect("present");
+    let remote_id =
+        sw_kernel::OperationId::from_parts("2026-12-06T12:00:00Z".parse().expect("ts"), 9_998);
+    let mut record = local.record.clone();
+    record.id = remote_id;
+    let read = sw_core::OperationRead {
+        record,
+        journal: local.journal,
+        decisions: local.decisions,
+    };
+    *catalogue.remote.lock().expect("catalogue") = Some((
+        remote_id,
+        sw_core::Remote::Replicated {
+            authority: sw_kernel::DaemonId::from_parts(
+                "2026-12-06T12:00:00Z".parse().expect("ts"),
+                4_242,
+            ),
+            epoch: sw_kernel::Epoch::FIRST,
+            read: Box::new(read),
+        },
+    ));
+    (rig, catalogue, remote_id, raw)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replicated_read_refuses_a_budget_over_the_contract_and_keeps_its_stub_at_zero() {
+    let (rig, _catalogue, remote_id, raw) = replicated_rig().await;
+    let stub_artifact = raw["result"]["output_artifact"]
+        .as_str()
+        .expect("spilled artifact")
+        .to_owned();
+
+    // Over the contract's ceiling the query is refused, as a local read's would be.
+    let over = sw_kernel::MAX_HYDRATE_BYTES + 1;
+    let (status, refused) = send(
+        &rig.socket,
+        "GET",
+        &format!("/v1/operations/{remote_id}?hydrate_max_bytes={over}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(
+        refused["error"]["reason"],
+        json!("SW_REQUEST_QUERY"),
+        "{refused}"
+    );
+
+    // A budget of zero hydrates nothing: the compact stub is what the replica answers.
+    let (status, zero) = send(
+        &rig.socket,
+        "GET",
+        &format!("/v1/operations/{remote_id}?hydrate_max_bytes=0"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{zero}");
+    assert_eq!(
+        zero["result"]["output_artifact"],
+        json!(stub_artifact),
+        "{zero}"
+    );
+    assert_eq!(
+        zero["result"], raw["result"],
+        "a zero budget leaves the complete envelope"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replicated_read_keeps_its_stub_when_the_replica_lacks_the_artifact() {
+    let (rig, catalogue, remote_id, raw) = replicated_rig().await;
+    let stub_artifact = raw["result"]["output_artifact"]
+        .as_str()
+        .expect("spilled artifact")
+        .to_owned();
+
+    // The replica holds the record but not the blobs its members name.
+    let missing =
+        sw_kernel::EvidenceId::from_parts("2026-12-06T12:00:00Z".parse().expect("ts"), 123_456);
+    {
+        let mut guard = catalogue.remote.lock().expect("catalogue");
+        let (_, remote) = guard.as_mut().expect("remote installed");
+        let sw_core::Remote::Replicated { read, .. } = remote else {
+            panic!("expected a replicated remote");
+        };
+        let result = read.record.result.as_mut().expect("settled result");
+        result.output_artifact = Some(missing);
+        let outer = result
+            .artifacts
+            .iter_mut()
+            .find(|a| a.reference.to_string() == stub_artifact)
+            .expect("the outer reference is retained");
+        outer.reference = missing;
+    }
+
+    let (status, kept) = send(
+        &rig.socket,
+        "GET",
+        &format!("/v1/operations/{remote_id}?hydrate_max_bytes=65536"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(
+        kept["result"]["output_artifact"],
+        json!(missing.to_string()),
+        "a missing artifact leaves the stub rather than failing the read: {kept}"
+    );
+    assert!(kept["result"].get("stdout").is_none() && kept["result"].get("stderr").is_none());
+    assert!(
+        kept["result"]["artifacts"]
+            .as_array()
+            .expect("refs")
+            .iter()
+            .any(|a| a["ref"] == missing.to_string())
+    );
+    assert_ne!(stub_artifact, missing.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_remote_operation_is_never_rehydrated_by_the_replica() {
+    let (rig, catalogue, remote_id, raw) = replicated_rig().await;
+
+    // The owner's own answer, as the replica received it: this daemon's wire Operation.
+    let (status, answered) = send(
+        &rig.socket,
+        "GET",
+        &format!("/v1/operations/{remote_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{answered}");
+    assert!(
+        answered["result"]["output_artifact"].is_string(),
+        "{answered}"
+    );
+    assert_eq!(
+        answered["result"]["output_artifact"], raw["result"]["output_artifact"],
+        "{answered}"
+    );
+
+    *catalogue.remote.lock().expect("catalogue") = Some((
+        remote_id,
+        sw_core::Remote::Answered {
+            authority: sw_kernel::DaemonId::from_parts(
+                "2026-12-06T12:00:00Z".parse().expect("ts"),
+                4_242,
+            ),
+            context: sw_kernel::ContextId::default(),
+            operation: answered.clone(),
+        },
+    ));
+
+    // The owner hydrates its own answer; the replica must not hydrate it a second time.
+    let (status, still) = send(
+        &rig.socket,
+        "GET",
+        &format!("/v1/operations/{remote_id}?hydrate_max_bytes=65536"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{still}");
+    assert_eq!(
+        still, answered,
+        "an Answered body is the owner's own answer"
+    );
+}

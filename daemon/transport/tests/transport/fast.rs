@@ -34,7 +34,7 @@ const READS: [&str; 3] = [
 /// Allows everything but `workspace.list.v1`, which it denies; a run under the `reads`
 /// ceiling may read and search but not list.
 fn policy() -> Policy {
-    let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n  - {id: no-list, when: {action: ['workspace.list.v1']}, effect: deny}\n";
+    let yaml = "layer: user\nversion: 1\nstatements:\n  - {id: allow-all, when: {action: ['*']}, effect: allow}\n  - {id: deny-unbound, when: {action: ['workspace.read.v1'], resources: ['unbound-box']}, effect: deny}\n  - {id: no-list, when: {action: ['workspace.list.v1']}, effect: deny}\n";
     let reads = "layer: ceiling\nversion: 1\nstatements:\n  - {id: reads, when: {action: ['workspace.read.v1', 'workspace.search.v1']}, effect: allow}\n";
     Policy {
         layers: vec![Layer::parse("test", yaml).expect("policy")],
@@ -151,6 +151,9 @@ async fn rig_with(catalogue: Option<Arc<dyn sw_core::Catalogue>>) -> Rig {
             "fake",
         );
         decl.admits = Some(selectors());
+        decl.bind_machine = Some(sw_kernel::MachineBinding(Arc::new(|args, _| {
+            Ok((args["machine"] == "unbound-box").then(|| "sibling/unbound-box".into()))
+        })));
         decl.resource = Some("/machine".into());
         composer.capability(decl);
     }
@@ -240,6 +243,28 @@ async fn last(daemon: &Daemon) -> Option<sw_kernel::Cursor> {
         .expect("the log")
         .last()
         .expect("a cursor")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_read_passes_bound_machine_arguments_to_its_handler() {
+    let rig = rig().await;
+    let before = last(&rig.daemon).await;
+    let (status, routed) = post(
+        &rig.socket,
+        "/v1/workspace/read",
+        "",
+        &json!({"machine": "unbound-box", "repository": "app"}),
+    )
+    .await;
+    assert_eq!(status, 200, "policy refuses an unbound name: {routed}");
+    assert_eq!(
+        routed["output"]["arguments"],
+        json!({"machine":"sibling/unbound-box","repository":"app"}),
+        "the handler receives the machine the policy checked"
+    );
+    assert_eq!(rig.fast.0.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.durable.0.load(Ordering::SeqCst), 0);
+    assert_eq!(last(&rig.daemon).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -582,7 +607,8 @@ async fn a_delegated_fast_read_is_charged_and_refused_once_its_bucket_is_empty()
     assert_eq!(recorded(&rig.daemon, operation).await.len(), 30);
 }
 
-/// Replicates one machine, `far/int-2`, that the daemon `d_far` owns.
+/// Replicates one unambiguous machine plus two siblings with the same
+/// bare name. One sibling still publishes its legacy kind prefix.
 #[derive(Debug)]
 struct Fleet;
 
@@ -594,8 +620,14 @@ impl sw_core::Catalogue for Fleet {
         _: jiff::Timestamp,
     ) -> sw_core::PartFuture<'a> {
         let part = (view == "machines").then(|| sw_core::Part {
-            rows: vec![json!({"key": "far/int-2", "owner": "d_far",
-                "current": {"machine": "far/int-2"}})],
+            rows: vec![
+                json!({"key": "far/int-2", "owner": "d_far",
+                "current": {"machine": "far/int-2"}}),
+                json!({"key":"r1","owner":"d_boat","current":{"machine":"boat/dup",
+                    "provider_instance":"boat","fleet":{"provider":"boat"}}}),
+                json!({"key":"r2","owner":"d_emu","current":{"machine":"boat/dup",
+                    "provider_instance":"emu","fleet":{"provider":"boat"}}}),
+            ],
             fold: Some(sw_kernel::FoldSpec {
                 view: "machines".into(),
                 key: "/resource".into(),
@@ -645,6 +677,38 @@ async fn a_read_of_a_machine_another_daemon_owns_is_declined_to_its_intent() {
     .await;
     assert_eq!(status, 200, "{served}");
     assert_eq!(rig.fast.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarded_reads_pick_the_explicit_instance_and_ambiguous_reads_run_nowhere() {
+    let rig = rig_with(Some(Arc::new(Fleet))).await;
+    let read = CapabilityName::new("workspace.read.v1").unwrap();
+    for (selector, owner) in [
+        (json!({"machine":"boat/dup","instance":"emu"}), "d_emu"),
+        (json!({"machine":"boat/dup"}), "d_boat"),
+        (json!({"machine":"emu/dup"}), "d_emu"),
+    ] {
+        assert_eq!(
+            rig.daemon
+                .owner_of_call(&read, &selector)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(owner),
+            "{selector}"
+        );
+    }
+    let (status, error) = post(
+        &rig.socket,
+        "/v1/workspace/read",
+        "",
+        &json!({"machine":"dup","items":[]}),
+    )
+    .await;
+    assert_eq!(status, 422, "{error}");
+    assert_eq!(error["error"]["reason"], json!("SW_MACHINE_AMBIGUOUS"));
+    assert_eq!(rig.fast.0.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.durable.0.load(Ordering::SeqCst), 0);
 }
 
 /// One MCP request with the Streamable HTTP headers and `X-Sw-MCP-Profile: <profile>`.

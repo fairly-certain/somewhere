@@ -22,6 +22,7 @@ mod devices;
 mod devices_replace;
 mod devices_screen_start;
 pub mod error;
+pub mod exec_output;
 pub mod fleet_convergence;
 mod fleet_convergence_types;
 mod host_tailscale;

@@ -22,10 +22,11 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sw_core::{
-    Catalogue, Daemon, OutputBatch, OutputCursor, OutputFuture, OutputLine, OutputReader,
-    OutputRequest, Part, PartFuture, SizedPart, SizedPartFuture,
+    CarryFuture, Catalogue, Daemon, KeyedFuture, OutputBatch, OutputCursor, OutputFuture,
+    OutputLine, OutputReader, OutputRequest, Part, PartFuture, RemoteFuture, SizedPart,
+    SizedPartFuture,
 };
-use sw_kernel::{Code, Coverage, CoverageStatus, Freshness, Health, Refusal};
+use sw_kernel::{Code, Coverage, CoverageStatus, Freshness, Health, Intent, OperationId, Refusal};
 
 use crate::Federation;
 use crate::client::{PeerClient, query_value};
@@ -516,12 +517,7 @@ impl Catalogue for Federation {
         self.relayed(owner)
     }
 
-    fn carry<'a>(
-        &'a self,
-        daemon: &'a Daemon,
-        owner: &'a str,
-        intent: sw_kernel::Intent,
-    ) -> sw_core::CarryFuture<'a> {
+    fn carry<'a>(&'a self, daemon: &'a Daemon, owner: &'a str, intent: Intent) -> CarryFuture<'a> {
         Box::pin(self.carry_intent(daemon, owner, intent))
     }
 
@@ -529,20 +525,25 @@ impl Catalogue for Federation {
         Some(self.replicas.journal_changes.subscribe())
     }
 
-    fn remote<'a>(
+    fn remote<'a>(&'a self, daemon: &'a Daemon, id: OperationId) -> RemoteFuture<'a> {
+        Box::pin(self.remote_operation(daemon, id, None))
+    }
+
+    fn remote_with_hydrate<'a>(
         &'a self,
         daemon: &'a Daemon,
-        id: sw_kernel::OperationId,
-    ) -> sw_core::RemoteFuture<'a> {
-        Box::pin(self.remote_operation(daemon, id))
+        id: OperationId,
+        hydrate_max_bytes: Option<usize>,
+    ) -> RemoteFuture<'a> {
+        Box::pin(self.remote_operation(daemon, id, hydrate_max_bytes))
     }
 
     fn carried_at_owner<'a>(
         &'a self,
         daemon: &'a Daemon,
         owner: &'a str,
-        intent: &'a sw_kernel::Intent,
-    ) -> sw_core::KeyedFuture<'a> {
+        intent: &'a Intent,
+    ) -> KeyedFuture<'a> {
         Box::pin(self.find_carried_at_owner(daemon, owner, intent))
     }
 }

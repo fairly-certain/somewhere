@@ -175,7 +175,8 @@ async fn carried_by_key_enforces_context_for_root_and_child_and_remote_operation
             "shared-root-key",
             None,
             Some("example@mac"),
-            acme.clone()
+            acme.clone(),
+            None,
         )
         .await
         .expect("acme root lookup")
@@ -187,7 +188,8 @@ async fn carried_by_key_enforces_context_for_root_and_child_and_remote_operation
             "shared-root-key",
             None,
             Some("example@mac"),
-            personal.clone()
+            personal.clone(),
+            None,
         )
         .await
         .expect("personal root lookup")
@@ -212,14 +214,14 @@ async fn carried_by_key_enforces_context_for_root_and_child_and_remote_operation
         .operation();
 
     assert!(
-        fed.carried_by_key(&peer, "child-key", Some(root_op), None, acme)
+        fed.carried_by_key(&peer, "child-key", Some(root_op), None, acme, None)
             .await
             .expect("acme child lookup")
             .is_some(),
         "matching context must find Scope::Child carried op"
     );
     assert!(
-        fed.carried_by_key(&peer, "child-key", Some(root_op), None, personal)
+        fed.carried_by_key(&peer, "child-key", Some(root_op), None, personal, None)
             .await
             .expect("personal child lookup")
             .is_none(),
@@ -231,7 +233,8 @@ async fn carried_by_key_enforces_context_for_root_and_child_and_remote_operation
             "child-key",
             Some(root_op),
             None,
-            ContextId::default()
+            ContextId::default(),
+            None,
         )
         .await
         .expect("default child lookup")
@@ -241,7 +244,11 @@ async fn carried_by_key_enforces_context_for_root_and_child_and_remote_operation
 
     // 3. `remote_operation` returns `None` (fails closed) for unknown/unreplicated operation ID.
     let missing_id = OperationId::from_parts(ts, 999_999);
-    assert!(fed.remote_operation(&daemon, missing_id).await.is_none());
+    assert!(
+        fed.remote_operation(&daemon, missing_id, None)
+            .await
+            .is_none()
+    );
 
     gate.notify_waiters();
     daemon.stop();

@@ -67,13 +67,15 @@ impl Inner {
         let extra_owned = self.context_headers();
         let extra_refs: Vec<(&str, &str)> =
             extra_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let (response, _) = self
+        let (response, doc) = self
             .session
             .json_with_headers("GET", &target, None, &extra_refs)?;
         self.answered();
         let mut op = operation_record(String::from_utf8_lossy(&response.body).into_owned())?;
-        if hydrate_max_bytes.is_some() && op.terminal {
-            self.hydrate_output_artifact(&mut op);
+        if let Some(max_bytes) = hydrate_max_bytes.filter(|&n| n > 0)
+            && op.terminal
+        {
+            self.hydrate_output_artifact(&mut op, doc, max_bytes);
         }
         self.note_operation(&op);
         Ok(op)

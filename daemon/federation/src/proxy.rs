@@ -45,6 +45,7 @@ use sw_kernel::{
 
 use crate::client::PeerError;
 use crate::peers::{Peer, Role};
+use crate::proxy_keyed::CarriedKey;
 use crate::proxy_wire::kernel_intent;
 use crate::{ADAPTER, Federation, RegisterError};
 
@@ -524,17 +525,37 @@ impl Federation {
     }
 
     /// The Operation `id` another daemon owns and this one carried there: replicated, else
-    /// as its owner answers it by key.
+    /// as its owner answers it by key. `hydrate_max_bytes` travels to the owner, which hydrates
+    /// its own answer, so an `Answered` body carries the same shape a local read does.
     pub(crate) async fn remote_operation(
         &self,
         daemon: &Daemon,
         id: OperationId,
+        hydrate_max_bytes: Option<usize>,
     ) -> Option<Remote> {
         if let Some((origin, epoch, journal)) = self.replicas.proxied(id) {
             let record = sw_kernel::fold(&journal).ok()?;
+            let authority = origin.parse().ok()?;
+            // A replica retains the journal, but settled artifact bodies may already
+            // have been released. Only the owner can apply the evidence read policy.
+            if let Some(budget) = hydrate_max_bytes.filter(|bytes| *bytes > 0)
+                && let Some(result) = &record.result
+                && !result.artifacts.is_empty()
+                && let Some(answer) = self
+                    .owner_operation(
+                        daemon,
+                        id,
+                        authority,
+                        CarriedKey::from(&record),
+                        Some(budget),
+                    )
+                    .await
+            {
+                return Some(answer);
+            }
             let decisions = record.decisions.clone();
             return Some(Remote::Replicated {
-                authority: origin.parse().ok()?,
+                authority,
                 epoch: sw_kernel::Epoch::new(epoch),
                 read: Box::new(OperationRead {
                     record,
@@ -543,35 +564,8 @@ impl Federation {
                 }),
             });
         }
-        let (proxy_op, ran, arguments) = daemon.carried(id).await.ok()??;
-        let context = daemon.operation(proxy_op).await.ok()??.record.context;
-        let owner = ran.authority.to_string();
-        let (peer, address) = self.owner_peer(&owner, ran.capability.as_str()).ok()?;
-        let node = self.node().ok()?;
-        let issued = match ProxyArguments::parse(&arguments).ok()? {
-            ProxyArguments::Issued(issued) => issued,
-            ProxyArguments::Admitted(_) => return None,
-        };
-        let me = daemon.info().id.to_string();
-        let found = node
-            .client
-            .get_intent_in_context(
-                &address,
-                &me,
-                ran.key.as_str(),
-                issued.scope.parent.map(|p| p.to_string()).as_deref(),
-                &issued.principal.to_string(),
-                &context,
-                RELAY_TIMEOUT,
-            )
+        self.read_issued_operation(daemon, id, hydrate_max_bytes)
             .await
-            .ok()?;
-        let body = found.body?;
-        (found.identity.node == peer.node).then_some(Remote::Answered {
-            authority: ran.authority,
-            context,
-            operation: body,
-        })
     }
 
     /// Admits an Intent `peer` carried here under the credential `proxy`, and answers the
@@ -635,7 +629,7 @@ impl Federation {
             }
             Some(_) => daemon.submit_read(intent).await,
             None => {
-                if let Some(owner) = daemon.owner_of(&intent).await {
+                if let Some(owner) = daemon.owner_of(&intent).await? {
                     return Err(refusal(
                         Code::Failed,
                         reason::SW_RELAY_CHAINED,
@@ -671,7 +665,8 @@ impl Federation {
     }
 
     /// The Operation `peer` carried here under `key`: only one admitted under a proxy that
-    /// peer issued is found, so a peer never reads another's Intents by key.
+    /// peer issued is found, so a peer never reads another's Intents by key. `hydrate_max_bytes`
+    /// bounds the answer's spilled-output rehydration, as the same query bounds a local read.
     pub(crate) async fn carried_by_key(
         &self,
         peer: &Peer,
@@ -679,6 +674,7 @@ impl Federation {
         parent: Option<OperationId>,
         principal: Option<&str>,
         context: ContextId,
+        hydrate_max_bytes: Option<usize>,
     ) -> Result<Option<Value>, Refusal> {
         let daemon = self
             .daemon()
@@ -713,7 +709,7 @@ impl Federation {
         else {
             return Ok(None);
         };
-        let Some(read) = daemon.operation(id).await.map_err(|e| core_refusal(&e))? else {
+        let Some(mut read) = daemon.operation(id).await.map_err(|e| core_refusal(&e))? else {
             return Ok(None);
         };
         if read.record.context != context {
@@ -727,6 +723,9 @@ impl Federation {
             .map(|p| p.via.to_string());
         if via.as_deref() != Some(peer.daemon.as_str()) {
             return Ok(None);
+        }
+        if let Some(limit) = hydrate_max_bytes {
+            let _ = daemon.hydrate_operation_result(&mut read, limit).await;
         }
         wired(daemon, &read, daemon.info()).map(Some)
     }
@@ -1094,3 +1093,7 @@ pub(crate) fn register(
 #[cfg(test)]
 #[path = "proxy_context_tests.rs"]
 mod proxy_context_tests;
+
+#[cfg(test)]
+#[path = "proxy_hydrate_tests.rs"]
+mod proxy_hydrate_tests;

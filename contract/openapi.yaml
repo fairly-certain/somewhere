@@ -765,6 +765,14 @@ paths:
           in: query
           description: The principal the Intent was carried for, for a root Intent.
           schema: { type: string }
+        - name: hydrate_max_bytes
+          in: query
+          required: false
+          description: Optional byte ceiling (0 to 16777216) for server-side hydration of a settled Operation's output_artifact and spilled bulk members into inline result.output. When omitted, raw output_artifact is preserved; when artifact bytes exceed this limit, output_artifact is left intact.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 16777216
         - name: Sw-Daemon
           in: header
           description: The daemon ID the caller claims to be. It is checked, never trusted.

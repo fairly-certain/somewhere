@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::core::{Inner, OperationRecord, operation_record};
+use crate::exec_output::{EvidenceHydrator, artifact_matches, parse_exec_stream_field};
 use crate::http::escape;
 
 const RESULT_OUTPUT_KEY: &str = "_output";
@@ -169,6 +170,9 @@ fn assemble_evidence_chunks(parts: &[EvidencePart]) -> Option<String> {
     let mut chunks: Vec<(usize, &str)> = Vec::with_capacity(parts.len());
     let mut numbered = 0usize;
     for part in parts {
+        if part.partial || part.row.value.is_some() {
+            return None;
+        }
         let text = part.row.text.as_deref()?;
         let offset = match part.row.offset {
             Some(off) => {
@@ -178,6 +182,9 @@ fn assemble_evidence_chunks(parts: &[EvidencePart]) -> Option<String> {
             None => chunks.len(),
         };
         chunks.push((offset, text));
+    }
+    if numbered != 0 && numbered != chunks.len() {
+        return None;
     }
     chunks.sort_by_key(|(offset, _)| *offset);
     let mut out = String::new();
@@ -190,39 +197,68 @@ fn assemble_evidence_chunks(parts: &[EvidencePart]) -> Option<String> {
     Some(out)
 }
 
+fn output_matches(result: &Value, id: &str, output: &Map<String, Value>) -> bool {
+    let Some(entries) = result.get("artifacts") else {
+        // Older daemons only returned a pointer.
+        return true;
+    };
+    let Some(entries) = entries.as_array() else {
+        return false;
+    };
+    if let Some(entry) = entries
+        .iter()
+        .find(|row| row.get("ref").and_then(Value::as_str) == Some(id))
+    {
+        return serde_json::to_string(output)
+            .is_ok_and(|body| artifact_matches(&body, None, Some(entry)));
+    }
+    // Old references had no content digest or byte count.
+    entries.iter().any(|entry| {
+        entry.get("reference").and_then(Value::as_str) == Some(id)
+            && entry.get("content").is_none()
+            && entry.get("bytes").is_none()
+    })
+}
+
 impl Inner {
-    /// Attempts to hydrate a terminal Operation's remaining `output_artifact` pointer via
-    /// `/v1/views/evidence`. Leaves `op` untouched if `output_artifact` is absent, unreadable,
-    /// truncated, or empty.
-    pub(crate) fn hydrate_output_artifact(&self, op: &mut OperationRecord) {
-        if !op.terminal {
+    /// Resolve whole output first, then any stream stubs it contains. The GET
+    /// already decoded the document. Inline results need no further I/O or parsing.
+    pub(crate) fn hydrate_output_artifact(
+        &self,
+        op: &mut OperationRecord,
+        mut doc: Value,
+        max_bytes: usize,
+    ) {
+        let Some(result) = doc.get("result") else {
+            return;
+        };
+        if !result.get("output_artifact").is_some_and(Value::is_string)
+            && !["stdout", "stderr"]
+                .iter()
+                .any(|field| result.get(field).is_some_and(Value::is_object))
+        {
             return;
         }
-        let Ok(mut doc) = serde_json::from_str::<Value>(&op.body) else {
-            return;
-        };
-        let Some(ref_id) = doc
-            .get("result")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("output_artifact"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-        else {
-            return;
-        };
-
-        let Some(output) = self.read_evidence_object(&ref_id) else {
-            return;
-        };
-        if output.is_empty() {
+        // A fresh client can read an operation before it negotiates a daemon.
+        // On a carried read, establish the local identity before consulting evidence.
+        if doc.pointer("/delegation/via").is_some_and(Value::is_string) {
+            let Ok(local) = self.session.daemon(self.now()) else {
+                return;
+            };
+            if op.authority.as_deref() != Some(local.id.as_str()) {
+                return;
+            }
+        } else if let Some(authority) = op.authority.as_deref()
+            && self
+                .session
+                .current()
+                .is_some_and(|local| local.id != authority)
+        {
             return;
         }
-
-        if let Some(result_map) = doc.get_mut("result").and_then(Value::as_object_mut) {
-            merge_spilled_output(result_map, output);
-        } else {
+        let mut changed = self.merge_output_artifact(&mut doc, max_bytes);
+        changed |= self.hydrate_bulk_members(&mut doc, max_bytes);
+        if !changed {
             return;
         }
 
@@ -234,19 +270,78 @@ impl Inner {
         }
     }
 
+    /// Rebuilds `result` from the whole-document `output_artifact` pointer, when it is present
+    /// and readable. Answers whether `doc` changed.
+    fn merge_output_artifact(&self, doc: &mut Value, max_bytes: usize) -> bool {
+        let Some(ref_id) = doc
+            .get("result")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("output_artifact"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s == s.trim())
+        else {
+            return false;
+        };
+        let Some(output) = self.read_evidence_object(ref_id, max_bytes) else {
+            return false;
+        };
+        if output.is_empty() || !output_matches(&doc["result"], ref_id, &output) {
+            return false;
+        }
+        let Some(result_map) = doc.get_mut("result").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        merge_spilled_output(result_map, output);
+        true
+    }
+
+    /// Only stream fields are eligible. On a failed read keep the pointer intact so
+    /// consumers can report the artifact that was unavailable.
+    fn hydrate_bulk_members(&self, doc: &mut Value, max_bytes: usize) -> bool {
+        let Some(result) = doc.get_mut("result") else {
+            return false;
+        };
+        let reader = EvidenceHydrator {
+            inner: self,
+            max_bytes,
+        };
+        let mut changed = false;
+        for field in ["stdout", "stderr"] {
+            if result.get(field).is_some_and(Value::is_object)
+                && let Ok(text) = parse_exec_stream_field(result, field, Some(&reader))
+                && let Some(slot) = result.get_mut(field)
+            {
+                *slot = Value::String(text);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn read_evidence_parts(
         &self,
         ref_id: &str,
         selector: &str,
         budget: usize,
+        max_bytes: usize,
     ) -> Option<Vec<EvidencePart>> {
         let normalized = if selector.is_empty() { "/" } else { selector };
+        let page_budget = budget.min(max_bytes);
+        if page_budget == 0 {
+            return None;
+        }
         let mut parts = Vec::new();
         let mut continuation = String::new();
+        let mut accumulated_bytes = 0usize;
 
+        let headers = self.context_headers();
+        let extra: Vec<_> = headers
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
         for _ in 0..EVIDENCE_PAGE_LIMIT {
             let mut target = format!(
-                "/v1/views/evidence?rows=1000&bytes={budget}&ref={}&selector={}",
+                "/v1/views/evidence?rows=1000&bytes={page_budget}&ref={}&selector={}",
                 escape(ref_id),
                 escape(normalized)
             );
@@ -254,7 +349,10 @@ impl Inner {
                 target.push_str("&cursor=");
                 target.push_str(&escape(&continuation));
             }
-            let (response, _) = self.session.json("GET", &target, None).ok()?;
+            let (response, _) = self
+                .session
+                .json_with_headers("GET", &target, None, &extra)
+                .ok()?;
             self.answered();
             let page: EvidencePage = serde_json::from_slice(&response.body).ok()?;
             let partial = evidence_page_is_partial(ref_id, &page);
@@ -265,6 +363,11 @@ impl Inner {
                 .unwrap_or_default();
             let row_count = page.rows.len();
             for row in page.rows {
+                let row_bytes = row.text.as_ref().map_or(0, String::len);
+                accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
+                if accumulated_bytes > max_bytes {
+                    return None;
+                }
                 parts.push(EvidencePart { row, partial });
             }
             if next.is_empty() {
@@ -285,6 +388,7 @@ impl Inner {
         parts: Vec<EvidencePart>,
         preview: Option<&Value>,
         depth: usize,
+        max_bytes: usize,
     ) -> Option<Value> {
         let prefix = if selector == "/" {
             "/".to_owned()
@@ -304,7 +408,7 @@ impl Inner {
             }
             let mut val = part.row.value?;
             if part.partial && evidence_narrowable(&val) {
-                val = self.read_evidence_value(ref_id, sel, &val, depth + 1)?;
+                val = self.read_evidence_value(ref_id, sel, &val, depth + 1, max_bytes)?;
             }
             tokens.push(token.to_owned());
             values.push(val);
@@ -321,18 +425,19 @@ impl Inner {
         Some(Value::Object(obj))
     }
 
-    fn read_evidence_value(
+    pub(crate) fn read_evidence_value(
         &self,
         ref_id: &str,
         selector: &str,
         preview: &Value,
         depth: usize,
+        max_bytes: usize,
     ) -> Option<Value> {
         if depth > EVIDENCE_DEPTH_LIMIT {
             return None;
         }
         for budget in EVIDENCE_READ_BUDGETS {
-            let parts = self.read_evidence_parts(ref_id, selector, budget)?;
+            let parts = self.read_evidence_parts(ref_id, selector, budget, max_bytes)?;
             if parts.is_empty() {
                 return match preview {
                     Value::Array(arr) if arr.is_empty() => Some(Value::Array(Vec::new())),
@@ -343,9 +448,7 @@ impl Inner {
             if parts[0].row.text.is_some() {
                 for part in &parts {
                     part.row.text.as_ref()?;
-                    if let Some(sel) = part.row.selector.as_deref()
-                        && !evidence_own_row(sel, selector)
-                    {
+                    if !evidence_own_row(part.row.selector.as_deref()?, selector) {
                         return None;
                     }
                 }
@@ -361,13 +464,20 @@ impl Inner {
                 continue;
             }
 
-            return self.decode_evidence_members(ref_id, selector, parts, Some(preview), depth);
+            return self.decode_evidence_members(
+                ref_id,
+                selector,
+                parts,
+                Some(preview),
+                depth,
+                max_bytes,
+            );
         }
         None
     }
 
-    fn read_evidence_object(&self, ref_id: &str) -> Option<Map<String, Value>> {
-        let parts = self.read_evidence_parts(ref_id, "/", EVIDENCE_READ_BUDGETS[0])?;
+    fn read_evidence_object(&self, ref_id: &str, max_bytes: usize) -> Option<Map<String, Value>> {
+        let parts = self.read_evidence_parts(ref_id, "/", EVIDENCE_READ_BUDGETS[0], max_bytes)?;
         if parts.is_empty() {
             return None;
         }
@@ -392,7 +502,7 @@ impl Inner {
             }
         }
 
-        match self.decode_evidence_members(ref_id, "/", parts, None, 0)? {
+        match self.decode_evidence_members(ref_id, "/", parts, None, 0, max_bytes)? {
             Value::Object(map) if !map.is_empty() => Some(map),
             _ => None,
         }
@@ -408,6 +518,21 @@ mod tests {
 
     use super::*;
     use crate::core::default_config;
+
+    #[test]
+    fn a_changed_or_unlisted_whole_spill_cannot_replace_the_pointer() {
+        let mut output = Map::from_iter([("status".to_owned(), json!(7))]);
+        let body = r#"{"status":7}"#;
+        let digest = sw_digest::digest::<sw_digest::Payload>(body).expect("payload");
+        let mut result = json!({"artifacts":[{"ref":"ev_whole", "bytes":body.len(), "content":digest.to_string()}]});
+        assert!(output_matches(&result, "ev_whole", &output));
+        assert!(!output_matches(&result, "ev_other", &output));
+        output.insert("status".into(), json!(0));
+        assert!(!output_matches(&result, "ev_whole", &output));
+        output.insert("status".into(), json!(7));
+        result["artifacts"][0]["bytes"] = json!(1);
+        assert!(!output_matches(&result, "ev_whole", &output));
+    }
 
     #[test]
     fn merge_spilled_output_relocates_all_reserved_envelope_keys() {
@@ -667,6 +792,182 @@ mod tests {
         assert_eq!(json_val["result"]["outer"][""], big_empty_val);
         assert_eq!(json_val["result"]["outer"]["inner"], 1);
         assert!(json_val["result"].get("output_artifact").is_none());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn evidence_chunks_must_be_complete_and_contiguous() {
+        let part = |offset, partial| EvidencePart {
+            row: EvidenceRow {
+                text: Some("λ".into()),
+                selector: Some("/stdout".into()),
+                offset,
+                value: None,
+            },
+            partial,
+        };
+        let first = || part(Some(0), false);
+        assert_eq!(
+            assemble_evidence_chunks(&[part(Some(2), false), first()]).as_deref(),
+            Some("λλ")
+        );
+        for bad in [
+            part(Some(3), false),
+            part(Some(1), false),
+            part(None, false),
+            part(Some(2), true),
+        ] {
+            assert_eq!(assemble_evidence_chunks(&[first(), bad]), None);
+        }
+    }
+
+    #[test]
+    fn fresh_client_never_reads_carried_artifacts_from_local_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sw.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = include_str!("../../../contract/samples/kernel-view-daemon.json");
+        let mut sample: Value = serde_json::from_str(include_str!(
+            "../../../contract/samples/kernel-operation-start-settled.json"
+        ))
+        .unwrap();
+        let id = sample["id"].as_str().unwrap().to_owned();
+        let local = "dmn_00000000000000000000000001";
+        sample["authority"]["daemon"] = json!("dmn_00000000000000000000000002");
+        sample["delegation"] = json!({"kind":"proxy", "via":local});
+        sample["capability"] = json!(sw_names::MACHINE_EXEC_V1);
+        sample["result"] = json!({"stdout":{"ref":"ev_same_local_id"}});
+        let body = sample.to_string();
+        let server = std::thread::spawn(move || {
+            // The final raw read is a barrier. A local evidence lookup, even one
+            // whose error the best-effort hydrator ignores, must fail this test.
+            for (expected, answer) in [
+                ("/v1/operations/", body.as_str()),
+                ("/v1/daemon", daemon),
+                ("/v1/operations/", body.as_str()),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let path = request.split_whitespace().nth(1).unwrap();
+                assert!(path.starts_with(expected), "unexpected request {path}");
+                for line in reader.lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
+            }
+        });
+        let core = crate::Core::new(default_config(
+            sock.to_string_lossy().into_owned(),
+            dir.path().join("store.db").to_string_lossy().into_owned(),
+            "test-client".into(),
+        ))
+        .unwrap();
+        assert!(core.inner.session.current().is_none());
+        let op = core.operation(id.clone()).unwrap();
+        assert_eq!(core.inner.session.current().unwrap().id, local);
+        assert_eq!(op.body, core.operation_raw(id).unwrap().body);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hydrate_output_artifact_rehydrates_nested_bulk_member_stubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("store.db");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let sample_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contract/samples/kernel-operation-start-settled.json"
+        );
+        let sample: Value =
+            serde_json::from_str(&std::fs::read_to_string(sample_path).unwrap()).unwrap();
+        let op_id = sample["id"].as_str().unwrap().to_string();
+        let out = format!("HEAD-{}-TAIL", "S".repeat(3_500));
+        let err = format!("ERR-{}-END", "E".repeat(2_600));
+        let out_srv = out.clone();
+        let err_srv = err.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut saw_context = false;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    saw_context |= hdr.trim().eq_ignore_ascii_case("X-Sw-Context: project");
+                    if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                        break;
+                    }
+                }
+                assert!(saw_context, "missing context on {target}");
+                let body_val = if target.starts_with("/v1/operations/") {
+                    let mut b = sample.clone();
+                    b["capability"] = json!(sw_names::MACHINE_EXEC_V1);
+                    b["result"] = json!({
+                        "summary": "bulk spilled",
+                        "stdout": {
+                            "artifact": "ev_out_1",
+                            "omitted_bytes": out_srv.len(),
+                            "selector": "/stdout"
+                        },
+                        "stderr": {"ref": "ev_err_1"},
+                        "ticket": {"ref":"ev_other_1"},
+                        "truncated": true
+                    });
+                    b
+                } else if target.contains("selector=%2Fstdout") {
+                    assert!(target.contains("ref=ev_out_1"));
+                    json!({
+                        "contract_version": sw_contract::CONTRACT_VERSION,
+                        "cursor": "dmn_t:1:21",
+                        "rows": [{"selector": "/stdout", "value": out_srv}]
+                    })
+                } else if target.contains("selector=%2Fstderr") {
+                    assert!(target.contains("ref=ev_err_1"));
+                    json!({
+                        "contract_version": sw_contract::CONTRACT_VERSION,
+                        "cursor": "dmn_t:1:22",
+                        "rows": [{"selector": "/stderr", "value": err_srv}]
+                    })
+                } else {
+                    panic!("unexpected evidence request {target}");
+                };
+                let body = body_val.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let core = crate::Core::new(default_config(
+            sock.to_string_lossy().into_owned(),
+            store.to_string_lossy().into_owned(),
+            "test-client".into(),
+        ))
+        .unwrap();
+
+        core.set_context(Some("project".into())).unwrap();
+        let hydrated = core.operation(op_id).unwrap();
+        let json_val: Value = serde_json::from_str(&hydrated.body).unwrap();
+        assert_eq!(json_val["result"]["stdout"], out);
+        assert_eq!(json_val["result"]["stderr"], err);
+        // A reference in an unrelated member stays untouched.
+        assert_eq!(json_val["result"]["ticket"], json!({"ref":"ev_other_1"}));
+        assert_eq!(json_val["result"]["truncated"], true);
 
         server.join().unwrap();
     }

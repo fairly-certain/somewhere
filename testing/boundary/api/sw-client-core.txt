@@ -942,6 +942,22 @@ sw_client_core::deny_intent_body: fn deny_intent_body(operation: &str, attempt: 
 sw_client_core::error: mod
 sw_client_core::error::CoreError: pub use sw_client_core::CoreError
 sw_client_core::error::Result: type Result<T, E = CoreError> = std::result::Result<T, E>
+sw_client_core::exec_output: mod
+sw_client_core::exec_output::BulkArtifactReader: impl BulkArtifactReader for EvidenceHydrator<'_>
+sw_client_core::exec_output::BulkArtifactReader: trait BulkArtifactReader: Send + Sync
+sw_client_core::exec_output::BulkArtifactReader: trait item fn read_bulk(&self, artifact: &str, selector: &str) -> Result<String, String>
+sw_client_core::exec_output::ExecOutput.exit_code: Option<i32>
+sw_client_core::exec_output::ExecOutput.stderr: String
+sw_client_core::exec_output::ExecOutput.stdout: String
+sw_client_core::exec_output::ExecOutput: struct ExecOutput {}  #[derive(Clone, Debug, Default, Eq, PartialEq)]
+sw_client_core::exec_output::ExecOutputError: enum ExecOutputError  #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+sw_client_core::exec_output::ExecOutputError::HydrationFailed: HydrationFailed { field: String, artifact: String, message: String }
+sw_client_core::exec_output::ExecOutputError::InvalidExitStatus: InvalidExitStatus { kind: &'static str }
+sw_client_core::exec_output::ExecOutputError::InvalidStreamField: InvalidStreamField { field: String, kind: &'static str }
+sw_client_core::exec_output::ExecOutputError::ResultNotAnObject: ResultNotAnObject { kind: &'static str }
+sw_client_core::exec_output::ExecOutputError::UnhydratedBulkStub: UnhydratedBulkStub { field: String, artifact: String }
+sw_client_core::exec_output::hydrate_exec_output: fn hydrate_exec_output(result: &Value, reader: Option<&dyn BulkArtifactReader>) -> Result<ExecOutput, ExecOutputError>
+sw_client_core::exec_output::parse_exec_stream_field: fn parse_exec_stream_field(result: &Value, field: &str, reader: Option<&dyn BulkArtifactReader>) -> Result<String, ExecOutputError>
 sw_client_core::extract_interaction_prompt: fn extract_interaction_prompt(op: &OperationRecord) -> Option<InteractionPrompt>
 sw_client_core::fake: mod  #[cfg(feature = "fake-daemon")]
 sw_client_core::fake::DaemonCounters.effects: u64  #[cfg(feature = "fake-daemon")]

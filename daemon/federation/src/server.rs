@@ -321,6 +321,10 @@ impl PeerApi for PeerRoutes {
             Ok(parent) => parent,
             Err(e) => return refused(&e, Map::new()),
         };
+        let hydrate_max_bytes = match errors::parse_hydrate_max_bytes(query.hydrate_max_bytes) {
+            Ok(limit) => limit,
+            Err(e) => return refused(&from_refusal(&e), Map::new()),
+        };
         match self
             .federation
             .carried_by_key(
@@ -329,6 +333,7 @@ impl PeerApi for PeerRoutes {
                 parent,
                 query.principal.as_deref(),
                 current_peer_context(),
+                hydrate_max_bytes,
             )
             .await
         {
@@ -577,5 +582,28 @@ fn strip_nulls(value: serde_json::Value) -> serde_json::Value {
             serde_json::Value::Object(members.into_iter().filter(|(_, v)| !v.is_null()).collect())
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sw_transport::errors::parse_hydrate_max_bytes;
+
+    #[test]
+    fn hydrate_max_bytes_is_absent_bounded_and_refused_outside_the_contract() {
+        assert_eq!(parse_hydrate_max_bytes(None).expect("absent"), None);
+        assert_eq!(
+            parse_hydrate_max_bytes(Some(65_536)).expect("in range"),
+            Some(65_536)
+        );
+        assert_eq!(parse_hydrate_max_bytes(Some(0)).expect("zero"), Some(0));
+        let over = sw_kernel::MAX_HYDRATE_BYTES as i64 + 1;
+        let refused = parse_hydrate_max_bytes(Some(over)).expect_err("over the ceiling");
+        assert_eq!(refused.reason.as_str(), "SW_REQUEST_QUERY");
+        assert!(
+            refused.message.contains("hydrate_max_bytes"),
+            "{}",
+            refused.message
+        );
     }
 }

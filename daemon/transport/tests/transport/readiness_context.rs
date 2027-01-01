@@ -385,43 +385,48 @@ async fn non_default_context_schedule_synthesized_only_in_scope() {
         .expect("submit")
         .operation();
 
-    let mut failed = false;
-    for _ in 0..20 {
-        // Wait for any in-flight attempt to finish before advancing the manual clock so
-        // advancing past the recurrence interval never trips the 600 s effect timeout.
-        for _ in 0..1024 {
-            let failing = started
-                .daemon
-                .failing_schedules()
-                .await
-                .expect("failing_schedules");
-            if failing.iter().any(|s| s.operation == ctx_b_op) {
-                failed = true;
-                break;
-            }
-            let waiting = started
+    // A schedule can still be Waiting on the previous sample when tick()
+    // returns. Advance only after the new result and its next wait commit.
+    let mut changes = started.daemon.feed().changes();
+    for sample in 1..=3 {
+        let next = loop {
+            changes.borrow_and_update();
+            let read = started
                 .daemon
                 .operation(ctx_b_op)
                 .await
-                .expect("operation")
-                .is_some_and(|op| {
-                    matches!(
-                        op.record.state,
-                        sw_kernel::OperationState::Live(sw_kernel::Live::Waiting)
-                    )
-                });
-            if waiting {
-                break;
+                .expect("read recurring operation")
+                .expect("ctx-b schedule");
+            let record = read.record;
+            assert!(!record.settled(), "schedule settled before sample {sample}");
+            assert!(record.runs <= sample, "sample {sample} was skipped");
+            if record.runs == sample
+                && matches!(
+                    record.state,
+                    sw_kernel::OperationState::Live(sw_kernel::Live::Waiting)
+                )
+            {
+                let schedule = record.schedule.expect("recurring read");
+                assert_eq!(u64::from(schedule.consecutive_failures), sample);
+                break schedule.next_at.expect("the next read is scheduled");
             }
-            tokio::task::yield_now().await;
+            changes.changed().await.expect("driver feed");
+        };
+        let failing = started
+            .daemon
+            .failing_schedules()
+            .await
+            .expect("failing_schedules");
+        assert_eq!(
+            failing.iter().any(|s| s.operation == ctx_b_op),
+            sample == 3,
+            "ctx-b is reported only after three consecutive failures, at sample {sample}"
+        );
+        if sample < 3 {
+            clock.set(next);
+            started.daemon.tick();
         }
-        if failed {
-            break;
-        }
-        clock.advance(jiff::SignedDuration::from_secs(60));
-        started.daemon.tick();
     }
-    assert!(failed, "ctx-b schedule did not reach failing threshold");
 
     let socket = dir.path().join("readiness-live.sock");
     let listener = UnixListener::bind(&socket).expect("bind");

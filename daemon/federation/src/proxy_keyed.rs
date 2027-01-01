@@ -5,7 +5,8 @@
 
 use serde_json::Value;
 use sw_core::Daemon;
-use sw_kernel::{Intent, Refusal};
+use sw_kernel::proxy::ProxyArguments;
+use sw_kernel::{ContextId, DaemonId, Intent, IntentKey, OperationId, Principal, Refusal};
 
 use crate::Federation;
 use crate::client::Hello;
@@ -52,6 +53,28 @@ pub(crate) fn live_peer_health_from_hello(
     })
 }
 
+/// Scope of a carried key at a peer. Both the local carry record and a replicated
+/// acceptance contain this identity. The key alone is not unique.
+pub(crate) struct CarriedKey<'a> {
+    capability: &'a str,
+    key: &'a IntentKey,
+    parent: Option<OperationId>,
+    principal: &'a Principal,
+    context: &'a ContextId,
+}
+
+impl<'a> From<&'a sw_kernel::Operation> for CarriedKey<'a> {
+    fn from(record: &'a sw_kernel::Operation) -> Self {
+        Self {
+            capability: record.capability.as_str(),
+            key: &record.key,
+            parent: record.parent,
+            principal: &record.principal,
+            context: &record.context,
+        }
+    }
+}
+
 impl Federation {
     /// The Operation `owner` admitted for `intent`'s key under its parent, principal and
     /// Context, as the owner answers it; none when the owner answered that the key names
@@ -62,30 +85,104 @@ impl Federation {
         owner: &str,
         intent: &Intent,
     ) -> Result<Option<Value>, Refusal> {
-        let capability = intent.capability.to_string();
-        let (peer, address) = self.owner_peer(owner, &capability)?;
+        let key = CarriedKey {
+            capability: intent.capability.as_str(),
+            key: &intent.key,
+            parent: intent.parent,
+            principal: &intent.principal,
+            context: &intent.context,
+        };
+        self.lookup_at_owner(daemon, owner, key, None).await
+    }
+
+    /// Before the owner's journal reaches us, only the local carry record
+    /// identifies the issued key and its full scope.
+    pub(crate) async fn read_issued_operation(
+        &self,
+        daemon: &Daemon,
+        id: OperationId,
+        hydrate_max_bytes: Option<usize>,
+    ) -> Option<sw_core::Remote> {
+        let (proxy_op, ran, arguments) = daemon.carried(id).await.ok()??;
+        let context = daemon.operation(proxy_op).await.ok()??.record.context;
+        let ProxyArguments::Issued(issued) = ProxyArguments::parse(&arguments).ok()? else {
+            return None;
+        };
+        self.owner_operation(
+            daemon,
+            id,
+            ran.authority,
+            CarriedKey {
+                capability: ran.capability.as_str(),
+                key: &ran.key,
+                parent: issued.scope.parent,
+                principal: &issued.principal,
+                context: &context,
+            },
+            hydrate_max_bytes,
+        )
+        .await
+    }
+
+    pub(crate) async fn owner_operation(
+        &self,
+        daemon: &Daemon,
+        id: OperationId,
+        authority: DaemonId,
+        key: CarriedKey<'_>,
+        budget: Option<usize>,
+    ) -> Option<sw_core::Remote> {
+        let context = key.context.clone();
+        let owner = authority.to_string();
+        let body = self
+            .lookup_at_owner(daemon, &owner, key, budget)
+            .await
+            .ok()??;
+        // A key can expire and be reused. It must still point at the requested Operation.
+        if body.get("id").and_then(Value::as_str) != Some(id.to_string().as_str())
+            || body.pointer("/authority/daemon").and_then(Value::as_str) != Some(owner.as_str())
+        {
+            return None;
+        }
+        Some(sw_core::Remote::Answered {
+            authority,
+            context,
+            operation: body,
+        })
+    }
+
+    async fn lookup_at_owner(
+        &self,
+        daemon: &Daemon,
+        owner: &str,
+        lookup: CarriedKey<'_>,
+        budget: Option<usize>,
+    ) -> Result<Option<Value>, Refusal> {
+        let capability = lookup.capability;
+        let (peer, address) = self.owner_peer(owner, capability)?;
         let node = self
             .node()
-            .map_err(|e| unanswered(owner, &capability, &e.message))?;
+            .map_err(|e| unanswered(owner, capability, &e.message))?;
         let me = daemon.info().id.to_string();
-        let parent = intent.parent.map(|p| p.to_string());
+        let parent = lookup.parent.map(|p| p.to_string());
         let found = node
             .client
-            .get_intent_in_context(
+            .read_carried_intent(
                 &address,
                 &me,
-                intent.key.as_str(),
+                lookup.key.as_str(),
                 parent.as_deref(),
-                &intent.principal.to_string(),
-                &intent.context,
+                &lookup.principal.to_string(),
+                lookup.context,
+                budget,
                 RELAY_TIMEOUT,
             )
             .await
-            .map_err(|e| unanswered(owner, &capability, &e))?;
+            .map_err(|e| unanswered(owner, capability, &e))?;
         if found.identity.node != peer.node {
             return Err(unanswered(
                 owner,
-                &capability,
+                capability,
                 &format!(
                     "it was answered by tailscale:{}, not the enrolled tailscale:{}",
                     found.identity.node, peer.node

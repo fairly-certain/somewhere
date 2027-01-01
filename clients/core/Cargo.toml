@@ -42,6 +42,7 @@ tracing.workspace = true
 uniffi.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 # The fixture tests run the fake daemon, so `cargo test` turns the feature on.
 sw-client-core = { path = ".", features = ["fake-daemon"] }
 tempfile.workspace = true

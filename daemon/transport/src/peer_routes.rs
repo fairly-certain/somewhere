@@ -87,6 +87,7 @@ impl IntoResponse for PeerChangedResponse {
 pub struct PeerGetIntentQuery {
     pub parent: Option<wire::OperationId>,
     pub principal: Option<String>,
+    pub hydrate_max_bytes: Option<i64>,
 }
 
 /// What `peerGetIntent` answers: a declared response, or an error the guard or the daemon gives.
