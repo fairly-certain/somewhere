@@ -385,10 +385,14 @@ pub(crate) fn is_local_instance(instance: &Instance) -> bool {
         || instance.constraints.channel
 }
 
-/// Binds `tracker` as [`Instance::host_pressure`] when `instance` runs on the local host.
+/// Binds `tracker` as [`Instance::host_pressure`] when `instance` runs on the local host,
+/// and attaches constant `$0/h` local-free economics when the instance declares none.
 pub fn bind_local(instance: &mut Instance, tracker: &Arc<HostPressureTracker>) {
     if is_local_instance(instance) {
         instance.host_pressure = Some(tracker.clone());
+        if instance.economics.is_none() {
+            instance.economics = Some(Arc::new(sw_compute::LocalFreeEconomics::new(None)));
+        }
     }
 }
 
@@ -995,5 +999,71 @@ mod tests {
                 jurisdiction: None,
             })
         )));
+    }
+
+    #[tokio::test]
+    async fn bind_local_attaches_local_free_economics_only_to_local_instances() {
+        use sw_compute::{
+            Allocation, BillingModel, Constraints, Factory, InstanceId, Isolation, Persistence,
+            ProviderKind,
+        };
+        use sw_kernel::{ProviderClass, SchemaDoc};
+
+        let build = |id: &str, kind: &str, hosts: Vec<String>, channel: bool| {
+            let factory = Factory {
+                kind: ProviderKind::new(kind).unwrap(),
+                schema: SchemaDoc::parse(r#"{"type":"object"}"#).unwrap(),
+                verbs: BTreeSet::new(),
+                constraints: Constraints {
+                    architectures: vec!["x86_64".into()],
+                    isolation: Isolation::Vm,
+                    persistence: Persistence::Persistent,
+                    max_memory_mib: None,
+                    allocation: Allocation::Allocate,
+                    hosts,
+                    channel,
+                },
+                class: ProviderClass::EvidenceOnly,
+                build: Arc::new(|_, _, _| unreachable!()),
+            };
+            Instance::new(InstanceId::new(id).unwrap(), &factory)
+        };
+
+        let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+        let tracker = Arc::new(HostPressureTracker::new(
+            clock,
+            HostPressureThresholds::default(),
+        ));
+
+        let local_cases = [
+            build("local-blank", "docker", vec!["darwin/arm64".into()], false),
+            build(
+                "local-hostdir",
+                "hostdir",
+                vec!["linux/amd64".into()],
+                false,
+            ),
+            build("local-apple", "apple", Vec::new(), true),
+        ];
+        for mut instance in local_cases {
+            assert!(instance.economics.is_none());
+            bind_local(&mut instance, &tracker);
+            assert!(instance.host_pressure.is_some());
+            let economics = instance
+                .economics
+                .as_ref()
+                .expect("local instance gets local-free economics");
+            let observed = economics
+                .observe()
+                .await
+                .expect("local-free economics observes");
+            assert_eq!(observed.billing_model, BillingModel::LocalFree);
+        }
+
+        let mut remote = build("remote-blank", "boat", Vec::new(), false);
+        assert!(remote.economics.is_none());
+        bind_local(&mut remote, &tracker);
+        assert!(remote.host_pressure.is_none());
+        assert!(remote.economics.is_none());
     }
 }
