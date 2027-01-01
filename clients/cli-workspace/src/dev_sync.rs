@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use serde_json::Value;
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::error::{CliError, CliResult};
@@ -16,7 +17,7 @@ use sw_client_core::PersistedArguments;
 use crate::dev_state::{
     DEV_DELETE_BATCH_MAX_ARGS, is_path_missing_err, normalize_fs_sync_guest_dir,
 };
-use crate::helpers::{is_safe_rel_path, submit_typed_and_follow_json};
+use crate::helpers::{is_safe_rel_path, submit_and_follow_json, submit_typed_and_follow_json};
 
 const MAX_EXEC_ARGS_JSON_BYTES: usize = PersistedArguments::MAX - 1024;
 
@@ -361,6 +362,115 @@ done
     )
 }
 
+/// Builds the guest shell script that verifies and extracts a synced archive.
+/// `-m` prevents tar from restoring the archive's deterministic 1970 mtimes, so edited
+/// files are always newer than existing build artifacts such as `target/`.
+fn guest_extract_script() -> String {
+    format!(
+        "set -e\n{GUEST_TARGET_PREFIX}\nnonce=\"$2\"\ncase \"$target\" in -*) target=\"./$target\" ;; esac\n\
+archive=\"$3\"\n\
+stage=\"\"\n\
+stage_owned=0\n\
+sw_cleanup() {{ rm -f \"$archive\" \"$archive.ok\" || :; if [ \"$stage_owned\" = 1 ] && [ -n \"$stage\" ]; then chmod -R u+w \"$stage\" 2>/dev/null || :; rm -rf \"$stage\" || :; fi; :; }}\n\
+trap sw_cleanup EXIT\n\
+got_bytes=$(wc -c < \"$archive\" | tr -d '[:space:]')\n\
+[ \"$got_bytes\" = \"$4\" ] || {{ echo \"sw dev sync: byte mismatch got=$got_bytes want=$4\" >&2; exit 65; }}\n\
+tmp=\"$archive\"\n{GUEST_SHA256_SNIPPET}\n\
+[ \"$got_sha\" = \"$5\" ] || {{ echo \"sw dev sync: sha256 mismatch got=$got_sha want=$5\" >&2; exit 65; }}\n\
+if [ -d \"$target\" ]; then merge=1; stage=\"$target/.sw-sync.$nonce.$$\"; \
+else [ ! -e \"$target\" ] && [ ! -L \"$target\" ] || {{ echo \"sw dev sync: $target is not a directory\" >&2; exit 1; }}; merge=0; mkdir -p \"$(dirname \"$target\")\"; stage=\"$target.sw-sync.$nonce.$$\"; fi\n\
+mkdir \"$stage\"\n\
+stage_owned=1\n\
+(gzip -dc < \"$archive\" && : > \"$archive.ok\") | (umask 0 && exec tar -x -m -o -f - -C \"$stage\")\n\
+[ -f \"$archive.ok\" ] || {{ echo \"sw dev sync: gzip decompression failed\" >&2; exit 1; }}\n\
+if [ \"$merge\" = 0 ]; then mv \"$stage\" \"$target\"; stage=\"\"; stage_owned=0; else cp -RPp \"$stage\"/. \"$target\"/; fi\n"
+    )
+}
+
+const DEV_REUSE_POLL_MS: u64 = 250;
+const DEV_REUSE_SETTLE_TIMEOUT_MS: i64 = 30_000;
+const DEV_REUSE_START_TIMEOUT_MS: i64 = 120_000;
+
+fn is_transient_reuse_state(observed: &str) -> bool {
+    matches!(observed, "moving" | "stopping" | "starting")
+}
+
+fn is_stopped_reuse_state(observed: &str) -> bool {
+    matches!(
+        observed,
+        "stopped" | "sleeping" | "suspended" | "defined" | "snapshot"
+    )
+}
+
+/// Resolves a reusable machine and waits until it is running, starting it when stopped.
+/// Returns `Ok(None)` when no machine exists yet so the caller should create one.
+pub fn reuse_ready_machine(
+    ctx: &mut CliCtx<'_>,
+    client: &DaemonClient,
+    target: &str,
+) -> CliResult<Option<String>> {
+    use sw_client_core::{HostClock as _, SystemClock};
+    let mut existing =
+        match sw_client_cli_core::daemon::machines::resolve_workspace(client, Some(target)) {
+            Ok(m) => m,
+            Err(err)
+                if err.code == "SW_MACHINE_NOT_FOUND"
+                    || err.code == "SW_WORKSPACE_TARGET_REQUIRED" =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+    let mut deadline = SystemClock
+        .now_ms()
+        .saturating_add(DEV_REUSE_SETTLE_TIMEOUT_MS);
+    let mut started = false;
+    loop {
+        let observed = existing.observed.as_str();
+        if observed == "running" {
+            return Ok(Some(existing.machine));
+        }
+        if !started && is_stopped_reuse_state(observed) {
+            let mut start_args = existing.intent_args();
+            if let Some(g) = existing.generation {
+                start_args.insert("resource_generation".to_owned(), Value::from(g));
+            }
+            submit_and_follow_json(
+                ctx,
+                client,
+                sw_names::MACHINE_START_V1,
+                &Value::Object(start_args),
+                None,
+                false,
+            )?;
+            started = true;
+            deadline = SystemClock
+                .now_ms()
+                .saturating_add(DEV_REUSE_START_TIMEOUT_MS);
+        } else if !is_transient_reuse_state(observed) && !is_stopped_reuse_state(observed) {
+            return Err(CliError::new(
+                "SW_DEV_MACHINE_NOT_READY",
+                format!(
+                    "sandbox {} is {observed}; cannot reuse it",
+                    existing.machine
+                ),
+            ));
+        }
+        if SystemClock.now_ms() >= deadline {
+            return Err(CliError::new(
+                "SW_DEV_MACHINE_NOT_READY",
+                format!(
+                    "sandbox {} stayed {observed} while waiting to reuse it",
+                    existing.machine
+                ),
+            )
+            .with_hint("wait a moment and retry `sw dev up --reuse`"));
+        }
+        SystemClock.sleep_ms(DEV_REUSE_POLL_MS);
+        existing = sw_client_cli_core::daemon::machines::resolve_workspace(client, Some(target))?;
+    }
+}
+
 /// Packs `files` into `.tar.gz`, uploads it via `machine.transfer.v1`, and extracts it on
 /// `target` with a bounded `machine.exec.v1` script that cleans up the remote archive on exit.
 pub fn sync_files_over_daemon(
@@ -390,23 +500,7 @@ pub fn sync_files_over_daemon(
     };
     submit_typed_and_follow_json(ctx, client, &transfer_args, None, false)?;
 
-    let extract_script = format!(
-        "set -e\n{GUEST_TARGET_PREFIX}\nnonce=\"$2\"\ncase \"$target\" in -*) target=\"./$target\" ;; esac\n\
-archive=\"$3\"\n\
-stage=\"\"\n\
-sw_cleanup() {{ rm -f \"$archive\" \"$archive.ok\" || :; [ -n \"$stage\" ] && {{ chmod -R u+w \"$stage\" 2>/dev/null || :; rm -rf \"$stage\" || :; }}; }}\n\
-trap sw_cleanup EXIT\n\
-got_bytes=$(wc -c < \"$archive\" | tr -d '[:space:]')\n\
-[ \"$got_bytes\" = \"$4\" ] || {{ echo \"sw dev sync: byte mismatch got=$got_bytes want=$4\" >&2; exit 65; }}\n\
-tmp=\"$archive\"\n{GUEST_SHA256_SNIPPET}\n\
-[ \"$got_sha\" = \"$5\" ] || {{ echo \"sw dev sync: sha256 mismatch got=$got_sha want=$5\" >&2; exit 65; }}\n\
-if [ -d \"$target\" ]; then merge=1; stage=\"$target/.sw-sync.$nonce\"; \
-else [ ! -e \"$target\" ] && [ ! -L \"$target\" ] || {{ echo \"sw dev sync: $target is not a directory\" >&2; exit 1; }}; merge=0; mkdir -p \"$(dirname \"$target\")\"; stage=\"$target.sw-sync.$nonce\"; fi\n\
-mkdir \"$stage\"\n\
-(gzip -dc < \"$archive\" && : > \"$archive.ok\") | (umask 0 && exec tar -x -o -f - -C \"$stage\")\n\
-[ -f \"$archive.ok\" ] || {{ echo \"sw dev sync: gzip decompression failed\" >&2; exit 1; }}\n\
-if [ \"$merge\" = 0 ]; then mv \"$stage\" \"$target\"; stage=\"\"; else cp -RPp \"$stage\"/. \"$target\"/; fi\n"
-    );
+    let extract_script = guest_extract_script();
     let total_len = archive.len().to_string();
     let (status, _, stderr) = run_guest_sh(
         ctx,
@@ -449,7 +543,7 @@ mod tests {
 
     use sw_client_cli_core::context::{CliCtx, CliIo};
     use sw_client_cli_core::output::Format;
-    use sw_client_cli_core::process::ExecRunner;
+    use sw_client_cli_core::process::{CommandRunner as _, CommandSpec, ExecRunner};
     use sw_client_core::PersistedArguments;
 
     use super::*;
@@ -541,6 +635,74 @@ mod tests {
         assert!(argv.iter().any(|v| v.as_str() == Some(remote_path)));
         let script = argv[2].as_str().expect("script");
         assert!(script.contains("trap sw_cleanup EXIT"));
+    }
+
+    #[test]
+    fn guest_extract_script_uses_fresh_mtimes_and_succeeds_on_fresh_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("src")).expect("mkdir repo");
+        sw_client_cli_core::fs::write_atomic(
+            &repo.join("src/main.rs"),
+            b"fn main() {}\n",
+            0o644,
+            0o755,
+        )
+        .expect("write source");
+        let files = vec!["src/main.rs".to_owned()];
+        let (archive, _raw_bytes, sha) = pack_files_tar_gz(&repo, &files).expect("pack");
+        let archive_path = dir.path().join("sync.tar.gz");
+        sw_client_cli_core::fs::write_atomic(&archive_path, &archive, 0o600, 0o700)
+            .expect("write archive");
+        let script = guest_extract_script();
+        assert!(
+            script.contains("tar -x -m -o -f - -C"),
+            "guest extract must pass -m to tar: {script}"
+        );
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("mkdir home");
+        let spec = CommandSpec::new("sh")
+            .args([
+                "-c".to_owned(),
+                script,
+                "sw-dev-sync".to_owned(),
+                "~/workspace/repo".to_owned(),
+                sha[..16].to_owned(),
+                archive_path.display().to_string(),
+                archive.len().to_string(),
+                sha,
+            ])
+            .env("HOME", &home);
+        let out = ExecRunner.run(&spec).expect("run extract script");
+        assert!(
+            out.success,
+            "fresh-target sync failed: code={} stderr={}",
+            out.code,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let target = home.join("workspace/repo");
+        assert_eq!(
+            fs::read_to_string(target.join("src/main.rs")).expect("read synced"),
+            "fn main() {}\n"
+        );
+        let mtime = fs::metadata(target.join("src/main.rs"))
+            .expect("metadata")
+            .modified()
+            .expect("mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs();
+        assert!(
+            mtime > 86_400,
+            "synced file kept stale archive mtime {mtime}"
+        );
+        assert!(!archive_path.exists(), "cleanup should remove archive");
+        let leftovers: Vec<_> = fs::read_dir(home.join("workspace"))
+            .expect("read workspace")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".sw-sync."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover stage dirs: {leftovers:?}");
     }
 
     #[test]

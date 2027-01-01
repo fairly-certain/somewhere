@@ -21,7 +21,9 @@ use crate::dev_state::{
     save_dev_hash_manifest, save_dev_state, split_target_provider, toolchain_fingerprint,
     worktree_dev_repo_dir,
 };
-use crate::dev_sync::{delete_remote_files, prepare_remote_upload_targets, sync_files_over_daemon};
+use crate::dev_sync::{
+    delete_remote_files, prepare_remote_upload_targets, reuse_ready_machine, sync_files_over_daemon,
+};
 use crate::helpers::{
     emit_structured_or, open_daemon, opt_str, submit_and_follow_json, writeln_err, writeln_out,
 };
@@ -278,37 +280,9 @@ fn run_up(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let mut created = false;
     let mut need_create = !reuse;
     if reuse {
-        match sw_client_cli_core::daemon::machines::resolve_workspace(
-            &client,
-            Some(&resolved_target),
-        ) {
-            Ok(existing) => {
-                target = existing.machine.clone();
-                if matches!(
-                    existing.observed.as_str(),
-                    "stopped" | "sleeping" | "suspended" | "defined" | "snapshot"
-                ) {
-                    let mut start_args = existing.intent_args();
-                    if let Some(g) = existing.generation {
-                        start_args.insert("resource_generation".to_owned(), Value::from(g));
-                    }
-                    submit_and_follow_json(
-                        ctx,
-                        &client,
-                        sw_names::MACHINE_START_V1,
-                        &Value::Object(start_args),
-                        None,
-                        false,
-                    )?;
-                }
-            }
-            Err(err)
-                if err.code == "SW_MACHINE_NOT_FOUND"
-                    || err.code == "SW_WORKSPACE_TARGET_REQUIRED" =>
-            {
-                need_create = true;
-            }
-            Err(err) => return Err(err),
+        match reuse_ready_machine(ctx, &client, &resolved_target)? {
+            Some(machine) => target = machine,
+            None => need_create = true,
         }
     }
     if need_create {
@@ -685,12 +659,23 @@ mod tests {
 
     impl TestDaemon {
         fn start(dir: &Path, sock: &str, machines: Vec<Value>, fail_cap: Option<&str>) -> Self {
+            Self::start_sequence(dir, sock, vec![machines], fail_cap)
+        }
+
+        fn start_sequence(
+            dir: &Path,
+            sock: &str,
+            machine_sequence: Vec<Vec<Value>>,
+            fail_cap: Option<&str>,
+        ) -> Self {
             let paths = test_paths(dir, sock);
             let listener = UnixListener::bind(&paths.socket).expect("bind");
             let stop = Arc::new(AtomicBool::new(false));
             let stop_srv = Arc::clone(&stop);
             let captured = Arc::new(Mutex::new(Vec::new()));
             let cap_srv = Arc::clone(&captured);
+            let machine_seq = Arc::new(Mutex::new((machine_sequence, 0usize)));
+            let machine_seq_srv = Arc::clone(&machine_seq);
             let fail_cap = fail_cap.map(str::to_owned);
             let handle = std::thread::spawn(move || {
                 let mut op_seq = 0u32;
@@ -823,13 +808,22 @@ mod tests {
                             }
                         })
                     } else if target.contains("/views/machines") {
+                        let rows = {
+                            let mut guard = machine_seq_srv.lock().expect("lock");
+                            let idx = guard.1;
+                            let rows = guard.0.get(idx).cloned().unwrap_or_default();
+                            if idx + 1 < guard.0.len() {
+                                guard.1 = idx + 1;
+                            }
+                            rows
+                        };
                         json!({
                             "contract_version": 9, "view": "machines",
                             "cursor": "dmn_00000000000000000000000001:1:1",
                             "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
                             "arguments": {}, "budget": {"bytes": 16384},
                             "contradictions": [], "coverage": [],
-                            "rows": machines, "omissions": {"rows": 0}
+                            "rows": rows, "omissions": {"rows": 0}
                         })
                     } else if target.contains("/views/") {
                         json!({
@@ -1017,6 +1011,129 @@ mod tests {
             srv.captured_intents().is_empty(),
             "reuse must not create or start a running sandbox: {:?}",
             srv.captured_intents()
+        );
+    }
+
+    #[test]
+    fn dev_up_reuse_waits_for_moving_sandbox_before_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = git_setup(dir.path());
+        std::fs::write(dir.path().join("hello.txt"), "hello\n").expect("write");
+        let fp = toolchain_fingerprint(dir.path());
+        let name = default_dev_machine_name_for(dir.path(), &git_dir, &fp);
+        let machine = format!("boat-dev/{name}");
+        let row = |observed: &str| {
+            json!({
+                "current": {
+                    "machine": machine,
+                    "provider_instance": "boat-dev",
+                    "observed": observed,
+                    "host": "local",
+                    "resource": { "id": "res_1", "generation": 1 },
+                    "fleet": { "name": name, "provider": "boat", "state": observed }
+                },
+                "owner": "local",
+                "source": "local"
+            })
+        };
+        let runner = Arc::new(TestGitRunner {
+            repo_root: dir.path().to_path_buf(),
+            git_dir: git_dir.clone(),
+            head_sha: "abc123".to_owned(),
+            ls_files: b"hello.txt\0".to_vec(),
+        });
+        let srv = TestDaemon::start_sequence(
+            dir.path(),
+            "moving.sock",
+            vec![vec![row("moving")], vec![row("running")]],
+            None,
+        );
+        let (res, out, _) = run_with_runner(
+            legacy_commands(),
+            &["sw", "dev", "up", "--provider", "boat-dev"],
+            srv.paths.clone(),
+            Format::Json,
+            runner,
+            &[],
+            false,
+        );
+        assert!(res.is_ok(), "dev up reuse moving failed: {res:?}");
+        let payload: Value = serde_json::from_str(&out).expect("json");
+        assert_eq!(payload["target"], machine);
+        let intents = srv.captured_intents();
+        assert!(
+            intents
+                .iter()
+                .all(|(cap, _)| cap != sw_names::MACHINE_CREATE_V1),
+            "moving reuse must not create: {intents:?}"
+        );
+        assert!(
+            intents
+                .iter()
+                .all(|(cap, _)| cap != sw_names::MACHINE_START_V1),
+            "moving reuse must wait instead of starting: {intents:?}"
+        );
+        assert!(
+            intents
+                .iter()
+                .any(|(cap, _)| cap == sw_names::MACHINE_TRANSFER_V1),
+            "initial sync should run after settling to running: {intents:?}"
+        );
+    }
+
+    #[test]
+    fn dev_up_reuse_starts_stopped_sandbox_and_waits_until_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = git_setup(dir.path());
+        let fp = toolchain_fingerprint(dir.path());
+        let name = default_dev_machine_name_for(dir.path(), &git_dir, &fp);
+        let machine = format!("boat-dev/{name}");
+        let row = |observed: &str| {
+            json!({
+                "current": {
+                    "machine": machine,
+                    "provider_instance": "boat-dev",
+                    "observed": observed,
+                    "host": "local",
+                    "resource": { "id": "res_1", "generation": 1 },
+                    "fleet": { "name": name, "provider": "boat", "state": observed }
+                },
+                "owner": "local",
+                "source": "local"
+            })
+        };
+        let runner = Arc::new(TestGitRunner {
+            repo_root: dir.path().to_path_buf(),
+            git_dir: git_dir.clone(),
+            head_sha: "abc123".to_owned(),
+            ls_files: Vec::new(),
+        });
+        let srv = TestDaemon::start_sequence(
+            dir.path(),
+            "stopped.sock",
+            vec![
+                vec![row("stopped")],
+                vec![row("starting")],
+                vec![row("running")],
+            ],
+            None,
+        );
+        let (res, _, _) = run_with_runner(
+            legacy_commands(),
+            &["sw", "dev", "up", "--provider", "boat-dev"],
+            srv.paths.clone(),
+            Format::Json,
+            runner,
+            &[],
+            false,
+        );
+        assert!(res.is_ok(), "dev up reuse stopped failed: {res:?}");
+        let intents = srv.captured_intents();
+        assert!(
+            intents
+                .iter()
+                .any(|(cap, _)| cap == sw_names::MACHINE_START_V1),
+            "stopped reuse must start the sandbox: {intents:?}"
         );
     }
 
