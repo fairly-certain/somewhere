@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
-use sw_compute::{Clock, Executor, InstanceId, OperationContext, ProviderError, ProviderKind};
+use sw_compute::{Clock, Executor, InstanceId, OperationContext, ProviderError};
 
 use crate::guest_release::{
     EVIDENCE_KIND_GUEST_ROLLED_BACK, EVIDENCE_SCHEMA_VERSION, UpgradeEvidence, append_evidence,
@@ -194,7 +194,6 @@ fn refused_result(why: String) -> WakeConvergenceResult {
 pub(crate) async fn converge_on_wake(
     instances: &Instances,
     id: &InstanceId,
-    kind: &ProviderKind,
     bare_name: &str,
     op: &OperationContext,
 ) -> Option<WakeConvergenceResult> {
@@ -217,7 +216,7 @@ pub(crate) async fn converge_on_wake(
     }
     let clock = instances.clock();
     let now = clock.now();
-    let qualified = format!("{kind}/{bare_name}");
+    let qualified = crate::row::canonical_ref(id.as_str(), bare_name);
 
     let probe = match probe_wake_guest(&*executor, op, bare_name).await {
         Ok(p) => p,

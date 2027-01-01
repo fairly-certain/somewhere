@@ -340,7 +340,7 @@ impl Verb for Reap {
         let (live, reverified_after_clock_gap) = self
             .verify_live(&op, &id, served, &inventory, &name.name)
             .await?;
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
         let now = self
             .instances
             .daemon
@@ -531,7 +531,7 @@ pub(crate) fn register(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
             o.leases = vec![crate::handlers::machine_lease(instances, TIMEOUT)];
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.publishes = vec!["operation".into()];
             o.timeout = TIMEOUT;
         },

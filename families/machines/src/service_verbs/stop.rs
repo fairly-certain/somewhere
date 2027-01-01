@@ -108,7 +108,7 @@ impl Verb for ServiceStop {
             input.instance.as_deref(),
             STOP,
         )?;
-        let qualified = format!("{}/{}", served.kind, bare);
+        let qualified = crate::row::canonical_ref(id.as_str(), &bare);
         let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
@@ -201,7 +201,7 @@ impl Reconcile for ServiceStop {
             input.instance.as_deref(),
             STOP,
         )?;
-        let qualified = format!("{}/{}", served.kind, bare);
+        let qualified = crate::row::canonical_ref(id.as_str(), &bare);
         let op = OperationContext::of(&call, None);
         let fence = effective_fence(&call, input.fence);
 

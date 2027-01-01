@@ -11,17 +11,53 @@
     "class": "unregistered",
     "hint": "Ask the VPN administrator for a current profile and import it with vpn.profile.upsert.v1."
   },
+  "SW_NET_CHALLENGE_CONSUMED": {
+    "class": "unregistered",
+    "hint": "Check the vpn View for the result of the first answer. Start a new challenge with vpn.profile.connect.v1 if still disconnected."
+  },
+  "SW_NET_CHALLENGE_EXPIRED": {
+    "class": "unregistered",
+    "hint": "Run vpn.profile.connect.v1 again and answer the new challenge before it expires."
+  },
   "SW_NET_CONFLICT": {
     "class": "unregistered",
     "hint": "Read the vpn View to refresh the current profile state, then retry vpn.profile.upsert.v1 or vpn.profile.connect.v1."
+  },
+  "SW_NET_DNS_CONFLICT": {
+    "class": "unregistered",
+    "hint": "Check the vpn View for overlapping domains and correct the profile rules with vpn.profile.upsert.v1."
+  },
+  "SW_NET_DRIVER_UNSUPPORTED": {
+    "class": "unregistered",
+    "hint": "Check the profile's driver in the vpn View and choose a profile that supports this request."
   },
   "SW_NET_ENDPOINT_UNRESOLVED": {
     "class": "unregistered",
     "hint": "Check this computer is online and the server name in the vpn View is right, then run vpn.profile.connect.v1 again."
   },
+  "SW_NET_HELPER_REQUIRED": {
+    "class": "unregistered",
+    "hint": "Install or repair the privileged helper with sudo sw-netd helper install (or sudo sw admin vpn multi-helper install) on the VPN host, then retry."
+  },
+  "SW_NET_IDEMPOTENCY_MISMATCH": {
+    "class": "unregistered",
+    "hint": "Check the vpn View for the original request's effect. Use the original arguments for a retry or a fresh key for a new request."
+  },
   "SW_NET_INVALID_ARGUMENT": {
     "class": "unregistered",
     "hint": "Fix the VPN profile configuration with vpn.profile.upsert.v1 and inspect the vpn View."
+  },
+  "SW_NET_LEAK_BLOCKED": {
+    "class": "unregistered",
+    "hint": "Keep traffic paused and check the profile's routes and DNS in the vpn View before reconnecting."
+  },
+  "SW_NET_MAPPING_EXHAUSTED": {
+    "class": "unregistered",
+    "hint": "Check active profiles in the vpn View and wait for unused address mappings to expire before trying again."
+  },
+  "SW_NET_MTU_EXCEEDED": {
+    "class": "unregistered",
+    "hint": "Check the active tunnel in the vpn View and reduce the datagram size to fit its MTU."
   },
   "SW_NET_NOT_FOUND": {
     "class": "unregistered",
@@ -39,9 +75,21 @@
     "class": "unregistered",
     "hint": "Check this network allows VPN traffic or try another network, then run vpn.profile.connect.v1 again."
   },
+  "SW_NET_SLICE_EXHAUSTED": {
+    "class": "unregistered",
+    "hint": "Check allocated profiles in the vpn View and free an unused address range before adding a profile."
+  },
+  "SW_NET_TUNNEL_DOWN": {
+    "class": "unregistered",
+    "hint": "Check the profile state in the vpn View and reconnect with vpn.profile.connect.v1."
+  },
   "SW_NET_TUNNEL_SETUP_FAILED": {
     "class": "unregistered",
     "hint": "Reinstall the privileged VPN helper with: sw admin vpn multi-helper install. Then run vpn.profile.connect.v1 again."
+  },
+  "SW_NET_UNAUTHORIZED_PEER": {
+    "class": "unregistered",
+    "hint": "Check which user owns the VPN service and run sw vpn status under the authorized account."
   },
   "SW_VPN_BRIDGE_NOT_READY": {
     "class": "unregistered",

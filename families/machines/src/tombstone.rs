@@ -287,6 +287,17 @@ impl DeletionTombstones {
         state.entries.len() < before
     }
 
+    /// Returns whether `row` matches an active tombstone on `instance`, regardless of grace
+    /// expiry. An entry stays active until a fresh observation reconciles it, so a previously
+    /// committed row must not regain ownership just because time passed without a new listing.
+    pub(crate) fn matches_active_row(&self, instance: &str, row: &MachineRow) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .entries
+            .iter()
+            .any(|((inst, key), record)| inst == instance && record.matches_row(key, row))
+    }
+
     /// Returns whether `resource_id_or_name` on `instance` is currently suppressed at `now`.
     pub fn is_suppressed(&self, instance: &str, resource_id_or_name: &str, now: Timestamp) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -619,7 +630,7 @@ mod tests {
         assert!(past.suppressed.is_empty());
         assert_eq!(past.resurrected.len(), 1);
         assert_eq!(past.resurrected[0].reason, SW_DELETE_RESURRECTED);
-        assert_eq!(past.resurrected[0].machine, "cloud/dev-1");
+        assert_eq!(past.resurrected[0].machine, "cloud-1/dev-1");
         assert!(tombstones.active_for_instance("cloud-1").is_empty());
 
         // Clean disappearance clears tombstone without emitting any alert.

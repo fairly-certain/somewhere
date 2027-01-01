@@ -1074,7 +1074,7 @@ async fn r12_legacy_bindings_migrate_and_preserve_boat_and_boat_forge_dev_contex
         .map(|r| r.get("current").unwrap_or(r))
         .find(|cur| {
             cur.get("provider_instance").and_then(Value::as_str) == Some("boat-forge-dev")
-                && cur.get("machine").and_then(Value::as_str) == Some("boat/box")
+                && cur.get("machine").and_then(Value::as_str) == Some("boat-forge-dev/box")
         })
         .expect("boat-forge-dev/box row present");
     assert_eq!(

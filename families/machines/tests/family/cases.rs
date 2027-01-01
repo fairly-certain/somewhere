@@ -776,7 +776,7 @@ async fn the_first_start_lists_live_work_as_unaccounted_and_a_write_on_it_waits_
     run_inventory_schedules(daemon, &rig.schedules).await;
     let rows = machines(daemon).await;
     assert_eq!(rows.len(), 2);
-    let stopped = row(&rows, "test/int-1");
+    let stopped = row(&rows, "local/int-1");
     assert_eq!(stopped["key"], "res_test_int-1");
     assert_eq!(stopped["current"]["host"], "gate");
     assert_eq!(stopped["current"]["provider_instance"], "local");
@@ -787,7 +787,7 @@ async fn the_first_start_lists_live_work_as_unaccounted_and_a_write_on_it_waits_
         1,
         "a stopped machine does no work: {ledger:?}"
     );
-    assert_eq!(ledger[0]["resource"], "test/int-2");
+    assert_eq!(ledger[0]["resource"], "local/int-2");
     assert_eq!(
         ledger[0]["standing"], "unaccounted",
         "live work this daemon never started is unaccounted"
@@ -795,7 +795,7 @@ async fn the_first_start_lists_live_work_as_unaccounted_and_a_write_on_it_waits_
     assert_eq!(ledger[0]["next_action"]["capability"], "machine.adopt.v1");
     assert_eq!(
         ledger[0]["next_action"]["arguments"]["machine"],
-        "test/int-2"
+        "local/int-2"
     );
 
     let read = stopped["current"]["resource"]["generation"].clone();
@@ -820,13 +820,13 @@ async fn the_first_start_lists_live_work_as_unaccounted_and_a_write_on_it_waits_
         "pinned from the fold"
     );
     let rows = machines(daemon).await;
-    let woken = row(&rows, "test/int-1");
+    let woken = row(&rows, "local/int-1");
     assert_eq!(woken["current"]["observed"], "running");
     assert_eq!(woken["current"]["resource"]["generation"], 2);
     let ledger = ownership(daemon).await;
     let started = ledger
         .iter()
-        .find(|r| r["resource"] == "test/int-1")
+        .find(|r| r["resource"] == "local/int-1")
         .expect("this daemon owns what it started");
     assert_eq!(started["standing"], "confirmed");
     assert_eq!(started["observed"]["state"], "running");
@@ -842,7 +842,7 @@ async fn the_first_start_lists_live_work_as_unaccounted_and_a_write_on_it_waits_
 
     // A write on live work this daemon never started is refused, and nothing runs, until the
     // person adopts the machine; adoption creates its owner, and the sleep acts under it.
-    let live = row(&rows, "test/int-2")["current"]["resource"]["generation"].clone();
+    let live = row(&rows, "local/int-2")["current"]["resource"]["generation"].clone();
     let refused = daemon
         .submit(write("sleep-2", "machine.stop.v1", "test/int-2", &live))
         .await
@@ -889,10 +889,10 @@ async fn the_first_start_lists_live_work_as_unaccounted_and_a_write_on_it_waits_
         OperationState::Settled(Terminal::Succeeded)
     );
     let rows = machines(daemon).await;
-    let slept = row(&rows, "test/int-2");
+    let slept = row(&rows, "local/int-2");
     assert_eq!(slept["current"]["observed"], "stopped");
     assert_eq!(
-        standing(daemon, "test/int-2").await.as_deref(),
+        standing(daemon, "local/int-2").await.as_deref(),
         Some("confirmed")
     );
 
@@ -939,7 +939,7 @@ async fn a_bare_name_before_any_read_and_the_qualified_name_after_name_one_owner
     let owner = record(wake).await.owner.expect("the wake's owner");
     assert_eq!(
         record(owner).await.arguments["id"],
-        "test/int-5",
+        "local/int-5",
         "the owner carries the name the View will give the machine"
     );
     let read = accepted(
@@ -954,9 +954,9 @@ async fn a_bare_name_before_any_read_and_the_qualified_name_after_name_one_owner
     .await;
     read_once(daemon, read).await;
     let rows = machines(daemon).await;
-    let listed = row(&rows, "test/int-5");
+    let listed = row(&rows, "local/int-5");
     assert_ne!(
-        standing(daemon, "test/int-5").await.as_deref(),
+        standing(daemon, "local/int-5").await.as_deref(),
         Some("unaccounted"),
         "this daemon's own write accounts for it under the View's name: {listed}"
     );
@@ -989,10 +989,10 @@ async fn adoption_accounts_for_a_machine_as_it_is_and_never_transitions_it() {
     run_inventory_schedules(daemon, &rig.schedules).await;
     let rows = machines(daemon).await;
     assert_eq!(
-        standing(daemon, "test/int-2").await.as_deref(),
+        standing(daemon, "local/int-2").await.as_deref(),
         Some("unaccounted")
     );
-    let live = row(&rows, "test/int-2")["current"]["resource"]["generation"].clone();
+    let live = row(&rows, "local/int-2")["current"]["resource"]["generation"].clone();
 
     let stale = daemon
         .submit(write(
@@ -1013,7 +1013,7 @@ async fn adoption_accounts_for_a_machine_as_it_is_and_never_transitions_it() {
         (
             "adopt-1",
             "test/int-1",
-            row(&rows, "test/int-1")["current"]["resource"]["generation"].clone(),
+            row(&rows, "local/int-1")["current"]["resource"]["generation"].clone(),
         ),
     ] {
         let adopt = accepted(daemon, write(key, "machine.adopt.v1", machine, &generation)).await;
@@ -1024,15 +1024,15 @@ async fn adoption_accounts_for_a_machine_as_it_is_and_never_transitions_it() {
         );
     }
     let rows = machines(daemon).await;
-    let adopted = row(&rows, "test/int-2");
+    let adopted = row(&rows, "local/int-2");
     assert_ne!(
-        standing(daemon, "test/int-2").await.as_deref(),
+        standing(daemon, "local/int-2").await.as_deref(),
         Some("unaccounted"),
         "adopted: {adopted}"
     );
     assert_eq!(adopted["current"]["observed"], "running", "left running");
     assert_eq!(adopted["current"]["resource"]["generation"], live);
-    assert_eq!(row(&rows, "test/int-1")["current"]["observed"], "stopped");
+    assert_eq!(row(&rows, "local/int-1")["current"]["observed"], "stopped");
     {
         let held = provider
             .state
@@ -1088,7 +1088,7 @@ async fn a_checkpoint_of_a_stopped_machine_seals_and_a_running_one_is_refused() 
         .result
         .and_then(|r| r.sealed)
         .expect("the result carries its seal");
-    assert_eq!(seal.resource, "test/int-1");
+    assert_eq!(seal.resource, "local/int-1");
     assert_eq!(seal.capture["capture"], "capture-1");
 
     let start = accepted(
@@ -1579,10 +1579,10 @@ async fn a_create_starts_only_the_machine_its_provider_left_stopped() {
         let output = &record.result.as_ref().expect("a result").output["machine"];
         assert_eq!(output["result"]["state"], "running");
         let rows = machines(daemon).await;
-        let made = row(&rows, "test/int-1");
+        let made = row(&rows, "local/int-1");
         assert_eq!(made["current"]["observed"], "running");
         assert_eq!(
-            standing(daemon, "test/int-1").await.as_deref(),
+            standing(daemon, "local/int-1").await.as_deref(),
             Some("confirmed")
         );
         // A stop pinned to the Generation the View shows acts on it, with nothing to adopt.
@@ -1898,7 +1898,7 @@ fn machine_verbs_derive_consistent_canonical_resource_scope_across_instance_kind
             let derived = derive_approval_resource(decl, args);
             assert_eq!(
                 derived.as_deref(),
-                Some("docker/app-1"),
+                Some("local-docker/app-1"),
                 "{cap} derived inconsistent approval resource for {args}: {derived:?}"
             );
         }

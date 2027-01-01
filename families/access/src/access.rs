@@ -77,7 +77,11 @@ impl Access {
             if row.get("kind").and_then(Value::as_str) != Some("grant") {
                 continue;
             }
-            if let Ok(grant) = serde_json::from_value::<GrantRow>(row.clone()) {
+            // The folded View supplies one current row per key at startup. A
+            // delayed snapshot must never displace a write already applied here.
+            if let Ok(grant) = serde_json::from_value::<GrantRow>(row.clone())
+                && !state.grants.contains_key(&grant.key)
+            {
                 apply(&mut state, grant);
             }
         }
@@ -183,8 +187,8 @@ impl Access {
         )
     }
 
-    /// A grant or a revoke the access family's effect wrote: the newer Operation wins, so a
-    /// row read back from the log later never undoes a newer one.
+    /// Apply a live write in writer Lease order. The random parts of two
+    /// Operation IDs issued in the same millisecond can sort either way.
     pub fn apply(&self, row: GrantRow) {
         apply(&mut self.state(), row);
     }

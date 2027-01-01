@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sw_compose::{FamilyDaemon, FamilyDaemonSlot as DaemonSlot, FamilyRegistrar as Composer};
-use sw_compute::OperationContext;
+use sw_compute::{InstanceId, OperationContext};
 use sw_kernel_types::{
     EffectCall, EffectError, OperationId, Receipt,
     describe::{Describe, Prerequisite},
@@ -66,6 +66,71 @@ pub(crate) struct Sealed {
     pub(crate) instance: Option<String>,
 }
 
+impl Instances {
+    /// Before instance-qualified seals, a checkpoint's resource used the provider kind.
+    /// The stored instance must agree even if that kind is now a sibling's exact ID.
+    pub(crate) fn matches_seal(
+        &self,
+        id: &InstanceId,
+        name: &str,
+        resource: &str,
+        recorded: Option<&str>,
+    ) -> bool {
+        if recorded.is_some_and(|owner| owner != id.as_str()) {
+            return false;
+        }
+        let Some((prefix, bare)) = resource.split_once('/') else {
+            return false;
+        };
+        if bare != name {
+            return false;
+        }
+        let Some(served) = self.by_id.get(id) else {
+            return false;
+        };
+        let canonical = prefix == id.as_str();
+        let legacy = prefix == served.kind.as_str();
+        if !canonical && !legacy {
+            return false;
+        }
+        if recorded == Some(id.as_str()) {
+            return true;
+        }
+        // Without a recorded owner, the prefix must name only this instance under
+        // either reading: an instance ID (canonical seal) or a provider kind
+        // (legacy seal). A sibling whose kind is this instance's ID, or whose ID
+        // is this instance's kind, makes both readings ambiguous.
+        let mut owners = self.by_id.iter().filter(|(other, other_served)| {
+            other.as_str() == prefix || other_served.kind.as_str() == prefix
+        });
+        match (owners.next(), owners.next()) {
+            (Some((only, _)), None) => only == id,
+            _ => false,
+        }
+    }
+}
+
+/// A bare original argument can acquire a different owner over time. Prefer the
+/// instance persisted in the checkpoint receipt, and reject contradictory records.
+pub(crate) fn checkpoint_owner(
+    read: &sw_compose::OperationSummary,
+) -> Result<Option<&str>, EffectError> {
+    let requested = read.arguments.get("instance").and_then(Value::as_str);
+    let observed = read
+        .result_output
+        .as_ref()
+        .and_then(|output| output.get("machine"))
+        .and_then(|machine| machine.get("instance"))
+        .and_then(Value::as_str);
+    if observed.zip(requested).is_some_and(|(a, b)| a != b) {
+        return Err(refused(
+            reason::SW_CHECKPOINT_UNSEALED,
+            format!("{} recorded conflicting checkpoint instances", read.id),
+        ));
+    }
+    Ok(observed.or(requested))
+}
+
 /// The seal of the checkpoint Operation `id`, refused `SW_CHECKPOINT_UNSEALED` when it is
 /// not a `machine.checkpoint.v1` that sealed.
 pub(crate) async fn sealed(daemon: &FamilyDaemon, id: &str) -> Result<Sealed, EffectError> {
@@ -86,6 +151,7 @@ pub(crate) async fn sealed(daemon: &FamilyDaemon, id: &str) -> Result<Sealed, Ef
     if read.capability.as_str() != CHECKPOINT {
         return Err(unsealed(format!("it is a {}", read.capability)));
     }
+    let instance = checkpoint_owner(&read)?.map(str::to_owned);
     let seal = read
         .sealed
         .ok_or_else(|| unsealed("its result records no seal".into()))?;
@@ -93,7 +159,7 @@ pub(crate) async fn sealed(daemon: &FamilyDaemon, id: &str) -> Result<Sealed, Ef
     Ok(Sealed {
         seal,
         machine: member("machine").unwrap_or_default().to_owned(),
-        instance: member("instance").map(str::to_owned),
+        instance,
     })
 }
 
@@ -119,6 +185,17 @@ impl Export {
         let (id, served, machine) = self
             .instances
             .target(&sealed.machine, sealed.instance.as_deref())?;
+        if !self.instances.matches_seal(
+            &id,
+            &machine.name,
+            &sealed.seal.resource,
+            sealed.instance.as_deref(),
+        ) {
+            return Err(refused(
+                reason::SW_CHECKPOINT_UNSEALED,
+                format!("{} does not seal {id}/{}", args.checkpoint, machine.name),
+            ));
+        }
         let captures = served
             .captures
             .clone()

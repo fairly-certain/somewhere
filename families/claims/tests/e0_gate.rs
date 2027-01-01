@@ -986,7 +986,11 @@ async fn e0_gate_cross_host_relay_and_nine_machine_catalogue_budget() {
         context: Default::default(),
     };
     assert_eq!(
-        daemon.owner_of(&remote_intent).await.as_deref(),
+        daemon
+            .owner_of(&remote_intent)
+            .await
+            .expect("unambiguous remote subject")
+            .as_deref(),
         Some("dmn_01JBQ8K3N2Z5X7Y9W1V385T7R8"),
         "claims.assert.v1 on a remote machine sub-subject relays to that machine's owner"
     );

@@ -47,6 +47,7 @@ pub use git_observer::{
 };
 mod fs;
 mod git;
+mod resolve;
 mod step;
 pub mod sync_verbs;
 mod verbs;
@@ -154,7 +155,7 @@ struct Reach {
 /// The instances the family reaches, and the host's own.
 #[derive(Clone)]
 struct Instances {
-    all: Vec<Reach>,
+    all: Arc<[Reach]>,
     host: Option<InstanceId>,
 }
 
@@ -184,83 +185,62 @@ impl Instances {
     fn reach<'a>(
         &self,
         machine: &'a str,
-        instance: Option<&'a str>,
+        instance: Option<&str>,
     ) -> Result<(&Reach, &'a str), WorkspaceFailure> {
-        let (qualifier, name) = match machine.rsplit_once('/') {
-            Some((q, n)) => (Some(q), n),
-            None => (None, machine),
-        };
-        agreeing(&self.named(), machine, instance)?;
-        let wanted = instance.or(qualifier);
-        let reach = match wanted {
-            Some(q) => self
-                .all
-                .iter()
-                .find(|r| r.id.as_str() == q)
-                .or_else(|| self.all.iter().find(|r| r.kind.as_str() == q)),
-            None => self
-                .host
-                .as_ref()
-                .and_then(|h| self.all.iter().find(|r| &r.id == h)),
+        match resolve::resolve(self, machine, instance) {
+            Ok(resolved) => Ok(resolved),
+            Err(rejection) => match rejection.arguments() {
+                Some(message) => Err(WorkspaceFailure::Arguments(message)),
+                None => Err(WorkspaceFailure::Unreachable {
+                    machine: machine.to_owned(),
+                }),
+            },
         }
-        .ok_or_else(|| WorkspaceFailure::Unreachable {
-            machine: machine.to_owned(),
-        })?;
-        Ok((reach, name))
     }
-}
 
-impl Instances {
-    /// Each instance the family reaches, by its ID and its kind.
-    fn named(&self) -> Vec<(String, String)> {
-        self.all
-            .iter()
-            .map(|r| (r.id.as_str().to_owned(), r.kind.as_str().to_owned()))
-            .collect()
+    /// A workspace without a poll keeps its historical bare key. Once a row
+    /// identifies an owner, use it for the effect as well as policy and the Lease.
+    fn binding(&self) -> sw_kernel_types::MachineBinding {
+        sw_kernel_types::MachineBinding(Arc::new(|arguments, names| {
+            let Some(machine) = arguments.get("machine").and_then(serde_json::Value::as_str) else {
+                return Ok(None);
+            };
+            if machine.contains('/')
+                || arguments
+                    .get("instance")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            {
+                return Ok(None);
+            }
+            names
+                .unique_machine(machine)
+                .map(Some)
+                .map_err(|why| SourceRefused::new(failure::reason::SW_WORKSPACE_ARGUMENTS, why))
+        }))
     }
 
     /// The check admission and a preview make of every workspace capability's arguments,
-    /// before any policy is read, Lease derived or provider called: a machine qualified by
-    /// one instance with an `instance` argument naming another is refused, so the policy's
-    /// resource, the writer Lease and the instance the call reaches are one machine.
+    /// before any policy is read, Lease derived or provider called: a contradictory
+    /// qualifier and an ambiguous kind-only request are refused, so the policy's resource,
+    /// the writer Lease and the instance the call reaches are one machine.
     fn selectors(&self) -> ArgumentsCheck {
-        let named = self.named();
+        let instances = self.clone();
         ArgumentsCheck(Arc::new(move |arguments| {
             let text = |member: &str| arguments.get(member).and_then(serde_json::Value::as_str);
             let Some(machine) = text("machine") else {
                 return Ok(());
             };
-            agreeing(&named, machine, text("instance")).map_err(|failure| {
-                SourceRefused::new(failure::reason::SW_WORKSPACE_ARGUMENTS, failure.to_string())
-            })
+            match resolve::resolve(&instances, machine, text("instance")) {
+                Err(resolve::Rejection::Contradictory(message))
+                | Err(resolve::Rejection::Ambiguous(message)) => Err(SourceRefused::new(
+                    failure::reason::SW_WORKSPACE_ARGUMENTS,
+                    message,
+                )),
+                _ => Ok(()),
+            }
         }))
     }
-}
-
-/// Refuses `machine` qualified as `<q>/<name>` beside an `instance` that names an instance
-/// `q` is neither the ID nor the kind of: the two would reach different machines. An
-/// instance this daemon does not have is left to the reach, which refuses it unreachable.
-fn agreeing(
-    named: &[(String, String)],
-    machine: &str,
-    instance: Option<&str>,
-) -> Result<(), WorkspaceFailure> {
-    let (Some(instance), Some((qualifier, _))) = (instance, machine.rsplit_once('/')) else {
-        return Ok(());
-    };
-    let Some((id, kind)) = named
-        .iter()
-        .find(|(id, _)| id == instance)
-        .or_else(|| named.iter().find(|(_, kind)| kind == instance))
-    else {
-        return Ok(());
-    };
-    if qualifier == id || qualifier == kind {
-        return Ok(());
-    }
-    Err(WorkspaceFailure::Arguments(format!(
-        "the machine {machine} is qualified by {qualifier}, but the instance argument names {instance} ({kind}); name the instance once, or name the same one in both"
-    )))
 }
 
 /// The workspace Lease the effect was handed: its resource is the workspace ID the kernel
@@ -273,14 +253,17 @@ fn writer(call: &EffectCall<'_>) -> Result<(String, u64), WorkspaceFailure> {
         .ok_or(WorkspaceFailure::NoWriterLease)
 }
 
-/// The workspace's writer Lease, derived from the arguments with the machine named through
-/// the `machines` View; it waits for a held one.
-fn writer_lease() -> LeaseDecl {
+/// The workspace's writer Lease, derived from the arguments on the same resolved machine as
+/// the effect; it waits for a held one.
+fn writer_lease(instances: &Instances) -> LeaseDecl {
+    let instances = instances.clone();
     LeaseDecl::on(
         ResourceKind::Workspace,
         Mode::ExclusiveWrite,
-        LeaseOn::Derived(DeriveLease(Arc::new(|arguments, names| {
-            Request::of(arguments).ok().map(|r| r.workspace(names))
+        LeaseOn::Derived(DeriveLease(Arc::new(move |arguments, names| {
+            Request::of(arguments)
+                .ok()
+                .and_then(|r| r.workspace_on(names, &instances))
         }))),
         LEASE,
     )
@@ -290,14 +273,15 @@ fn writer_lease() -> LeaseDecl {
 
 /// The writer Lease for `workspace.revert.v1`, which defaults to the guest home directory
 /// (`ws:<machine>#~`) when both `repository` and `root` are omitted.
-fn revert_writer_lease() -> LeaseDecl {
+fn revert_writer_lease(instances: &Instances) -> LeaseDecl {
+    let instances = instances.clone();
     LeaseDecl::on(
         ResourceKind::Workspace,
         Mode::ExclusiveWrite,
-        LeaseOn::Derived(DeriveLease(Arc::new(|arguments, names| {
+        LeaseOn::Derived(DeriveLease(Arc::new(move |arguments, names| {
             Request::of_revert(arguments)
                 .ok()
-                .map(|r| r.workspace(names))
+                .and_then(|r| r.workspace_on(names, &instances))
         }))),
         LEASE,
     )
@@ -384,7 +368,7 @@ pub fn register_with_fast_reads(
             })
         })
         .collect();
-    let all: Vec<Reach> = composer
+    let all: Arc<[Reach]> = composer
         .instances()
         .filter_map(|i| {
             let guest = settings.managed_guests.contains(&i.id);
@@ -458,9 +442,10 @@ pub fn register_with_fast_reads(
     // The writer's Lease on the workspace, held across the step's command.
     let selectors = instances.selectors();
     let step = |o: &mut Options| {
+        o.bind_machine = Some(instances.binding());
         o.admits = Some(selectors.clone());
-        o.leases = vec![writer_lease()];
-        o.resource = Some("/machine".into());
+        o.leases = vec![writer_lease(&instances)];
+        o.resource = Some(crate::resolve::resource(&instances));
         o.timeout = COMMAND_TIMEOUT + SignedDuration::from_mins(5);
     };
     if checkout_host.is_some() {
@@ -479,7 +464,7 @@ pub fn register_with_fast_reads(
         };
         composer.capability(complete(declare(revert, host.as_str()).options(|o| {
             step(o);
-            o.leases = vec![revert_writer_lease()];
+            o.leases = vec![revert_writer_lease(&instances)];
             o.reads_snapshots = true;
         }))?);
     }
@@ -514,31 +499,34 @@ pub fn register_with_fast_reads(
 
 #[cfg(test)]
 mod tests {
-    use super::agreeing;
-
     #[test]
-    fn a_qualifier_and_an_instance_agree_or_are_refused() {
-        let named = vec![
-            ("local".to_owned(), "firecracker".to_owned()),
-            ("fc2".to_owned(), "firecracker".to_owned()),
-            ("mac".to_owned(), "apple".to_owned()),
-        ];
-        let ok =
-            |machine: &str, instance: Option<&str>| agreeing(&named, machine, instance).is_ok();
-        assert!(ok("local/int-1", Some("local")), "the same ID");
-        assert!(ok("firecracker/int-1", Some("fc2")), "the instance's kind");
-        assert!(ok("int-1", Some("mac")), "a bare name takes the instance");
-        assert!(ok("mac/int-1", None), "a qualifier alone");
-        assert!(
-            ok("x/int-1", Some("nowhere")),
-            "an unknown instance is the reach's to refuse"
+    fn ambiguous_kind_is_refused_by_admission_and_reach() {
+        use super::*;
+        let instances = resolve::instances(
+            &[
+                ("fc-a", "firecracker"),
+                ("fc-b", "firecracker"),
+                ("local", "test"),
+            ],
+            Some("local"),
         );
-        assert!(!ok("mac/int-1", Some("local")), "another instance's ID");
-        assert!(!ok("apple/int-1", Some("fc2")), "another instance's kind");
-        assert!(
-            !ok("elsewhere/int-1", Some("local")),
-            "a qualifier no instance has"
-        );
+        let args = serde_json::json!({"machine": "firecracker/box"});
+        let refused = (instances.selectors().0)(&args).expect_err("ambiguous kind refused");
+        assert_eq!(refused.reason, failure::reason::SW_WORKSPACE_ARGUMENTS);
+        assert!(matches!(
+            instances.reach("firecracker/box", None),
+            Err(WorkspaceFailure::Arguments(_))
+        ));
+        // An unknown instance stays unreachable rather than becoming an argument refusal.
+        assert!(matches!(
+            instances.reach("nowhere/box", None),
+            Err(WorkspaceFailure::Unreachable { .. })
+        ));
+        // The fast path's own reach refuses a contradictory qualifier the same way.
+        assert!(matches!(
+            instances.reach("local/box", Some("fc-a")),
+            Err(WorkspaceFailure::Arguments(_))
+        ));
     }
 
     #[test]

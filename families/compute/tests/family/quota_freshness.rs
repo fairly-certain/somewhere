@@ -25,8 +25,7 @@ use sw_kernel::reason::{SW_BILLING_UNMANAGEABLE, SW_UNTRACKED_CLOUD_RESOURCES};
 use sw_kernel::{
     Admitted, Body, Budget, CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError,
     EffectFuture, Execute, FoldSpec, Freshness, Intent, IntentKey, KernelConfig, OperationId,
-    OperationIntent, Principal, ReadCause, Receipt, RngIds, SchemaDoc, Submitted, ViewDecl,
-    ViewRequest,
+    Principal, ReadCause, Receipt, RngIds, SchemaDoc, Submitted, ViewDecl, ViewRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -109,6 +108,7 @@ impl Economics for ScriptedEconomics {
 struct CountingInventory {
     running_by_instance: Mutex<BTreeMap<String, usize>>,
     calls: Mutex<Vec<String>>,
+    follow_up: std::sync::OnceLock<tokio::sync::Barrier>,
 }
 
 impl CountingInventory {
@@ -117,6 +117,7 @@ impl CountingInventory {
         Arc::new(Self {
             running_by_instance: Mutex::new(map),
             calls: Mutex::new(Vec::new()),
+            follow_up: std::sync::OnceLock::new(),
         })
     }
 
@@ -151,6 +152,10 @@ impl Execute for CountingInventory {
             .copied()
             .unwrap_or(0);
         Box::pin(async move {
+            if let Some(step) = self.follow_up.get() {
+                step.wait().await; // The inventory call was issued.
+                step.wait().await; // Its completion triggers the next providers read.
+            }
             let rows: Vec<Value> = (0..running)
                 .map(|i| {
                     json!({
@@ -500,8 +505,8 @@ async fn quota_mismatch_triggers_inventory_and_two_cycles_alert_untracked() {
     assert_eq!(inv.calls_for("cloud"), 1);
 
     let op = start_providers(&rig.daemon).await;
-    let mut now: Timestamp = "2026-11-26T10:00:00Z".parse().expect("ts");
-    let mut next_at = wait_next_read_count(&rig.daemon, op, 1).await;
+    let next_at = wait_next_read_count(&rig.daemon, op, 1).await;
+    let step = inv.follow_up.get_or_init(|| tokio::sync::Barrier::new(2));
     assert!(rig.tracker.alerts().is_empty());
 
     // Cycle 2 (1st mismatch tick): used = 3 > known_running = 1.
@@ -511,61 +516,26 @@ async fn quota_mismatch_triggers_inventory_and_two_cycles_alert_untracked() {
         limit: 10,
         account_scope: Some("acct-shared".into()),
     });
-    let delta = next_at.duration_since(now).as_secs();
-    rig.clock.advance(SignedDuration::from_secs(delta));
+    rig.clock.set(next_at);
     rig.daemon.tick();
-    now = next_at;
-    next_at = wait_next_read_count(&rig.daemon, op, 2).await;
+    wait_next_read_count(&rig.daemon, op, 2).await;
 
-    // Wait for the out-of-band FollowUpDecl inventory.observe.v1 child to run!
-    let mut changes = rig.daemon.feed().changes();
-    for _ in 0..2000 {
-        if inv.calls_for("cloud") >= 2 {
-            break;
-        }
-        committed(&mut changes, "quota mismatch follow-up inventory").await;
-    }
-    assert!(
-        inv.calls_for("cloud") >= 2,
-        "quota mismatch must trigger out-of-band inventory.observe.v1"
-    );
+    // Hold the real follow-up result until we have observed the first mismatch.
+    step.wait().await;
+    assert_eq!(inv.calls_for("cloud"), 2, "one follow-up inventory");
     assert_eq!(rig.tracker.consecutive_untracked("acct-shared"), 1);
     assert!(
         rig.tracker.alerts().is_empty(),
         "1 transient mismatch tick must NOT false-alert"
     );
 
-    // Cycle 3 (2nd consecutive mismatch tick): used = 3 > known_running = 1 -> ALERT!
-    // Trigger explicitly (inventory follow-up may also trigger, so advance past schedule).
-    let delta = next_at.duration_since(now).as_secs().max(60);
-    rig.clock.advance(SignedDuration::from_secs(delta));
-    rig.daemon
-        .deliver(
-            op,
-            OperationIntent::Trigger {
-                key: IntentKey::new("cycle-3-untracked").expect("key"),
-            },
-            "example@gate".parse::<Principal>().expect("p"),
-        )
-        .await
-        .expect("trigger");
-    let mut changes = rig.daemon.feed().changes();
-    for _ in 0..2000 {
-        if !rig.tracker.alerts().is_empty() {
-            let notif = view_page(&rig.daemon, sw_kernel::notify::VIEW).await;
-            let folded = notif.rows.iter().any(|r| {
-                r["rule"] == PROVIDER_ALERTS_RULE_ID
-                    && r["subject"] == "compute:cloud:untracked_cloud_resources"
-                    && r["alert"] == true
-            });
-            if folded {
-                break;
-            }
-        }
-        committed(&mut changes, "2nd consecutive untracked alert").await;
-    }
+    // Settling inventory triggers cycle 3 itself. Also advancing the clock or
+    // delivering a trigger can race the rising edge with another observation.
+    step.wait().await;
+    wait_next_read_count(&rig.daemon, op, 3).await;
+    assert_eq!(rig.tracker.consecutive_untracked("acct-shared"), 2);
     let alerts = rig.tracker.alerts();
-    assert!(!alerts.is_empty());
+    assert_eq!(alerts.len(), 1);
     let alert = &alerts[0];
     assert_eq!(alert.reason, SW_UNTRACKED_CLOUD_RESOURCES);
     assert_eq!(alert.instance, "cloud");

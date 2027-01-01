@@ -117,10 +117,10 @@ impl Interactive for Borrow {
         let daemon = self.family.daemon()?;
         let ledger = self.family.ledger(daemon).await?;
         let me = call.attempt.operation.to_string();
-        let qualified = self.family.qualified(&pool.instance, &args.member);
+        let machine = self.family.member_name(&pool, &args.member);
         let member = ledger
-            .member(&pool.name, &args.member)
-            .or_else(|| ledger.member(&pool.name, &qualified))
+            .member(&pool.name, &machine)
+            .filter(|member| member.instance == pool.instance)
             .ok_or_else(|| {
                 let members = ledger
                     .members(&pool.name)

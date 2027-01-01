@@ -21,6 +21,7 @@ use crate::freshness_persist::{
     PersistedMachineActivity, invalidate_snapshot, load_persisted_activity, write_snapshot,
 };
 pub use crate::freshness_poll::{InventoryFreshness, PollDecision, PollFence};
+use crate::handlers::Instances;
 use crate::row::MachineRow;
 pub use crate::singleflight::{InventoryFlightKey, Singleflight};
 use crate::tombstone::DeletionTombstones;
@@ -505,18 +506,44 @@ impl crate::idle::ActivitySource for MachineActivityStore {
     }
 }
 
+impl std::fmt::Debug for Instances {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Instances")
+            .field("host", &self.host)
+            .finish_non_exhaustive()
+    }
+}
+
+// Use the same inventory as the effect. Picking the first instance of a kind here
+// would create or clear a deletion tombstone on the wrong provider.
+impl ActivitySink for Instances {
+    fn on_operation_activity(&self, event: &OperationActivity) {
+        self.freshness.activity.apply_activity(event, |machine| {
+            let (id, _, name) = self.target(machine, None).ok()?;
+            Some((id.to_string(), name.name))
+        });
+    }
+}
+
 impl ActivitySink for MachineActivityStore {
     fn on_operation_activity(&self, event: &OperationActivity) {
+        self.apply_activity(event, |machine| Some(self.resolve_target(machine)));
+    }
+}
+
+impl MachineActivityStore {
+    fn apply_activity(
+        &self,
+        event: &OperationActivity,
+        resolve: impl FnOnce(&str) -> Option<(String, String)>,
+    ) {
         let cap = event.capability.as_str();
         let is_activity = is_machine_activity_capability(cap);
         let transition = TransitionKind::of_capability(cap);
         if !is_activity && transition.is_none() {
             return;
         }
-        let target = event
-            .target_machine
-            .as_deref()
-            .map(|t| self.resolve_target(t));
+        let target = event.target_machine.as_deref().and_then(resolve);
         match event.phase {
             ActivityPhase::Begun => {
                 if let Some((inst, machine)) = target {

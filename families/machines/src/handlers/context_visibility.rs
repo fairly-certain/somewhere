@@ -1,52 +1,77 @@
 //! Cross-context & orphan-reclaim visibility checks matching the `machines` View.
 
+use crate::handlers::contexts::instance_context_key;
+use std::collections::BTreeMap;
 use std::sync::PoisonError;
-
 use sw_compute::InstanceId;
 use sw_kernel_types::{ContextId, EffectError};
 
-use crate::handlers::contexts::instance_context_key;
 use crate::handlers::instances::{Instances, refused};
 
 impl Instances {
-    /// Returns the persisted non-default context bound to `(instance, bare_name, qualified)`,
-    /// matching [`Self::enrich_machine_context`]'s exact lookup order.
-    pub(crate) fn bound_machine_context(
+    pub(super) fn sibling_binding_context(
         &self,
+        bindings: &BTreeMap<String, String>,
         instance: &InstanceId,
         bare_name: &str,
         qualified: &str,
-    ) -> Option<ContextId> {
-        let inst_key = instance_context_key(instance, bare_name);
-        let raw = {
-            let mut guard = self
-                .machine_contexts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.ensure_loaded_locked(&mut guard);
-            if let Some(ctx) = guard.persisted.bindings.get(&inst_key) {
-                Some(ctx.clone())
-            } else {
-                let other_owns = self.by_id.iter().any(|(other_id, served)| {
-                    other_id != instance
-                        && qualified.starts_with(&format!("{}/", served.kind))
-                        && guard
-                            .persisted
-                            .bindings
-                            .contains_key(&instance_context_key(other_id, bare_name))
-                });
-                if other_owns {
-                    None
-                } else {
-                    guard.persisted.bindings.get(qualified).cloned()
-                }
+    ) -> Option<String> {
+        let target_kind = self
+            .by_id
+            .get(instance)
+            .map(|s| s.kind.as_str())
+            .or_else(|| qualified.split('/').next());
+        for (other_id, served) in &self.by_id {
+            if other_id == instance {
+                continue;
             }
-        }?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return None;
+            if target_kind.is_some_and(|k| served.kind.as_str() != k) {
+                continue;
+            }
+            if let Some(ctx) = bindings.get(&instance_context_key(other_id, bare_name)) {
+                return Some(ctx.clone());
+            }
         }
-        trimmed.parse::<ContextId>().ok()
+        None
+    }
+
+    /// Reads and writes must agree on the owner. A legacy kind alias is usable only
+    /// when no sibling has an instance binding for this name.
+    pub(super) fn bound_machine_context(
+        &self,
+        instance: &InstanceId,
+        name: &str,
+        qualified: &str,
+    ) -> Result<Option<ContextId>, EffectError> {
+        let mut guard = self
+            .machine_contexts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.ensure_loaded_locked(&mut guard)?;
+        let bindings = &guard.persisted.bindings;
+        let found = bindings
+            .get(&instance_context_key(instance, name))
+            .or_else(|| {
+                let alias = self.storage_alias(instance, qualified);
+                let legacy = bindings.get(&alias)?;
+                if self
+                    .sibling_binding_context(bindings, instance, name, &alias)
+                    .is_some()
+                {
+                    return None;
+                }
+                Some(legacy)
+            });
+        found
+            .map(|ctx| {
+                ctx.trim().parse::<ContextId>().map_err(|_| {
+                    refused(
+                        sw_compute::reason::SW_PROVIDER_FAILED,
+                        format!("invalid context binding for {instance}/{name}"),
+                    )
+                })
+            })
+            .transpose()
     }
 
     /// Enforces the exact same cross-context & orphan-reclaim visibility rule as `machines` View:
@@ -64,7 +89,7 @@ impl Instances {
         caller: &ContextId,
         delegated: bool,
     ) -> Result<(), EffectError> {
-        let Some(other_ctx) = self.bound_machine_context(instance, bare_name, qualified) else {
+        let Some(other_ctx) = self.bound_machine_context(instance, bare_name, qualified)? else {
             return Ok(());
         };
         if &other_ctx == caller {

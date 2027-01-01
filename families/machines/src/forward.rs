@@ -159,7 +159,7 @@ async fn provider_target(
     port: u16,
     op: &OperationContext,
 ) -> Result<(String, Option<UpstreamHttp>), Failure> {
-    let qualified = format!("{}/{name}", served.kind);
+    let qualified = crate::row::canonical_ref(id.as_str(), name);
     let inventory = served.inventory.clone().ok_or_else(|| {
         refused(
             reason::SW_MACHINE_GUEST_UNREACHABLE,
@@ -335,7 +335,7 @@ impl Verb for Forward {
         let (id, served, name) = self
             .instances
             .target(&input.machine, input.instance.as_deref())?;
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
         let simulator = served.simulator_stream(&name.name, input.guest_port)?;
         let (target_host, upstream_http) = if simulator.is_some() {
             (crate::emulators::LOOPBACK.to_owned(), None)
@@ -410,7 +410,7 @@ pub(crate) fn register(
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.publishes = vec!["operation".into()];
             o.timeout = MAX_TIMEOUT;
             o.interruptible = true;

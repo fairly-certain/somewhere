@@ -32,7 +32,7 @@ impl Adopt {
             .target(&write.machine, write.instance.as_deref())?;
         let op = sw_compute::OperationContext::of(&call, None);
         let (rows, _) = self.instances.listing(&op, &id).await?;
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
         let Some(mut row) = rows.into_iter().find(|row| row.machine == qualified) else {
             return Err(refused(
                 crate::target::SW_MACHINE_NOT_FOUND,

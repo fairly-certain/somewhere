@@ -512,7 +512,8 @@ async fn enrich_machine_context_reloads_post_registration_disk_edit_without_clob
             .map(|r| r.get("current").unwrap_or(r))
             .find(|cur| {
                 cur.get("provider_instance").and_then(Value::as_str) == Some(inst)
-                    && cur.get("machine").and_then(Value::as_str) == Some("boat/box")
+                    && cur.get("machine").and_then(Value::as_str)
+                        == Some(format!("{inst}/box").as_str())
             })
             .and_then(|cur| cur.get("context").and_then(Value::as_str))
             .map(str::to_owned)
@@ -658,7 +659,8 @@ async fn three_instance_same_kind_never_backfills_sibling_context_onto_untagged_
                 .map(|r| r.get("current").unwrap_or(r))
                 .find(|cur| {
                     cur.get("provider_instance").and_then(Value::as_str) == Some(inst)
-                        && cur.get("machine").and_then(Value::as_str) == Some("boat/box")
+                        && cur.get("machine").and_then(Value::as_str)
+                            == Some(format!("{inst}/box").as_str())
                 })
         };
         let dev_row = find_row("dev").expect("dev row must exist in view");

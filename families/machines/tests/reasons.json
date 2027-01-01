@@ -19,6 +19,10 @@
     "class": "Permanent",
     "hint": "Choose a provider instance within your delegation's compute_allowance using placement.plan.v1, or ask the person for a grant with sw agent grant."
   },
+  "SW_MACHINE_AMBIGUOUS": {
+    "class": "Permanent",
+    "hint": "Read the machines View for the instance each machine is on, and name the machine as <instance>/<name> as it shows, such as boat-android-emu/dup."
+  },
   "SW_MACHINE_CHANNEL": {
     "class": "Transient",
     "hint": "Read swd.log for the directory under the daemon's state that could not be made, free space or fix its permissions, then retry the same call with the same key."

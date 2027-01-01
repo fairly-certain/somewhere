@@ -854,7 +854,7 @@ async fn h2_default_policy_allows_sweep_local_ttl_reap_for_running_and_stopped_m
     let reap_op = daemon
         .by_key(
             sw_kernel::Scope::Child(sweep),
-            IntentKey::new(reap_key("cloud/exp-running", 2, expired.as_second())).expect("key"),
+            IntentKey::new(reap_key("local/exp-running", 2, expired.as_second())).expect("key"),
         )
         .await
         .expect("by_key")
@@ -1126,7 +1126,7 @@ async fn m1_per_context_sweep_reaps_expired_ops_machine_in_ops_context() {
         if let Some(op) = daemon
             .by_key(
                 sw_kernel::Scope::Child(ops_sweep),
-                IntentKey::new(reap_key("cloud/ops-vm", 1, expired.as_second())).expect("key"),
+                IntentKey::new(reap_key("local/ops-vm", 1, expired.as_second())).expect("key"),
             )
             .await
             .expect("by_key")
@@ -1719,7 +1719,7 @@ async fn h2_refused_reap_does_not_suppress_future_expiry() {
         if let Some(op) = daemon
             .by_key(
                 sw_kernel::Scope::Child(sweep1),
-                IntentKey::new(reap_key("cloud/slide-vm", 1, t1.as_second())).expect("key"),
+                IntentKey::new(reap_key("local/slide-vm", 1, t1.as_second())).expect("key"),
             )
             .await
             .expect("by_key")
@@ -1756,7 +1756,7 @@ async fn h2_refused_reap_does_not_suppress_future_expiry() {
         if let Some(op) = daemon
             .by_key(
                 sw_kernel::Scope::Child(sweep1),
-                IntentKey::new(reap_key("cloud/slide-vm", 1, t2.as_second())).expect("key"),
+                IntentKey::new(reap_key("local/slide-vm", 1, t2.as_second())).expect("key"),
             )
             .await
             .expect("by_key")

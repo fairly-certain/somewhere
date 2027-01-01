@@ -6,6 +6,36 @@
     "checkpoint": false,
     "compensation": "None",
     "composite": "None",
+    "derivations": {
+      "lease 0": {
+        "array": null,
+        "member only": "docker/eval-1",
+        "neither": null,
+        "null": null,
+        "pool": null,
+        "pool a number": null,
+        "pool and member": "docker/eval-1",
+        "pool empty": null,
+        "pool mixed case": null,
+        "pool null": null,
+        "pool odd": null,
+        "pool spaced": null
+      },
+      "resource": {
+        "array": null,
+        "member only": "docker/eval-1",
+        "neither": null,
+        "null": null,
+        "pool": null,
+        "pool a number": null,
+        "pool and member": "docker/eval-1",
+        "pool empty": null,
+        "pool mixed case": null,
+        "pool null": null,
+        "pool odd": null,
+        "pool spaced": null
+      }
+    },
     "describe": "Describe { summary: \"Borrow a warm machine from a pool for a delegated agent run: the run holds the member alone until it returns it or its delegation ends, and the pool then resets it to its clean checkpoint with every grant revoked.\", use_when: Some(\"An agent run needs a clean, running machine now: read sw://views/pool for a member whose state is free, and borrow it under the run's delegation. The Operation stays waiting while the member is lent.\"), avoid_when: Some(\"The work needs a machine of its own for longer than the run: make one with machine.create.v1 or machine.fork.v1.\"), prerequisites: [Prerequisite { name: \"a filled pool\", detail: Some(\"pools.yaml beside config.toml configures the pool, and pool.fill.v1 made its members; sw://views/pool shows each member's state.\") }], example: Some(Object {\"member\": String(\"docker/eval-1\"), \"pool\": String(\"eval\")}), arguments: {\"member\": \"The member, as the pool View names it, such as docker/eval-1.\", \"pool\": \"The pool's name in pools.yaml, such as eval.\"} }",
     "effect": "idempotent_write",
     "evidence": false,
@@ -15,7 +45,7 @@
     "instance": null,
     "interruptible": true,
     "leases": [
-      "LeaseDecl { kind: Resource, mode: ExclusiveWrite, on: Machine(\"/member\"), ttl: 30m, names: \"\", waits: false, owned: true }"
+      "LeaseDecl { kind: Resource, mode: ExclusiveWrite, on: Derived, ttl: 30m, names: \"\", waits: false, owned: true }"
     ],
     "name": "pool.borrow.v1",
     "origin": "None",
@@ -29,7 +59,7 @@
     "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
     "recovery_budget": "10m",
     "releases": false,
-    "resource": "Some(Member(\"/member\"))",
+    "resource": "Some(Derived)",
     "restart_limit": 5,
     "retention": "Full",
     "run": null,

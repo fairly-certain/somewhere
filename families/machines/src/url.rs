@@ -273,7 +273,7 @@ async fn resolve_with_instances(
             },
         )
         .await?;
-    let qualified = format!("{}/{}", served.kind, name.name);
+    let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
     let Some(resource) = page.find(&name.name) else {
         return Err(refused(
             reason::SW_MACHINE_NOT_FOUND,
@@ -480,7 +480,7 @@ pub(crate) fn register(
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.publishes = vec!["operation".into()];
             o.timeout = crate::READ_TIMEOUT;
         },

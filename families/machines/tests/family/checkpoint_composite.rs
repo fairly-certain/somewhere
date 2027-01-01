@@ -30,8 +30,12 @@ use sw_kernel::{
     Observation, OperationId, Principal, RequestKind, RngIds, SchemaDoc, Submitted, reason,
 };
 
-/// The machine every case acts on, as the family names it once it qualifies a bare name.
-const MACHINE: &str = "test/int-1";
+/// The machine every case acts on, as the family names it once it qualifies a bare name: the
+/// instance it lives on, never its kind.
+const MACHINE: &str = "local/int-1";
+
+/// The same machine named by its provider kind, which resolution still accepts.
+const BY_KIND: &str = "test/int-1";
 
 /// A stopped machine, two no-op stages, and captures of a stopped machine.
 #[derive(Default)]
@@ -421,7 +425,7 @@ fn a_checkpoint_between_a_real_lifecycles_stages_is_refused_naming_it() {
         "machine.provision.v1",
         "machine.refresh.v1",
     ] {
-        for named in [MACHINE, "int-1"] {
+        for named in [MACHINE, BY_KIND, "int-1"] {
             let provider = Arc::new(Provider::default());
             let mut rig = Rig::new(&provider);
             let composite = rig.submit(intent("lifecycle-1", capability, named));

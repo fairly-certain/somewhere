@@ -924,7 +924,7 @@ mod tests {
         // Seed the `machines` View with the `local` instance's VM row.
         let obs = submit("obs-local", crate::INVENTORY, json!({"instance": "local"})).await;
         assert_eq!(obs.state, TerminalKind::Succeeded);
-        assert_eq!(view_names().await, vec!["firecracker/vm-one"]);
+        assert_eq!(view_names().await, vec!["local/vm-one"]);
 
         // Enroll updates `machines` immediately without touching `local`.
         let enr = submit(
@@ -936,13 +936,13 @@ mod tests {
         assert_eq!(enr.state, TerminalKind::Succeeded, "err={:?}", enr.error);
         assert_eq!(
             view_names().await,
-            vec!["firecracker/vm-one", "hostdir/my-app"]
+            vec!["custom-hostdir/my-app", "local/vm-one"]
         );
 
-        // Detach removes `hostdir/my-app` immediately while leaving `firecracker/vm-one` intact.
+        // Detach removes `custom-hostdir/my-app` immediately while leaving `local/vm-one` intact.
         let det = submit("det-app", DETACH, json!({"name": "my-app"})).await;
         assert_eq!(det.state, TerminalKind::Succeeded, "err={:?}", det.error);
-        assert_eq!(view_names().await, vec!["firecracker/vm-one"]);
+        assert_eq!(view_names().await, vec!["local/vm-one"]);
 
         daemon.stop();
         let _ = started.thread.join();

@@ -438,12 +438,13 @@ fn provider_err(err: sw_compute::ProviderError) -> WorkspaceFailure {
     WorkspaceFailure::Provider(err)
 }
 
-pub(crate) fn sync_writer_lease() -> LeaseDecl {
+pub(crate) fn sync_writer_lease(instances: &Instances) -> LeaseDecl {
+    let instances = instances.clone();
     LeaseDecl::on(
         ResourceKind::Workspace,
         Mode::ExclusiveWrite,
         LeaseOn::Derived(sw_kernel_types::DeriveLease(std::sync::Arc::new(
-            |arguments, names| {
+            move |arguments, names| {
                 let machine = arguments.get("machine").and_then(|v| v.as_str())?;
                 let instance = arguments
                     .get("instance")
@@ -461,7 +462,7 @@ pub(crate) fn sync_writer_lease() -> LeaseDecl {
                     root,
                 };
                 scope.dir().ok()?;
-                Some(scope.workspace(names))
+                scope.workspace_on(names, &instances)
             },
         ))),
         LEASE,
@@ -484,8 +485,9 @@ pub(crate) fn register(
             host,
         )
         .options(|o| {
+            o.bind_machine = Some(instances.binding());
             o.admits = Some(selectors.clone());
-            o.resource = Some("/machine".into());
+            o.resource = Some(crate::resolve::resource(instances));
             o.timeout = PLAN_TIMEOUT;
         }),
     )?);
@@ -497,9 +499,10 @@ pub(crate) fn register(
             host,
         )
         .options(|o| {
+            o.bind_machine = Some(instances.binding());
             o.admits = Some(selectors);
-            o.leases = vec![sync_writer_lease()];
-            o.resource = Some("/machine".into());
+            o.leases = vec![sync_writer_lease(instances)];
+            o.resource = Some(crate::resolve::resource(instances));
             o.timeout = SYNC_TIMEOUT;
         }),
     )?);
@@ -515,7 +518,11 @@ mod tests {
     fn absolute_guest_root_refused_consistently_by_lease_and_execution_and_provider_err_preserves_code()
      {
         // H4: absolute root refused by both sync_writer_lease and canonical_sync_root
-        let lease = sync_writer_lease();
+        let instances = Instances {
+            all: Default::default(),
+            host: None,
+        };
+        let lease = sync_writer_lease(&instances);
         assert_eq!(
             lease.resource_in(
                 &json!({"machine": "local/vm-1", "guest_root": "/home/user/stack/app"}),

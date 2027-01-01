@@ -80,7 +80,7 @@ pub struct GrantRow {
     /// The channel the machine had when the grant was made: its incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
-    /// The Operation that wrote the row; a newer one wins.
+    /// The Operation that wrote the row. Its random suffix does not encode write order.
     pub operation: String,
     pub at: Timestamp,
 }
@@ -210,25 +210,16 @@ fn secret_key_of_row(state: &State, row: &GrantRow) -> String {
 }
 
 pub(crate) fn apply(state: &mut State, row: GrantRow) {
-    match state.grants.get(&row.key) {
-        Some(held) if held.operation > row.operation => {}
-        _ => {
-            if !row.active() {
-                // A revoke drops the secret once nothing in the same (context, destination) uses it.
-                let secret = secret_key_of_row(state, &row);
-                let key = row.key.clone();
-                state.grants.insert(key, row);
-                if !state
-                    .grants
-                    .values()
-                    .any(|g| g.active() && secret_key_of_row(state, g) == secret)
-                {
-                    state.secrets.remove(&secret);
-                }
-                return;
-            }
-            state.grants.insert(row.key.clone(), row);
-        }
+    let revoked = (!row.active()).then(|| secret_key_of_row(state, &row));
+    state.grants.insert(row.key.clone(), row);
+    // Drop the secret once nothing in the same (context, destination) uses it.
+    if let Some(key) = revoked
+        && !state
+            .grants
+            .values()
+            .any(|g| g.active() && secret_key_of_row(state, g) == key)
+    {
+        state.secrets.remove(&key);
     }
 }
 

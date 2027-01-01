@@ -15,6 +15,35 @@ use crate::access::{Access, GrantRow};
 use crate::failure::AccessFailure;
 use crate::output::{COVERAGE, Granted, Observed};
 
+/// Use the same name the machines View selected for the Decision and writer
+/// Lease. Resolving a kind alias again against only machines with channels can
+/// miss that instance or select a different principal.
+fn leased_machine<'a>(
+    call: &'a EffectCall<'_>,
+    submitted: &'a str,
+    destination: &str,
+) -> Result<&'a str, AccessFailure> {
+    // Direct effects without a kernel use the supplied machine name.
+    if call.fences.is_empty() {
+        return Ok(submitted);
+    }
+    let prefix = call.context.scoped("access:machine:");
+    call.fences
+        .iter()
+        .filter(|f| f.resource.kind == sw_kernel_types::ResourceKind::Workflow)
+        .find_map(|f| {
+            f.resource
+                .id
+                .strip_prefix(&prefix)?
+                .strip_suffix(destination)?
+                .strip_suffix('/')
+        })
+        .filter(|machine| !machine.is_empty())
+        .ok_or_else(|| AccessFailure::NoChannel {
+            machine: submitted.to_owned(),
+        })
+}
+
 /// What a grant or a revoke answers: the row it wrote, with `summary`.
 fn granted(row: &GrantRow, summary: String) -> Ran<Granted> {
     let native = json!({"grant": row.key, "state": row.state});
@@ -120,7 +149,7 @@ impl Verb for Grant {
                     call.context,
                     args.context.as_deref(),
                     is_delegated,
-                    machine,
+                    leased_machine(&call, machine, &args.destination)?,
                     &args.destination,
                 )
                 .await?
@@ -346,6 +375,7 @@ impl Verb for Revoke {
                 (context, principal.clone())
             }
             (Some(machine), None) => {
+                let machine = leased_machine(&call, machine, &args.destination)?;
                 let context = self
                     .access
                     .resolve_machine_context(

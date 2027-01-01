@@ -68,6 +68,8 @@
 
 pub mod alerts;
 pub mod build;
+#[cfg(test)]
+mod checkpoint_test;
 pub mod clock_guard;
 mod describe;
 mod describe_request;
@@ -103,6 +105,7 @@ pub mod reap;
 pub mod recipe;
 pub mod recipe_verb;
 pub mod resize;
+mod resolve;
 pub mod retire;
 pub mod revert;
 pub mod row;
@@ -179,6 +182,10 @@ pub mod reason {
         /// The reason a read names when the instance lists no such machine.
         SW_MACHINE_NOT_FOUND: permanent =>
             "Read the machines View for the names each instance lists, and name the machine as provider/name as it shows, such as apple/int-9313.",
+        /// The reason a write names when a machine name two machines answer: one bare name two
+        /// instances list, or a kind two instances of it share that lists the name on neither.
+        SW_MACHINE_AMBIGUOUS: permanent =>
+            "Read the machines View for the instance each machine is on, and name the machine as <instance>/<name> as it shows, such as boat-android-emu/dup.",
         /// The reason a read names when the instance reaches no guest.
         SW_MACHINE_GUEST_UNREACHABLE: transient =>
             "Read the machines View for the machine's state, and start it with machine.start.v1 if it is stopped; the readiness View says what the instance lacks.",
@@ -386,6 +393,7 @@ fn name(text: &str) -> Result<CapabilityName, RegisterError> {
 fn write_options(o: &mut sw_verb::Options, instances: &Arc<Instances>, adopts: bool) {
     o.bulkhead = Some(bulkheads(instances));
     o.leases = vec![handlers::machine_lease(instances, WRITE_TIMEOUT).owned()];
+    o.bind_machine = Some(crate::resolve::machine_binding(instances));
     o.resource = Some("/machine".into());
     o.publishes = vec![VIEW.into(), "operation".into()];
     o.timeout = WRITE_TIMEOUT;
@@ -588,26 +596,14 @@ fn register_all(
         }
         return Ok(());
     };
+    composer.machine_instances(by_id.keys().cloned());
     let reads: Vec<InstanceId> = by_id
         .iter()
         .filter(|(_, s)| s.inventory.is_some())
         .map(|(id, _)| id.clone())
         .collect();
     let writes = by_id.values().any(|s| s.lifecycle.is_some());
-    let mut qualifiers = BTreeMap::new();
-    for (id, served) in &by_id {
-        qualifiers
-            .entry(served.kind.as_str().to_owned())
-            .or_insert_with(|| id.as_str().to_owned());
-    }
-    for id in by_id.keys() {
-        qualifiers.insert(id.as_str().to_owned(), id.as_str().to_owned());
-    }
-    handles
-        .activity
-        .configure_instances(host.as_str(), qualifiers);
     let lease_activity = durability.wire_activity(&handles);
-    composer.activity_sink(handles.activity.clone());
     let freshness = Arc::new(InventoryFreshness::new(handles));
     let instances = durability.build_instances(
         host.clone(),
@@ -617,6 +613,7 @@ fn register_all(
         freshness,
         guest,
     );
+    composer.activity_sink(instances.clone());
     let lifecycle_durability =
         intent_startup::wire_durability(durability, &instances, &idle_actions, clock);
     let creates = instances.by_id.values().any(|s| s.provisioning.creates());

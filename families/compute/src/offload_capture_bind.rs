@@ -159,7 +159,7 @@ pub(crate) async fn verify_parent_binding(
             "parent offload {hash_key} did not succeed"
         )));
     }
-    let hash_out = Value::Object(hash_summary.result_output.unwrap_or_default());
+    let hash_out = hash_summary.result_output.unwrap_or_default();
     let exit_status = hash_out
         .get("status")
         .or_else(|| hash_out.get("exit_code"))
@@ -170,10 +170,11 @@ pub(crate) async fn verify_parent_binding(
             "parent offload {hash_key} exited with status {exit_status}"
         )));
     }
-    let stdout = hash_out
-        .get("stdout")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let stdout = sw_verb::text::exec_stream(&hash_out, "stdout").map_err(|why| {
+        ComputeFailure::Effect(format!(
+            "parent offload {hash_key} returned output that cannot be verified: {why}"
+        ))
+    })?;
     let parsed = parse_hash_stdout(stdout, &allowed, "")?;
     // Finding D: require one canonical absolute root emitted by the settled hash step; never
     // fall back to uncanonicalized argument paths.

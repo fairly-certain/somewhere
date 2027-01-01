@@ -29,31 +29,9 @@ pub(super) fn step_output_failed(capability: &str, output: &Map<String, Value>) 
 }
 
 fn exec_output_tail(output: &Map<String, Value>) -> String {
-    const MAX_BYTES: usize = 512;
-    let raw = output
-        .get("stderr")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            output
-                .get("stdout")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or("");
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.len() <= MAX_BYTES {
-        trimmed.to_owned()
-    } else {
-        let mut start = trimmed.len() - MAX_BYTES;
-        while !trimmed.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("...{}", trimmed[start..].trim_start())
-    }
+    sw_verb::text::exec_diagnostic(output, "stderr")
+        .or_else(|| sw_verb::text::exec_diagnostic(output, "stdout"))
+        .unwrap_or_default()
 }
 
 /// Rollback cleanup outcome accounting across all `cleanup:<idx>` children.
@@ -278,6 +256,36 @@ mod tests {
                 && clause.contains("cleanup:0 for step \"step-a\"")
                 && clause.contains("permission denied"),
             "unexpected clause: {clause}"
+        );
+    }
+
+    #[test]
+    fn spilled_stderr_stub_reports_its_tail_and_artifact_not_an_empty_stream() {
+        let setup = exec_step("setup");
+        let outcome = child_outcome(
+            "setup",
+            TerminalKind::Succeeded,
+            json!({
+                "status": 1,
+                "stderr": {
+                    "artifact": "ev_01abc",
+                    "omitted_bytes": 9_000,
+                    "selector": "/stderr",
+                    "tail": "tar: dist/a.bin: Cannot open: No such file"
+                }
+            }),
+            None,
+        );
+        let err = check_step_failure(&setup, &outcome, &CleanupSummary::default())
+            .expect_err("non-zero setup step must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tar: dist/a.bin: Cannot open: No such file"),
+            "the stub's tail must reach the failure report: {msg}"
+        );
+        assert!(
+            msg.contains("ev_01abc"),
+            "the failure report must name the unhydrated artifact: {msg}"
         );
     }
 }

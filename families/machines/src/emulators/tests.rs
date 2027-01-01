@@ -258,7 +258,7 @@ async fn simulator_appears_and_disappears_even_on_unchanged_inventory() {
     std::fs::write(&path, file.to_string()).unwrap();
     let observed = fleet.observe_inventory(&op, id).await.unwrap();
     let row = &observed.rows[0];
-    assert_eq!(row.machine, "apple/ios-sim");
+    assert_eq!(row.machine, "local/ios-sim");
     assert_eq!(row.resource.id, "res_apple_ios-sim");
     assert_eq!(row.resource.generation, 1);
     assert_eq!(row.provider_instance, "local");

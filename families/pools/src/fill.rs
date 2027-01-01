@@ -149,6 +149,10 @@ impl Interactive for Read {
         }
 
         let members = ledger.members(&pool.name);
+        let current = members
+            .iter()
+            .filter(|m| m.instance == pool.instance)
+            .count();
         let listed: Vec<String> = rows_of(daemon, "machines")
             .await?
             .unwrap_or_default()
@@ -161,7 +165,7 @@ impl Interactive for Read {
             .collect();
         let wanted = usize::try_from(pool.size)
             .unwrap_or(0)
-            .saturating_sub(members.len());
+            .saturating_sub(current);
         let mut missing = Vec::new();
         for n in 1..=crate::MAX_SIZE * 8 {
             if missing.len() >= wanted {
@@ -169,7 +173,8 @@ impl Interactive for Read {
             }
             let name = format!("{}-{n}", pool.name);
             let machine = self.family.qualified(&pool.instance, &name);
-            let taken = members.iter().any(|m| m.machine == machine) || listed.contains(&machine);
+            // Do not recycle a bare selector that is still in the pool's history.
+            let taken = members.iter().any(|m| m.matches(&name)) || listed.contains(&machine);
             if !taken {
                 missing.push(Missing { name, machine });
             }
@@ -179,7 +184,7 @@ impl Interactive for Read {
             instance: pool.instance.clone(),
             source: pool.source.clone(),
             checkpoint: pool.checkpoint.clone(),
-            members: members.len(),
+            members: current,
             missing,
         };
         let summary = format!(

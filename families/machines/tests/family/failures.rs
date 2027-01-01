@@ -1927,7 +1927,7 @@ async fn exec_and_forward(t: &mut Table<'_>, worlds: &Worlds) {
     t.fail(
         "transfer plan, unsupported publish mode",
         sw_family_machines::transfer_verbs::TRANSFER_PLAN,
-        json!({"machine": "test/exec-run", "direction": "upload", "remote_path": "dist/app.bin"}),
+        json!({"machine": "test/exec-run", "direction": "upload", "remote_path": "dist/app.bin", "publish_mode": "replace_tree"}),
     )
     .await;
     t.fail(

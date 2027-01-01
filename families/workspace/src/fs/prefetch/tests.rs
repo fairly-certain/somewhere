@@ -150,7 +150,8 @@ fn instances(guest: Arc<Guest>, prefetch: Option<&dyn Fn(Prefetch) -> Prefetch>)
             prefetch: prefetch.map(|tune| tune(Prefetch::new(executor))),
             file_transfer: None,
             guest_cas: None,
-        }],
+        }]
+        .into(),
         host: Some(id),
     }
 }

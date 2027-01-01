@@ -14,7 +14,7 @@ pub use crate::reason::{SW_MACHINE_GUEST_UNREACHABLE, SW_MACHINE_NOT_FOUND};
 /// One resolved machine.
 pub(crate) struct Target {
     pub(crate) instance: InstanceId,
-    /// `<kind>/<name>`, as the machines View's rows name it.
+    /// `<instance>/<name>`, as the machines View's rows name it.
     pub(crate) qualified: String,
     /// The name its instance lists.
     pub(crate) name: String,
@@ -35,7 +35,7 @@ impl Target {
         delegated: bool,
     ) -> Result<Self, EffectError> {
         let (id, served, name) = instances.target(machine, instance)?;
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
         instances
             .check_machine_context_visibility(&id, &name.name, &qualified, context, delegated)?;
         let executor = served.guest.clone().ok_or_else(|| {
@@ -61,7 +61,6 @@ impl Target {
                 ..InventoryQuery::default()
             })
             .await?;
-        let qualified = format!("{}/{}", served.kind, name.name);
         let Some(resource) = page.find(&name.name).cloned() else {
             let why = if page.complete() {
                 format!("{id} lists no machine {}", name.name)

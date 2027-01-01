@@ -184,21 +184,11 @@ pub(crate) fn slot_lease(instances: &Arc<Instances>, ttl: SignedDuration) -> Lea
         ResourceKind::Resource,
         Mode::ExclusiveWrite,
         LeaseOn::Derived(DeriveLease(Arc::new(move |arguments, machines| {
-            let machine = arguments
-                .get("machine")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?;
+            let canonical = instances.machine_scope(arguments, machines)?;
             let slot = arguments
                 .get("slot")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())?;
-            let viewed = machines.machine(machine);
-            let canonical = if viewed != machine {
-                viewed
-            } else {
-                let instance = arguments.get("instance").and_then(Value::as_str);
-                instances.canonical(machine, instance).unwrap_or(viewed)
-            };
             Some(format!("slot:{canonical}#{slot}"))
         }))),
         ttl,
@@ -487,7 +477,7 @@ impl Verb for ServiceInspect {
             input.instance.as_deref(),
             INSPECT,
         )?;
-        let qualified = format!("{}/{}", served.kind, bare);
+        let qualified = crate::row::canonical_ref(id.as_str(), &bare);
         let op = OperationContext::of(&call, None);
         let key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let inspected = run_inspect_probe(
@@ -527,7 +517,7 @@ pub(crate) fn register(
     };
     composer.capability(complete(declare(inspect, host).options(|o| {
         o.bulkhead = Some(crate::bulkheads(instances));
-        o.resource = Some(crate::handlers::machine_resource(instances));
+        crate::handlers::machine_resource(o, instances);
         o.timeout = ACTUATOR_TIMEOUT;
         o.publishes = vec!["operation".into()];
     }))?);
@@ -550,7 +540,7 @@ pub(crate) fn register(
             .options(|o| {
                 o.bulkhead = Some(crate::bulkheads(instances));
                 o.leases = vec![slot_lease(instances, SLOT_LEASE_TTL)];
-                o.resource = Some(crate::handlers::machine_resource(instances));
+                crate::handlers::machine_resource(o, instances);
                 o.timeout = ACTUATOR_TIMEOUT + SignedDuration::from_secs(30);
                 o.publishes = vec!["claims".into(), "operation".into()];
             })
@@ -574,7 +564,7 @@ pub(crate) fn register(
             .options(|o| {
                 o.bulkhead = Some(crate::bulkheads(instances));
                 o.leases = vec![slot_lease(instances, SLOT_LEASE_TTL)];
-                o.resource = Some(crate::handlers::machine_resource(instances));
+                crate::handlers::machine_resource(o, instances);
                 o.timeout = ACTUATOR_TIMEOUT + SignedDuration::from_secs(30);
                 o.publishes = vec!["claims".into(), "operation".into()];
             })
@@ -586,7 +576,7 @@ pub(crate) fn register(
     };
     composer.capability(complete(declare(ready, host).options(|o| {
         o.bulkhead = Some(crate::bulkheads(instances));
-        o.resource = Some(crate::handlers::machine_resource(instances));
+        crate::handlers::machine_resource(o, instances);
         o.timeout = ACTUATOR_TIMEOUT;
         o.publishes = vec![sw_conditions::CONDITIONS_VIEW.into(), "operation".into()];
     }))?);

@@ -42,6 +42,7 @@ use sw_kernel::{
     OperationId, Principal, Registry, RegistryBuilder, RequestKind, RngIds, SchemaDoc, Submitted,
     ViewDecl,
 };
+use sw_kernel::{DeriveLease, LeaseOn, ResourceAt, ResourceKind};
 
 const MACHINE: &str = "int-1";
 const STAGE: &str = "machine.stage.machine.v1";
@@ -437,15 +438,50 @@ fn composed((instance, program): (Instance, Option<Program>)) -> (Registry, Vec<
     (composition.registry, composition.views)
 }
 
-/// `registry` with the machine stage as `change` leaves it.
-fn rebuilt(registry: &Registry, change: impl Fn(&mut sw_kernel::CapabilityDecl)) -> Registry {
+/// The one-stage program can be installed with either spelling. Pin the
+/// historical lease and policy keys independently of today's resolver.
+#[derive(Clone, Copy, Debug)]
+enum Keys {
+    Kind,
+    Instance,
+}
+
+impl Keys {
+    fn resource(self) -> &'static str {
+        match self {
+            Self::Kind => "test/int-1",
+            Self::Instance => "local/int-1",
+        }
+    }
+}
+
+/// Rebuild the registry with the requested key format and stage revision.
+fn rebuilt(
+    registry: &Registry,
+    keys: Keys,
+    change: impl Fn(&mut sw_kernel::CapabilityDecl),
+) -> Registry {
     let mut builder = RegistryBuilder::new(1);
+    if matches!(keys, Keys::Instance) {
+        builder.machine_instance("local", "test");
+    }
     // The kernel's own capabilities the builder registers itself.
     for decl in registry
         .decls()
         .filter(|d| !d.name.as_str().starts_with("kernel."))
     {
         let mut decl = (**decl).clone();
+        if matches!(keys, Keys::Kind) && matches!(decl.name.as_str(), "machine.create.v1" | STAGE) {
+            let kind_key = DeriveLease(Arc::new(|args, _| {
+                let name = args.get("machine")?.as_str()?.rsplit('/').next()?;
+                Some(format!("test/{name}"))
+            }));
+            let [lease] = decl.leases.as_mut_slice() else {
+                panic!("expected one machine lease");
+            };
+            lease.on = LeaseOn::Derived(kind_key.clone());
+            decl.resource = Some(ResourceAt::Derived(kind_key));
+        }
         if decl.name.as_str() == STAGE {
             change(&mut decl);
         }
@@ -456,9 +492,9 @@ fn rebuilt(registry: &Registry, change: impl Fn(&mut sw_kernel::CapabilityDecl))
 
 /// The earlier build: the machine stage at semantic revision 0 with its own histories, over
 /// the one-stage program.
-fn earlier_build(engine: &Engine) -> (Registry, Vec<ViewDecl>) {
+fn earlier_build(engine: &Engine, keys: Keys) -> (Registry, Vec<ViewDecl>) {
     let (registry, views) = composed(earlier_instance(engine));
-    let registry = rebuilt(&registry, |decl| {
+    let registry = rebuilt(&registry, keys, |decl| {
         decl.recovery.semantic = 0;
         let arguments = json!({"operation": "create", "machine": "int-0002"});
         decl.recovery.histories = vec![
@@ -558,8 +594,13 @@ enum Died {
 
 /// The earlier build accepts a create and dies where `died` says. Answers the create and its
 /// machine stage.
-fn interrupted(path: &std::path::Path, engine: &Engine, died: Died) -> (OperationId, OperationId) {
-    let mut kernel = open(path, earlier_build(engine), 1);
+fn interrupted(
+    path: &std::path::Path,
+    engine: &Engine,
+    keys: Keys,
+    died: Died,
+) -> (OperationId, OperationId) {
+    let mut kernel = open(path, earlier_build(engine, keys), 1);
     let intent = Intent {
         principal: "example@gate".parse::<Principal>().expect("a principal"),
         delegation: None,
@@ -605,6 +646,21 @@ fn interrupted(path: &std::path::Path, engine: &Engine, died: Died) -> (Operatio
                     .is_some(),
                 "the machine stage pinned its recovery revision"
             );
+            assert_eq!(
+                kernel
+                    .leases()
+                    .holder(ResourceKind::Workflow, keys.resource())
+                    .expect("original workflow lease")
+                    .holder,
+                operation
+            );
+            assert!(
+                kernel
+                    .leases()
+                    .holder(ResourceKind::Resource, keys.resource())
+                    .is_some(),
+                "original resource owner {keys:?} {died:?}"
+            );
             return (operation, child);
         }
     }
@@ -623,6 +679,15 @@ fn stage_of(kernel: &Kernel, create: OperationId) -> Vec<String> {
 
 #[test]
 fn a_create_interrupted_under_the_one_stage_shape_finishes_once_under_phase_three() {
+    check_recovery(Keys::Instance);
+}
+
+#[test]
+fn the_pre_instance_kind_key_resumes_every_create_interruption_once() {
+    check_recovery(Keys::Kind);
+}
+
+fn check_recovery(keys: Keys) {
     for died in [
         Died::EffectRan,
         Died::MadeNotStarted,
@@ -632,13 +697,13 @@ fn a_create_interrupted_under_the_one_stage_shape_finishes_once_under_phase_thre
         let dir = tempfile::tempdir().expect("a directory");
         let path = dir.path().join("swd.db");
         let engine = Engine::default();
-        let (create, stage) = interrupted(&path, &engine, died);
+        let (create, stage) = interrupted(&path, &engine, keys, died);
 
         let this = composed(this_instance(&engine));
         // Without the history of the earlier revision, this build refuses the store, naming
         // the interrupted stage and the revision it pinned. A stage that settled pins nothing
         // live, so only the create is in flight then.
-        let unproven = rebuilt(&this.0, |decl| {
+        let unproven = rebuilt(&this.0, Keys::Instance, |decl| {
             decl.recovery
                 .histories
                 .retain(|h| !matches!(h.of, HistoryOf::Earlier(_)));
@@ -661,6 +726,14 @@ fn a_create_interrupted_under_the_one_stage_shape_finishes_once_under_phase_thre
             .unwrap_or_else(|e| panic!("{died:?}: the history proves the earlier revision: {e}"));
 
         let mut kernel = open(&path, this, 2);
+        assert_eq!(
+            kernel
+                .leases()
+                .holder(ResourceKind::Workflow, Keys::Instance.resource())
+                .map(|lease| lease.holder),
+            Some(create),
+            "a new create must see the in-flight workflow under the exact ID: {keys:?} {died:?}"
+        );
         drive(&mut kernel);
         let state = kernel
             .operation(create)
@@ -668,7 +741,12 @@ fn a_create_interrupted_under_the_one_stage_shape_finishes_once_under_phase_thre
             .state
             .as_str()
             .to_owned();
-        assert_eq!(state, "succeeded", "{died:?}");
+        assert_eq!(
+            state,
+            "succeeded",
+            "{died:?}: {:?}",
+            kernel.operation(create).expect("recorded").result
+        );
         // The lookup of the first finds the machine running, so there is nothing to start.
         // The stage that settled under the earlier build names no row, so a start still runs.
         let children: &[&str] = match died {
@@ -704,8 +782,17 @@ fn a_create_interrupted_under_the_one_stage_shape_finishes_once_under_phase_thre
 fn this_build_declares_the_earlier_revision_by_the_digest_its_creates_pinned() {
     let dir = tempfile::tempdir().expect("a directory");
     let engine = Engine::default();
-    let (_, stage) = interrupted(&dir.path().join("swd.db"), &engine, Died::NothingDone);
-    let earlier = open(&dir.path().join("swd.db"), earlier_build(&engine), 3);
+    let (_, stage) = interrupted(
+        &dir.path().join("swd.db"),
+        &engine,
+        Keys::Kind,
+        Died::NothingDone,
+    );
+    let earlier = open(
+        &dir.path().join("swd.db"),
+        earlier_build(&engine, Keys::Kind),
+        3,
+    );
     let pinned = earlier
         .operation(stage)
         .and_then(|r| r.pinned.recovery)

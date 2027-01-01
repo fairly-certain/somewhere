@@ -127,6 +127,7 @@ fn options(o: &mut sw_verb::Options, instances: &Arc<Instances>, stage: Stage) {
         o.restart_limit = sw_kernel_types::RestartLimit::lowered(limit);
     }
     o.interruptible = declared.interruptible;
+    o.bind_machine = Some(crate::resolve::machine_binding(instances));
     o.resource = Some("/machine".into());
     o.leases = vec![
         crate::handlers::machine_lease(instances, declared.timeout)

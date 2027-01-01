@@ -120,9 +120,8 @@ pub(crate) fn build_startup_reconciler(
         let lifecycle = served.lifecycle.clone();
         let inst_ref = instances.clone();
         let inst_id = id.clone();
-        let kind = served.kind.clone();
         let record_context = Arc::new(move |bare_name: &str, ctx: &str| {
-            let qualified = format!("{kind}/{bare_name}");
+            let qualified = crate::row::canonical_ref(inst_id.as_str(), bare_name);
             inst_ref
                 .record_machine_context_for_instance(&inst_id, bare_name, &qualified, ctx)
                 .map_err(|err| err.message)

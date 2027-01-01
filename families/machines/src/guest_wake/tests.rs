@@ -212,7 +212,7 @@ async fn wake_rolls_back_failing_v2_and_keeps_vm_reachable_on_v1() {
     let pkt: UpgradeEvidence =
         serde_json::from_str(raw_ev.lines().last().expect("line")).expect("json");
     assert_eq!(pkt.kind, "guest.upgrade.rolled_back");
-    assert_eq!(pkt.target.as_deref(), Some("firecracker/sleep1"));
+    assert_eq!(pkt.target.as_deref(), Some("fc/sleep1"));
     assert!(pkt.rollback_ok);
 }
 

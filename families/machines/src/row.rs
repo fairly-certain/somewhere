@@ -8,11 +8,13 @@ use std::fmt;
 use serde::Serialize;
 use sw_compute::{CloneSource, InstanceId, LifecycleAction, MachineState, Provenance, Resource};
 
-/// A machine's qualified name, `<kind>/<name>`, as the View's `machine` member and a wake's
-/// arguments write it. A bare name means a machine of the host's own instance.
+/// A machine's qualified name, `<instance>/<name>`, as the View's `machine` member and a wake's
+/// arguments write it. A bare name means a machine of the host's own instance. A qualifier is
+/// the instance's ID or its kind: an instance ID names exactly that instance, while a kind
+/// names the one instance of that kind that has the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineName {
-    /// The provider kind the name was qualified with, when it was.
+    /// The instance ID or kind the name was qualified with, when it was.
     pub kind: Option<String>,
     pub name: String,
 }
@@ -216,6 +218,13 @@ pub fn ticket(name: &str) -> Option<String> {
     fits.then(|| format!("{}-{number}", project.to_ascii_uppercase()))
 }
 
+/// The one canonical ref a machine has for its whole life: `<instance>/<name>`. The instance is
+/// part of the machine's identity, never its kind, so `boat/dup` and `boat-android-emu/dup` are
+/// two machines with two owners, two Leases and two rows.
+pub(crate) fn canonical_ref(instance: &str, name: &str) -> String {
+    format!("{instance}/{name}")
+}
+
 /// The resource's identity and Generation in a row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RowResource {
@@ -417,7 +426,7 @@ impl MachineRow {
         let state = resource.state.word().to_owned();
         Self {
             host: host.to_owned(),
-            machine: format!("{kind}/{}", resource.name),
+            machine: canonical_ref(instance.as_str(), &resource.name),
             resource: RowResource {
                 id: resource.id.to_string(),
                 generation: resource.generation.0,
@@ -490,7 +499,7 @@ impl MachineRow {
     pub fn creating(host: &str, kind: &str, instance: &str, name: &str) -> Self {
         Self {
             host: host.to_owned(),
-            machine: format!("{kind}/{name}"),
+            machine: canonical_ref(instance, name),
             resource: RowResource {
                 id: format!("res_{kind}_{name}"),
                 generation: 0,
@@ -602,7 +611,7 @@ mod tests {
             &resource,
         );
         let value = serde_json::to_value(&row).unwrap();
-        assert_eq!(value["machine"], "firecracker/int-7961");
+        assert_eq!(value["machine"], "local/int-7961");
         assert_eq!(value["resource"]["id"], "res_firecracker_int-7961");
         assert_eq!(value["provider_instance"], "local");
         assert_eq!(value["platform"], "linux-amd64");
@@ -642,6 +651,37 @@ mod tests {
         .unwrap();
         assert_eq!(tagged_val["metadata"]["sw.managed"], "true");
         assert_eq!(tagged_val["metadata"]["forge.ttl_seconds"], "3600");
+    }
+
+    #[test]
+    fn a_row_names_its_instance_even_when_its_kind_differs() {
+        let resource = Resource {
+            id: ResourceId("res_boat_dup".into()),
+            name: "dup".into(),
+            external_id: None,
+            generation: ResourceGeneration(1),
+            state: MachineState::Stopped,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "amd64".into(),
+            },
+            memory_mib: None,
+            actions: LifecycleAction::both(),
+            idle_since: None,
+            provenance: None,
+            channel: None,
+            address: None,
+            metadata: Default::default(),
+        };
+        let emulator = InstanceId::new("boat-android-emu").unwrap();
+        let row = MachineRow::of("mac", "boat", &emulator, &resource);
+        assert_eq!(row.machine, "boat-android-emu/dup");
+        assert_eq!(row.provider_instance, "boat-android-emu");
+        assert_eq!(row.fleet.provider, "boat", "the kind is still the kind");
+        assert_eq!(row.fleet.name, "dup");
+        let creating = MachineRow::creating("mac", "boat", "boat-android-emu", "dup");
+        assert_eq!(creating.machine, row.machine);
+        assert_eq!(creating.provider_instance, row.provider_instance);
     }
 
     #[test]

@@ -4677,6 +4677,7 @@ dependencies = [
  "clap",
  "jiff",
  "percent-encoding",
+ "proptest",
  "rand 0.10.5",
  "regex",
  "rustix",
@@ -4754,6 +4755,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "p256 0.14.0",
+ "proptest",
  "rand 0.10.5",
  "rusqlite",
  "serde",
@@ -4818,6 +4820,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sw-kernel-types",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -4938,6 +4941,7 @@ name = "sw-core"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "proptest",
  "serde_json",
  "sw-compose",
  "sw-compute",
@@ -5025,6 +5029,7 @@ name = "sw-eval"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "proptest",
  "regex",
  "serde",
  "serde-saphyr",
@@ -5232,6 +5237,7 @@ name = "sw-family-pools"
 version = "0.2.0"
 dependencies = [
  "jiff",
+ "proptest",
  "serde",
  "serde_json",
  "sw-compose",

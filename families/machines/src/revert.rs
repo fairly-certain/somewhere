@@ -510,6 +510,7 @@ pub(crate) fn register(
                         .owned()
                         .waiting(),
                 ];
+                o.bind_machine = Some(crate::resolve::machine_binding(instances));
                 o.resource = Some("/machine".into());
                 o.publishes = vec![VIEW.into(), "operation".into()];
                 o.timeout = STAGE_TIMEOUT;
@@ -523,7 +524,7 @@ pub(crate) fn register(
 
     composer.capability(sw_verb::complete(sw_verb::declare(Compose, host).options(
         |o| {
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.publishes = vec!["operation".into()];
             o.timeout = SHORT_TIMEOUT;
             o.pins = Some(sw_kernel_types::Pin::Holds("/checkpoint".into()));

@@ -20,8 +20,9 @@ use sw_family_workspace::{
     register_with_fast_reads,
 };
 use sw_kernel::{
-    Acquisition, CapabilityName, Intent, IntentKey, KernelConfig, OperationId, OperationState,
-    Principal, RngIds, Submitted, Terminal,
+    Acquisition, CapabilityDecl, CapabilityName, Effect, EffectCall, EffectError, EffectFuture,
+    Execute, FoldSpec, Intent, IntentKey, KernelConfig, OperationId, OperationState, Principal,
+    Receipt, RngIds, SchemaDoc, Submitted, Terminal, ViewDecl,
 };
 
 /// The daemon over the file verbs, and the files it reaches.
@@ -34,6 +35,8 @@ pub(crate) struct Rig {
     pub(crate) memory: Arc<common::Memory>,
     pub(crate) fast: FastReads,
     checkouts: bool,
+    sibling: Option<Arc<MemoryFs>>,
+    machines: Option<Value>,
     opens: u64,
 }
 
@@ -44,6 +47,27 @@ pub(crate) async fn rig() -> Rig {
 /// The rig, its instance given a checkout of its own when `checkouts`, as a managed guest's
 /// instance has, or only the workspace calls, as a Docker or cloud instance has.
 pub(crate) async fn rig_with(checkouts: bool) -> Rig {
+    make_rig(checkouts, None)
+}
+
+pub(crate) fn sibling_rig() -> (Rig, Arc<MemoryFs>) {
+    let sibling = Arc::new(MemoryFs::with(&[]));
+    (make_rig(false, Some(sibling.clone())), sibling)
+}
+
+pub(crate) fn sibling_rig_with_machines(machines: Value) -> (Rig, Arc<MemoryFs>) {
+    let sibling = Arc::new(MemoryFs::with(&[("src/a.txt", "second\n")]));
+    (
+        make_rig_with(false, Some(sibling.clone()), Some(machines)),
+        sibling,
+    )
+}
+
+fn make_rig(checkouts: bool, sibling: Option<Arc<MemoryFs>>) -> Rig {
+    make_rig_with(checkouts, sibling, None)
+}
+
+fn make_rig_with(checkouts: bool, sibling: Option<Arc<MemoryFs>>, machines: Option<Value>) -> Rig {
     let fs = Arc::new(MemoryFs::with(&[
         ("src/a.txt", "alpha\nbeta\n"),
         ("src/dup.txt", "same\nsame\n"),
@@ -51,7 +75,15 @@ pub(crate) async fn rig_with(checkouts: bool) -> Rig {
     ]));
     let dir = tempfile::tempdir().expect("a directory");
     let memory = Arc::new(common::Memory::default());
-    let (daemon, thread, fast) = open(&dir, &fs, &memory, checkouts, 23);
+    let (daemon, thread, fast) = open(
+        &dir,
+        &fs,
+        &memory,
+        checkouts,
+        sibling.as_ref(),
+        machines.as_ref(),
+        23,
+    );
     Rig {
         dir,
         daemon,
@@ -60,7 +92,31 @@ pub(crate) async fn rig_with(checkouts: bool) -> Rig {
         memory,
         fast,
         checkouts,
+        sibling,
+        machines,
         opens: 1,
+    }
+}
+
+struct StaticMachines(Value);
+
+impl Execute for StaticMachines {
+    fn execute<'a>(
+        &'a self,
+        _call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        let rows = self.0.clone();
+        Box::pin(async move {
+            let mut output = serde_json::Map::new();
+            output.insert("machines".into(), rows);
+            Ok(Receipt {
+                provider: "local".into(),
+                native: json!({}),
+                output,
+                summary: "machines".into(),
+                resource_generation: None,
+            })
+        })
     }
 }
 
@@ -70,6 +126,8 @@ fn open(
     fs: &Arc<MemoryFs>,
     memory: &Arc<common::Memory>,
     checkouts: bool,
+    sibling: Option<&Arc<MemoryFs>>,
+    machines: Option<&Value>,
     seed: u64,
 ) -> (
     Daemon,
@@ -81,11 +139,40 @@ fn open(
     let mut composer = Composer::new();
     composer.instance(instance);
     let kept = BTreeMap::from([(id.clone(), memory.clone() as Arc<dyn Checkout>)]);
-    let settings = Settings {
+    let mut settings = Settings {
         checkouts: if checkouts { kept } else { BTreeMap::new() },
         workspace_fs: BTreeMap::from([(id, fs.clone() as Arc<dyn WorkspaceFs>)]),
         ..Settings::default()
     };
+    if let Some(sibling) = sibling {
+        let mut second = common::instance();
+        second.id = sw_compute::InstanceId::new("second").expect("sibling ID");
+        settings
+            .workspace_fs
+            .insert(second.id.clone(), sibling.clone());
+        composer.instance(second);
+    }
+    if let Some(rows) = machines {
+        let schema = SchemaDoc::parse(r#"{"type":"object"}"#).expect("a schema");
+        composer.capability(CapabilityDecl::new(
+            CapabilityName::new("inventory.observe.v1").expect("a capability"),
+            schema.clone(),
+            schema,
+            Effect::RepeatableRead(Arc::new(StaticMachines(rows.clone()))),
+            "local",
+        ));
+        composer.fold(ViewDecl::new(
+            FoldSpec {
+                view: "machines".into(),
+                key: "/resource/id".into(),
+                replace: true,
+                stale_seconds: None,
+                unavailable_seconds: None,
+            },
+            CapabilityName::new("inventory.observe.v1").expect("a capability"),
+            "/machines",
+        ));
+    }
     let fast = register_with_fast_reads(&mut composer, &settings)
         .expect("the family registers")
         .expect("the file verbs are registered");
@@ -116,6 +203,21 @@ pub(crate) fn scoped(more: Value) -> Value {
     args
 }
 
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.daemon.stop();
+        if let Some(thread) = self.thread.take() {
+            let exit = thread.join();
+            if !std::thread::panicking() {
+                assert_eq!(
+                    exit.expect("workspace driver"),
+                    sw_core::driver::Exit::Stopped
+                );
+            }
+        }
+    }
+}
+
 impl Rig {
     /// Stops the daemon, as a process that exits does, and opens its store again over the
     /// same files: whatever the log committed is all that carries over.
@@ -130,11 +232,20 @@ impl Rig {
             &self.fs,
             &self.memory,
             self.checkouts,
+            self.sibling.as_ref(),
+            self.machines.as_ref(),
             23 + self.opens,
         );
         self.daemon = daemon;
         self.thread = Some(thread);
         self.fast = fast;
+    }
+
+    pub(crate) async fn publish_machines(&self) {
+        let id = self
+            .submit("publish-machines", "inventory.observe.v1", json!({}))
+            .await;
+        self.succeeded(id).await;
     }
 
     pub(crate) async fn submit(

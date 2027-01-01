@@ -517,7 +517,7 @@ async fn an_agents_facts_read_answers_within_the_budget_with_coverage_per_group(
     assert!(
         result["summary"]
             .as_str()
-            .is_some_and(|s| s.contains("?subject=test/int-9313")),
+            .is_some_and(|s| s.contains("?subject=local/int-9313")),
         "the summary names how to read the facts: {result}"
     );
     let page = rig.packet("facts", "int-9313").await;
@@ -533,7 +533,7 @@ async fn an_agents_facts_read_answers_within_the_budget_with_coverage_per_group(
         "configuration",
     ] {
         assert_eq!(
-            groups.get(&format!("guest:test/int-9313/{group}")),
+            groups.get(&format!("guest:local/int-9313/{group}")),
             Some(&CoverageStatus::Checked),
             "{groups:?}"
         );
@@ -563,7 +563,7 @@ async fn an_agents_facts_read_answers_within_the_budget_with_coverage_per_group(
     );
     assert_eq!(
         page.arguments.as_ref().and_then(|a| a.get("subject")),
-        Some(&json!("test/int-9313"))
+        Some(&json!("local/int-9313"))
     );
     eprintln!(
         "facts page: {size:?} bytes (rows, whole), {} rows kept, {} omitted",
@@ -581,7 +581,7 @@ async fn an_agents_facts_read_answers_within_the_budget_with_coverage_per_group(
     assert!(
         selected["summary"]
             .as_str()
-            .is_some_and(|s| s.starts_with("Read the facts of test/int-9313")),
+            .is_some_and(|s| s.starts_with("Read the facts of local/int-9313")),
         "{selected}"
     );
     let commands = rig.machines.lock().commands.clone();
@@ -592,7 +592,7 @@ async fn an_agents_facts_read_answers_within_the_budget_with_coverage_per_group(
         &last[3..],
         &["sw-facts", "--repo", "frontend", "--groups", "listeners"].map(str::to_owned)
     );
-    let page = rig.packet("facts", "test/int-9313").await;
+    let page = rig.packet("facts", "local/int-9313").await;
     within_budget(&page);
     assert_eq!(
         coverage(&page).len(),
@@ -636,7 +636,7 @@ async fn a_read_of_one_repository_answers_its_checkout_in_the_result() {
     );
     assert_eq!(
         result["summary"],
-        "services/api on test/int-9313 is on branch INT-9313 at 5e0a311, dirty: 2 changed files.",
+        "services/api on local/int-9313 is on branch INT-9313 at 5e0a311, dirty: 2 changed files.",
         "a read of the checkout alone names no View to read next"
     );
 
@@ -650,8 +650,8 @@ async fn a_read_of_one_repository_answers_its_checkout_in_the_result() {
     assert_eq!(whole["checkout"]["branch"], "INT-9313", "{whole}");
     assert!(
         whole["summary"].as_str().is_some_and(|s| s
-            .starts_with("services/api on test/int-9313 is on branch INT-9313")
-            && s.contains("?subject=test/int-9313")),
+            .starts_with("services/api on local/int-9313 is on branch INT-9313")
+            && s.contains("?subject=local/int-9313")),
         "a read of every group names the View for the others: {whole}"
     );
 
@@ -755,11 +755,11 @@ async fn a_build_and_a_test_bind_their_outcome_and_inputs() {
         )
         .await;
     assert_eq!(
-        plan["summary"], "Read the build plan of mis of test/int-9313.",
+        plan["summary"], "Read the build plan of mis of local/int-9313.",
         "{plan}"
     );
     assert_eq!(
-        records["summary"], "Read the build records of test/int-9313.",
+        records["summary"], "Read the build records of local/int-9313.",
         "{records}"
     );
     let build = rig
@@ -822,7 +822,7 @@ async fn the_family_measures_idleness_as_the_firecracker_kind_did_before_k1_phas
             .as_array()
             .expect("rows")
             .iter()
-            .find(|r| r["machine"] == format!("test/{name}"))
+            .find(|r| r["machine"] == format!("local/{name}"))
             .unwrap_or_else(|| panic!("{name} is listed: {result}"))
             .clone();
         row["fleet"]["idle_since"]
@@ -904,7 +904,7 @@ async fn an_instance_the_root_does_not_name_is_not_probed() {
         )
         .await;
     assert!(
-        page["machines"][0]["machine"] == "test/int-7961"
+        page["machines"][0]["machine"] == "local/int-7961"
             && page["machines"][0]["fleet"]["idle_since"].is_null(),
         "{page}"
     );
@@ -932,11 +932,11 @@ async fn a_guest_returning_partial_groups_marks_missing_groups_unsupported() {
     let page = rig.packet("facts", "int-9313").await;
     let groups = coverage(&page);
     assert_eq!(
-        groups.get("guest:test/int-9313/database"),
+        groups.get("guest:local/int-9313/database"),
         Some(&CoverageStatus::Checked)
     );
     assert_eq!(
-        groups.get("guest:test/int-9313/readiness"),
+        groups.get("guest:local/int-9313/readiness"),
         Some(&CoverageStatus::Unsupported)
     );
     assert_eq!(groups.len(), 2, "only the groups asked: {groups:?}");

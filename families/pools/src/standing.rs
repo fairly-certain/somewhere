@@ -15,6 +15,8 @@
 //! A borrow that was refused before it lent, for a member that was not free, lent nothing and
 //! is left out.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -106,7 +108,7 @@ pub struct Member {
 }
 
 impl Member {
-    /// Whether `name` names this member: either its full machine name (`<kind>/<name>`) or its
+    /// Whether `name` names this member: either its full machine name (`<instance>/<name>`) or its
     /// bare machine name (`<name>`). A name qualified with a different prefix does not match.
     pub fn matches(&self, name: &str) -> bool {
         self.machine == name
@@ -171,19 +173,97 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Reconcile old kind-qualified rows on the private read copy. The fill and
+    /// reset record their own instance. A borrow has only a selector, so consult
+    /// only the successful fills already present at its position in the journal.
+    pub(crate) fn replay(
+        records: impl IntoIterator<Item = Record>,
+        kinds: &BTreeMap<String, String>,
+    ) -> Result<Self, crate::PoolFailure> {
+        let mut owners = BTreeMap::<(String, String), BTreeSet<String>>::new();
+        let mut ledger = Self::default();
+        for mut record in records {
+            match record.capability.as_str() {
+                crate::FILL if record.succeeded() => {
+                    let rows = record
+                        .ended
+                        .as_mut()
+                        .and_then(|end| end.output.get_mut("fill"))
+                        .and_then(|fill| fill.get_mut("members"))
+                        .and_then(Value::as_array_mut);
+                    for row in rows.into_iter().flatten() {
+                        let Ok(member) = serde_json::from_value::<Member>(row.clone()) else {
+                            continue;
+                        };
+                        let Some((_, name)) = member.machine.split_once('/') else {
+                            continue;
+                        };
+                        let machine = format!("{}/{name}", member.instance);
+                        let mut register = |alias: String| {
+                            owners
+                                .entry((member.pool.clone(), alias))
+                                .or_default()
+                                .insert(machine.clone());
+                        };
+                        register(name.to_owned());
+                        register(member.machine.clone());
+                        register(machine.clone());
+                        if let Some(kind) = kinds.get(&member.instance) {
+                            register(format!("{kind}/{name}"));
+                        }
+                        row["machine"] = Value::String(machine);
+                    }
+                }
+                crate::BORROW if record.lent() => {
+                    if let (Some(pool), Some(selector)) =
+                        (record.text("pool"), record.text("member"))
+                        && let Some(matches) = owners.get(&(pool.to_owned(), selector.to_owned()))
+                        && !matches.contains(selector)
+                    {
+                        if matches.len() != 1 {
+                            return Err(crate::PoolFailure::NotAMember {
+                                pool: pool.to_owned(),
+                                member: selector.to_owned(),
+                                members: matches.iter().cloned().collect::<Vec<_>>().join(", "),
+                            });
+                        }
+                        if let Some(machine) = matches.first() {
+                            record.arguments["member"] = Value::String(machine.clone());
+                        }
+                    }
+                }
+                crate::RESET => {
+                    if let (Some(instance), Some(member)) =
+                        (record.text("instance"), record.text("member"))
+                        && let Some((_, name)) = member.split_once('/')
+                    {
+                        record.arguments["member"] = Value::String(format!("{instance}/{name}"));
+                    }
+                }
+                _ => {}
+            }
+            ledger.push(record);
+        }
+        Ok(ledger)
+    }
+
     /// The ledger of `records`, each sorted to its capability, in the order accepted.
     pub fn of(records: impl IntoIterator<Item = Record>) -> Self {
         let mut ledger = Ledger::default();
         for record in records {
-            match record.capability.as_str() {
-                crate::FILL => ledger.fills.push(record),
-                crate::BORROW => ledger.borrows.push(record),
-                crate::RETURN => ledger.returns.push(record),
-                crate::RESET => ledger.resets.push(record),
-                _ => {}
-            }
+            ledger.push(record);
         }
         ledger
+    }
+
+    fn push(&mut self, record: Record) {
+        match record.capability.as_str() {
+            crate::FILL => self.fills.push(record),
+            crate::BORROW => self.borrows.push(record),
+            crate::RETURN => self.returns.push(record),
+            crate::RESET => self.resets.push(record),
+            _ => {}
+        }
     }
 
     /// Every member the pool's succeeded fills made, in the order made; a machine named by
@@ -210,14 +290,14 @@ impl Ledger {
     }
 
     /// The member `machine` of `pool`, if a fill made it. Accepts either the qualified
-    /// `<kind>/<name>` or the bare `<name>`.
+    /// `<instance>/<name>` or a bare `<name>` that names just one member.
     pub fn member(&self, pool: &str, machine: &str) -> Option<Member> {
-        let members = self.members(pool);
-        members
-            .iter()
-            .find(|m| m.machine == machine)
-            .or_else(|| members.iter().find(|m| m.matches(machine)))
-            .cloned()
+        let mut matches = self
+            .members(pool)
+            .into_iter()
+            .filter(|m| m.matches(machine));
+        let member = matches.next()?;
+        matches.next().is_none().then_some(member)
     }
 
     /// The newest borrow of `member` that lent it, leaving out `except`.
@@ -288,6 +368,7 @@ impl Ledger {
             .iter()
             .filter(|r| {
                 r.text("pool").is_none_or(|p| p == member.pool.as_str())
+                    && r.text("instance").is_none_or(|id| id == member.instance)
                     && r.text("member").is_some_and(|m| member.matches(m))
                     && r.succeeded()
             })
@@ -307,9 +388,6 @@ impl Ledger {
             }
             for member in &members {
                 let at = self.at(member, None);
-                if let Some(n) = counts.get_mut(at.word()) {
-                    *n = json!(n.as_u64().unwrap_or(0) + 1);
-                }
                 if let MemberAt::Resetting {
                     borrow,
                     run,
@@ -325,9 +403,20 @@ impl Ledger {
                         run: run.clone(),
                     });
                 }
-                rows.push(member_row(member, &at, self.resets_of(member)));
+                // Finish any outstanding reset on the recorded instance even
+                // after reassignment, but never offer its members in the new pool.
+                if member.instance == pool.instance {
+                    if let Some(n) = counts.get_mut(at.word()) {
+                        *n = json!(n.as_u64().unwrap_or(0) + 1);
+                    }
+                    rows.push(member_row(member, &at, self.resets_of(member)));
+                }
             }
-            rows.push(pool_row(pool, members.len(), counts));
+            let current = members
+                .iter()
+                .filter(|m| m.instance == pool.instance)
+                .count();
+            rows.push(pool_row(pool, current, counts));
         }
         (rows, due)
     }
@@ -579,6 +668,105 @@ mod tests {
             .expect("member row");
         assert_eq!(row["state"], "free");
         assert_eq!(row["resets"], 1);
+    }
+
+    fn made(instance: &str, prefix: &str) -> Record {
+        record(
+            "fill",
+            crate::FILL,
+            json!({"pool":"eval"}),
+            Some((
+                TerminalKind::Succeeded,
+                None,
+                json!({"fill":{"members":[{
+                    "pool":"eval", "machine":format!("{prefix}/eval-1"), "instance":instance,
+                    "checkpoint":format!("seal-{instance}")
+                }]}}),
+            )),
+        )
+    }
+
+    #[test]
+    fn legacy_members_keep_their_earlier_borrow_and_reset_after_reassignment() {
+        let kinds = BTreeMap::from([("docker".into(), "docker".into())]);
+        for selector in ["docker/eval-1", "eval-1"] {
+            let history = [
+                made("lane", "docker"),
+                borrow("b", selector, Some((TerminalKind::Succeeded, None))),
+                made("docker", "docker"),
+            ];
+            let ledger = Ledger::replay(history.clone(), &kinds).unwrap();
+            let old = ledger.member("eval", "lane/eval-1").unwrap();
+            let new = ledger.member("eval", "docker/eval-1").unwrap();
+            assert!(ledger.member("eval", "eval-1").is_none());
+            assert!(matches!(ledger.at(&old, None), MemberAt::Resetting { .. }));
+            assert_eq!(ledger.at(&new, None), MemberAt::Free);
+            let (rows, due) = ledger.rows(&pools());
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].member, "lane/eval-1");
+            assert_eq!(due[0].instance, "lane");
+            assert_eq!(due[0].checkpoint, "seal-lane");
+            assert_eq!(rows.iter().filter(|row| row["kind"] == "member").count(), 1);
+            let mut r = reset("r", "b", Some(TerminalKind::Succeeded));
+            r.arguments["instance"] = json!("lane");
+            let ledger = Ledger::replay(history.into_iter().chain([r]), &kinds).unwrap();
+            assert_eq!(ledger.at(&old, None), MemberAt::Free);
+            assert_eq!(ledger.resets_of(&old), 1);
+            assert_eq!(ledger.resets_of(&new), 0);
+        }
+        let ambiguous = [
+            made("a", "docker"),
+            made("b", "docker"),
+            borrow("b", "docker/eval-1", None),
+        ];
+        assert!(matches!(
+            Ledger::replay(ambiguous, &kinds),
+            Err(crate::PoolFailure::NotAMember { .. })
+        ));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(1000))]
+        #[test]
+        fn pool_member_scope_and_history_follow_the_recorded_instance(
+            id in "lane-[a-z]{1,6}", kind in "kind-[a-z]{1,6}",
+            exact in proptest::bool::ANY, removed in proptest::bool::ANY,
+            legacy in proptest::bool::ANY, choice in 0u8..5
+        ) {
+            let mut pool = pools().get("eval").unwrap().clone();
+            pool.instance = id.clone();
+            let mut kinds = BTreeMap::from([(id.clone(), kind.clone()), ("sibling".into(), kind.clone())]);
+            if exact { kinds.insert(kind.clone(), "other".into()); }
+            let family = std::sync::Arc::new(crate::Family {
+                pools: Pools::new(vec![pool.clone()], &|_| true).unwrap(),
+                kinds: kinds.clone(),
+                slot: Default::default(),
+            });
+            let expected = format!("{id}/eval-1");
+            let alias = format!("{kind}/eval-1");
+            let (input, owner) = match choice {
+                0 => ("eval-1", id.as_str()),
+                1 => (expected.as_str(), id.as_str()),
+                2 => (alias.as_str(), if exact { kind.as_str() } else { id.as_str() }),
+                3 => ("sibling/eval-1", "sibling"),
+                _ => ("unknown/eval-1", "unknown"),
+            };
+            let scope = (family.borrow_scope().0)(&json!({"pool":"eval","member":input}), &sw_kernel::AsWritten);
+            proptest::prop_assert_eq!(scope, Some(format!("{owner}/eval-1")));
+            proptest::prop_assert_eq!(family.member_name(&pool, input), format!("{owner}/eval-1"));
+
+            // This later configuration must not change who held the earlier loan.
+            if removed { kinds.remove(&id); }
+            let source = if legacy { &kind } else { &id };
+            let selector = if choice == 0 { "eval-1".to_owned() } else { format!("{source}/eval-1") };
+            let ledger = Ledger::replay([
+                made(&id, source), borrow("held", &selector, None), made("sibling", "sibling")
+            ], &kinds).unwrap();
+            let earlier = ledger.member("eval", &expected).unwrap();
+            let sibling = ledger.member("eval", "sibling/eval-1").unwrap();
+            proptest::prop_assert_eq!(ledger.at(&earlier, None).word(), "leased");
+            proptest::prop_assert_eq!(ledger.at(&sibling, None).word(), "free");
+        }
     }
 
     fn pools() -> Pools {

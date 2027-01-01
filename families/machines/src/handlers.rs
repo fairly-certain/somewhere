@@ -34,8 +34,8 @@ mod instances_observe;
 
 pub(crate) use adopt::Adopt;
 pub(crate) use instances::{
-    Idleness, Instances, PostDelete, Served, machine_lease, machine_lease_on, machine_resource,
-    refused, resource_aliases,
+    Idleness, Instances, PostDelete, Served, derive_canonical_machine, machine_lease,
+    machine_lease_on, machine_resource, refused, resource_aliases,
 };
 
 /// A write's arguments.
@@ -197,7 +197,7 @@ fn written(
     delegated: bool,
 ) -> Result<(InstanceId, Served, String), EffectError> {
     let (id, served, name) = instances.target(&write.machine, write.instance.as_deref())?;
-    let qualified = format!("{}/{}", served.kind, name.name);
+    let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
     instances.check_machine_context_visibility(&id, &name.name, &qualified, context, delegated)?;
     // The caller's `resource_generation` is a precondition the kernel checks at Pin against
     // its own resource fold, where the caller read it. The provider is not asked again: a
@@ -222,7 +222,10 @@ pub(crate) fn machine_receipt(
     let mut row = MachineRow::of(&instances.host_name, kind.as_str(), id, resource)
         .with_preview_capable(preview_capable);
     instances.enrich_guestd_version(&mut row);
-    instances.enrich_machine_context(&mut row);
+    // The effect has already run. Keep its receipt and report the failed enrichment.
+    if let Err(error) = instances.enrich_machine_context(id, &mut row) {
+        tracing::warn!(instance = %id, reason = %error.reason, "could not enrich machine receipt context");
+    }
     let state = resource.state.word().to_owned();
     let summary = summary(&row);
     let mut output = Map::new();
@@ -577,14 +580,8 @@ impl<S: Variant> Transition<S> {
         let wake = if self.action == LifecycleAction::Start
             && done.resource.state == MachineState::Running
         {
-            crate::guest_wake::converge_on_wake(
-                &self.instances,
-                &id,
-                &kind,
-                &done.resource.name,
-                &op,
-            )
-            .await
+            crate::guest_wake::converge_on_wake(&self.instances, &id, &done.resource.name, &op)
+                .await
         } else {
             None
         };

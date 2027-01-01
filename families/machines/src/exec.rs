@@ -124,7 +124,7 @@ impl Verb for Exec {
         let (id, served, name) = self
             .instances
             .target(&input.machine, input.instance.as_deref())?;
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
         self.instances.check_machine_context_visibility(
             &id,
             &name.name,
@@ -192,7 +192,6 @@ impl Verb for Exec {
             request = request.with_stream();
         }
 
-        let qualified = format!("{}/{}", served.kind, name.name);
         let session = match executor.run(&op, request).await {
             Ok(RunReply::Ran(session)) => session,
             Ok(RunReply::NotRunning { state }) => {
@@ -250,7 +249,7 @@ pub(crate) fn register(
     composer.capability(sw_verb::complete(sw_verb::declare(verb, host).options(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.bulk = vec!["stdout".into(), "stderr".into()];
             o.publishes = vec!["operation".into()];
             o.interruptible = true;

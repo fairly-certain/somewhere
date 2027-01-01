@@ -70,7 +70,7 @@ impl Verb for ServiceReady {
             input.instance.as_deref(),
             READY,
         )?;
-        let qualified = format!("{}/{}", served.kind, bare);
+        let qualified = crate::row::canonical_ref(id.as_str(), &bare);
         let guest_slot_key = scoped_slot_key(call.context, &bare, &input.slot, served.isolation)?;
         let op = OperationContext::of(&call, None);
 

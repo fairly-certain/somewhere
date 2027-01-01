@@ -194,7 +194,7 @@ impl Identity {
                 .map(str::to_owned)
         };
         let identity = json!({
-            "machine": format!("{}/{}", served.kind, named.name),
+            "machine": crate::row::canonical_ref(id.as_str(), &named.name),
             "machine_id": field("machine-id"),
             "hostname": field("hostname"),
             "host_keys_new": text.lines().any(|l| l == "host-keys new"),
@@ -573,6 +573,7 @@ pub(crate) fn register(
                     .owned()
                     .waiting(),
             ];
+            o.bind_machine = Some(crate::resolve::machine_binding(instances));
             o.resource = Some("/machine".into());
             o.timeout = IDENTITY_TIMEOUT;
         }),
@@ -599,7 +600,7 @@ pub(crate) fn register(
     let planner = instances.clone();
     composer.capability(sw_verb::complete(sw_verb::declare(fork, host).options(
         |o| {
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.timeout = SHORT;
             o.pins = Some(Pin::Holds("/checkpoint".into()));
             o.composite = Some(Composite {

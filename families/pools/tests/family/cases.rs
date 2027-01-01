@@ -1022,7 +1022,7 @@ async fn a_revoked_delegation_wakes_and_ends_a_lent_borrow_immediately_without_p
 }
 
 /// Builds a `Composer` with a registered compute instance so `Family::qualified` produces
-/// qualified `<kind>/<name>` member names (e.g. `fake/eval-1`), plus an exclusive source
+/// qualified `<instance>/<name>` member names (e.g. `fake/eval-1`), plus an exclusive source
 /// lease on `machine.fork.v1` to prove concurrent `pool.fill.v1` calls serialize cleanly.
 fn open_qualified(
     path: &std::path::Path,
@@ -1142,6 +1142,15 @@ fn open_qualified(
 /// `pool.reset.v1` (grant revoke + checkpoint revert) on `pool.return.v1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_return() {
+    check_qualified_borrow("fake", "eval-1", "fake/eval-1", "fake/eval-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn borrowing_by_kind_keeps_the_configured_instance_through_return_and_reset() {
+    check_qualified_borrow("lane", "fake/eval-1", "lane/eval-1", "lane/eval-2").await;
+}
+
+async fn check_qualified_borrow(instance: &str, selector: &str, first: &str, second_member: &str) {
     let dir = tempfile::tempdir().expect("a directory");
     let clock = Arc::new(ManualClock::new(
         "2026-11-14T09:00:00Z".parse().expect("an instant"),
@@ -1152,12 +1161,12 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
         clock.clone(),
         &calls,
         51,
-        "fake",
+        instance,
         "fake",
         Pool {
             name: "eval".into(),
-            instance: "fake".into(),
-            source: "fake/seed".into(),
+            instance: instance.into(),
+            source: format!("{instance}/seed"),
             checkpoint: None,
             size: 2,
         },
@@ -1177,19 +1186,38 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
         settled(daemon, fill).await,
         OperationState::Settled(Terminal::Succeeded)
     );
+    let result = daemon
+        .operation(fill)
+        .await
+        .expect("read")
+        .expect("fill")
+        .record
+        .result
+        .expect("fill result");
+    let made = result.output["fill"]["members"]
+        .as_array()
+        .expect("members");
+    assert_eq!(made.len(), 2);
+    for (row, name) in made.iter().zip([first, second_member]) {
+        assert_eq!(row["machine"], name);
+        assert_eq!(row["instance"], instance);
+    }
+    let checkpoint = made[0]["checkpoint"].as_str().expect("checkpoint");
     for (_, answer) in daemon.submit_schedules(&rig.schedules).await {
         answer.expect("the pool's read is followed");
     }
     until(daemon, "qualified members appear free", || async {
-        member(daemon, "fake/eval-1").await["state"] == "free"
+        member(daemon, first).await["state"] == "free"
     })
     .await;
 
+    assert_eq!(member(daemon, first).await["instance"], instance);
+    assert_eq!(member(daemon, selector).await, Value::Null, "no alias row");
     let expires = clock.now() + SignedDuration::from_hours(4);
     let one = delegate(daemon, "run-bare", expires).await;
     let two = delegate(daemon, "run-bare-2", expires).await;
 
-    // Borrow `fake/eval-1` using its bare name `eval-1`.
+    // The operation records the submitted selector, even when the member has another name.
     let borrow = accepted(
         daemon,
         delegated(
@@ -1197,11 +1225,11 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
             &one,
             "borrow-bare-1",
             "pool.borrow.v1",
-            json!({"pool": "eval", "member": "eval-1"}),
+            json!({"pool": "eval", "member": selector}),
         ),
     )
     .await;
-    until(daemon, "the bare-name borrow lends its member", || async {
+    until(daemon, "the alias borrow lends its member", || async {
         daemon
             .operation(borrow)
             .await
@@ -1216,32 +1244,50 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
     daemon.tick();
     until(
         daemon,
-        "the pool View shows fake/eval-1 as leased",
-        || async { member(daemon, "fake/eval-1").await["state"] == "leased" },
+        "the pool View shows the canonical member as leased",
+        || async { member(daemon, first).await["state"] == "leased" },
     )
     .await;
 
-    // A second run attempting to borrow by qualified name `fake/eval-1` is refused because the
-    // member is already leased under the bare-name borrow.
-    let second = accepted(
-        daemon,
-        delegated(
+    // The alias already holds the canonical machine's sub-Lease. Admission
+    // must stop a second run before the handler even sees its request.
+    let arguments = json!({"pool": "eval", "member": first});
+    let second = daemon
+        .submit(delegated(
             "run-bare-2",
             &two,
             "borrow-qualified-2",
             "pool.borrow.v1",
-            json!({"pool": "eval", "member": "fake/eval-1"}),
-        ),
-    )
-    .await;
-    assert_eq!(
-        settled(daemon, second).await,
-        OperationState::Settled(Terminal::Failed(
-            sw_family_pools::reason::SW_POOL_MEMBER_LEASED
+            arguments.clone(),
         ))
+        .await;
+    let Err(sw_core::CoreError::Refused(refusal)) = second else {
+        panic!("a second run reached a leased member: {second:?}");
+    };
+    assert_eq!(refusal.reason, sw_kernel::reason::SW_LEASE_HELD);
+    assert_eq!(
+        refusal.message,
+        format!("resource {first} is held by {borrow}")
     );
 
-    // Grant access on `fake/eval-1`, then return the bare-name borrow.
+    // Exercise the family independently as well. If a caller does reach the
+    // handler, the persisted selector must still identify the same loan.
+    let leased = super::failures::call(
+        daemon.registry(),
+        "pool.borrow.v1",
+        super::failures::nobody(),
+        arguments,
+        false,
+    )
+    .await
+    .expect_err("the ledger must also refuse the second borrower");
+    assert_eq!(
+        leased.reason,
+        sw_family_pools::reason::SW_POOL_MEMBER_LEASED
+    );
+    assert!(leased.message.contains(&borrow.to_string()));
+
+    // Grant access on the canonical member, then return the alias borrow.
     let grant = accepted(
         daemon,
         delegated(
@@ -1249,7 +1295,7 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
             &one,
             "grant-bare-1",
             "access.grant.v1",
-            json!({"machine": "fake/eval-1", "destination": "gitlab"}),
+            json!({"machine": first, "destination": "gitlab"}),
         ),
     )
     .await;
@@ -1272,24 +1318,37 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
         settled(daemon, returned).await,
         OperationState::Settled(Terminal::Succeeded)
     );
+    let output = daemon
+        .operation(returned)
+        .await
+        .expect("read")
+        .expect("return")
+        .record
+        .result
+        .expect("return result")
+        .output;
+    assert_eq!(output["return"]["member"], first);
     assert_eq!(
         settled(daemon, borrow).await,
         OperationState::Settled(Terminal::Succeeded)
     );
 
-    // Return MUST trigger pool.reset.v1, revoking grants and reverting fake/eval-1, then free it.
+    // Return MUST trigger pool.reset.v1, revoking grants and reverting the canonical member, then free it.
     until(
         daemon,
-        "fake/eval-1 is reset and free again with resets == 1",
+        "the canonical member is reset and free again with resets == 1",
         || async {
-            let row = member(daemon, "fake/eval-1").await;
+            let row = member(daemon, first).await;
             row["state"] == "free" && row["resets"] == 1
         },
     )
     .await;
     let reverts = calls_of(&calls, "machine.revert.v1");
     assert_eq!(reverts.len(), 1, "expected one revert: {reverts:?}");
-    assert_eq!(reverts[0]["machine"], "fake/eval-1");
+    assert_eq!(
+        reverts[0],
+        json!({"machine":first,"instance":instance,"checkpoint":checkpoint,"start":true})
+    );
     let revokes = calls_of(&calls, "access.revoke.v1");
     if cfg!(feature = "planted") {
         assert!(
@@ -1298,7 +1357,8 @@ async fn borrowing_a_qualified_member_by_bare_name_reports_leased_and_resets_on_
         );
     } else {
         assert_eq!(revokes.len(), 1, "expected one revoke: {revokes:?}");
-        assert_eq!(revokes[0]["machine"], "fake/eval-1");
+        assert_eq!(revokes[0]["machine"], first);
+        assert_eq!(revokes[0]["destination"], "gitlab");
     }
 
     daemon.stop();

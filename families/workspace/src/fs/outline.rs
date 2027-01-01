@@ -594,7 +594,8 @@ export class DeskSession {
                 prefetch: None,
                 file_transfer: None,
                 guest_cas: None,
-            }],
+            }]
+            .into(),
             host: Some(id),
         };
         let now: jiff::Timestamp = "2026-11-08T12:00:00Z".parse().unwrap();

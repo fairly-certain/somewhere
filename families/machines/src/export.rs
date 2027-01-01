@@ -30,7 +30,7 @@ use sw_kernel_types::{Code, EffectError, Receipt};
 
 mod handler;
 
-pub(crate) use handler::{register, sealed};
+pub(crate) use handler::{checkpoint_owner, register, sealed};
 
 pub const EXPORT: &str = <handler::Export as sw_verb::Verb>::NAME;
 pub const IMPORT: &str = <handler::Import as sw_verb::Verb>::NAME;

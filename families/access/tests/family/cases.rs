@@ -15,8 +15,9 @@ use sw_family_access::{
 };
 use sw_kernel::policy::{Layer, LayerName, Policy, Saved, SavedPattern};
 use sw_kernel::{
-    Budget, Delegation, EffectFuture, FoldSpec, Intent, IntentKey, KernelConfig, OperationId,
-    OperationState, Principal, RngIds, Submitted, Terminal, ViewRequest,
+    Budget, CapabilityDecl, CapabilityName, Delegation, Effect, EffectCall, EffectError,
+    EffectFuture, Execute, FoldSpec, Intent, IntentKey, KernelConfig, OperationId, OperationState,
+    Principal, Receipt, RngIds, SchemaDoc, Submitted, Terminal, ViewDecl, ViewRequest,
 };
 
 #[derive(Debug)]
@@ -77,6 +78,27 @@ fn destinations() -> Destinations {
 const CEILING: &str = "layer: ceiling\nversion: 1\nstatements:\n  - {id: own-gitlab, when: {action: 'access.grant.v1', resources: ['access:machine:docker/a/gitlab']}, effect: allow}\n";
 
 fn policy() -> Policy {
+    policy_with_access_resources(&["*"])
+}
+
+fn policy_with_access_resources(resources: &[&str]) -> Policy {
+    let resources: Vec<String> = resources.iter().map(|r| (*r).to_owned()).collect();
+    let access = |context: Option<&str>| SavedPattern {
+        scope: LayerName::User,
+        principal: "*@*".into(),
+        action: "access.*".into(),
+        resources: resources.clone(),
+        context: context
+            .map(|c| c.parse().expect("a context"))
+            .unwrap_or_default(),
+    };
+    let wildcard = |action: &str| SavedPattern {
+        scope: LayerName::User,
+        principal: "*@*".into(),
+        action: action.into(),
+        resources: vec!["*".into()],
+        context: Default::default(),
+    };
     Policy {
         layers: vec![Layer::shipped("test").expect("the shipped layer")],
         ceilings: BTreeMap::from([(
@@ -86,34 +108,11 @@ fn policy() -> Policy {
         saved: Saved::new(
             "approvals",
             vec![
-                SavedPattern {
-                    scope: LayerName::User,
-                    principal: "*@*".into(),
-                    action: "access.*".into(),
-                    resources: vec!["*".into()],
-                    context: Default::default(),
-                },
-                SavedPattern {
-                    scope: LayerName::User,
-                    principal: "*@*".into(),
-                    action: "access.*".into(),
-                    resources: vec!["*".into()],
-                    context: "personal".parse().expect("personal ctx"),
-                },
-                SavedPattern {
-                    scope: LayerName::User,
-                    principal: "*@*".into(),
-                    action: "access.*".into(),
-                    resources: vec!["*".into()],
-                    context: "work".parse().expect("work ctx"),
-                },
-                SavedPattern {
-                    scope: LayerName::User,
-                    principal: "*@*".into(),
-                    action: "kernel.delegation.*".into(),
-                    resources: vec!["*".into()],
-                    context: Default::default(),
-                },
+                access(None),
+                access(Some("personal")),
+                access(Some("work")),
+                wildcard("kernel.delegation.*"),
+                wildcard("test.machines.v1"),
             ],
         )
         .expect("saved"),
@@ -129,6 +128,53 @@ fn policy() -> Policy {
     }
 }
 
+/// The `machines` View's read, in miniature: it emits the rows its arguments name.
+struct MachinesRead;
+
+impl Execute for MachinesRead {
+    fn execute<'a>(
+        &'a self,
+        call: EffectCall<'a>,
+    ) -> EffectFuture<'a, Result<Receipt, EffectError>> {
+        let machines = call.arguments["machines"].clone();
+        Box::pin(async move {
+            let mut output = serde_json::Map::new();
+            output.insert("machines".into(), machines);
+            Ok(Receipt {
+                provider: "test".into(),
+                native: json!({}),
+                output,
+                summary: "machines listed".into(),
+                resource_generation: None,
+            })
+        })
+    }
+}
+
+fn register_machines_view(composer: &mut Composer) {
+    composer.adapter("test");
+    let mut read = CapabilityDecl::new(
+        CapabilityName::new("test.machines.v1").expect("a name"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("a schema"),
+        SchemaDoc::parse(r#"{"type":"object"}"#).expect("a schema"),
+        Effect::RepeatableRead(Arc::new(MachinesRead)),
+        "test",
+    );
+    read.publishes = vec!["machines".into(), "operation".into()];
+    composer.capability(read);
+    composer.fold(ViewDecl::new(
+        FoldSpec {
+            view: "machines".into(),
+            key: "/resource/id".into(),
+            replace: true,
+            stale_seconds: None,
+            unavailable_seconds: None,
+        },
+        CapabilityName::new("test.machines.v1").expect("a name"),
+        "/machines",
+    ));
+}
+
 struct Rig {
     _dir: tempfile::TempDir,
     daemon: Daemon,
@@ -137,6 +183,10 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with(policy(), |_| {})
+}
+
+fn rig_with(policy: Policy, compose: impl FnOnce(&mut Composer)) -> Rig {
     let dir = tempfile::tempdir().expect("a directory");
     let clock = Arc::new(ManualClock::new(
         "2026-11-14T09:00:00Z".parse().expect("an instant"),
@@ -148,6 +198,7 @@ fn rig() -> Rig {
         Arc::new(move || now_clock.now()),
     ));
     let mut composer = Composer::new();
+    compose(&mut composer);
     register(&mut composer, Settings { follow: false }, access.clone())
         .expect("the family registers");
     let composition = composer.compose(1).expect("the composition");
@@ -156,7 +207,7 @@ fn rig() -> Rig {
         &composition,
         Open {
             path: &dir.path().join("swd.db"),
-            policy: policy(),
+            policy,
             kernel: KernelConfig::default(),
             ids: Box::new(RngIds::seeded(14)),
             clock: clock_dyn,
@@ -464,6 +515,100 @@ async fn a_delegated_runs_grant_outside_its_ceiling_is_denied_without_an_ask() {
         "{text}"
     );
     assert!(!text.contains("Asked"), "{text}");
+}
+
+/// A machine whose provider instance is not its kind is named in the machines View by its
+/// instance, while a grant and revoke name its kind alias. Both must resolve to the one
+/// canonical principal and Decision resource, `access:machine:local-docker/a/gitlab`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kind_alias_grant_and_revoke_share_the_canonical_machine_principal_and_resource() {
+    let rig = rig_with(
+        policy_with_access_resources(&["access:machine:local-docker/a/gitlab"]),
+        register_machines_view,
+    );
+    let (daemon, access) = (&rig.daemon, &rig.access);
+    assert_eq!(
+        run(
+            daemon,
+            "machines-list",
+            "test.machines.v1",
+            json!({"machines": [{
+                "resource": {"id": "res_a"},
+                "machine": "local-docker/a",
+                "provider_instance": "local-docker",
+                "fleet": {"provider": "docker"},
+                "observed": "running"
+            }]})
+        )
+        .await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    access.machines(BTreeMap::from([(
+        "machine:local-docker/a".to_owned(),
+        "/ch/a1".to_owned(),
+    )]));
+    access.opened("machine:local-docker/a", "e1");
+
+    assert_eq!(
+        run(
+            daemon,
+            "grant-alias",
+            "access.grant.v1",
+            json!({"machine": "docker/a", "destination": "gitlab"})
+        )
+        .await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    let rows = view(daemon).await;
+    let grant = rows
+        .iter()
+        .map(|r| &r["current"])
+        .find(|r| r["key"] == "grant:machine:local-docker/a/gitlab")
+        .expect("the canonical grant row");
+    assert_eq!(grant["principal"], "machine:local-docker/a");
+    assert_eq!(grant["state"], "active");
+    let request = ask(
+        "machine:local-docker/a",
+        "e1",
+        "gitlab",
+        "GET",
+        "/api/v4/projects",
+    );
+    assert_eq!(reason_of(&access.decide(&request).await), "allowed");
+
+    assert_eq!(
+        run(
+            daemon,
+            "revoke-alias",
+            "access.revoke.v1",
+            json!({"machine": "docker/a", "destination": "gitlab"})
+        )
+        .await,
+        OperationState::Settled(Terminal::Succeeded)
+    );
+    let rows = view(daemon).await;
+    let revoked = rows
+        .iter()
+        .map(|r| &r["current"])
+        .find(|r| r["key"] == "grant:machine:local-docker/a/gitlab")
+        .expect("the canonical revoked row");
+    assert_eq!(revoked["principal"], "machine:local-docker/a");
+    assert_eq!(revoked["state"], "revoked");
+    // No clock advance. A live writer must win even if both IDs have the same timestamp.
+    assert_eq!(grant["at"], revoked["at"]);
+    assert!(
+        grant["operation"].as_str().unwrap() > revoked["operation"].as_str().unwrap(),
+        "this seed must exercise the reverse ID order"
+    );
+    assert_eq!(
+        reason_of(&access.decide(&request).await),
+        "SW_ACCESS_NOT_GRANTED"
+    );
+    access.load(std::slice::from_ref(grant));
+    assert_eq!(
+        reason_of(&access.decide(&request).await),
+        "SW_ACCESS_NOT_GRANTED"
+    );
 }
 
 /// The copy row: a machine deleted and made again from its capture under the same name is

@@ -250,3 +250,341 @@ async fn a_step_s_own_standing_is_refused_before_any_git_state_is_read() {
     let (reason, message) = rig.refused(revert).await;
     assert_eq!(reason, "SW_WORKSPACE_STEP_OVERWRITTEN", "{message}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_kind_qualifier_with_an_explicit_instance_uses_that_instance_history() {
+    let (mut rig, second) = crate::fs::sibling_rig();
+    let selector = json!({"machine": "test/same", "instance": "second"});
+    for verb in [READ, PATCH, REVERT] {
+        let decl = rig
+            .daemon
+            .registry()
+            .get(&CapabilityName::new(verb).unwrap())
+            .unwrap();
+        let resource = decl.resource.as_ref().unwrap();
+        assert_eq!(
+            resource.pointer(),
+            Some("/machine"),
+            "carry pointer for {verb}"
+        );
+        assert_eq!(
+            resource.find(&selector, &sw_kernel::AsWritten).as_deref(),
+            Some("second/same"),
+            "policy resource for {verb}"
+        );
+    }
+    let first = rig
+        .submit(
+            "first",
+            PATCH,
+            json!({"machine": "test/same", "instance": "second", "repository": "app",
+                "edits": [{"path": "src/new.txt", "op": "write_file", "content": "one"}]}),
+        )
+        .await;
+    let one = rig.succeeded(first).await;
+    assert_eq!(
+        one["workspace"],
+        json!("ws:second/same#app"),
+        "the explicit instance owns the workspace Lease: {one:?}"
+    );
+    assert_eq!(one["generation"], json!(1));
+    assert_eq!(rig.fs.lock().patches, 0, "the first sibling was not called");
+    assert_eq!(rig.fs.lock().calls, 0, "the first sibling was not called");
+    assert_eq!(second.file("src/new.txt").as_deref(), Some("one"));
+    assert_eq!(second.lock().patches, 1);
+
+    // The second sibling's own spelling is the same workspace and its same history.
+    rig.restart();
+    let later = rig
+        .submit(
+            "later",
+            PATCH,
+            json!({"machine": "second/same", "repository": "app", "edits": [
+                {"path": "src/other.txt", "op": "write_file", "content": "two"}]}),
+        )
+        .await;
+    let two = rig.succeeded(later).await;
+    assert_eq!(two["workspace"], json!("ws:second/same#app"));
+    assert_eq!(
+        two["generation"],
+        json!(2),
+        "the later call continues the history"
+    );
+    assert_eq!(second.file("src/other.txt").as_deref(), Some("two"));
+    assert_eq!(rig.fs.lock().calls, 0, "only the second sibling acts");
+
+    // The edits touch distinct paths, so neither overwrites the other.
+    // Revert each under the other spelling, including the pre-restart step.
+    let revert_second = rig
+        .submit(
+            "revert-second",
+            REVERT,
+            json!({"machine": "test/same", "instance": "second", "repository": "app",
+                "operation": later.to_string()}),
+        )
+        .await;
+    let reverted = rig.succeeded(revert_second).await;
+    assert_eq!(reverted["workspace"], json!("ws:second/same#app"));
+    assert_eq!(reverted["generation"], json!(3));
+    assert_eq!(second.file("src/other.txt"), None);
+    assert_eq!(second.file("src/new.txt").as_deref(), Some("one"));
+
+    let revert_first = rig
+        .submit(
+            "revert-first",
+            REVERT,
+            json!({"machine": "second/same", "repository": "app",
+                "operation": first.to_string()}),
+        )
+        .await;
+    let restored = rig.succeeded(revert_first).await;
+    assert_eq!(restored["workspace"], json!("ws:second/same#app"));
+    assert_eq!(restored["generation"], json!(4));
+    assert_eq!(second.file("src/new.txt"), None);
+    assert_eq!(rig.fs.lock().calls, 0, "the first sibling never acts");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ambiguous_kind_only_machine_is_refused_before_any_provider() {
+    let (rig, second) = crate::fs::sibling_rig();
+    let request = json!({"machine": "test/same", "repository": "app", "edits": [
+        {"path": "src/new.txt", "op": "write_file", "content": "x"}]});
+    let error = rig
+        .daemon
+        .submit(intent("ambiguous", PATCH, request))
+        .await
+        .expect_err("the ambiguous request must fail at admission");
+    let (reason, message) = refusal(&error);
+    assert_eq!(reason, "SW_WORKSPACE_ARGUMENTS", "{message}");
+    assert!(
+        message.contains("local") && message.contains("second"),
+        "{message}"
+    );
+    assert_eq!(rig.fs.lock().calls, 0, "no provider was called");
+    assert_eq!(second.lock().calls, 0, "no provider was called");
+    assert_eq!(rig.fs.lock().patches, 0);
+    assert_eq!(second.lock().patches, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_machine_named_only_by_the_machines_view_reaches_that_instance() {
+    let (rig, second) = crate::fs::sibling_rig_with_machines(json!([{
+        "machine": "second/same",
+        "provider_instance": "second",
+        "observed": "running",
+        "resource": {"id": "res_second_same", "generation": 1}
+    }]));
+    rig.publish_machines().await;
+    let host_before = rig.fs.lock().files.clone();
+
+    let read = rig
+        .submit(
+            "read-same",
+            READ,
+            json!({"machine": "same", "repository": "app",
+                "items": [{"path": "src/a.txt"}]}),
+        )
+        .await;
+    let output = rig.succeeded(read).await;
+    assert_eq!(
+        output["items"][0]["content"],
+        json!("second\n"),
+        "{output:?}"
+    );
+    assert_eq!(rig.fs.lock().calls, 0, "the host fs was not read");
+    assert_eq!(rig.fs.lock().files, host_before, "host files unchanged");
+
+    let patch = rig
+        .submit(
+            "patch-same",
+            PATCH,
+            json!({"machine": "same", "repository": "app",
+                "edits": [{"path": "src/new.txt", "op": "write_file", "content": "one"}]}),
+        )
+        .await;
+    let output = rig.succeeded(patch).await;
+    assert_eq!(
+        output["workspace"],
+        json!("ws:second/same#app"),
+        "{output:?}"
+    );
+    assert_eq!(output["generation"], json!(1));
+    assert_eq!(second.file("src/new.txt").as_deref(), Some("one"));
+    assert_eq!(rig.fs.lock().calls, 0, "the host fs was not called");
+    assert_eq!(rig.fs.lock().patches, 0, "the host fs was not patched");
+    assert_eq!(rig.fs.lock().files, host_before, "host files unchanged");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_machine_listed_on_two_instances_is_refused_without_effects() {
+    let (rig, second) = crate::fs::sibling_rig_with_machines(json!([
+        {
+            "machine": "local/same",
+            "provider_instance": "local",
+            "observed": "running",
+            "resource": {"id": "res_local_same", "generation": 1}
+        },
+        {
+            "machine": "second/same",
+            "provider_instance": "second",
+            "observed": "running",
+            "resource": {"id": "res_second_same", "generation": 1}
+        }
+    ]));
+    rig.publish_machines().await;
+    let host_before = rig.fs.lock().files.clone();
+    let second_before = second.lock().files.clone();
+
+    for (key, capability, arguments) in [
+        (
+            "read-same",
+            READ,
+            json!({"machine": "same", "repository": "app",
+                "items": [{"path": "src/a.txt"}]}),
+        ),
+        (
+            "patch-same",
+            PATCH,
+            json!({"machine": "same", "repository": "app",
+                "edits": [{"path": "src/new.txt", "op": "write_file", "content": "x"}]}),
+        ),
+    ] {
+        let error = rig
+            .daemon
+            .submit(intent(key, capability, arguments))
+            .await
+            .expect_err("the ambiguous bare request must fail at admission");
+        let (reason, message) = refusal(&error);
+        assert_eq!(reason, "SW_WORKSPACE_ARGUMENTS", "{capability}: {message}");
+        assert!(
+            message.contains("local") && message.contains("second"),
+            "{capability}: {message}"
+        );
+    }
+    assert_eq!(rig.fs.lock().calls, 0, "no host provider was called");
+    assert_eq!(rig.fs.lock().patches, 0, "the host was not patched");
+    assert_eq!(rig.fs.lock().files, host_before, "host files unchanged");
+    assert_eq!(second.lock().calls, 0, "no sibling provider was called");
+    assert_eq!(second.lock().patches, 0, "the sibling was not patched");
+    assert_eq!(
+        second.lock().files,
+        second_before,
+        "sibling files unchanged"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_instance_still_selects_a_machine_listed_twice() {
+    let (rig, second) = crate::fs::sibling_rig_with_machines(json!([
+        {
+            "machine": "local/same",
+            "provider_instance": "local",
+            "observed": "running",
+            "resource": {"id": "res_local_same", "generation": 1}
+        },
+        {
+            "machine": "second/same",
+            "provider_instance": "second",
+            "observed": "running",
+            "resource": {"id": "res_second_same", "generation": 1}
+        }
+    ]));
+    rig.publish_machines().await;
+    let host_before = rig.fs.lock().files.clone();
+
+    let read = rig
+        .submit(
+            "read-second",
+            READ,
+            json!({"machine": "same", "instance": "second", "repository": "app",
+                "items": [{"path": "src/a.txt"}]}),
+        )
+        .await;
+    let output = rig.succeeded(read).await;
+    assert_eq!(
+        output["items"][0]["content"],
+        json!("second\n"),
+        "{output:?}"
+    );
+    assert_eq!(rig.fs.lock().calls, 0, "the host fs was not read");
+
+    let second_patch = rig
+        .submit(
+            "patch-second",
+            PATCH,
+            json!({"machine": "same", "instance": "second", "repository": "app",
+                "edits": [{"path": "src/new.txt", "op": "write_file", "content": "second"}]}),
+        )
+        .await;
+    let output = rig.succeeded(second_patch).await;
+    assert_eq!(
+        output["workspace"],
+        json!("ws:second/same#app"),
+        "{output:?}"
+    );
+    assert_eq!(second.file("src/new.txt").as_deref(), Some("second"));
+    assert_eq!(rig.fs.lock().files, host_before, "host files unchanged");
+    assert_eq!(rig.fs.lock().calls, 0, "the host fs was not called");
+
+    let local_patch = rig
+        .submit(
+            "patch-local",
+            PATCH,
+            json!({"machine": "same", "instance": "local", "repository": "app",
+                "edits": [{"path": "src/new.txt", "op": "write_file", "content": "local"}]}),
+        )
+        .await;
+    let output = rig.succeeded(local_patch).await;
+    assert_eq!(
+        output["workspace"],
+        json!("ws:local/same#app"),
+        "{output:?}"
+    );
+    assert_eq!(rig.fs.file("src/new.txt").as_deref(), Some("local"));
+    assert_eq!(second.file("src/new.txt").as_deref(), Some("second"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_workspace_before_the_first_machines_poll_keeps_its_historical_key() {
+    let (rig, second) = crate::fs::sibling_rig_with_machines(json!([{
+        "machine": "second/same",
+        "provider_instance": "second",
+        "observed": "running",
+        "resource": {"id": "res_second_same", "generation": 1}
+    }]));
+    let patch = rig
+        .submit(
+            "historical",
+            PATCH,
+            json!({"machine": "same", "repository": "app",
+                "edits": [{"path": "src/historical.txt", "op": "write_file", "content": "host"}]}),
+        )
+        .await;
+    let output = rig.succeeded(patch).await;
+    assert_eq!(output["workspace"], json!("ws:same#app"), "{output:?}");
+    assert_eq!(rig.fs.file("src/historical.txt").as_deref(), Some("host"));
+    assert_eq!(
+        second.lock().calls,
+        0,
+        "the sibling was not called before the poll"
+    );
+    assert_eq!(second.file("src/historical.txt"), None);
+
+    rig.publish_machines().await;
+    let later = rig
+        .submit(
+            "after-poll",
+            PATCH,
+            json!({"machine": "same", "repository": "app",
+                "edits": [{"path": "src/after.txt", "op": "write_file", "content": "second"}]}),
+        )
+        .await;
+    let output = rig.succeeded(later).await;
+    assert_eq!(
+        output["workspace"],
+        json!("ws:second/same#app"),
+        "{output:?}"
+    );
+    assert_eq!(second.file("src/after.txt").as_deref(), Some("second"));
+    assert_eq!(rig.fs.file("src/historical.txt").as_deref(), Some("host"));
+}

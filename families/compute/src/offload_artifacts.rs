@@ -394,24 +394,20 @@ pub(crate) fn collect_verified_artifacts(
             .and_then(Value::as_i64)
             .unwrap_or(0);
         if status != 0 {
-            let stderr = child
-                .output
-                .get("stderr")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("missing or unreadable remote artifact");
+            let stderr = sw_verb::text::exec_diagnostic(&child.output, "stderr")
+                .unwrap_or_else(|| "missing or unreadable remote artifact".to_owned());
             return Err(ComputeFailure::Effect(format!(
                 "offload artifact verification failed on {} (exit {status}): {stderr}{released_note}",
                 child.key
             )));
         }
 
-        let stdout = child
-            .output
-            .get("stdout")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let stdout = sw_verb::text::exec_stream(&child.output, "stdout").map_err(|why| {
+            ComputeFailure::Effect(format!(
+                "offload artifact hashing {} returned output that cannot be verified: {why}{released_note}",
+                child.key
+            ))
+        })?;
         let parsed = parse_hash_stdout(stdout, &allowed, released_note)?;
         shard_entries.push(parsed.entries);
     }
@@ -433,4 +429,75 @@ pub(crate) fn collect_verified_artifacts(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use sw_kernel_types::{CapabilityName, IntentKey, OperationId};
+
+    use super::*;
+
+    fn hash_child(status: i64, stdout: Value, stderr: Option<Value>) -> ChildOutcome {
+        let mut output = Map::new();
+        output.insert("status".into(), json!(status));
+        output.insert("stdout".into(), stdout);
+        if let Some(stderr) = stderr {
+            output.insert("stderr".into(), stderr);
+        }
+        ChildOutcome {
+            key: IntentKey::new("hash-artifacts").expect("key"),
+            operation: OperationId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1),
+            capability: CapabilityName::new(sw_names::MACHINE_EXEC_V1).expect("cap"),
+            state: TerminalKind::Succeeded,
+            output,
+            summary: String::new(),
+            error: None,
+        }
+    }
+
+    fn stub(selector: &str, artifact: &str, omitted: u64, tail: &str) -> Value {
+        json!({
+            "artifact": artifact,
+            "omitted_bytes": omitted,
+            "selector": selector,
+            "tail": tail,
+        })
+    }
+
+    #[test]
+    fn spilled_stdout_stub_is_named_instead_of_parsed_as_an_empty_manifest() {
+        let child = hash_child(
+            0,
+            stub("/stdout", "ev_01abc", 4_096, "sha256:aa\tdist/a.bin\n"),
+            None,
+        );
+        let err = collect_verified_artifacts(&["dist/a.bin".into()], &[&child], false)
+            .expect_err("an unhydrated stdout stub must not verify as an empty manifest");
+        let message = err.to_string();
+        assert!(message.contains("ev_01abc"), "{message}");
+        assert!(message.contains("could not hydrate"), "{message}");
+    }
+
+    #[test]
+    fn spilled_stderr_stub_keeps_its_tail_in_the_failure_diagnostic() {
+        let child = hash_child(
+            1,
+            json!(""),
+            Some(stub(
+                "/stderr",
+                "ev_01def",
+                9_000,
+                "missing or non-regular artifact: dist/a.bin",
+            )),
+        );
+        let err = collect_verified_artifacts(&["dist/a.bin".into()], &[&child], false)
+            .expect_err("a failed shard must fail verification");
+        let message = err.to_string();
+        assert!(
+            message.contains("missing or non-regular artifact: dist/a.bin"),
+            "{message}"
+        );
+        assert!(message.contains("ev_01def"), "{message}");
+    }
 }

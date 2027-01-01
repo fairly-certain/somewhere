@@ -50,15 +50,14 @@ fn composition() -> Composition {
 }
 
 /// What a handler of the registry answers when it is called directly.
-async fn call(
-    composition: &Composition,
+pub(super) async fn call(
+    registry: &sw_kernel::Registry,
     capability: &str,
     operation: OperationId,
     arguments: Value,
     fallback: bool,
 ) -> Result<Interacted, EffectError> {
-    let decl = composition
-        .registry
+    let decl = registry
         .get(&CapabilityName::new(capability).expect("a name"))
         .expect("registered")
         .clone();
@@ -80,7 +79,7 @@ async fn call(
 }
 
 /// An Operation no store holds.
-fn nobody() -> OperationId {
+pub(super) fn nobody() -> OperationId {
     OperationId::from_parts(Timestamp::UNIX_EPOCH, 7)
 }
 
@@ -89,7 +88,7 @@ struct Seen<'c>(&'c Composition, Vec<Value>);
 
 impl Seen<'_> {
     async fn answer(&mut self, case: &str, cap: &str, op: OperationId, args: Value, run: bool) {
-        match call(self.0, cap, op, args, run).await {
+        match call(&self.0.registry, cap, op, args, run).await {
             Err(error) => self.1.push(json!({"case": case, "error": error})),
             Ok(Interacted::Done(r)) => self.1.push(json!({"case": case, "receipt": {
                 "provider": r.provider, "output": r.output, "native": r.native, "summary": r.summary,

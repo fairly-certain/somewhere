@@ -195,7 +195,7 @@ impl Verb for Resize {
                 .await?;
             restarted = true;
         }
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(id.as_str(), &name.name);
         let result = ResizeResult {
             machine: name.name.clone(),
             qualified: qualified.clone(),
@@ -233,7 +233,7 @@ pub(crate) fn register(
         |o| {
             o.bulkhead = Some(crate::bulkheads(instances));
             o.leases = vec![crate::handlers::machine_lease(instances, TIMEOUT)];
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.publishes = vec!["operation".into()];
             o.timeout = TIMEOUT;
         },

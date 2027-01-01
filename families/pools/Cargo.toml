@@ -24,6 +24,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 sw-golden = { path = "../../testing/golden" }
 # Core's rest read for the class laws (Daemon::restless), a test seam of the kernel's.
 sw-core = { path = "../../core/driver", features = ["faults"] }

@@ -566,7 +566,7 @@ async fn rejects_bad_manifest_sig_hash_and_swaps_preserving_boot_id_and_row_vers
     assert_eq!(pkt.schema_version, 1);
     assert_eq!(pkt.kind, "guest.upgrade.rolled_back");
     assert_eq!(pkt.boot_id.as_deref(), Some("boot-preserve-42"));
-    assert_eq!(pkt.target.as_deref(), Some("firecracker/m1"));
+    assert_eq!(pkt.target.as_deref(), Some("fc/m1"));
     assert!(pkt.rollback_ok);
 }
 

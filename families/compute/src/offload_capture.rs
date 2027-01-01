@@ -375,11 +375,11 @@ pub(crate) fn capture_artifacts_specs(
         if status != 0 {
             continue;
         }
-        let stdout = hash_child
-            .output
-            .get("stdout")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        // Never start a partial capture from incomplete evidence. The final
+        // collect_verified_artifacts pass reports the bad shard after teardown.
+        let Ok(stdout) = sw_verb::text::exec_stream(&hash_child.output, "stdout") else {
+            return Vec::new();
+        };
         let Ok(parsed) = parse_hash_stdout(stdout, &allowed, "") else {
             continue;
         };
@@ -600,5 +600,31 @@ mod tests {
             content_base64: None,
         }];
         assert!(merge_captured_artifacts(&mut missing_durable, &[], true, true).is_err());
+    }
+
+    #[test]
+    fn spilled_stdout_stub_schedules_no_capture_from_an_empty_parse() {
+        let args = OffloadRunArguments {
+            command: vec!["cargo".into()],
+            artifacts: vec!["dist/a.bin".into()],
+            ..Default::default()
+        };
+        let mut output = Map::new();
+        output.insert("status".into(), json!(0));
+        output.insert(
+            "stdout".into(),
+            json!({"artifact": "ev_01abc", "omitted_bytes": 4_096, "selector": "/stdout"}),
+        );
+        let dispatched = vec![Dispatched {
+            key: key("hash-artifacts").expect("key"),
+            operation: None,
+            settled: Some(TerminalKind::Succeeded),
+            output,
+        }];
+        let specs = capture_artifacts_specs(&args, "exe-eu", Some("op_01abc"), &dispatched);
+        assert!(
+            specs.is_empty(),
+            "an unhydrated stdout stub must never be parsed as an empty manifest: {specs:?}"
+        );
     }
 }

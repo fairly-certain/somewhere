@@ -17,38 +17,38 @@
     },
     "d1": {
       "as_written": {
-        "lease 0": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null},
-        "resource": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "lease 0": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null},
+        "resource": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       },
       "viewed": {
-        "lease 0": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null},
-        "resource": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "lease 0": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null},
+        "resource": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       }
     },
     "d2": {
       "as_written": {
-        "lease 0": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "lease 0": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       },
       "viewed": {
-        "lease 0": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "lease 0": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       }
     },
     "d3": {
       "as_written": {
-        "resource": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "resource": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       },
       "viewed": {
-        "resource": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "resource": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       }
     },
     "d4": {
       "as_written": {
         "lease 0": {"another kind":null,"bare on the host":null,"empty":null,"every member":null,"instance named":null,"instance qualified":null,"kind qualified":null,"listed elsewhere":null,"missing":null,"mixed case":null,"none":null,"padded":null,"slash":null,"spaces":null,"unknown instance":null,"unknown kind":null,"wrong type":null},
-        "resource": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "resource": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       },
       "viewed": {
         "lease 0": {"another kind":null,"bare on the host":null,"empty":null,"every member":null,"instance named":null,"instance qualified":null,"kind qualified":null,"listed elsewhere":null,"missing":null,"mixed case":null,"none":null,"padded":null,"slash":null,"spaces":null,"unknown instance":null,"unknown kind":null,"wrong type":null},
-        "resource": {"another kind":"test/int-7","bare on the host":"test/int-2","empty":null,"every member":"test/int-1","instance named":"firecracker/int-7","instance qualified":"firecracker/int-7","kind qualified":"firecracker/int-7","listed elsewhere":"test/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
+        "resource": {"another kind":"test/int-7","bare on the host":"local/int-2","empty":null,"every member":"local/int-1","instance named":"fc/int-7","instance qualified":"fc/int-7","kind qualified":"fc/int-7","listed elsewhere":"local/int-1","missing":null,"mixed case":"Test/Int-1","none":null,"padded":" int-1 ","slash":"a/b/c","spaces":"int 1","unknown instance":"int-7","unknown kind":"nokind/int-7","wrong type":null}
       }
     },
     "d5": {
@@ -123,6 +123,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -273,6 +274,7 @@
     },
     {
       "adopts": true,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -423,6 +425,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": true,
@@ -453,6 +456,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -483,6 +487,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -513,6 +518,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": ["stdout","stderr"],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -573,6 +579,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -603,6 +610,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -663,6 +671,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -693,6 +702,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -723,6 +733,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -753,6 +764,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -783,6 +795,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -813,6 +826,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -843,6 +857,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -873,6 +888,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -903,6 +919,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -933,6 +950,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -963,6 +981,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -993,6 +1012,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1023,6 +1043,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1053,6 +1074,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1083,6 +1105,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -1113,6 +1136,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1143,6 +1167,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1203,6 +1228,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -1233,6 +1259,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1263,6 +1290,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
@@ -1293,6 +1321,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -1323,6 +1352,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -1353,12 +1383,13 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
       "compensation": "None",
       "composite": "None",
-      "derivations_ref": "d0",
+      "derivations_ref": "d3",
       "describe": "Describe { summary: \"Negotiate a verified file transfer route and chunking plan for a machine.\", use_when: Some(\"Checking which transfer tier, chunk ceiling, and network boundary a machine supports before moving bytes.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"machine listed\", detail: Some(\"Read sw://views/machines to confirm the target machine and provider instance.\") }], example: Some(Object {\"direction\": String(\"upload\"), \"machine\": String(\"local/vm-1\"), \"remote_path\": String(\"dist/app.bin\")}), arguments: {\"direction\": \"Transfer direction: upload or download.\", \"expected_size_bytes\": \"Optional expected file size in bytes.\", \"instance\": \"Optional provider instance ID.\", \"machine\": \"Target machine identifier (provider/name).\", \"network_scope\": \"Allowed network boundary: local_only, existing_control_only, or approved_network.\", \"publish_mode\": \"Publication guarantee: replace_file or stage_only.\", \"remote_path\": \"Guest path relative to the user home.\"} }",
       "effect": "repeatable_read",
       "evidence": false,
@@ -1372,7 +1403,7 @@
       "publishes": ["operation"],
       "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
       "releases": false,
-      "resource": "Some(Member(\"/machine\"))",
+      "resource": "Some(Machine)",
       "restart_limit": 5,
       "retention": "Full",
       "schedule": "None",
@@ -1383,12 +1414,13 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
       "compensation": "None",
       "composite": "None",
-      "derivations_ref": "d0",
+      "derivations_ref": "d3",
       "describe": "Describe { summary: \"Verify and resume a generation-bound transfer against a running machine.\", use_when: Some(\"Checking whether a prior interrupted transfer already committed on the same machine Generation.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"running machine\", detail: Some(\"The target machine must still be running on expected_generation.\") }], example: Some(Object {\"expected_generation\": Number(1), \"expected_sha256\": String(\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"), \"expected_size_bytes\": Number(1024), \"machine\": String(\"local/vm-1\"), \"remote_path\": String(\"dist/app.bin\"), \"transfer_id\": String(\"tx_01TEST\")}), arguments: {\"expected_generation\": \"Machine Generation observed when the transfer started.\", \"expected_sha256\": \"Expected lowercase 64-hex SHA-256 digest.\", \"expected_size_bytes\": \"Expected final file size in bytes.\", \"instance\": \"Optional provider instance ID.\", \"machine\": \"Target machine identifier (provider/name).\", \"remote_path\": \"Guest path relative to the user home.\", \"transfer_id\": \"Identifier of the prior transfer attempt to reconcile.\"} }",
       "effect": "idempotent_write",
       "evidence": false,
@@ -1402,7 +1434,7 @@
       "publishes": ["transfers","operation"],
       "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
       "releases": false,
-      "resource": "Some(Member(\"/machine\"))",
+      "resource": "Some(Machine)",
       "restart_limit": 5,
       "retention": "Full",
       "schedule": "None",
@@ -1413,12 +1445,13 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,
       "compensation": "None",
       "composite": "None",
-      "derivations_ref": "d0",
+      "derivations_ref": "d3",
       "describe": "Describe { summary: \"Stream a verified file upload or download against a running machine and record its metadata receipt.\", use_when: Some(\"Moving files to or from a running machine through its negotiated FileTransfer channel without storing file bytes in SQLite.\"), avoid_when: None, prerequisites: [Prerequisite { name: \"running machine\", detail: Some(\"The target machine must be running with a FileTransfer channel.\") }], example: Some(Object {\"direction\": String(\"upload\"), \"local_path\": String(\"/tmp/app.bin\"), \"machine\": String(\"local/vm-1\"), \"remote_path\": String(\"dist/app.bin\")}), arguments: {\"direction\": \"Transfer direction: upload or download.\", \"instance\": \"Optional provider instance ID.\", \"local_path\": \"Absolute host file path without parent traversal.\", \"machine\": \"Target machine identifier (provider/name).\", \"mode\": \"Optional POSIX permission mode (0o000-0o777).\", \"network_scope\": \"Allowed network boundary: local_only, existing_control_only, or approved_network.\", \"publish_mode\": \"Publication guarantee: replace_file or stage_only.\", \"remote_path\": \"Guest path relative to the user home.\"} }",
       "effect": "idempotent_write",
       "evidence": false,
@@ -1432,7 +1465,7 @@
       "publishes": ["transfers","operation"],
       "recovery": "RecoveryDecl { semantic: 0, histories: [], cannot_perform: None }",
       "releases": false,
-      "resource": "Some(Member(\"/machine\"))",
+      "resource": "Some(Machine)",
       "restart_limit": 5,
       "retention": "Full",
       "schedule": "None",
@@ -1443,6 +1476,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "Some(QualifiedBulkhead { pointer: \"/machine\", instances: {\"bare\": \"bare\", \"fc\": \"fc\", \"firecracker\": \"fc\", \"local\": \"local\", \"plain\": \"plain\", \"test\": \"local\"} })",
       "checkpoint": false,
@@ -1503,6 +1537,7 @@
     },
     {
       "adopts": false,
+      "bind_machine": true,
       "bulk": [],
       "bulkhead": "None",
       "checkpoint": false,

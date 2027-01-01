@@ -121,7 +121,7 @@ pub(crate) fn name(text: &str) -> Result<CapabilityName, RegisterError> {
 #[derive(Debug)]
 pub(crate) struct Family {
     pub(crate) pools: Pools,
-    /// Each configured instance's kind, which qualifies its machines' names.
+    /// Kind aliases for configured instances. A configured ID always takes precedence.
     pub(crate) kinds: BTreeMap<String, String>,
     pub(crate) slot: DaemonSlot,
 }
@@ -140,12 +140,49 @@ impl Family {
             })
     }
 
-    /// A member's machine as the machines View names it: `<kind>/<name>`.
-    pub(crate) fn qualified(&self, instance: &str, name: &str) -> String {
-        match self.kinds.get(instance) {
-            Some(kind) => format!("{kind}/{name}"),
-            None => name.to_owned(),
+    /// Pool members and the machines View must agree, including for two
+    /// configured instances of one kind. Standalone rigs may have no instances.
+    fn qualified(&self, instance: &str, name: &str) -> String {
+        if self.kinds.contains_key(instance) {
+            format!("{instance}/{name}")
+        } else {
+            name.to_owned()
         }
+    }
+
+    /// The pool pins the instance for a new borrow. A qualifier that is
+    /// itself a configured ID must never be treated as another ID's kind.
+    fn member_name(&self, pool: &Pool, member: &str) -> String {
+        match member.split_once('/') {
+            None => self.qualified(&pool.instance, member),
+            Some((prefix, name))
+                if !self.kinds.contains_key(prefix)
+                    && self
+                        .kinds
+                        .get(&pool.instance)
+                        .is_some_and(|kind| kind == prefix) =>
+            {
+                self.qualified(&pool.instance, name)
+            }
+            Some(_) => member.to_owned(),
+        }
+    }
+
+    fn borrow_scope(self: &Arc<Self>) -> sw_kernel_types::DeriveLease {
+        let family = self.clone();
+        sw_kernel_types::DeriveLease(Arc::new(move |args, machines| {
+            let member = args.get("member")?.as_str()?;
+            let pool = args
+                .get("pool")
+                .and_then(Value::as_str)
+                .and_then(|name| family.pools.get(name));
+            Some(match pool {
+                Some(pool) if family.kinds.contains_key(&pool.instance) => {
+                    family.member_name(pool, member)
+                }
+                _ => machines.machine(member),
+            })
+        }))
     }
 
     /// The pools' Operations as the daemon holds them now.
@@ -158,7 +195,7 @@ impl Family {
             .operations_of(capabilities)
             .await
             .map_err(|e| PoolFailure::Operations(e.to_string()))?;
-        Ok(Ledger::of(records.iter().map(Record::of)))
+        Ledger::replay(records.iter().map(Record::of), &self.kinds)
     }
 }
 
@@ -265,10 +302,18 @@ pub fn register(composer: &mut Composer, settings: Settings) -> Result<(), Regis
     };
     composer.capability(complete(declare(borrow, ADAPTER).options(|o| {
         o.timeout = SHORT;
-        o.resource = Some("/member".into());
-        // The member's exclusive sub-Lease under the machine's owner, refused while held: a
-        // run tries another member rather than waiting behind one.
-        o.leases = vec![LeaseDecl::machine(Mode::ExclusiveWrite, "/member", BORROW_TTL).owned()];
+        let scope = family.borrow_scope();
+        o.resource = Some(sw_kernel_types::ResourceAt::Derived(scope.clone()));
+        // Claim the same instance the Decision authorised, even before inventory refreshes.
+        o.leases = vec![
+            LeaseDecl::on(
+                sw_kernel_types::ResourceKind::Resource,
+                Mode::ExclusiveWrite,
+                sw_kernel_types::LeaseOn::Derived(scope),
+                BORROW_TTL,
+            )
+            .owned(),
+        ];
         o.interruptible = true;
     }))?);
 

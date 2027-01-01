@@ -186,7 +186,9 @@ impl Delete {
                 .reconcile_rows(target.instance.as_str(), rows, now);
         for row in &mut reconciled.rows {
             self.instances.enrich_guestd_version(row);
-            self.instances.enrich_machine_context(row);
+            self.instances
+                .enrich_machine_context(&target.instance, row)
+                .ok()?;
         }
         served
             .observe_emulators(
@@ -210,7 +212,7 @@ impl Delete {
         let (instance, served, name) = self
             .instances
             .target(&delete.machine, delete.instance.as_deref())?;
-        let qualified = format!("{}/{}", served.kind, name.name);
+        let qualified = crate::row::canonical_ref(instance.as_str(), &name.name);
         self.instances.check_machine_context_visibility(
             &instance, &name.name, &qualified, context, delegated,
         )?;

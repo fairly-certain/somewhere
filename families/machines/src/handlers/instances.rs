@@ -137,26 +137,21 @@ pub(crate) fn machine_lease_on(instances: &Arc<Instances>) -> sw_kernel_types::L
 
 /// The machine's canonical resource identity for policy Decisions and saved approvals (finding
 /// F44): matches [`machine_lease_on`] so capabilities without an owned machine Lease (such as
-/// `machine.exec.v1` and `machine.service.*`) derive the exact same canonical `<kind>/<name>`
-/// resource scope for `<instance>/<name>`, `<kind>/<name>`, and bare `<name>`.
-pub(crate) fn machine_resource(instances: &Arc<Instances>) -> sw_kernel_types::ResourceAt {
-    sw_kernel_types::ResourceAt::Derived(derive_canonical_machine(instances))
+/// `machine.exec.v1` and `machine.service.*`) derive the exact same canonical
+/// `<instance>/<name>` resource scope for `<instance>/<name>`, `<kind>/<name>`, and bare
+/// `<name>`. The instance, never the kind, is the machine's identity.
+pub(crate) fn machine_resource(o: &mut sw_verb::Options, instances: &Arc<Instances>) {
+    o.bind_machine = Some(crate::resolve::machine_binding(instances));
+    o.resource = Some(sw_kernel_types::ResourceAt::Derived(
+        derive_canonical_machine(instances),
+    ));
 }
 
-fn derive_canonical_machine(instances: &Arc<Instances>) -> sw_kernel_types::DeriveLease {
+pub(crate) fn derive_canonical_machine(instances: &Arc<Instances>) -> sw_kernel_types::DeriveLease {
     let instances = instances.clone();
     sw_kernel_types::DeriveLease(Arc::new(
         move |arguments: &Value, machines: &dyn sw_kernel_types::MachineNames| {
-            let named = arguments
-                .get("machine")
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())?;
-            let viewed = machines.machine(named);
-            if viewed != named {
-                return Some(viewed);
-            }
-            let instance = arguments.get("instance").and_then(Value::as_str);
-            Some(instances.canonical(named, instance).unwrap_or(viewed))
+            instances.machine_scope(arguments, machines)
         },
     ))
 }
@@ -365,18 +360,37 @@ impl Instances {
     }
 
     /// The one name a machine has for its whole life, as the `machines` View's rows name it:
-    /// `<kind>/<name>` on the instance the arguments name (finding F44). A machine being
+    /// `<instance>/<name>` on the instance the arguments name (finding F44). A machine being
     /// created has no row yet, and a bare name kept as written would give it a second
     /// identity, and a second owner, once a read lists it.
     pub(crate) fn canonical(&self, machine: &str, instance: Option<&str>) -> Option<String> {
-        self.target(machine, instance)
-            .ok()
-            .map(|(_, served, name)| format!("{}/{}", served.kind, name.name))
+        let (id, _, name) = self.target(machine, instance).ok()?;
+        Some(crate::row::canonical_ref(id.as_str(), &name.name))
     }
 
-    /// The instance and machine a write names: the `instance` argument, else the one
-    /// instance of the kind the name is qualified with, else the host's own. A name
-    /// qualified with another kind than the instance's is refused.
+    /// Resolve service slots, policy and the machine Lease with the effect's own
+    /// precedence, including an explicit instance paired with a legacy kind alias.
+    pub(crate) fn machine_scope(
+        &self,
+        arguments: &Value,
+        machines: &dyn sw_kernel_types::MachineNames,
+    ) -> Option<String> {
+        let named = arguments
+            .get("machine")?
+            .as_str()
+            .filter(|m| !m.is_empty())?;
+        let instance = arguments.get("instance").and_then(Value::as_str);
+        Some(
+            self.canonical(named, instance)
+                .unwrap_or_else(|| machines.machine(named)),
+        )
+    }
+
+    /// The instance and machine a write names: an explicit `instance` argument routes only to
+    /// that instance; else a qualifier naming an instance's ID routes to it, and one naming a
+    /// kind routes to the instance of that kind that has the machine; else the bare name's one
+    /// owner, and a name no instance lists is the host's own. Two machines answering a name is
+    /// refused with both refs, never resolved to the first: see [`crate::resolve::resolve`].
     pub(crate) fn target(
         &self,
         machine: &str,
@@ -384,48 +398,33 @@ impl Instances {
     ) -> Result<(InstanceId, &Served, MachineName), EffectError> {
         let name = MachineName::parse(machine)
             .map_err(|e| refused(reason::SW_MACHINE_NAME_INVALID, e.to_string()))?;
-        // A qualifier names an instance by its ID, as the scenario files' `apple/int-9313`
-        // does, or by its kind, as a View row's `firecracker/int-7961` does.
-        let by_kind = |kind: &str| {
-            self.by_id
-                .keys()
-                .find(|id| id.as_str() == kind)
-                .or_else(|| {
-                    self.by_id
-                        .iter()
-                        .find(|(_, s)| s.kind.as_str() == kind)
-                        .map(|(id, _)| id)
-                })
-                .map(|id| id.as_str().to_owned())
-        };
-        let instance = match (instance, &name.kind) {
-            (Some(id), _) => Some(id.to_owned()),
-            (None, Some(kind)) => Some(by_kind(kind).ok_or_else(|| {
-                refused(
-                    reason::SW_MACHINE_INSTANCE_UNKNOWN,
-                    format!("this daemon has no {kind} instance for {name}"),
-                )
-            })?),
-            (None, None) => None,
-        };
-        let (id, served) = self.named(instance.as_deref())?;
-        if let Some(kind) = &name.kind
-            && kind != served.kind.as_str()
-            && kind != id.as_str()
-        {
-            return Err(refused(
-                reason::SW_MACHINE_NAME_INVALID,
-                format!(
-                    "{name} names a {kind} machine, and {id} is a {} instance",
-                    served.kind
-                ),
-            ));
-        }
+        let id = self.freshness.with_owners(&name.name, |lists| {
+            crate::resolve::resolve(
+                self.by_id
+                    .iter()
+                    .map(|(id, served)| (id.as_str(), served.kind.as_str())),
+                &name,
+                instance,
+                self.host.as_str(),
+                lists,
+            )
+        })?;
+        let (id, served) = self.named(Some(id))?;
         Ok((id, served, name))
     }
 
     pub(crate) fn clock(&self) -> Arc<dyn sw_compute::Clock> {
         Arc::new(sw_compute::SystemClock)
+    }
+
+    /// Existing durable keys pair the instance ID with a kind/name alias. Keep that
+    /// on-disk spelling when the public machine ref becomes instance/name.
+    pub(crate) fn storage_alias(&self, instance: &InstanceId, machine: &str) -> String {
+        let Some(served) = self.by_id.get(instance) else {
+            return machine.to_owned();
+        };
+        let bare = machine.split_once('/').map_or(machine, |(_, name)| name);
+        format!("{}/{bare}", served.kind)
     }
 
     pub(crate) fn record_guestd_version(
@@ -457,7 +456,10 @@ impl Instances {
             observed_at: Some(self.effective_now().to_string()),
             ..Default::default()
         };
-        let key = crate::guest_versions::GuestVersionsStore::key(instance, qualified_machine);
+        let key = crate::guest_versions::GuestVersionsStore::key(
+            instance,
+            &self.storage_alias(instance, qualified_machine),
+        );
         if let Err(err) = self.guest_versions.merge_upsert(&key, rec) {
             tracing::warn!(instance = %instance, machine = %qualified_machine, error = %err, "failed to persist guestd version");
         }
@@ -469,14 +471,20 @@ impl Instances {
         qualified_machine: &str,
         record: crate::guest_versions::GuestVersionRecord,
     ) {
-        let key = crate::guest_versions::GuestVersionsStore::key(instance, qualified_machine);
+        let key = crate::guest_versions::GuestVersionsStore::key(
+            instance,
+            &self.storage_alias(instance, qualified_machine),
+        );
         if let Err(err) = self.guest_versions.upsert(&key, record) {
             tracing::warn!(instance = %instance, machine = %qualified_machine, error = %err, "failed to persist guest version record");
         }
     }
 
     pub(crate) fn remove_guest_version(&self, instance: &InstanceId, qualified_machine: &str) {
-        let key = crate::guest_versions::GuestVersionsStore::key(instance, qualified_machine);
+        let key = crate::guest_versions::GuestVersionsStore::key(
+            instance,
+            &self.storage_alias(instance, qualified_machine),
+        );
         if let Err(err) = self.guest_versions.remove(&key) {
             tracing::warn!(instance = %instance, machine = %qualified_machine, error = %err, "failed to remove guest version record");
         }
@@ -510,7 +518,7 @@ impl Instances {
     pub(crate) fn enrich_guestd_version(&self, row: &mut MachineRow) {
         let key = crate::guest_versions::GuestVersionsStore::key_str(
             &row.provider_instance,
-            &row.machine,
+            &format!("{}/{}", row.fleet.provider, row.fleet.name),
         );
         let stored = self.guest_versions.get(&key);
         if let Some(rec) = &stored {
@@ -682,7 +690,7 @@ impl Instances {
             .reconcile_rows(id.as_str(), rows, now);
         for row in &mut reconciled.rows {
             self.enrich_guestd_version(row);
-            self.enrich_machine_context(row);
+            self.enrich_machine_context(id, row)?;
         }
         served
             .observe_emulators(
@@ -728,14 +736,16 @@ mod tests {
 
     /// Two instances of one kind: a write that names its instance (as `fleet.converge.v1`'s
     /// `guest.upgrade.v1` does from the selected `machines` row) targets exactly that one, not
-    /// the first instance of the kind its machine name is qualified with.
+    /// the first instance of the kind its machine name is qualified with, and a bare or
+    /// kind-qualified name resolves to the one instance that lists it, or is refused when two
+    /// do.
     #[test]
     fn a_named_instance_is_targeted_exactly_among_two_of_one_kind() {
         let by_id: BTreeMap<InstanceId, Served> = ["fc-a", "fc-b"]
             .into_iter()
             .map(|id| (InstanceId::new(id).expect("id"), served("firecracker")))
             .collect();
-        let instances = Instances::new(
+        let instances = std::sync::Arc::new(Instances::new(
             InstanceId::new("fc-a").expect("id"),
             "local".into(),
             by_id,
@@ -743,17 +753,82 @@ mod tests {
             Arc::new(InventoryFreshness::new(FreshnessHandles::default())),
             &crate::GuestUpgradeOptions::default(),
             None,
-        );
+        ));
+        struct Stale;
+        impl sw_kernel_types::MachineNames for Stale {
+            fn machine(&self, _: &str) -> String {
+                "fc-a/sb".into()
+            }
+        }
+        let slot =
+            crate::service_verbs::slot_lease(&instances, jiff::SignedDuration::from_secs(30));
+        for named in ["sb", "firecracker/sb", "fc-b/sb"] {
+            let args = serde_json::json!({"instance":"fc-b","machine":named,"slot":"web"});
+            assert_eq!(
+                slot.resource_in(&args, &Stale).as_deref(),
+                Some("slot:fc-b/sb#web")
+            );
+        }
         let (id, _, name) = instances
             .target("firecracker/sb", Some("fc-b"))
             .expect("target");
         assert_eq!(id.as_str(), "fc-b");
         assert_eq!(name.name, "sb");
-        let (first, _, _) = instances.target("firecracker/sb", None).expect("target");
         assert_eq!(
-            first.as_str(),
-            "fc-a",
-            "without the instance, the first of the kind is taken"
+            instances
+                .canonical("firecracker/sb", Some("fc-b"))
+                .as_deref(),
+            Some("fc-b/sb"),
+            "the canonical ref names the instance, never the kind"
         );
+        // No instance lists `sb` yet, so a name qualified by a kind two instances share must
+        // name one of them rather than silently take the first.
+        let ambiguous = instances
+            .target("firecracker/sb", None)
+            .map(|(id, _, _)| id)
+            .expect_err("a kind with two instances cannot pick one");
+        assert_eq!(ambiguous.reason.as_str(), "SW_MACHINE_AMBIGUOUS");
+        assert!(ambiguous.message.contains("fc-a/sb"), "{ambiguous:?}");
+        assert!(ambiguous.message.contains("fc-b/sb"), "{ambiguous:?}");
+        // Once one instance lists the name, the kind resolves to it alone.
+        let list = |id| {
+            let row = MachineRow::creating("local", "firecracker", id, "sb");
+            instances
+                .freshness
+                .record_poll(id, &[row], false, &InventoryPage::default(), 1, false);
+        };
+        list("fc-b");
+        let (listed, _, _) = instances.target("firecracker/sb", None).expect("target");
+        assert_eq!(listed.as_str(), "fc-b");
+        assert_eq!(
+            instances.canonical("sb", None).as_deref(),
+            Some("fc-b/sb"),
+            "a bare name resolves to the one instance that lists it"
+        );
+        let now = jiff::Timestamp::UNIX_EPOCH;
+        let activity = sw_compose::OperationActivity {
+            operation: sw_kernel_types::OperationId::from_parts(now, 1),
+            capability: sw_kernel_types::CapabilityName::new(sw_names::MACHINE_DELETE_V1).unwrap(),
+            target_machine: Some("firecracker/sb".into()),
+            phase: sw_compose::ActivityPhase::Begun,
+            at: now,
+        };
+        sw_compose::ActivitySink::on_operation_activity(instances.as_ref(), &activity);
+        assert_eq!(
+            instances
+                .freshness
+                .activity
+                .in_flight_delete_for(activity.operation),
+            Some(("fc-b".to_owned(), "sb".to_owned()))
+        );
+        // A bare name both instances list is refused with both refs.
+        list("fc-a");
+        let both = instances
+            .target("sb", None)
+            .map(|(id, _, _)| id)
+            .expect_err("both instances list it");
+        assert_eq!(both.reason.as_str(), "SW_MACHINE_AMBIGUOUS");
+        assert!(both.message.contains("fc-a/sb"), "{both:?}");
+        assert!(both.message.contains("fc-b/sb"), "{both:?}");
     }
 }

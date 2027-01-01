@@ -520,7 +520,7 @@ pub(crate) fn register(
                 crate::handlers::machine_lease_on(instances),
                 WORKFLOW_TTL,
             )];
-            o.resource = Some(crate::handlers::machine_resource(instances));
+            crate::handlers::machine_resource(o, instances);
             o.timeout = COMPOSE_TIMEOUT;
             o.composite = Some(Composite {
                 plan: Arc::new(move |arguments: &Value, dispatched: &[Dispatched]| {
@@ -591,6 +591,7 @@ pub(crate) fn register(
         sw_verb::declare(delete, host.as_str())
             .options(|o| {
                 o.leases = vec![crate::handlers::machine_lease(instances, DELETE_TIMEOUT).owned()];
+                o.bind_machine = Some(crate::resolve::machine_binding(instances));
                 o.resource = Some("/machine".into());
                 // A delete ends the machine: once it succeeds, the machine's owner releases
                 // it (O5).

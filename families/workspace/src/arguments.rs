@@ -121,25 +121,19 @@ impl Request {
         set
     }
 
-    /// The machine as written, qualified by the instance argument when it names none.
-    pub(crate) fn machine(&self) -> String {
-        match (&self.instance, self.machine.contains('/')) {
-            (Some(instance), false) => format!("{instance}/{}", self.machine),
-            _ => self.machine.clone(),
-        }
-    }
-
-    /// `ws:<machine>#<repositories>`, the machine as `names` names it; `ws:<machine>#~/<root>`
-    /// for a root, as a patch under it names its workspace.
-    pub(crate) fn workspace(&self, names: &dyn MachineNames) -> String {
+    /// The workspace identity on the same resolved machine as the effect, for Lease and
+    /// policy derivation.
+    pub(crate) fn workspace_on(
+        &self,
+        names: &dyn MachineNames,
+        instances: &crate::Instances,
+    ) -> Option<String> {
         if self.root.is_some() || self.repository.is_empty() {
-            return self.scope().workspace(names);
+            return self.scope().workspace_on(names, instances);
         }
-        format!(
-            "ws:{}#{}",
-            names.machine(&self.machine()),
-            self.set().join(",")
-        )
+        let machine =
+            crate::resolve::machine(instances, &self.machine, self.instance.as_deref(), names)?;
+        Some(format!("ws:{machine}#{}", self.set().join(",")))
     }
 }
 
@@ -321,14 +315,21 @@ mod tests {
     #[test]
     fn a_revert_names_the_repository_or_the_root_and_the_lease_follows() {
         use sw_kernel_types::AsWritten;
+        let empty = crate::resolve::instances(&[], None);
         let rooted = Request::of(&serde_json::json!({"machine": "int-1", "instance": "local",
             "root": "~/work/x", "operation": "op"}))
         .expect("a root alone reads");
         assert_eq!(rooted.label(), "~/work/x");
-        assert_eq!(rooted.workspace(&AsWritten), "ws:local/int-1#~/work/x");
+        assert_eq!(
+            rooted.workspace_on(&AsWritten, &empty).expect("workspace"),
+            "ws:local/int-1#~/work/x"
+        );
         let home = Request::of(&serde_json::json!({"machine": "int-1", "root": "~"}))
             .expect("the home reads");
-        assert_eq!(home.workspace(&AsWritten), "ws:int-1#~");
+        assert_eq!(
+            home.workspace_on(&AsWritten, &empty).expect("workspace"),
+            "ws:int-1#~"
+        );
         let both = Request::of(&serde_json::json!({"machine": "int-1", "repository": "app",
             "root": "work"}));
         assert!(both.is_err_and(|e| e.contains("not both")));
@@ -340,7 +341,12 @@ mod tests {
         }))
         .expect("revert without repository or root defaults to home scope");
         assert_eq!(revert_home.label(), "~");
-        assert_eq!(revert_home.workspace(&AsWritten), "ws:fake/int-9313#~");
+        assert_eq!(
+            revert_home
+                .workspace_on(&AsWritten, &empty)
+                .expect("workspace"),
+            "ws:fake/int-9313#~"
+        );
         assert_eq!(
             revert_home.scope().dir().expect("dir"),
             sw_compute::RunDir::Home
@@ -349,6 +355,9 @@ mod tests {
         assert!(outside.is_err(), "an absolute root is refused");
         let repo = Request::of(&serde_json::json!({"machine": "int-1", "repository": "app"}))
             .expect("a repository reads");
-        assert_eq!(repo.workspace(&AsWritten), "ws:int-1#app");
+        assert_eq!(
+            repo.workspace_on(&AsWritten, &empty).expect("workspace"),
+            "ws:int-1#app"
+        );
     }
 }

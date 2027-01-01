@@ -112,13 +112,16 @@ pub(crate) fn state_str(s: TransferState) -> String {
     }
 }
 
+/// The transport tier a capability set can actually carry.
+///
+/// A bundle reached over BP2 stdio advertises `binary_stream: false`: its bytes ride base64
+/// exec chunks, so it is a [`TransferRouteKind::BoundedExec`] route and never a local or
+/// broker binary stream, whatever its network scope says.
 pub(crate) fn route_kind_for_caps(caps: &TransferCapabilities) -> TransferRouteKind {
-    if caps.network_scope == NetworkScope::LocalOnly && caps.binary_stream {
-        TransferRouteKind::LocalBinary
-    } else if caps.binary_stream {
-        TransferRouteKind::BrokerStream
-    } else {
-        TransferRouteKind::BoundedExec
+    match (caps.binary_stream, caps.network_scope) {
+        (false, _) => TransferRouteKind::BoundedExec,
+        (true, NetworkScope::LocalOnly) => TransferRouteKind::LocalBinary,
+        (true, _) => TransferRouteKind::BrokerStream,
     }
 }
 
@@ -240,6 +243,13 @@ pub(crate) fn negotiate_for_caps(
         )
         .into());
     }
+    if caps.max_request_bytes == 0 || caps.max_response_bytes == 0 || caps.max_parallel == 0 {
+        return Err(refused(
+            compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
+            "the transfer adapter advertised a zero byte or parallelism limit".into(),
+        )
+        .into());
+    }
     let candidate = TransferRouteCandidate {
         kind: route_kind_for_caps(caps),
         capabilities: caps.clone(),
@@ -316,13 +326,13 @@ impl Verb for TransferPlan {
                 format!("instance {id} does not support file transfer"),
             )
         })?;
-        let caps = ft.capabilities();
+        let caps = ft.configured_capabilities().await?;
         let (selected, rejected_routes) = negotiate_for_caps(&caps, direction, publish, scope)?;
         let qualified = format!("{id}/{}", name.name);
         let chunk_bytes = caps
             .max_request_bytes
             .min(caps.max_response_bytes)
-            .clamp(4096, sw_compute::MAX_TRANSFER_CHUNK_BYTES);
+            .min(sw_compute::MAX_TRANSFER_CHUNK_BYTES);
         let out = TransferPlanOutput {
             machine: qualified,
             instance: id.to_string(),
@@ -412,7 +422,7 @@ impl Verb for TransferResume {
             && st.kind == Some(TransferEntryKind::Regular)
             && st.size == input.expected_size_bytes
             && st.sha256.as_deref() == Some(expected_sha.as_str());
-        let caps = ft.capabilities();
+        let caps = ft.configured_capabilities().await?;
         let row = TransferRow {
             transfer_id: input.transfer_id,
             machine: qualified.clone(),
@@ -508,6 +518,8 @@ pub(crate) fn register(
     instances: &Arc<Instances>,
 ) -> Result<(), RegisterError> {
     let host = instances.host.as_str();
+    let resource =
+        sw_kernel_types::ResourceAt::Machine(crate::handlers::derive_canonical_machine(instances));
     composer.capability(complete(
         declare(
             TransferPlan {
@@ -517,7 +529,8 @@ pub(crate) fn register(
         )
         .options(|o| {
             o.timeout = PLAN_TIMEOUT;
-            o.resource = Some("/machine".into());
+            o.bind_machine = Some(crate::resolve::machine_binding(instances));
+            o.resource = Some(resource.clone());
         }),
     )?);
     composer.capability(complete(
@@ -529,7 +542,8 @@ pub(crate) fn register(
         )
         .options(|o| {
             o.timeout = TRANSFER_TIMEOUT;
-            o.resource = Some("/machine".into());
+            o.bind_machine = Some(crate::resolve::machine_binding(instances));
+            o.resource = Some(resource.clone());
             o.publishes = vec![TRANSFERS_VIEW.into(), "operation".into()];
         }),
     )?);
@@ -542,10 +556,206 @@ pub(crate) fn register(
         )
         .options(|o| {
             o.timeout = PLAN_TIMEOUT;
-            o.resource = Some("/machine".into());
+            o.bind_machine = Some(crate::resolve::machine_binding(instances));
+            o.resource = Some(resource);
             o.publishes = vec![TRANSFERS_VIEW.into(), "operation".into()];
         }),
     )?);
     composer.fold(transfers_view()?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::ProptestConfig;
+    use proptest::prelude::*;
+    use sw_kernel_types::{EffectError, Reason};
+
+    use super::*;
+
+    fn scopes() -> [NetworkScope; 3] {
+        [
+            NetworkScope::LocalOnly,
+            NetworkScope::ExistingControlOnly,
+            NetworkScope::ApprovedNetwork,
+        ]
+    }
+
+    fn arb_scope() -> impl Strategy<Value = NetworkScope> {
+        prop::sample::select(scopes().to_vec())
+    }
+
+    fn arb_direction() -> impl Strategy<Value = TransferDirection> {
+        prop::sample::select(vec![TransferDirection::Upload, TransferDirection::Download])
+    }
+
+    fn arb_publish() -> impl Strategy<Value = PublishMode> {
+        prop::sample::select(vec![
+            PublishMode::ReplaceFile,
+            PublishMode::ReplaceTree,
+            PublishMode::OverlayTree,
+            PublishMode::StageOnly,
+        ])
+    }
+
+    /// Capability sets spanning every combination the route decision reads.
+    fn arb_caps() -> impl Strategy<Value = TransferCapabilities> {
+        (
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+            arb_scope(),
+            0u8..16,
+        )
+            .prop_map(
+                |(read, write, atomic, staging, binary, durable, scope, limit)| {
+                    let mut caps = TransferCapabilities::bounded_exec_baseline(2);
+                    caps.read_range = read;
+                    caps.write_range = write;
+                    caps.atomic_file_replace = atomic;
+                    caps.staging = staging;
+                    caps.binary_stream = binary;
+                    caps.durable_resume = durable;
+                    caps.network_scope = scope;
+                    match limit {
+                        0 => caps.max_request_bytes = 0,
+                        1 => caps.max_response_bytes = 0,
+                        2 => caps.max_parallel = 0,
+                        3 => caps.max_request_bytes = 1,
+                        4 => caps.max_response_bytes = 1,
+                        _ => {}
+                    }
+                    caps
+                },
+            )
+    }
+
+    /// The answer `machine.transfer.plan.v1` owes, written from its contract alone: no trees,
+    /// a route inside the requested network scope, a direction the route moves bytes in, the
+    /// publication guarantee the mode needs, and the tier the capability set can carry.
+    fn oracle(
+        caps: &TransferCapabilities,
+        direction: TransferDirection,
+        publish: PublishMode,
+        requested: NetworkScope,
+    ) -> Result<TransferRouteKind, Reason> {
+        let unsupported = || compute_transfer::reason::SW_TRANSFER_UNSUPPORTED;
+        if matches!(publish, PublishMode::ReplaceTree | PublishMode::OverlayTree)
+            || caps.max_request_bytes.min(caps.max_response_bytes) == 0
+            || caps.max_parallel == 0
+        {
+            return Err(unsupported());
+        }
+        let allowed = match requested {
+            NetworkScope::LocalOnly => caps.network_scope == NetworkScope::LocalOnly,
+            NetworkScope::ExistingControlOnly => {
+                caps.network_scope != NetworkScope::ApprovedNetwork
+            }
+            NetworkScope::ApprovedNetwork => true,
+        };
+        if !allowed {
+            return Err(compute_transfer::reason::SW_TRANSFER_NETWORK_FORBIDDEN);
+        }
+        let moves = match direction {
+            TransferDirection::Upload => caps.write_range,
+            TransferDirection::Download => caps.read_range,
+        };
+        if !moves {
+            return Err(unsupported());
+        }
+        let publishes = match publish {
+            // A download publishes on this host by atomic rename, so only an upload needs the
+            // remote machine to promise an atomic file replace.
+            PublishMode::ReplaceFile => match direction {
+                TransferDirection::Upload => caps.atomic_file_replace,
+                TransferDirection::Download => caps.read_range,
+            },
+            PublishMode::StageOnly => caps.staging,
+            PublishMode::ReplaceTree | PublishMode::OverlayTree => false,
+        };
+        if !publishes {
+            return Err(unsupported());
+        }
+        Ok(oracle_kind(caps))
+    }
+
+    /// The tier a capability set can carry, as the transport contract states it: a stream is
+    /// a binary stream only where the caps advertise one, and a host-local one only within
+    /// `LocalOnly`; everything else is the bounded exec fallback.
+    fn oracle_kind(caps: &TransferCapabilities) -> TransferRouteKind {
+        if !caps.binary_stream {
+            TransferRouteKind::BoundedExec
+        } else if caps.network_scope == NetworkScope::LocalOnly {
+            TransferRouteKind::LocalBinary
+        } else {
+            TransferRouteKind::BrokerStream
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        /// The tier and the negotiation must agree with the contract oracle over every
+        /// capability set and every request, so a stdio bundle is never labelled a binary
+        /// stream and a non-atomic route is never accepted for `replace_file`.
+        #[test]
+        fn route_kind_and_negotiation_match_the_contract_oracle(
+            caps in arb_caps(),
+            direction in arb_direction(),
+            publish in arb_publish(),
+            requested in arb_scope(),
+        ) {
+            prop_assert_eq!(route_kind_for_caps(&caps), oracle_kind(&caps));
+            let got: Result<TransferRouteKind, Reason> =
+                negotiate_for_caps(&caps, direction, publish, requested)
+                    .map(|(kind, _rejected)| kind)
+                    .map_err(|failure| EffectError::from(failure).reason);
+            prop_assert_eq!(
+                got,
+                oracle(&caps, direction, publish, requested),
+                "caps = {:?}, direction = {:?}, publish = {:?}, requested = {:?}",
+                caps,
+                direction,
+                publish,
+                requested
+            );
+        }
+    }
+
+    #[test]
+    fn stdio_uses_bounded_exec_and_refuses_non_atomic_replace() {
+        let mut caps = TransferCapabilities::bounded_exec_baseline(1);
+        caps.binary_stream = false;
+        caps.network_scope = NetworkScope::ExistingControlOnly;
+        assert_eq!(route_kind_for_caps(&caps), TransferRouteKind::BoundedExec);
+
+        let (kind, rejected) = negotiate_for_caps(
+            &caps,
+            TransferDirection::Upload,
+            PublishMode::ReplaceFile,
+            NetworkScope::ExistingControlOnly,
+        )
+        .expect("an atomic stdio bundle negotiates a replace_file upload");
+        assert_eq!(kind, TransferRouteKind::BoundedExec);
+        assert!(rejected.is_empty());
+
+        // The same upload on a bundle that cannot replace atomically must be refused, never
+        // routed to a tier that would publish in place.
+        caps.atomic_file_replace = false;
+        let failure = negotiate_for_caps(
+            &caps,
+            TransferDirection::Upload,
+            PublishMode::ReplaceFile,
+            NetworkScope::ExistingControlOnly,
+        )
+        .expect_err("a non-atomic bundle must refuse a replace_file upload");
+        let error: EffectError = failure.into();
+        assert_eq!(
+            error.reason,
+            compute_transfer::reason::SW_TRANSFER_UNSUPPORTED
+        );
+    }
 }

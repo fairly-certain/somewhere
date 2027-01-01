@@ -145,30 +145,24 @@ impl Scope {
         }
     }
 
-    /// The machine as written, qualified by the instance argument when it names none.
-    fn machine(&self) -> String {
-        match (&self.instance, self.machine.contains('/')) {
-            (Some(instance), false) => format!("{instance}/{}", self.machine),
-            _ => self.machine.clone(),
-        }
-    }
-
-    /// The workspace the scope is: `ws:<machine>#<repositories>` for a repository, as an
-    /// edit names it, so a patch and an edit of one checkout share its writer Lease, and
-    /// `ws:<machine>#~/<root>` for a directory under the home. The repositories are one
-    /// canonical set, sorted with no repeats, whichever member names each and however it is
-    /// spelled, so two writers of one checkout derive one Lease and take turns.
-    pub(crate) fn workspace(&self, names: &dyn MachineNames) -> String {
-        let machine = names.machine(&self.machine());
+    /// The workspace identity on the same resolved machine as the effect, for Lease
+    /// derivation.
+    pub(crate) fn workspace_on(
+        &self,
+        names: &dyn MachineNames,
+        instances: &crate::Instances,
+    ) -> Option<String> {
+        let machine =
+            crate::resolve::machine(instances, &self.machine, self.instance.as_deref(), names)?;
         match self.checkout() {
             Some(repository) => {
                 let mut set: Vec<String> = self.repositories.iter().map(|r| spelled(r)).collect();
                 set.push(repository);
                 set.sort();
                 set.dedup();
-                format!("ws:{machine}#{}", set.join(","))
+                Some(format!("ws:{machine}#{}", set.join(",")))
             }
-            None => format!("ws:{machine}#{}", self.label()),
+            None => Some(format!("ws:{machine}#{}", self.label())),
         }
     }
 }
@@ -198,7 +192,8 @@ struct Leased {
 /// The workspace's writer Lease, derived from the arguments, waiting for a held one. `always`
 /// takes it for every call, as a patch does; otherwise only for a call that asks for
 /// `exclusive_write` (a run) or `write` (an eval script).
-fn writer_lease(always: bool) -> LeaseDecl {
+fn writer_lease(always: bool, instances: &Instances) -> LeaseDecl {
+    let instances = instances.clone();
     LeaseDecl::on(
         ResourceKind::Workspace,
         LeaseMode::ExclusiveWrite,
@@ -206,7 +201,8 @@ fn writer_lease(always: bool) -> LeaseDecl {
             let leased: Leased = serde_json::from_value(arguments.clone()).ok()?;
             leased.scope.dir().ok()?;
             (always || leased.exclusive_write || leased.write)
-                .then(|| leased.scope.workspace(names))
+                .then(|| leased.scope.workspace_on(names, &instances))
+                .flatten()
         }))),
         LEASE,
     )
@@ -295,8 +291,12 @@ fn at_rest(machine: &str, state: &MachineState) -> WorkspaceFailure {
 /// Derives the kernel Decision resource for `workspace.run.v1`:
 /// - When `secrets` is non-empty, derives `secret:<sorted-bindings>` so a saved approval on
 ///   `/machine` never bypasses approval for consuming secret bindings.
-/// - Otherwise returns the canonical machine name (matching `Some("/machine".into())`).
-fn run_decision_resource(arguments: &Value, names: &dyn MachineNames) -> Option<String> {
+/// - Otherwise returns the canonical machine name.
+fn run_decision_resource(
+    instances: &Instances,
+    arguments: &Value,
+    names: &dyn MachineNames,
+) -> Option<String> {
     if let Some(obj) = arguments.get("secrets").and_then(Value::as_object)
         && !obj.is_empty()
     {
@@ -312,11 +312,7 @@ fn run_decision_resource(arguments: &Value, names: &dyn MachineNames) -> Option<
             return Some(format!("secret:{}", bindings.join("+")));
         }
     }
-    arguments
-        .get("machine")
-        .and_then(Value::as_str)
-        .filter(|m| !m.trim().is_empty())
-        .map(|m| names.machine(m))
+    crate::resolve::decision(instances, arguments, names)
 }
 
 /// Registers the file verbs on `host`.
@@ -328,8 +324,9 @@ pub(crate) fn register(
 ) -> Result<(), RegisterError> {
     let selectors = instances.selectors();
     let reads = |o: &mut Options| {
+        o.bind_machine = Some(instances.binding());
         o.admits = Some(selectors.clone());
-        o.resource = Some("/machine".into());
+        o.resource = Some(crate::resolve::resource(instances));
         o.timeout = READ_TIMEOUT + SignedDuration::from_secs(5);
     };
     let read = Read {
@@ -356,9 +353,10 @@ pub(crate) fn register(
         instances: instances.clone(),
     };
     composer.capability(complete(declare(patch, host).options(|o| {
+        o.bind_machine = Some(instances.binding());
         o.admits = Some(selectors.clone());
-        o.leases = vec![writer_lease(true)];
-        o.resource = Some("/machine".into());
+        o.leases = vec![writer_lease(true, instances)];
+        o.resource = Some(crate::resolve::resource(instances));
         o.timeout = PATCH_TIMEOUT + SignedDuration::from_mins(6);
     }))?);
     let run = Run {
@@ -366,10 +364,12 @@ pub(crate) fn register(
         secrets,
     };
     composer.capability(complete(declare(run, host).options(|o| {
+        o.bind_machine = Some(instances.binding());
         o.admits = Some(selectors.clone());
-        o.leases = vec![writer_lease(false)];
+        o.leases = vec![writer_lease(false, instances)];
+        let decision_instances = instances.clone();
         o.resource = Some(ResourceAt::Derived(DeriveLease(Arc::new(
-            run_decision_resource,
+            move |arguments, names| run_decision_resource(&decision_instances, arguments, names),
         ))));
         o.timeout = crate::COMMAND_TIMEOUT + SignedDuration::from_mins(5);
     }))?);
@@ -377,9 +377,10 @@ pub(crate) fn register(
         instances: instances.clone(),
     };
     composer.capability(complete(declare(eval, host).options(|o| {
+        o.bind_machine = Some(instances.binding());
         o.admits = Some(selectors.clone());
-        o.leases = vec![writer_lease(false)];
-        o.resource = Some("/machine".into());
+        o.leases = vec![writer_lease(false, instances)];
+        o.resource = Some(crate::resolve::resource(instances));
         o.timeout = SignedDuration::from_mins(3);
     }))?);
     Ok(())
@@ -387,9 +388,22 @@ pub(crate) fn register(
 
 #[cfg(test)]
 mod tests {
-    use sw_kernel_types::AsWritten;
+    use sw_kernel_types::{AsWritten, MachineNames};
 
     use super::*;
+
+    fn world() -> Instances {
+        crate::resolve::instances(
+            &[
+                ("local", "test"),
+                ("boat", "boat"),
+                ("boat-android-emu", "boat"),
+                ("fc-a", "firecracker"),
+                ("fc-b", "firecracker"),
+            ],
+            Some("local"),
+        )
+    }
 
     fn scope(repository: Option<&str>, root: Option<&str>) -> Scope {
         Scope {
@@ -408,11 +422,17 @@ mod tests {
             r.dir().ok(),
             Some(RunDir::UnderHome(GuestPath::new("stack/app").unwrap()))
         );
-        assert_eq!(r.workspace(&AsWritten), "ws:local/int-1#app,web");
+        assert_eq!(
+            r.workspace_on(&AsWritten, &world()).expect("scope"),
+            "ws:local/int-1#app,web"
+        );
         assert_eq!(r.label(), "app");
         let home = scope(None, Some("~"));
         assert_eq!(home.dir().ok(), Some(RunDir::Home));
-        assert_eq!(home.workspace(&AsWritten), "ws:local/int-1#~");
+        assert_eq!(
+            home.workspace_on(&AsWritten, &world()).expect("scope"),
+            "ws:local/int-1#~"
+        );
         let under = scope(None, Some("~/work/x/"));
         assert_eq!(
             under.dir().ok(),
@@ -431,7 +451,8 @@ mod tests {
 
     #[test]
     fn every_spelling_of_one_checkout_derives_one_writer_lease() {
-        let patch = writer_lease(true);
+        let instances = world();
+        let patch = writer_lease(true, &instances);
         let lease = |args: serde_json::Value| patch.resource_in(&args, &AsWritten);
         let edits = serde_json::json!([]);
         let by_repository = lease(serde_json::json!({"machine": "local/int-1",
@@ -444,7 +465,7 @@ mod tests {
                 "{root}"
             );
             // H4: workspace.sync.v1 derives the exact same writer Lease as workspace.patch.v1.
-            let sync = crate::sync_verbs::sync_writer_lease();
+            let sync = crate::sync_verbs::sync_writer_lease(&instances);
             assert_eq!(
                 sync.resource_in(
                     &serde_json::json!({"machine": "local/int-1", "guest_root": root}),
@@ -495,14 +516,15 @@ mod tests {
 
     #[test]
     fn the_writer_lease_is_the_edit_workspace_and_optional_for_a_run() {
+        let instances = world();
         let args = serde_json::json!({"machine": "int-1", "instance": "local",
             "repository": "app", "repositories": ["web"], "edits": []});
-        let patch = writer_lease(true);
+        let patch = writer_lease(true, &instances);
         assert_eq!(
             patch.resource_in(&args, &AsWritten).as_deref(),
             Some("ws:local/int-1#app,web")
         );
-        let run = writer_lease(false);
+        let run = writer_lease(false, &instances);
         assert_eq!(run.resource_in(&args, &AsWritten), None);
         let mut asked = args.clone();
         asked["exclusive_write"] = serde_json::json!(true);
@@ -520,9 +542,10 @@ mod tests {
 
     #[test]
     fn workspace_run_derives_secret_resource_only_when_secrets_are_requested() {
+        let instances = world();
         let plain = serde_json::json!({"machine": "local/int-1", "command": ["echo", "ok"]});
         assert_eq!(
-            run_decision_resource(&plain, &AsWritten).as_deref(),
+            run_decision_resource(&instances, &plain, &AsWritten).as_deref(),
             Some("local/int-1")
         );
         let with_secrets = serde_json::json!({
@@ -531,8 +554,49 @@ mod tests {
             "secrets": { "B": "z-token", "A": "a-otp" }
         });
         assert_eq!(
-            run_decision_resource(&with_secrets, &AsWritten).as_deref(),
+            run_decision_resource(&instances, &with_secrets, &AsWritten).as_deref(),
             Some("secret:a-otp+z-token")
+        );
+    }
+
+    #[test]
+    fn explicit_instance_and_legacy_kind_derive_on_the_effect_machine_not_the_view() {
+        struct Contradictory;
+        impl MachineNames for Contradictory {
+            fn machine(&self, _: &str) -> String {
+                "wrong/name".into()
+            }
+        }
+        let instances = world();
+        let args = serde_json::json!({"machine": "boat/dup",
+            "instance": "boat-android-emu", "repository": "app", "edits": []});
+        assert_eq!(
+            writer_lease(true, &instances)
+                .resource_in(&args, &Contradictory)
+                .as_deref(),
+            Some("ws:boat-android-emu/dup#app")
+        );
+        assert_eq!(
+            run_decision_resource(&instances, &args, &Contradictory).as_deref(),
+            Some("boat-android-emu/dup")
+        );
+        let mut secret = args.clone();
+        secret["secrets"] = serde_json::json!({"TOKEN": "z-token"});
+        assert_eq!(
+            run_decision_resource(&instances, &secret, &Contradictory).as_deref(),
+            Some("secret:z-token"),
+            "secret policy stays ahead of the machine resource"
+        );
+    }
+
+    #[test]
+    fn ambiguous_kind_derives_no_writer_lease() {
+        let instances = world();
+        let args = serde_json::json!({"machine": "firecracker/dup", "repository": "app",
+            "edits": []});
+        assert_eq!(
+            writer_lease(true, &instances).resource_in(&args, &AsWritten),
+            None
         );
     }
 }

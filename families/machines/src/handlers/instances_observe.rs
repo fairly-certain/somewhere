@@ -116,7 +116,7 @@ impl Instances {
             );
             for row in &mut reconciled.rows {
                 self.enrich_guestd_version(row);
-                self.enrich_machine_context(row);
+                self.enrich_machine_context(id, row)?;
             }
             // A provider ETag says nothing about files inside the machines or on the host.
             let provider_rows = reconciled.rows.len();

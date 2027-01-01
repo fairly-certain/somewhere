@@ -141,9 +141,9 @@ impl Verb for TransferRun {
                 format!("instance {id} does not support file transfer"),
             )
         })?;
-        let caps = ft.capabilities();
-        let (route_kind, _) = negotiate_for_caps(&caps, direction, publish, scope)?;
         let op = OperationContext::of(&call, None);
+        let caps = ft.configured_capabilities().await?;
+        let (route_kind, _) = negotiate_for_caps(&caps, direction, publish, scope)?;
         let generation = observe_running_generation(served, &id, &name.name, &op).await?;
         let transfer_id = format!(
             "tx_{}",
@@ -267,7 +267,7 @@ async fn run_upload(
     }
     let raw_mode = requested_mode.unwrap_or_else(|| fstat.permissions().mode() & 0o777);
     let final_mode = validate_transfer_mode(raw_mode, &name.name)?;
-    let chunk_cap = (max_request_bytes as usize).clamp(4096, MAX_TRANSFER_CHUNK_BYTES as usize);
+    let chunk_cap = max_request_bytes.min(MAX_TRANSFER_CHUNK_BYTES) as usize;
     let parallel = usize::from(max_parallel).clamp(1, 8);
     let stage_id = format!("tx_{}", &sha256_hex(transfer_id.as_bytes())[..16]);
     // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
@@ -457,7 +457,7 @@ async fn run_download(
                 format!("create local stage file: {e}"),
             )
         })?;
-    let step = max_response_bytes.clamp(4096, MAX_TRANSFER_CHUNK_BYTES);
+    let step = max_response_bytes.min(MAX_TRANSFER_CHUNK_BYTES);
     let dl_res = download_file_streaming(ft, op, &name.name, clean_remote, step, |chunk| {
         stage_file
             .write_all(chunk)

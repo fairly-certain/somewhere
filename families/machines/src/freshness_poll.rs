@@ -124,6 +124,25 @@ impl InventoryFreshness {
             .and_then(|s| s.etag.clone())
     }
 
+    /// Consult one coherent snapshot across providers. Discarded observations and rows
+    /// suppressed by deletion tombstones must never be able to redirect a write.
+    pub(crate) fn with_owners<T>(
+        &self,
+        name: &str,
+        resolve: impl FnOnce(&dyn Fn(&str) -> bool) -> T,
+    ) -> T {
+        let map = lock(&self.instances);
+        resolve(&|instance| {
+            map.get(instance)
+                .and_then(|state| state.last_rows.as_ref())
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row.fleet.name == name && !self.tombstones.matches_active_row(instance, row)
+                    })
+                })
+        })
+    }
+
     pub fn last_rows(&self, instance: &str) -> Option<Vec<MachineRow>> {
         lock(&self.instances)
             .get(instance)
@@ -455,13 +474,24 @@ mod tests {
     use crate::freshness::{FreshnessHandles, InventoryFlightKey, PollRegime};
 
     fn sample_row(name: &str, state: MachineState) -> MachineRow {
-        let id = InstanceId::new("boat").expect("id");
+        sample_row_for("boat", "boat", name, None, 1, state)
+    }
+
+    fn sample_row_for(
+        instance: &str,
+        kind: &str,
+        name: &str,
+        external_id: Option<&str>,
+        generation: u64,
+        state: MachineState,
+    ) -> MachineRow {
+        let id = InstanceId::new(instance).expect("id");
         let res = Resource {
             id: ResourceId(format!("sb-{name}")),
             name: name.to_owned(),
             state,
-            generation: ResourceGeneration(1),
-            external_id: None,
+            generation: ResourceGeneration(generation),
+            external_id: external_id.map(str::to_owned),
             platform: sw_compute::Platform {
                 os: "linux".into(),
                 arch: "amd64".into(),
@@ -474,7 +504,7 @@ mod tests {
             channel: None,
             metadata: BTreeMap::new(),
         };
-        MachineRow::of("host", "boat", &id, &res)
+        MachineRow::of("host", kind, &id, &res)
     }
 
     #[test]
@@ -548,6 +578,148 @@ mod tests {
         let key_new =
             InventoryFlightKey::of_generation("fresh", 1, &sw_compute::InventoryQuery::default());
         assert_ne!(key_old, key_new);
+    }
+
+    #[test]
+    fn deletion_between_polls_stops_routing_bare_and_kind_names_to_stale_row() {
+        let freshness = InventoryFreshness::new(FreshnessHandles::new());
+        let page = InventoryPage::default();
+        let boat_row = sample_row_for(
+            "boat",
+            "firecracker",
+            "dev",
+            Some("ext-dev"),
+            1,
+            MachineState::Running,
+        );
+        let sibling_row = sample_row_for(
+            "sibling",
+            "firecracker",
+            "dev",
+            Some("ext-dev"),
+            1,
+            MachineState::Running,
+        );
+        let sibling_other = sample_row_for(
+            "sibling",
+            "firecracker",
+            "other",
+            Some("ext-other"),
+            1,
+            MachineState::Running,
+        );
+        freshness.record_poll(
+            "boat",
+            std::slice::from_ref(&boat_row),
+            false,
+            &page,
+            1,
+            false,
+        );
+        freshness.record_poll(
+            "sibling",
+            &[sibling_row, sibling_other],
+            false,
+            &page,
+            2,
+            false,
+        );
+
+        let providers = [
+            ("boat", "firecracker"),
+            ("sibling", "firecracker"),
+            ("local", "boat"),
+        ];
+        let route = |machine: &str, explicit: Option<&str>| {
+            let name = crate::row::MachineName::parse(machine).expect("name");
+            freshness
+                .with_owners(&name.name, |lists| {
+                    crate::resolve::resolve(providers.into_iter(), &name, explicit, "local", lists)
+                        .map(str::to_owned)
+                })
+                .expect("route")
+        };
+        assert!(freshness.with_owners("dev", |lists| lists("boat")));
+        assert!(freshness.with_owners("dev", |lists| lists("sibling")));
+        assert_eq!(route("boat/dev", None), "boat");
+        assert_eq!(route("boat/dev", Some("boat")), "boat");
+
+        // Deletion succeeds and records a tombstone before any new poll commits rows.
+        let deleted_at: jiff::Timestamp = "2026-12-27T10:00:00Z".parse().expect("ts");
+        freshness.tombstones.record_deleted_incarnation(
+            "boat",
+            "dev",
+            &["sb-dev", "ext-dev"],
+            Some("ext-dev"),
+            Some(1),
+            deleted_at,
+        );
+
+        // Bare and kind-qualified names route to the live sibling; exact instance routing is
+        // independent of inventory and still names the deleted instance.
+        assert_eq!(route("dev", None), "sibling");
+        assert_eq!(route("firecracker/dev", None), "sibling");
+        assert_eq!(route("boat/dev", None), "boat");
+        assert_eq!(route("boat/dev", Some("boat")), "boat");
+        assert!(!freshness.with_owners("dev", |lists| lists("boat")));
+        assert!(freshness.with_owners("dev", |lists| lists("sibling")));
+        assert!(freshness.with_owners("other", |lists| lists("sibling")));
+
+        // Grace expiry with no fresh observation does not revive the stale committed row.
+        let long_after = deleted_at + jiff::SignedDuration::from_secs(3600);
+        assert!(
+            !freshness
+                .tombstones
+                .is_suppressed("boat", "dev", long_after)
+        );
+        assert_eq!(route("dev", None), "sibling");
+
+        // A fresh observation past grace clears the tombstone and restores provider truth.
+        let reconciled = freshness
+            .tombstones
+            .reconcile_rows("boat", vec![boat_row], long_after);
+        assert_eq!(reconciled.rows.len(), 1);
+        assert_eq!(reconciled.resurrected.len(), 1);
+        freshness.record_poll(
+            "boat",
+            &reconciled.rows,
+            false,
+            &page,
+            reconciled.rows.len(),
+            true,
+        );
+        assert!(freshness.with_owners("dev", |lists| lists("boat")));
+        assert_eq!(route("boat/dev", Some("boat")), "boat");
+    }
+
+    #[test]
+    fn next_incarnation_is_not_suppressed_by_an_active_tombstone() {
+        let freshness = InventoryFreshness::new(FreshnessHandles::new());
+        let page = InventoryPage::default();
+        let deleted_at: jiff::Timestamp = "2026-12-27T10:00:00Z".parse().expect("ts");
+        freshness.tombstones.record_deleted_incarnation(
+            "boat",
+            "dev",
+            &["sb-dev", "ext-old"],
+            Some("ext-old"),
+            Some(1),
+            deleted_at,
+        );
+        let fresh_row = sample_row_for(
+            "boat",
+            "boat",
+            "dev",
+            Some("ext-new"),
+            1,
+            MachineState::Running,
+        );
+        freshness.record_poll("boat", &[fresh_row], false, &page, 1, false);
+        assert!(freshness.with_owners("dev", |lists| lists("boat")));
+        assert_eq!(
+            freshness.tombstones.active_for_instance("boat").len(),
+            1,
+            "the new incarnation owns its name without the old tombstone being consulted"
+        );
     }
 
     #[test]

@@ -321,7 +321,7 @@ impl Instances {
     ) -> Result<(), EffectError> {
         let keys = [
             instance_context_key(instance, bare_name),
-            qualified_machine.to_owned(),
+            self.storage_alias(instance, qualified_machine),
         ];
         self.record_machine_context_keys(&keys, context)
     }
@@ -347,7 +347,7 @@ impl Instances {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.ensure_loaded_locked(&mut guard)?;
-        let scope_key = pending_scope_key(instance, qualified);
+        let scope_key = pending_scope_key(instance, &self.storage_alias(instance, qualified));
         Ok((
             !guard.persisted.bindings.is_empty(),
             guard.persisted.pending_removals.contains_key(&scope_key),
@@ -371,7 +371,7 @@ impl Instances {
         if filtered.is_empty() {
             return Ok(());
         }
-        let scope_key = pending_scope_key(instance, qualified);
+        let scope_key = pending_scope_key(instance, &self.storage_alias(instance, qualified));
         if guard.persisted.bindings.is_empty()
             && !guard.persisted.pending_removals.contains_key(&scope_key)
         {
@@ -425,6 +425,7 @@ impl Instances {
                 }
             }
         }
+        let alias = self.storage_alias(instance, qualified);
         let mut scan = ViewAliasScan::default();
         for context in contexts {
             let mut offset = 0usize;
@@ -452,10 +453,17 @@ impl Instances {
                 let batch_len = page.rows.len();
                 for row in page.rows {
                     let cur = row.get("current").unwrap_or(&row);
-                    if cur.get("machine").and_then(Value::as_str) != Some(qualified) {
+                    // Older rows name the kind. New rows carry the same kind/name in fleet.
+                    let Some(machine) = cur.get("machine").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let row_pi = cur.get("provider_instance").and_then(Value::as_str);
+                    let row_alias = row_pi
+                        .and_then(|id| InstanceId::new(id).ok())
+                        .map(|id| self.storage_alias(&id, machine));
+                    if row_alias.as_deref().unwrap_or(machine) != alias {
                         continue;
                     }
-                    let row_pi = cur.get("provider_instance").and_then(Value::as_str);
                     if row_pi == Some(instance.as_str()) {
                         scan.found_for_instance = true;
                         if let Some(rid) = cur.pointer("/resource/id").and_then(Value::as_str)
@@ -491,32 +499,6 @@ impl Instances {
         Ok(scan)
     }
 
-    fn sibling_binding_context(
-        &self,
-        bindings: &BTreeMap<String, String>,
-        instance: &InstanceId,
-        bare_name: &str,
-        qualified: &str,
-    ) -> Option<String> {
-        let target_kind = self
-            .by_id
-            .get(instance)
-            .map(|s| s.kind.as_str())
-            .or_else(|| qualified.split('/').next());
-        for (other_id, served) in &self.by_id {
-            if other_id == instance {
-                continue;
-            }
-            if target_kind.is_some_and(|k| served.kind.as_str() != k) {
-                continue;
-            }
-            if let Some(ctx) = bindings.get(&instance_context_key(other_id, bare_name)) {
-                return Some(ctx.clone());
-            }
-        }
-        None
-    }
-
     /// Purges all context bindings and staged `pending_removals` belonging to `(instance, bare_name,
     /// qualified)` in one atomic durable write while preserving any sibling instance of the same
     /// kind that also holds `bare_name`.
@@ -527,6 +509,8 @@ impl Instances {
         qualified: &str,
         extra_aliases: &[String],
     ) -> Result<(), EffectError> {
+        let alias = self.storage_alias(instance, qualified);
+        let qualified = alias.as_str();
         let inst_key = instance_context_key(instance, bare_name);
         let scope_key = pending_scope_key(instance, qualified);
         let mut keys: BTreeSet<String> = BTreeSet::new();
@@ -615,40 +599,22 @@ impl Instances {
         Ok(())
     }
 
-    pub(crate) fn enrich_machine_context(&self, row: &mut MachineRow) {
-        let inst_key = format!("instance:{}/{}", row.provider_instance, row.fleet.name);
+    pub(crate) fn enrich_machine_context(
+        &self,
+        instance: &InstanceId,
+        row: &mut MachineRow,
+    ) -> Result<(), EffectError> {
         if let Some(ctx) = &row.context {
-            let _ = self.record_machine_context_keys(&[inst_key, row.machine.clone()], ctx);
-        } else {
-            let found = {
-                let mut guard = self
-                    .machine_contexts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let _ = self.ensure_loaded_locked(&mut guard);
-                if let Some(ctx) = guard.persisted.bindings.get(&inst_key) {
-                    Some(ctx.clone())
-                } else {
-                    let other_owns = self.by_id.iter().any(|(other_id, served)| {
-                        other_id.as_str() != row.provider_instance
-                            && row.machine.starts_with(&format!("{}/", served.kind))
-                            && guard
-                                .persisted
-                                .bindings
-                                .contains_key(&instance_context_key(other_id, &row.fleet.name))
-                    });
-                    if other_owns {
-                        None
-                    } else {
-                        guard.persisted.bindings.get(&row.machine).cloned()
-                    }
-                }
-            };
-            if let Some(ctx) = found {
-                row.context = Some(ctx.clone());
-                row.metadata.entry("sw.context".to_owned()).or_insert(ctx);
-            }
+            self.record_machine_context_for_instance(instance, &row.fleet.name, &row.machine, ctx)?;
+        } else if let Some(ctx) =
+            self.bound_machine_context(instance, &row.fleet.name, &row.machine)?
+        {
+            row.context = Some(ctx.to_string());
+            row.metadata
+                .entry("sw.context".to_owned())
+                .or_insert_with(|| ctx.to_string());
         }
+        Ok(())
     }
 }
 
@@ -745,6 +711,17 @@ mod tests {
             &crate::GuestUpgradeOptions::default(),
             Some(contexts_path.clone()),
         );
+
+        let error = instances
+            .check_machine_context_visibility(
+                &local,
+                "corrupt-box",
+                "local/corrupt-box",
+                &ContextId::default(),
+                false,
+            )
+            .expect_err("corrupt bindings must not authorise an instance-qualified write");
+        assert_eq!(error.reason, sw_compute::reason::SW_PROVIDER_FAILED);
 
         // Even with an empty alias slice or empty in-memory map, both stage and purge MUST fail closed!
         let err_stage = instances

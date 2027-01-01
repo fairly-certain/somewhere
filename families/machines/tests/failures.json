@@ -25,7 +25,7 @@
       "arguments": ["local"],
       "receipt": {
         "provider": "local", "summary": "local lists 5 machines.", "resource_generation": null, "native_sha256": "sha256:c5fd99c2fa132fdcb4089311be3fd09e3bdc90d61331dd0c4b2d06f1da279790",
-        "output": {"keys":["alert_states","instance","machines"],"sha256":"sha256:87419a7c86f8d272b50a43459c2b7a92ae20ca2ab6b652941670bc54b3bd374e"}
+        "output": {"keys":["alert_states","instance","machines"],"sha256":"sha256:9cade0e9ad7b9e394be5c2658166ab86ddb418c8b4923d35e2714b1f0a1960bc"}
       }
     },
     {
@@ -52,7 +52,7 @@
       "arguments": {},
       "receipt": {
         "provider": "local", "summary": "local lists 5 machines.", "resource_generation": null, "native_sha256": "sha256:c5fd99c2fa132fdcb4089311be3fd09e3bdc90d61331dd0c4b2d06f1da279790",
-        "output": {"keys":["alert_states","instance","machines"],"sha256":"sha256:87419a7c86f8d272b50a43459c2b7a92ae20ca2ab6b652941670bc54b3bd374e"}
+        "output": {"keys":["alert_states","instance","machines"],"sha256":"sha256:9cade0e9ad7b9e394be5c2658166ab86ddb418c8b4923d35e2714b1f0a1960bc"}
       }
     },
     {
@@ -61,7 +61,7 @@
       "arguments": {"instance":"fc"},
       "receipt": {
         "provider": "fc", "summary": "fc lists 4 machines.", "resource_generation": null, "native_sha256": "sha256:47d5321d5ed8d02697b5050b45ada7dacef5bc4e8c6e8f1ebbdd80d6a8cef16f",
-        "output": {"keys":["alert_states","instance","machines"],"sha256":"sha256:6a556b748eb09dc96d5c1011eda9aa9f2583eceddb73eba69a94a9a300db4963"}
+        "output": {"keys":["alert_states","instance","machines"],"sha256":"sha256:a0023fbdf12818406452d6e6d0104b442cfdbe098b5babeb2710daa7e920c997"}
       }
     },
     {
@@ -110,7 +110,7 @@
       "case": "start, an unknown kind",
       "capability": "machine.start.v1",
       "arguments": {"machine":"nokind/int-1"},
-      "error": {"code":"failed","message":"this daemon has no nokind instance for nokind/int-1","reason":"SW_MACHINE_INSTANCE_UNKNOWN","retryable":false}
+      "error": {"code":"failed","message":"this daemon has no provider instance nokind","reason":"SW_MACHINE_INSTANCE_UNKNOWN","retryable":false}
     },
     {
       "case": "start, another kind's instance",
@@ -170,7 +170,7 @@
       "case": "stop, an unknown kind",
       "capability": "machine.stop.v1",
       "arguments": {"machine":"nokind/int-1"},
-      "error": {"code":"failed","message":"this daemon has no nokind instance for nokind/int-1","reason":"SW_MACHINE_INSTANCE_UNKNOWN","retryable":false}
+      "error": {"code":"failed","message":"this daemon has no provider instance nokind","reason":"SW_MACHINE_INSTANCE_UNKNOWN","retryable":false}
     },
     {
       "case": "stop, another kind's instance",
@@ -201,8 +201,8 @@
       "capability": "machine.start.v1", "call_provider": "local",
       "arguments": {"machine":"int-1","resource_generation":1},
       "receipt": {
-        "provider": "local", "summary": "test/int-1 is running. Read whether its services are ready with facts.observe.v1 {\"fields\":[\"readiness\"],\"machine\":\"test/int-1\"}; facts read before this start are stale.", "resource_generation": 2, "native_sha256": "sha256:6258c6f6a9175895db88b02650fd67e4b6ef5bc4e03a0b02a0b5225548370862",
-        "output": {"keys":["machine"],"sha256":"sha256:cc3a2fde2f3e6f6afe9a3507428ac8f415d8464928dba4e7bef1f36973b4ada1"}
+        "provider": "local", "summary": "local/int-1 is running. Read whether its services are ready with facts.observe.v1 {\"fields\":[\"readiness\"],\"machine\":\"local/int-1\"}; facts read before this start are stale.", "resource_generation": 2, "native_sha256": "sha256:6258c6f6a9175895db88b02650fd67e4b6ef5bc4e03a0b02a0b5225548370862",
+        "output": {"keys":["machine"],"sha256":"sha256:f7f1627b254977ca666d43048273e0b94ad6057ab822eb3d8de1d41c7a0fd045"}
       }
     },
     {
@@ -210,8 +210,8 @@
       "capability": "machine.start.v1", "call_provider": "local",
       "arguments": {"machine":"test/int-1"},
       "receipt": {
-        "provider": "local", "summary": "test/int-1 is running. Read whether its services are ready with facts.observe.v1 {\"fields\":[\"readiness\"],\"machine\":\"test/int-1\"}; facts read before this start are stale.", "resource_generation": 2, "native_sha256": "sha256:6258c6f6a9175895db88b02650fd67e4b6ef5bc4e03a0b02a0b5225548370862",
-        "output": {"keys":["machine"],"sha256":"sha256:216b1000b8e048330a18f925d2eabec09067a9f5e4ce8da8f2031251f64a8b20"}
+        "provider": "local", "summary": "local/int-1 is running. Read whether its services are ready with facts.observe.v1 {\"fields\":[\"readiness\"],\"machine\":\"local/int-1\"}; facts read before this start are stale.", "resource_generation": 2, "native_sha256": "sha256:6258c6f6a9175895db88b02650fd67e4b6ef5bc4e03a0b02a0b5225548370862",
+        "output": {"keys":["machine"],"sha256":"sha256:932bb37ff78ac1d36632b97e0bba3d0fe15632d602ddfdf246c318f6e15845c4"}
       }
     },
     {
@@ -220,7 +220,7 @@
       "arguments": {"instance":"local","machine":"local/int-1"},
       "receipt": {
         "provider": "local", "summary": "int-1 is stopped.", "resource_generation": 3, "native_sha256": "sha256:6258c6f6a9175895db88b02650fd67e4b6ef5bc4e03a0b02a0b5225548370862",
-        "output": {"keys":["machine"],"sha256":"sha256:b61f1257e911ef51f242db6d7669f0957e43536739ed359a64cfe0c442c22877"}
+        "output": {"keys":["machine"],"sha256":"sha256:f34c3eb6426510d63b37102a89878f74b5e38aad85c3dd51ee452971e53d85f0"}
       }
     },
     {
@@ -228,8 +228,8 @@
       "capability": "machine.start.v1", "call_provider": "local",
       "arguments": {"machine":"firecracker/int-7"},
       "receipt": {
-        "provider": "fc", "summary": "firecracker/int-7 is running. Read whether its services are ready with facts.observe.v1 {\"fields\":[\"readiness\"],\"machine\":\"firecracker/int-7\"}; facts read before this start are stale.", "resource_generation": 2, "native_sha256": "sha256:a190827e0cf6b669ea4c6c7254937f185d1c26a2f46ff0389c250c505200541c",
-        "output": {"keys":["machine"],"sha256":"sha256:34f4fa7232d8a0213f9caa22ae0a1d485cd19cb3bc9d257d144a62a217dca5c2"}
+        "provider": "fc", "summary": "fc/int-7 is running. Read whether its services are ready with facts.observe.v1 {\"fields\":[\"readiness\"],\"machine\":\"fc/int-7\"}; facts read before this start are stale.", "resource_generation": 2, "native_sha256": "sha256:a190827e0cf6b669ea4c6c7254937f185d1c26a2f46ff0389c250c505200541c",
+        "output": {"keys":["machine"],"sha256":"sha256:2235af3d966d833539efdd657366a3a17a089f53ee318f3924bc5fc766b2b28b"}
       }
     },
     {
@@ -238,7 +238,7 @@
       "arguments": {"machine":"fc/int-7"},
       "receipt": {
         "provider": "fc", "summary": "int-7 is stopped.", "resource_generation": 3, "native_sha256": "sha256:a190827e0cf6b669ea4c6c7254937f185d1c26a2f46ff0389c250c505200541c",
-        "output": {"keys":["machine"],"sha256":"sha256:e8e75676dc7bd3bd56ad16f7ba6c20a06fda5917514b67f857d2692f9698487e"}
+        "output": {"keys":["machine"],"sha256":"sha256:9b07216bff1681fc724f3e5de9a35322a91c975b8a3c5253633161eee21f8a77"}
       }
     },
     {
@@ -247,7 +247,7 @@
       "arguments": {"instance":"fc","machine":"int-7"},
       "receipt": {
         "provider": "fc", "summary": "int-7 is stopped.", "resource_generation": 3, "native_sha256": "sha256:a190827e0cf6b669ea4c6c7254937f185d1c26a2f46ff0389c250c505200541c",
-        "output": {"keys":["machine"],"sha256":"sha256:5c568f104eecf2fd9765657ec1a9104a340bb27046763c14caeddfbb1068c15b"}
+        "output": {"keys":["machine"],"sha256":"sha256:f16995c664a09103465260b5c99fb9571bd21dbf3eb50afaf139d38eb606993d"}
       }
     },
     {
@@ -273,8 +273,8 @@
       "capability": "machine.checkpoint.v1", "call_provider": "local",
       "arguments": {"machine":"int-1"},
       "receipt": {
-        "provider": "local", "summary": "test/int-1 was captured while stopped; the checkpoint seals the journal cursor the capture covers.", "resource_generation": 3, "native_sha256": "sha256:e65621465a63323108304eff30eaf837434d557c4453de6b8b6aa87908a90755",
-        "output": {"keys":["machine"],"sha256":"sha256:dad1f04db63ec9a041f03d98bfffbe25aba17f363e4620989a2a54e0f57b5411"}
+        "provider": "local", "summary": "local/int-1 was captured while stopped; the checkpoint seals the journal cursor the capture covers.", "resource_generation": 3, "native_sha256": "sha256:e65621465a63323108304eff30eaf837434d557c4453de6b8b6aa87908a90755",
+        "output": {"keys":["machine"],"sha256":"sha256:9ec48cdd70bd00b55c5131aefb956d81cb39466ad038cd0eedfcdb815acb1ce8"}
       }
     },
     {
@@ -282,8 +282,8 @@
       "capability": "machine.checkpoint.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-7"},
       "receipt": {
-        "provider": "fc", "summary": "firecracker/int-7 was captured while stopped; the checkpoint seals the journal cursor the capture covers.", "resource_generation": 3, "native_sha256": "sha256:e65621465a63323108304eff30eaf837434d557c4453de6b8b6aa87908a90755",
-        "output": {"keys":["machine"],"sha256":"sha256:ce00aefe82b683c2f5d7c58baaa341d3870e0d40e401372b0e1572ee0ef02bf9"}
+        "provider": "fc", "summary": "fc/int-7 was captured while stopped; the checkpoint seals the journal cursor the capture covers.", "resource_generation": 3, "native_sha256": "sha256:e65621465a63323108304eff30eaf837434d557c4453de6b8b6aa87908a90755",
+        "output": {"keys":["machine"],"sha256":"sha256:c0233f73bfe377962edd526c1d8669eaff11f28a76c340b9a846797c404f6f22"}
       }
     },
     {
@@ -315,8 +315,8 @@
       "capability": "machine.adopt.v1", "call_provider": "local",
       "arguments": {"machine":"int-2","resource_generation":1},
       "receipt": {
-        "provider": "local", "summary": "Adopted test/int-2 as it is: running.", "resource_generation": 1, "native_sha256": "sha256:6cce3dd45dc07eb432b7ae2410f2154b706928c09f0ebbdb8740cb6d51529c96",
-        "output": {"keys":["machine"],"sha256":"sha256:722c31bdb1a830aed0ad44ef6c936566009dbf02d9cb3cb8f922a41110dd8f08"}
+        "provider": "local", "summary": "Adopted local/int-2 as it is: running.", "resource_generation": 1, "native_sha256": "sha256:ec4bf8fcff09bebc78dd8f9d4fdd3c193e43d8490aba5bbc4eaeeae4ed1ed369",
+        "output": {"keys":["machine"],"sha256":"sha256:99226a0cd14b6b4230d3a9171de52d80ef243499b8a7872a120542a45c21d579"}
       }
     },
     {
@@ -324,8 +324,8 @@
       "capability": "machine.adopt.v1", "call_provider": "local",
       "arguments": {"machine":"firecracker/int-8"},
       "receipt": {
-        "provider": "fc", "summary": "Adopted firecracker/int-8 as it is: running.", "resource_generation": 1, "native_sha256": "sha256:adf820698f6a7e17318c5e6ffe3585bf0c23ee3568988a04774eeaac3b55fc1c",
-        "output": {"keys":["machine"],"sha256":"sha256:e52f96e9fb9c3d2a2e3876ed47af48ecde0a7297d989c16dd16bde1b03a38809"}
+        "provider": "fc", "summary": "Adopted fc/int-8 as it is: running.", "resource_generation": 1, "native_sha256": "sha256:a0490279f1e044f44f099c10a338e7d8c042a83375a47eca3d1bc2a179a89171",
+        "output": {"keys":["machine"],"sha256":"sha256:6be68458abb40273c810c87098c827b455ea518e1507414ce57feb3b87f45289"}
       }
     },
     {
@@ -405,8 +405,8 @@
       "capability": "machine.stage.revert.v1", "call_provider": "local",
       "arguments": {"capture":"capture-1","checkpoint":"op_x","machine":"int-1"},
       "receipt": {
-        "provider": "local", "summary": "test/int-1 is back at checkpoint op_x, stopped. The capture is of the disk only, so a database in the machine recovers as after a crash.", "resource_generation": 4, "native_sha256": "sha256:48151303e166d08f2a6d7bd44ff5dc8b04e9b12f0055a6a0430216d744d1573e",
-        "output": {"keys":["machine","revert"],"sha256":"sha256:829f5df4182656ee92e8b56df74e68440944d5a616b6260158ae962285095aae"}
+        "provider": "local", "summary": "local/int-1 is back at checkpoint op_x, stopped. The capture is of the disk only, so a database in the machine recovers as after a crash.", "resource_generation": 4, "native_sha256": "sha256:48151303e166d08f2a6d7bd44ff5dc8b04e9b12f0055a6a0430216d744d1573e",
+        "output": {"keys":["machine","revert"],"sha256":"sha256:f18ce80dbb75842413589d9ef5a673247d0c583462114b0da56097b50c91652c"}
       }
     },
     {
@@ -414,8 +414,8 @@
       "capability": "machine.stage.revert.v1", "call_provider": "local",
       "arguments": {"capture":"capture-1","checkpoint":"op_x","machine":"firecracker/int-7"},
       "receipt": {
-        "provider": "fc", "summary": "firecracker/int-7 is back at checkpoint op_x, stopped. The capture is of the disk only, so a database in the machine recovers as after a crash.", "resource_generation": 4, "native_sha256": "sha256:48151303e166d08f2a6d7bd44ff5dc8b04e9b12f0055a6a0430216d744d1573e",
-        "output": {"keys":["machine","revert"],"sha256":"sha256:949da1b7a052c0b1e988520bfe7fef8ef790bf9b33c569ca2839d1e1249f781f"}
+        "provider": "fc", "summary": "fc/int-7 is back at checkpoint op_x, stopped. The capture is of the disk only, so a database in the machine recovers as after a crash.", "resource_generation": 4, "native_sha256": "sha256:48151303e166d08f2a6d7bd44ff5dc8b04e9b12f0055a6a0430216d744d1573e",
+        "output": {"keys":["machine","revert"],"sha256":"sha256:d3182690cfa58840481de16eab9003c9823b88271ea75efef0cf312aa80e623d"}
       }
     },
     {
@@ -561,8 +561,8 @@
       "capability": "machine.stage.identity.v1", "call_provider": "local",
       "arguments": {"machine":"int-2"},
       "receipt": {
-        "provider": "local", "summary": "int-2 has its own identity: machine ID 0123abcd.", "resource_generation": null, "native_sha256": "sha256:e9df44e8382ce6525758ed96b9da7c493ee9555987bf7c4434b50ff236a27fa8",
-        "output": {"keys":["identity"],"sha256":"sha256:9a32606409ead18be15e979cc0cadbf1708a06995e06e014bacfb9e276946bfd"}
+        "provider": "local", "summary": "int-2 has its own identity: machine ID 0123abcd.", "resource_generation": null, "native_sha256": "sha256:5a70319fca0feeed615c746be58b997d57ff4880e33fe7cd580554e1a715b26b",
+        "output": {"keys":["identity"],"sha256":"sha256:f57eb9148561fcaa122f598d1aa3ce4ccaf71925b93751d79f91472030be5e27"}
       }
     },
     {
@@ -570,8 +570,8 @@
       "capability": "machine.stage.identity.v1", "call_provider": "local",
       "arguments": {"machine":"test/int-2"},
       "receipt": {
-        "provider": "local", "summary": "int-2 has its own identity: machine ID .", "resource_generation": null, "native_sha256": "sha256:59e0409f092d7af522e34a4360053e26700c2c098793f9a432cc8d574e18ccff",
-        "output": {"keys":["identity"],"sha256":"sha256:fd58a024ba02199499977dc64c3b5846f76ae7c129d962548f604585b7c3df84"}
+        "provider": "local", "summary": "int-2 has its own identity: machine ID .", "resource_generation": null, "native_sha256": "sha256:8bbf83e874b9ab44108e5b3ddb694605fdffb70fe534abfb5bd2aebd6ad28cac",
+        "output": {"keys":["identity"],"sha256":"sha256:001555a9556268366d7a77e00b7576f82975c5adb1fff386aa418a2686a837d1"}
       }
     },
     {
@@ -1429,7 +1429,7 @@
       "arguments": {"machine":"int-9"},
       "receipt": {
         "provider": "local", "summary": "int-9 is deleted.", "resource_generation": null, "native_sha256": "sha256:5ee02fea2161038058926a74eab9e1ffb35e6270390b0fb799ae42d8d235537f",
-        "output": {"keys":["machine","machines"],"sha256":"sha256:8306d9e52fb27473c2c55a0b9a07c9f37011038fa11cf8542969166821cf54f0"}
+        "output": {"keys":["machine","machines"],"sha256":"sha256:9c91656e21f108f49c34b911503663539382d9efce769da8774a748dd4a234dc"}
       }
     },
     {
@@ -1444,7 +1444,7 @@
       "arguments": {"force":true,"machine":"int-2"},
       "receipt": {
         "provider": "local", "summary": "int-2 is deleted.", "resource_generation": null, "native_sha256": "sha256:4a125a690abb4259be849fbfa2b14f224d6578896eaaa60500cf8328ac947cbb",
-        "output": {"keys":["machine","machines"],"sha256":"sha256:eb40c7bf26dc6191e885d68a144d554936e1aceeac5fb825713e684aaa879992"}
+        "output": {"keys":["machine","machines"],"sha256":"sha256:5929d1384be9b9627cb6e1442db6c93027d4128f6f4d7a2fbbc2323060928e80"}
       }
     },
     {
@@ -1465,7 +1465,7 @@
       "arguments": {"compensates":"op_y","force":true,"machine":"fc/int-10"},
       "receipt": {
         "provider": "fc", "summary": "int-10 is deleted, reversing its creation by op_y.", "resource_generation": null, "native_sha256": "sha256:18c64311844bc5ac9b734a6bbbe95c491d8fe0e1829734e7cb9e2277c1a4cd53",
-        "output": {"keys":["machine","machines"],"sha256":"sha256:5307cb8084c31f2b6ab6b0b97424c1845379a5d6f70de9e976aedcb00fafa7b6"}
+        "output": {"keys":["machine","machines"],"sha256":"sha256:63e2810687ad51f4079558093a852df6803d5f7d97972d3c3cbc9d9ae9760702"}
       }
     },
     {
@@ -1474,7 +1474,7 @@
       "arguments": {"machine":"fc/int-404"},
       "receipt": {
         "provider": "fc", "summary": "int-404 is deleted.", "resource_generation": null, "native_sha256": "sha256:f3990489c2cb9507dbe1d713806720fe450863c289179e4e30e5f0f459c6676a",
-        "output": {"keys":["machine","machines"],"sha256":"sha256:88593b68be710d192d834a64d8f5851f7fc4faf8f0ae779a17b36cadb90ebe83"}
+        "output": {"keys":["machine","machines"],"sha256":"sha256:80764c6b38ce99ac079fb7eacb7f1070f70a61c76b6dc8a92b89dcda49519452"}
       }
     },
     {
@@ -1557,8 +1557,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-7"},
       "receipt": {
-        "provider": "guest:firecracker/int-7", "summary": "firecracker/int-7 is stopped; a facts.observe.v1 read starts nothing. Start it with machine.start.v1 (sw fleet wake int-7), then read again.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:99f9cfdeb5b9abf5737c3253c33ab254f14189770eec4bad7d1fe48bd52baeff"}
+        "provider": "guest:fc/int-7", "summary": "fc/int-7 is stopped; a facts.observe.v1 read starts nothing. Start it with machine.start.v1 (sw fleet wake int-7), then read again.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:18b5bb9921e6045aa9ce3bf620a41524341459fc93891b1b998587bbb6b0b9c3"}
       }
     },
     {
@@ -1566,8 +1566,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"machine":"firecracker/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "Read the facts of firecracker/int-8; read the facts View with ?subject=firecracker/int-8 for them within the agent budget.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:a85130a9b57459b2b6cd4f498b449533667aed558795efa033cc495d02e3d14a"}
+        "provider": "guest:fc/int-8", "summary": "Read the facts of fc/int-8; read the facts View with ?subject=fc/int-8 for them within the agent budget.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:6e587afc1838c7c6389df60203048d3f2b1c9e6fe6e983698f33615438370757"}
       }
     },
     {
@@ -1575,8 +1575,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"fields":["checkout"],"machine":"fc/int-8","repo":"frontend"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "frontend on firecracker/int-8 is on branch INT-8 at abc123, dirty: 2 changed files.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["checkout","facts","instance","read","rows","subject"],"sha256":"sha256:36a0b0a6a7c8546d087a5cf3fb430eb100571d5de8f921f20183fed1108130ca"}
+        "provider": "guest:fc/int-8", "summary": "frontend on fc/int-8 is on branch INT-8 at abc123, dirty: 2 changed files.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["checkout","facts","instance","read","rows","subject"],"sha256":"sha256:1819da6001d38398bc1307ab0ab4020bfc436a603450ca7d25d51b19ba28152a"}
       }
     },
     {
@@ -1584,8 +1584,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"fields":["identity","toolchain","listeners"],"instance":"fc","machine":"int-8","repo":"frontend"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "Read the facts of firecracker/int-8; read the facts View with ?subject=firecracker/int-8 for them within the agent budget.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:ea2f9337181620f57b11310649a5fa0c6403df8d27d41e1ca119a7fd241d356c"}
+        "provider": "guest:fc/int-8", "summary": "Read the facts of fc/int-8; read the facts View with ?subject=fc/int-8 for them within the agent budget.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:f36851173a74b1138dbb9af573b31ea57783d0bcf91fc2bff14c164fd2e566d5"}
       }
     },
     {
@@ -1593,8 +1593,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"fields":["readiness","checkout"],"machine":"fc/int-8","repo":"frontend"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "frontend is not checked out on firecracker/int-8: the guest reports no such checkout. For the other groups, read the facts View with ?subject=firecracker/int-8 for them within the agent budget.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["checkout","facts","instance","read","rows","subject"],"sha256":"sha256:355b498106eeebaf2deb99da94bccd787fa7ab64dc10fc7b952caf433dcb3a4e"}
+        "provider": "guest:fc/int-8", "summary": "frontend is not checked out on fc/int-8: the guest reports no such checkout. For the other groups, read the facts View with ?subject=fc/int-8 for them within the agent budget.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["checkout","facts","instance","read","rows","subject"],"sha256":"sha256:ddf1450f40181b6a598ad44f50a6598f359134cae57601c5910c9cc22cab34a4"}
       }
     },
     {
@@ -1602,8 +1602,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"fields":["database"],"machine":"fc/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The guest command exited 1: boom", "resource_generation": null, "native_sha256": "sha256:74437bfdcedb9da48dd194ba915375dca558af6ef5826663b641a8a57bf1915c",
-        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:46974390bbdb55057950fd89fc2bb338ed7f3fe3a8cdc2dbb5fd978ec2fea858"}
+        "provider": "guest:fc/int-8", "summary": "The guest command exited 1: boom", "resource_generation": null, "native_sha256": "sha256:74437bfdcedb9da48dd194ba915375dca558af6ef5826663b641a8a57bf1915c",
+        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:f50e22a2cec4f4b0ded8957abfb3663309437d5ecd294cc1998a5d5a0e1abba3"}
       }
     },
     {
@@ -1611,8 +1611,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The guest's facts are not a sw.session-facts/1 document. Update it with sw machine sync-cli int-8, then read again.", "resource_generation": null, "native_sha256": "sha256:3197f7b5af7ba0e0c42aca201ded23e06a479a07729da3603dfebba45b6b67a2",
-        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:8238e31a9e78b2bf67fbe51123c026e485bb7f3de8ab78cf7336c87931ceb319"}
+        "provider": "guest:fc/int-8", "summary": "The guest's facts are not a sw.session-facts/1 document. Update it with sw machine sync-cli int-8, then read again.", "resource_generation": null, "native_sha256": "sha256:3197f7b5af7ba0e0c42aca201ded23e06a479a07729da3603dfebba45b6b67a2",
+        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:9922f320e32ddff34b69c3da73b5ac7f0c30b5b0e3ba2591b7e40c762bd01548"}
       }
     },
     {
@@ -1620,8 +1620,8 @@
       "capability": "facts.observe.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The guest read failed: SW_PROVIDER_FAILED: no route to the guest. Read again; if it keeps failing, check the machine with sw fleet.", "resource_generation": null, "native_sha256": "sha256:74437bfdcedb9da48dd194ba915375dca558af6ef5826663b641a8a57bf1915c",
-        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:93f849cb4c286b26e02c05d7c4d16ee45fec5e073868ea15a1656f9d1b7e8e7c"}
+        "provider": "guest:fc/int-8", "summary": "The guest read failed: SW_PROVIDER_FAILED: no route to the guest. Read again; if it keeps failing, check the machine with sw fleet.", "resource_generation": null, "native_sha256": "sha256:74437bfdcedb9da48dd194ba915375dca558af6ef5826663b641a8a57bf1915c",
+        "output": {"keys":["facts","instance","read","rows","subject"],"sha256":"sha256:1ad6e75d84b1cd42ca5e98739e7253be6bcd121badf4522f21ade0972ae3f9ef"}
       }
     },
     {
@@ -1682,15 +1682,15 @@
       "case": "plan, a component the stack does not build",
       "capability": "build.plan.v1",
       "arguments": {"component":"nothing","machine":"fc/int-8"},
-      "error": {"code":"failed","message":"nothing is not a component firecracker/int-8 builds: read its plan with a component its workspace names, such as api or web","reason":"SW_STACK_COMPONENT_INVALID","retryable":false}
+      "error": {"code":"failed","message":"nothing is not a component fc/int-8 builds: read its plan with a component its workspace names, such as api or web","reason":"SW_STACK_COMPONENT_INVALID","retryable":false}
     },
     {
       "case": "plan, a plan",
       "capability": "build.plan.v1", "call_provider": "local",
       "arguments": {"component":"api","machine":"fc/int-8","offline":true,"only":true},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "Read the build plan of api of firecracker/int-8.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["instance","plan","read","rows"],"sha256":"sha256:25e9a7f0af7d362485b1bb24d004e66e0cc24843aa8aa70da5bceee22f9af870"}
+        "provider": "guest:fc/int-8", "summary": "Read the build plan of api of fc/int-8.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["instance","plan","read","rows"],"sha256":"sha256:08c720eae18626df6fec703fe6a5ab4616e2468a8be10be355be70e31d2dfb49"}
       }
     },
     {
@@ -1698,8 +1698,8 @@
       "capability": "build.plan.v1", "call_provider": "local",
       "arguments": {"component":"api","machine":"fc/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The guest's answer to build.plan.v1 is not a document this daemon reads. Update it with sw machine sync-cli int-8, then read again.", "resource_generation": null, "native_sha256": "sha256:3197f7b5af7ba0e0c42aca201ded23e06a479a07729da3603dfebba45b6b67a2",
-        "output": {"keys":["instance","plan","read","rows"],"sha256":"sha256:0d16b8fcf4de671cf2aee9a214a6d3d6802201315f45dad32a61716055a6d5fe"}
+        "provider": "guest:fc/int-8", "summary": "The guest's answer to build.plan.v1 is not a document this daemon reads. Update it with sw machine sync-cli int-8, then read again.", "resource_generation": null, "native_sha256": "sha256:3197f7b5af7ba0e0c42aca201ded23e06a479a07729da3603dfebba45b6b67a2",
+        "output": {"keys":["instance","plan","read","rows"],"sha256":"sha256:b97f1edea4e70719dff305758fcb613e3122d13a7f4ea19d4de81917cefe6821"}
       }
     },
     {
@@ -1707,8 +1707,8 @@
       "capability": "build.plan.v1", "call_provider": "local",
       "arguments": {"component":"api","machine":"fc/int-7"},
       "receipt": {
-        "provider": "guest:firecracker/int-7", "summary": "firecracker/int-7 is stopped; a build.plan.v1 read starts nothing. Start it with machine.start.v1 (sw fleet wake int-7), then read again.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["instance","plan","read","rows"],"sha256":"sha256:f888bf9f611451b51326796e426e5b1e6fceb13bc40367512c4b428ac3a55a4a"}
+        "provider": "guest:fc/int-7", "summary": "fc/int-7 is stopped; a build.plan.v1 read starts nothing. Start it with machine.start.v1 (sw fleet wake int-7), then read again.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["instance","plan","read","rows"],"sha256":"sha256:418b0a2629d75841894a1a9d4037c280c6e170c0283ec4c192a27fc5700b0707"}
       }
     },
     {
@@ -1722,8 +1722,8 @@
       "capability": "build.records.observe.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "Read the build records of firecracker/int-8.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
-        "output": {"keys":["instance","read","records","rows"],"sha256":"sha256:e9056b0bbadc943cdc7404b3d04fb62c202d81087fe8c05eaa32aa9957e6758c"}
+        "provider": "guest:fc/int-8", "summary": "Read the build records of fc/int-8.", "resource_generation": null, "native_sha256": "sha256:21bbc1bef975234ae06132d8894b656c91777c74f505f32ad1c6fa87443647a4",
+        "output": {"keys":["instance","read","records","rows"],"sha256":"sha256:8c4b53068aad920b9c1e45042db00625aaa238994ab417e10b053f50df890c6d"}
       }
     },
     {
@@ -1731,8 +1731,8 @@
       "capability": "build.records.observe.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-8"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The guest command exited 1: x", "resource_generation": null, "native_sha256": "sha256:74437bfdcedb9da48dd194ba915375dca558af6ef5826663b641a8a57bf1915c",
-        "output": {"keys":["instance","read","records","rows"],"sha256":"sha256:72381873a8ee04db4e515db580a6ec95e517ebeabae8cf2263eee05151639b9d"}
+        "provider": "guest:fc/int-8", "summary": "The guest command exited 1: x", "resource_generation": null, "native_sha256": "sha256:74437bfdcedb9da48dd194ba915375dca558af6ef5826663b641a8a57bf1915c",
+        "output": {"keys":["instance","read","records","rows"],"sha256":"sha256:04b47969832137744e5b3bfc892e2bea91874020af2724efbcfc492681263e2a"}
       }
     },
     {
@@ -1763,15 +1763,15 @@
       "case": "run, a machine at rest",
       "capability": "build.run.v1",
       "arguments": {"component":"api","machine":"fc/int-7"},
-      "error": {"code":"failed","message":"firecracker/int-7 is stopped, and the build of api needs it running; a run starts nothing: start it with machine.start.v1 (sw fleet wake int-7), then run again","reason":"SW_MACHINE_NOT_RUNNING","retryable":false}
+      "error": {"code":"failed","message":"fc/int-7 is stopped, and the build of api needs it running; a run starts nothing: start it with machine.start.v1 (sw fleet wake int-7), then run again","reason":"SW_MACHINE_NOT_RUNNING","retryable":false}
     },
     {
       "case": "run, a build that passes with its inputs",
       "capability": "build.run.v1", "call_provider": "local",
       "arguments": {"component":"api","machine":"fc/int-8","offline":true,"repository":"services/api"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The build of api passed in firecracker/int-8; inputs unchanged.", "resource_generation": null, "native_sha256": "sha256:e81bc160c0843ee56f31f12997bb3aff50528d596002d4866676cb8a1b19195a",
-        "output": {"keys":["component","exit_code","findings","input_stability","inputs","instance","machine","output","passed"],"sha256":"sha256:b23613095d9545c9110dd50e91ba94a9173de0c5cf7cbe9c474822e278182ce1"}
+        "provider": "guest:fc/int-8", "summary": "The build of api passed in fc/int-8; inputs unchanged.", "resource_generation": null, "native_sha256": "sha256:e81bc160c0843ee56f31f12997bb3aff50528d596002d4866676cb8a1b19195a",
+        "output": {"keys":["component","exit_code","findings","input_stability","inputs","instance","machine","output","passed"],"sha256":"sha256:d92a71e1de8277bfa4c6af2dd9dd516e60c60de86196171d4e65405a68978bb0"}
       }
     },
     {
@@ -1779,8 +1779,8 @@
       "capability": "build.run.v1", "call_provider": "local",
       "arguments": {"component":"web","machine":"fc/int-8","only":true},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The build of web in firecracker/int-8 exited 2: error: SW_BUILD_FAILED; inputs not read (no repository was named). Read the records with build.records.observe.v1 and the output in this run's evidence.", "resource_generation": null, "native_sha256": "sha256:114a1620bdd0f801c1ac25e347a46080369eb79dfc7b69cf487d5c2d3b6d86fe",
-        "output": {"keys":["component","exit_code","findings","input_stability","inputs","instance","machine","output","passed"],"sha256":"sha256:176805fd14039f665e704e68846968fbeadb11a92a332481a7dd8db8fd87fe7b"}
+        "provider": "guest:fc/int-8", "summary": "The build of web in fc/int-8 exited 2: error: SW_BUILD_FAILED; inputs not read (no repository was named). Read the records with build.records.observe.v1 and the output in this run's evidence.", "resource_generation": null, "native_sha256": "sha256:114a1620bdd0f801c1ac25e347a46080369eb79dfc7b69cf487d5c2d3b6d86fe",
+        "output": {"keys":["component","exit_code","findings","input_stability","inputs","instance","machine","output","passed"],"sha256":"sha256:8f30b5856c6b2e6f9cc9889f4e2072a7aa8fed7bd3bb6341ca5f37baa1c6378d"}
       }
     },
     {
@@ -1812,8 +1812,8 @@
       "capability": "test.run.v1", "call_provider": "local",
       "arguments": {"args":["--run"],"machine":"fc/int-8","repository":"frontend","script":"test"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The test script passed in firecracker/int-8; inputs unchanged.", "resource_generation": null, "native_sha256": "sha256:e81bc160c0843ee56f31f12997bb3aff50528d596002d4866676cb8a1b19195a",
-        "output": {"keys":["exit_code","findings","input_stability","inputs","instance","machine","output","passed","script"],"sha256":"sha256:c6643affaecd5eaa38a423082c8d074edb2a80aed11a40638dd3a33427746d67"}
+        "provider": "guest:fc/int-8", "summary": "The test script passed in fc/int-8; inputs unchanged.", "resource_generation": null, "native_sha256": "sha256:e81bc160c0843ee56f31f12997bb3aff50528d596002d4866676cb8a1b19195a",
+        "output": {"keys":["exit_code","findings","input_stability","inputs","instance","machine","output","passed","script"],"sha256":"sha256:30c65a4c87abe4704e8e89dfec38d37e2f93c40a35ea631b63e59296fac07b90"}
       }
     },
     {
@@ -1821,8 +1821,8 @@
       "capability": "test.run.v1", "call_provider": "local",
       "arguments": {"machine":"fc/int-8","repository":"frontend","script":"lint"},
       "receipt": {
-        "provider": "guest:firecracker/int-8", "summary": "The lint script passed in firecracker/int-8; inputs not read (git rev-parse HEAD exited 128: fatal: not a git repository).", "resource_generation": null, "native_sha256": "sha256:e81bc160c0843ee56f31f12997bb3aff50528d596002d4866676cb8a1b19195a",
-        "output": {"keys":["exit_code","findings","input_stability","inputs","instance","machine","output","passed","script"],"sha256":"sha256:ef89887ea3ffc6a790643ab134d1c6dbaf1b88ef7fd58ded36a4cf1051ad07dd"}
+        "provider": "guest:fc/int-8", "summary": "The lint script passed in fc/int-8; inputs not read (git rev-parse HEAD exited 128: fatal: not a git repository).", "resource_generation": null, "native_sha256": "sha256:e81bc160c0843ee56f31f12997bb3aff50528d596002d4866676cb8a1b19195a",
+        "output": {"keys":["exit_code","findings","input_stability","inputs","instance","machine","output","passed","script"],"sha256":"sha256:29f1dc565813bafd45fb7fa6686ff3c357a70e9d2a0e912272a6f53a8302c9c2"}
       }
     },
     {
@@ -1871,15 +1871,15 @@
       "case": "exec, stopped machine",
       "capability": "machine.exec.v1",
       "arguments": {"argv":["uname"],"machine":"test/exec-stop"},
-      "error": {"code":"failed","message":"test/exec-stop is stopped, not running; start it with machine.start.v1 first","reason":"SW_MACHINE_NOT_RUNNING","retryable":false}
+      "error": {"code":"failed","message":"local/exec-stop is stopped, not running; start it with machine.start.v1 first","reason":"SW_MACHINE_NOT_RUNNING","retryable":false}
     },
     {
       "case": "exec, running machine",
       "capability": "machine.exec.v1", "call_provider": "local",
       "arguments": {"argv":["echo","ok"],"machine":"test/exec-run"},
       "receipt": {
-        "provider": "local", "summary": "test/exec-run exited with status 0.", "resource_generation": null, "native_sha256": "sha256:529c3720a5c21e6a1008fb6996571b1110d9a1e97b809e9942414c91f6527b2a",
-        "output": {"interactive":false,"machine":"test/exec-run","status":0,"stdout":"ok\n","truncated":false}
+        "provider": "local", "summary": "local/exec-run exited with status 0.", "resource_generation": null, "native_sha256": "sha256:4dfcfd7247df3b13470d43bad49942fea5a39c2bb9bb8e544b93ee9cb60614b1",
+        "output": {"interactive":false,"machine":"local/exec-run","status":0,"stdout":"ok\n","truncated":false}
       }
     },
     {
@@ -1941,8 +1941,8 @@
       "capability": "machine.service.inspect.v1", "call_provider": "local",
       "arguments": {"machine":"test/exec-run","slot":"web"},
       "receipt": {
-        "provider": "local", "summary": "Service slot web on test/exec-run is absent (alive=false, backend=setsid).", "resource_generation": null, "native_sha256": "sha256:9fae44e0a35c047b6147974d947f3b786808f8933362845121026a703e8e3922",
-        "output": {"keys":["alive","boot_id","capabilities","machine","slot","state","supervision_backend"],"sha256":"sha256:62af60195f604b10aa3b939ae5e5309fb6fa5d04869dcd49a520ab2f0ec75303"}
+        "provider": "local", "summary": "Service slot web on local/exec-run is absent (alive=false, backend=setsid).", "resource_generation": null, "native_sha256": "sha256:9fae44e0a35c047b6147974d947f3b786808f8933362845121026a703e8e3922",
+        "output": {"keys":["alive","boot_id","capabilities","machine","slot","state","supervision_backend"],"sha256":"sha256:a356e90fdf38146e5361445eacc201007aaa09911f3b844895775f91a293980f"}
       }
     },
     {
@@ -1950,8 +1950,8 @@
       "capability": "machine.service.stop.v1", "call_provider": "local",
       "arguments": {"machine":"test/exec-run","slot":"web"},
       "receipt": {
-        "provider": "local", "summary": "Stop on service slot web (test/exec-run): outcome=absent, stopped=false.", "resource_generation": null, "native_sha256": "sha256:d34d79df8710b8e7f93678508c7f03a822a0633197531cfddbbd1b1e704b67d8",
-        "output": {"keys":["boot_disabled","capabilities","claims","fence","machine","outcome","slot","stopped","supervision_backend"],"sha256":"sha256:cddb57ec9c4cb1f690769cda08f366cd0fd016178df5d55280128f56ed5583a6"}
+        "provider": "local", "summary": "Stop on service slot web (local/exec-run): outcome=absent, stopped=false.", "resource_generation": null, "native_sha256": "sha256:d34d79df8710b8e7f93678508c7f03a822a0633197531cfddbbd1b1e704b67d8",
+        "output": {"keys":["boot_disabled","capabilities","claims","fence","machine","outcome","slot","stopped","supervision_backend"],"sha256":"sha256:1d0576c981c7644135f575ae1e2b215b6f8d90a2aec5d9db6700be8126c1c8b8"}
       }
     },
     {
@@ -1966,8 +1966,8 @@
     {
       "case": "transfer plan, unsupported publish mode",
       "capability": "machine.transfer.plan.v1",
-      "arguments": {"direction":"upload","machine":"test/exec-run","remote_path":"dist/app.bin"},
-      "error": {"code":"failed","message":"route cannot guarantee ReplaceFile publication","reason":"SW_TRANSFER_UNSUPPORTED","retryable":false}
+      "arguments": {"direction":"upload","machine":"test/exec-run","publish_mode":"replace_tree","remote_path":"dist/app.bin"},
+      "error": {"code":"failed","message":"machine.transfer.v1 supports only `replace_file` and `stage_only`; use workspace.sync.v1 for trees","reason":"SW_TRANSFER_UNSUPPORTED","retryable":false}
     },
     {
       "case": "transfer run, invalid local path",
@@ -2009,7 +2009,7 @@
       "case": "checkpoint read, no seal of the machine",
       "capability": "machine.checkpoint.read.v1",
       "arguments": {"machine":"int-2"},
-      "error": {"code":"failed","message":"test/int-2 has no sealed checkpoint; seal one with machine.checkpoint.v1 while it is stopped","reason":"SW_CHECKPOINT_UNSEALED","retryable":false}
+      "error": {"code":"failed","message":"local/int-2 has no sealed checkpoint; seal one with machine.checkpoint.v1 while it is stopped","reason":"SW_CHECKPOINT_UNSEALED","retryable":false}
     },
     {
       "case": "checkpoint read, not an Operation",
@@ -2027,21 +2027,21 @@
       "case": "checkpoint read, a seal of another machine",
       "capability": "machine.checkpoint.read.v1",
       "arguments": {"checkpoint":"<op 5>","machine":"int-2"},
-      "error": {"code":"failed","message":"<op 5> sealed test/int-1, not test/int-2","reason":"SW_CHECKPOINT_UNSEALED","retryable":false}
+      "error": {"code":"failed","message":"<op 5> sealed local/int-1, not local/int-2","reason":"SW_CHECKPOINT_UNSEALED","retryable":false}
     },
     {
       "case": "checkpoint read, an instance with no captures",
       "capability": "machine.checkpoint.read.v1",
       "arguments": {"checkpoint":"<op 5>","machine":"bare/int-1"},
-      "error": {"code":"failed","message":"<op 5> sealed test/int-1, not bare/int-1","reason":"SW_CHECKPOINT_UNSEALED","retryable":false}
+      "error": {"code":"failed","message":"<op 5> sealed local/int-1, not bare/int-1","reason":"SW_CHECKPOINT_UNSEALED","retryable":false}
     },
     {
       "case": "checkpoint read, the machine's last seal",
       "capability": "machine.checkpoint.read.v1", "call_provider": "local",
       "arguments": {"machine":"test/int-1"},
       "receipt": {
-        "provider": "local", "summary": "<op 5> sealed test/int-1 at <dmn 6>:1:9 with the capture capture-1.", "resource_generation": null, "native_sha256": "sha256:8abf423dd4275da6a1a0a1b213f23eb5608230def9ed751fb267b5f824813ca7",
-        "output": {"keys":["checkpoint"],"sha256":"sha256:ab5bdf5e431d8a43835c684b661462a7dab4a9f3f9664c02dad5a026dc8cc49e"}
+        "provider": "local", "summary": "<op 5> sealed local/int-1 at <dmn 6>:1:9 with the capture capture-1.", "resource_generation": null, "native_sha256": "sha256:8abf423dd4275da6a1a0a1b213f23eb5608230def9ed751fb267b5f824813ca7",
+        "output": {"keys":["checkpoint"],"sha256":"sha256:a87c2515f50f4dbaebc1441a0b41a77caac39120fc998ba5b6b41f0a9d03e04c"}
       }
     },
     {
@@ -2049,8 +2049,8 @@
       "capability": "machine.checkpoint.read.v1", "call_provider": "local",
       "arguments": {"checkpoint":"<op 5>"},
       "receipt": {
-        "provider": "local", "summary": "<op 5> sealed test/int-1 at <dmn 6>:1:9 with the capture capture-1.", "resource_generation": null, "native_sha256": "sha256:8abf423dd4275da6a1a0a1b213f23eb5608230def9ed751fb267b5f824813ca7",
-        "output": {"keys":["checkpoint"],"sha256":"sha256:ab5bdf5e431d8a43835c684b661462a7dab4a9f3f9664c02dad5a026dc8cc49e"}
+        "provider": "local", "summary": "<op 5> sealed local/int-1 at <dmn 6>:1:9 with the capture capture-1.", "resource_generation": null, "native_sha256": "sha256:8abf423dd4275da6a1a0a1b213f23eb5608230def9ed751fb267b5f824813ca7",
+        "output": {"keys":["checkpoint"],"sha256":"sha256:a87c2515f50f4dbaebc1441a0b41a77caac39120fc998ba5b6b41f0a9d03e04c"}
       }
     },
     {
@@ -2058,8 +2058,8 @@
       "capability": "machine.checkpoint.read.v1", "call_provider": "local",
       "arguments": {"checkpoint":"<op 4>","machine":"firecracker/int-7"},
       "receipt": {
-        "provider": "fc", "summary": "<op 4> sealed firecracker/int-7 at <dmn 6>:1:19 with the capture capture-1.", "resource_generation": null, "native_sha256": "sha256:9a2c257e55f21ad048677f07bb91dbb620a44462cf8f542607b39a0b5476099a",
-        "output": {"keys":["checkpoint"],"sha256":"sha256:95e9db10f4fcfa02d2330d3a15281fee1d8ee8c1af59aa644deeb151afbd1580"}
+        "provider": "fc", "summary": "<op 4> sealed fc/int-7 at <dmn 6>:1:19 with the capture capture-1.", "resource_generation": null, "native_sha256": "sha256:9a2c257e55f21ad048677f07bb91dbb620a44462cf8f542607b39a0b5476099a",
+        "output": {"keys":["checkpoint"],"sha256":"sha256:190deaf3724828bded45a3c9356a8f987546dbd156f67924fb5b54bef2854681"}
       }
     },
     {
@@ -2165,15 +2165,15 @@
       "case": "reap, unmanaged machine refused",
       "capability": "machine.reap.v1",
       "arguments": {"account_scope":"sha256:scope-a","lease_until":"2026-11-07T08:00:00Z","machine":"test/int-2","owner_daemon":"dmn_laptop","reap_action":"delete","resource_generation":1},
-      "error": {"code":"failed","message":"refusing to reap unmanaged machine test/int-2: sw.managed must be \"true\"","reason":"SW_PROVIDER_ACTION_UNSUPPORTED","retryable":false}
+      "error": {"code":"failed","message":"refusing to reap unmanaged machine local/int-2: sw.managed must be \"true\"","reason":"SW_PROVIDER_ACTION_UNSUPPORTED","retryable":false}
     },
     {
       "case": "reap, expired managed orphan deleted",
       "capability": "machine.reap.v1", "call_provider": "local",
       "arguments": {"account_scope":"sha256:scope-a","lease_until":"2026-11-07T08:00:00Z","machine":"test/orphan-1","owner_daemon":"dmn_laptop","reap_action":"delete","resource_generation":1},
       "receipt": {
-        "provider": "local", "summary": "Reaped test/orphan-1 on local (delete) for expired lease owned by dmn_laptop.", "resource_generation": null, "native_sha256": "sha256:9fe7cca127b18f34bd1ee9ad28e4f03612daa56d22915aa4d30fe79c1441fe02",
-        "output": {"keys":["account_scope","already_absent","changed","lease_until","machine","owner_daemon","provider_instance","reap_action","reaped_by"],"sha256":"sha256:e47ec90f4024e72be0149fa6bf596ee04960250979a94a4b407b2cd733c6ebc0"}
+        "provider": "local", "summary": "Reaped local/orphan-1 on local (delete) for expired lease owned by dmn_laptop.", "resource_generation": null, "native_sha256": "sha256:c734a7c18ab9ba8ccee242e44a6d9d53203f324e198792cb7c30e6ca50f0481f",
+        "output": {"keys":["account_scope","already_absent","changed","lease_until","machine","owner_daemon","provider_instance","reap_action","reaped_by"],"sha256":"sha256:f091c97ddb18c4c8a87407e67ae48cfe047df6233331624d6285659441d8deb9"}
       }
     },
     {
@@ -2181,8 +2181,8 @@
       "capability": "machine.service.ready.v1", "call_provider": "local",
       "arguments": {"argv":["sh","-c","echo ready"],"machine":"test/exec-run","slot":"web"},
       "receipt": {
-        "provider": "local", "summary": "Service slot web readiness on test/exec-run: ready (holds=true, exit=0).", "resource_generation": null, "native_sha256": "sha256:3acaaecf778462760abecf2ff7ece69ab7255bfb06d1d9b87ea3aa6506cccf4e",
-        "output": {"keys":["conditions","evidence","exit_code","holds","machine","parsed","slot","status"],"sha256":"sha256:95758a4d9f6ae91dbaaa3d13d5f509a88d114f7839eccd03d442550eff7d42c3"}
+        "provider": "local", "summary": "Service slot web readiness on local/exec-run: ready (holds=true, exit=0).", "resource_generation": null, "native_sha256": "sha256:3acaaecf778462760abecf2ff7ece69ab7255bfb06d1d9b87ea3aa6506cccf4e",
+        "output": {"keys":["conditions","evidence","exit_code","holds","machine","parsed","slot","status"],"sha256":"sha256:9d63a3b8e2c021f8002f07072017aad4a646d0ab8f2ad6233325a7004b8eacd5"}
       }
     }
   ]

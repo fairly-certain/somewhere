@@ -80,6 +80,30 @@ pub mod reason {
         SW_NET_POLICY_DENIED => "Remove prohibited hooks or directives and update the profile with vpn.profile.upsert.v1.",
         /// Inline private key or credential material was rejected from persistable sw-netd profile metadata.
         SW_NET_SECRET_IN_CONFIG => "Re-import or update the profile via vpn.profile.upsert.v1 so secret material is separated from public config metadata.",
+        /// The challenge expired or belongs to a different attempt.
+        SW_NET_CHALLENGE_EXPIRED => "Run vpn.profile.connect.v1 again and answer the new challenge before it expires.",
+        /// The login challenge was already answered.
+        SW_NET_CHALLENGE_CONSUMED => "Check the vpn View for the result of the first answer. Start a new challenge with vpn.profile.connect.v1 if still disconnected.",
+        /// Two DNS rules compete for the same domain.
+        SW_NET_DNS_CONFLICT => "Check the vpn View for overlapping domains and correct the profile rules with vpn.profile.upsert.v1.",
+        /// The active driver does not support this request.
+        SW_NET_DRIVER_UNSUPPORTED => "Check the profile's driver in the vpn View and choose a profile that supports this request.",
+        /// This operation requires the privileged network helper.
+        SW_NET_HELPER_REQUIRED => "Install or repair the privileged helper with sudo sw-netd helper install (or sudo sw admin vpn multi-helper install) on the VPN host, then retry.",
+        /// The key was already used with different arguments.
+        SW_NET_IDEMPOTENCY_MISMATCH => "Check the vpn View for the original request's effect. Use the original arguments for a retry or a fresh key for a new request.",
+        /// Traffic could not stay on the chosen VPN path.
+        SW_NET_LEAK_BLOCKED => "Keep traffic paused and check the profile's routes and DNS in the vpn View before reconnecting.",
+        /// No synthetic address is available for this mapping.
+        SW_NET_MAPPING_EXHAUSTED => "Check active profiles in the vpn View and wait for unused address mappings to expire before trying again.",
+        /// A packet is too large for the tunnel.
+        SW_NET_MTU_EXCEEDED => "Check the active tunnel in the vpn View and reduce the datagram size to fit its MTU.",
+        /// No synthetic address range is available for another profile.
+        SW_NET_SLICE_EXHAUSTED => "Check allocated profiles in the vpn View and free an unused address range before adding a profile.",
+        /// The requested tunnel is down.
+        SW_NET_TUNNEL_DOWN => "Check the profile state in the vpn View and reconnect with vpn.profile.connect.v1.",
+        /// The local caller cannot use this network service.
+        SW_NET_UNAUTHORIZED_PEER => "Check which user owns the VPN service and run sw vpn status under the authorized account.",
     }
 }
 
