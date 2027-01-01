@@ -1,15 +1,19 @@
 //! Android device readiness probes, boot ID checks, port validation, and session capability parsing.
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::daemon::exec_output_of;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::process::CommandSpec;
+use sw_intent_types::machines::MachineExec;
 
 use crate::helpers::{open_daemon, resolve_machine, submit_intent_cmd, submit_typed_cmd};
-use crate::mobile::{MOBILE_DEFAULT_APK, MobileManifest, MobileSession, save_mobile_manifest};
+use crate::mobile::{
+    MOBILE_DEFAULT_APK, MobileEmulator, MobileManifest, MobileSession, save_mobile_manifest,
+};
 use crate::provider::hash::sha256_hex;
 
 pub(crate) const ALLOWED_CAPS: &[&str] = &["observe", "control", "app_lifecycle", "open_action"];
@@ -96,6 +100,104 @@ pub(crate) fn fetch_android_liveness(
             "SW_MOBILE_GUEST",
             format!("invalid Android liveness report on {target}: {e}"),
         )
+    })
+}
+
+/// Starts the headless Android emulator inside a freshly created sandbox.
+pub(crate) fn start_android_emulator(
+    ctx: &mut CliCtx<'_>,
+    session: &MobileSession,
+) -> CliResult<()> {
+    let exec = MachineExec {
+        machine: session.target.clone(),
+        instance: (!session.provider.trim().is_empty()).then(|| session.provider.clone()),
+        argv: vec![MOBILE_HELPER.to_owned(), "start".to_owned()],
+        timeout_seconds: Some(300),
+        ..MachineExec::default()
+    };
+    let op = submit_typed_cmd(ctx, &exec, None, false, Some(Duration::from_secs(330)))?;
+    let output = exec_output_of(&op)?;
+    let status = output.exit_code.unwrap_or(0);
+    if status != 0 {
+        let detail = output.stderr.trim();
+        return Err(CliError::new(
+            "SW_MOBILE_BOOT",
+            if detail.is_empty() {
+                format!(
+                    "Android emulator start failed on {} (exit {status})",
+                    session.target
+                )
+            } else {
+                format!(
+                    "Android emulator start failed on {} (exit {status}): {detail}",
+                    session.target
+                )
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes a guest liveness report into the recorded emulator manifest entry.
+/// Requires a ready boot (`boot_ok: true`) and non-empty `serial` and `boot_id`
+/// so a crashed emulator fails boot verification and triggers rollback.
+pub(crate) fn emulator_from_liveness(
+    session: &MobileSession,
+    report: &Value,
+) -> Option<MobileEmulator> {
+    if !report
+        .get("boot_ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let serial = report
+        .get("serial")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let boot_id = report
+        .get("boot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = serial
+        .strip_prefix("emulator-")
+        .and_then(|p| p.parse::<u16>().ok());
+    let id = port
+        .map(|p| format!("emu-{p}"))
+        .unwrap_or_else(|| serial.to_owned());
+    Some(MobileEmulator {
+        id,
+        platform: if session.platform.is_empty() {
+            "android".to_owned()
+        } else {
+            session.platform.clone()
+        },
+        serial: serial.to_owned(),
+        boot_id: boot_id.to_owned(),
+        state: report
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned(),
+        headless: true,
+        controller: report
+            .get("controller")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        adb_port: port.and_then(|p| p.checked_add(1)),
+        stream_port: None,
+        app_package: String::new(),
+        apk_sha256: String::new(),
+        js_revision: String::new(),
+        updated_at: report
+            .get("checked_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
     })
 }
 
@@ -208,6 +310,7 @@ pub(crate) struct ProvisionRequest<'a> {
     pub(crate) default_branch: &'a str,
     pub(crate) repo_dir: &'a str,
     pub(crate) apk_path: &'a str,
+    pub(crate) boot: bool,
 }
 
 /// Persists pending bindings before creating each Android sandbox, records verified resource
@@ -317,6 +420,32 @@ pub(crate) fn provision_android_sessions(
         }
         if let Err(e) = save_mobile_manifest(state_file, manifest) {
             return Err(rollback_android_sessions(ctx, manifest, state_file, e));
+        }
+        if req.boot {
+            if let Err(e) = start_android_emulator(ctx, &s) {
+                return Err(rollback_android_sessions(ctx, manifest, state_file, e));
+            }
+            let report = match fetch_android_liveness(ctx, &s) {
+                Ok(report) => report,
+                Err(e) => return Err(rollback_android_sessions(ctx, manifest, state_file, e)),
+            };
+            let emulator = match emulator_from_liveness(&s, &report) {
+                Some(emulator) => emulator,
+                None => {
+                    let e = CliError::new(
+                        "SW_MOBILE_GUEST",
+                        format!("Android liveness report on {target} omitted serial or boot state"),
+                    );
+                    return Err(rollback_android_sessions(ctx, manifest, state_file, e));
+                }
+            };
+            s.emulators = vec![emulator];
+            if let Some(slot) = manifest.sessions.last_mut() {
+                *slot = s.clone();
+            }
+            if let Err(e) = save_mobile_manifest(state_file, manifest) {
+                return Err(rollback_android_sessions(ctx, manifest, state_file, e));
+            }
         }
         created.push(s);
     }

@@ -1147,6 +1147,64 @@ liveness() {
               screen_sha256:$screen,bridge_running:$running}'
 }
 
+chrome_cdp_port() {
+    local port=${1:-9222}
+    check_port "$port"
+    printf '%s\n' "$port"
+}
+
+forward_target() {
+    local port=$1 listing
+    listing=$(device forward --list) || return 1
+    awk -v serial="$serial" -v local="tcp:$port" '
+        $1 == serial && $2 == local {print $3; found=1}
+        END {if (!found) exit 1}' <<<"$listing"
+}
+
+chrome_cdp_start() {
+    local port target remote=localabstract:chrome_devtools_remote ready=false flags
+    port=$(chrome_cdp_port "${1:-}")
+    require_boot ""
+    if ! device shell pm path com.android.chrome 2>/dev/null | grep -q '^package:'; then
+        fail "Chrome (com.android.chrome) is not installed on $serial"
+    fi
+    device shell am force-stop com.android.chrome >/dev/null 2>&1 || true
+    flags="chrome --disable-fre --no-first-run --no-default-browser-check --disable-notifications --disable-search-engine-choice-screen --remote-debugging-port=$port --remote-allow-origins=*"
+    printf '%s\n' "$flags" | device shell 'cat > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line'
+    device shell am start -a android.intent.action.VIEW -d about:blank \
+        -n com.android.chrome/com.google.android.apps.chrome.Main >/dev/null
+    for _ in {1..60}; do
+        if device shell cat /proc/net/unix 2>/dev/null | grep -q 'chrome_devtools_remote'; then
+            ready=true
+            break
+        fi
+        sleep 0.5
+    done
+    [[ $ready == true ]] || fail "Chrome DevTools socket did not appear on $serial"
+    if target=$(forward_target "$port"); then
+        [[ $target == "$remote" ]] || fail "tcp:$port is already forwarded to $target"
+    else
+        device forward --no-rebind "tcp:$port" "$remote" >/dev/null
+    fi
+    jq -n --arg serial "$serial" --arg boot "$boot_id" --argjson port "$port" \
+        --arg target "$remote" \
+        '{serial:$serial,boot_id:$boot,port:$port,forward:"tcp:\($port)",target:$target,status:"ready"}'
+}
+
+chrome_cdp_stop() {
+    local port target remote=localabstract:chrome_devtools_remote removed=false
+    port=$(chrome_cdp_port "${1:-}")
+    probe
+    if [[ $state == ready || $state == adb_ready ]] && target=$(forward_target "$port"); then
+        if [[ $target == "$remote" ]]; then
+            device forward --remove "tcp:$port" >/dev/null
+            removed=true
+        fi
+    fi
+    jq -n --arg serial "$serial" --argjson port "$port" --argjson removed "$removed" \
+        '{serial:$serial,port:$port,forward:"tcp:\($port)",removed:$removed,status:"removed"}'
+}
+
 case ${1:-status} in
     liveness)
         liveness
@@ -1250,6 +1308,16 @@ case ${1:-status} in
         restore_app
         publish
         ;;
+    chrome-cdp-start)
+        fence_check
+        chrome_cdp_start "${2:-}"
+        exit 0
+        ;;
+    chrome-cdp-stop)
+        fence_check
+        chrome_cdp_stop "${2:-}"
+        exit 0
+        ;;
     install)
         fence_check
         apk=${2:?expected APK path}
@@ -1293,6 +1361,6 @@ case ${1:-status} in
         state=stopped
         publish
         ;;
-    *) fail "usage: sw-android-emu.sh capacity [--count N] [--ram-mib M] [--reserve-mib R]|pool-status|start|status|stop|liveness|recover [BOOT_ID]|revoke [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
+    *) fail "usage: sw-android-emu.sh capacity [--count N] [--ram-mib M] [--reserve-mib R]|pool-status|start|status|stop|liveness|recover [BOOT_ID]|revoke [BOOT_ID]|route-add REMOTE LOCAL [BOOT_ID [OWNER]]|route-remove REMOTE [BOOT_ID]|fence-check|agent-device ARGS...|chrome-cdp-start [PORT]|chrome-cdp-stop [PORT]|install APK SHA256 [BOOT_ID [JS_REVISION]]" ;;
 esac
 cat "$slot_state_file"

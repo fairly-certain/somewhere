@@ -1,5 +1,6 @@
 //! `sw mobile` plumbing command group.
 
+pub(crate) mod cdp;
 pub(crate) mod lifecycle;
 pub(crate) mod platform;
 pub(crate) mod probe;
@@ -130,6 +131,7 @@ pub(crate) fn command() -> Command {
         .subcommand(session::recover_command())
         .subcommand(session::revoke_command())
         .subcommand(session::route_command())
+        .subcommand(cdp::cdp_command())
 }
 
 /// Dispatches `sw mobile <subcommand>`.
@@ -146,10 +148,11 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         Some(("tunnel", sub)) => platform::cmd_tunnel(ctx, sub),
         Some(("simulator", sub)) => platform::cmd_simulator(ctx, sub),
         Some(("session", sub)) => session::dispatch_session(ctx, sub),
-        Some(("liveness", sub)) => session::cmd_android_action(ctx, "liveness", sub),
+        Some(("liveness", sub)) => session::cmd_liveness(ctx, sub),
         Some(("recover", sub)) => session::cmd_android_action(ctx, "recover", sub),
         Some(("revoke", sub)) => session::cmd_android_action(ctx, "revoke", sub),
         Some(("route", sub)) => session::dispatch_route(ctx, sub),
+        Some(("cdp", sub)) => cdp::cmd_cdp(ctx, sub),
         None => lifecycle::cmd_status(ctx, matches),
         Some((other, _)) => Err(CliError::new(
             "SW_UNKNOWN_COMMAND",

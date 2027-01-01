@@ -68,6 +68,20 @@ pub(crate) fn up_command() -> Command {
                 .long("allow-payg")
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            Arg::new("boot")
+                .long("boot")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("no-boot")
+                .help("Start the Android emulator after creating the sandbox (default)"),
+        )
+        .arg(
+            Arg::new("no-boot")
+                .long("no-boot")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("boot")
+                .help("Create the Android sandbox without starting the emulator"),
+        )
 }
 
 pub(crate) fn status_command() -> Command {
@@ -185,6 +199,7 @@ pub(crate) fn cmd_up(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         .map(String::as_str)
         .unwrap_or(if platform == "ios" { "ios" } else { "android" });
     let dry_run = sub.get_flag("dry-run");
+    let boot = !sub.get_flag("no-boot");
     let nonce = new_mobile_nonce();
     let (root, state_file) = resolve_mobile_context(ctx)?;
     let planned_targets: Vec<String> = (1..=count)
@@ -224,6 +239,7 @@ pub(crate) fn cmd_up(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
                 default_branch: branch,
                 repo_dir,
                 apk_path,
+                boot,
             },
         )?;
     }
@@ -235,6 +251,7 @@ pub(crate) fn cmd_up(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         "worktree_path": root.display().to_string(),
         "state_file": state_file.display().to_string(),
         "dry_run": dry_run,
+        "boot": boot,
         "targets": planned_targets,
         "sessions": created_sessions,
         "session_id": new_mobile_session_id(),

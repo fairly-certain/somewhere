@@ -12,7 +12,9 @@ use crate::mobile::probe::{
     fetch_android_liveness, is_valid_boot_id, parse_caps, probe_local_android_boot_id,
     validate_port,
 };
-use crate::mobile::{MOBILE_SESSIONS_PATH, load_mobile_manifest, resolve_mobile_context};
+use crate::mobile::{
+    MOBILE_SESSIONS_PATH, MobileSession, load_mobile_manifest, resolve_mobile_context,
+};
 
 const MAX_SESSION_TTL_SECS: u64 = 24 * 3600;
 
@@ -64,6 +66,12 @@ pub(crate) fn liveness_command() -> Command {
     Command::new("liveness")
         .about("Probe Android transport, boot, input, display and routes without taking control")
         .arg(Arg::new("target").long("target"))
+        .arg(
+            Arg::new("cached")
+                .long("cached")
+                .action(ArgAction::SetTrue)
+                .help("Print the cached session binding instead of probing the guest"),
+        )
 }
 
 pub(crate) fn recover_command() -> Command {
@@ -464,6 +472,77 @@ pub(crate) fn dispatch_route(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResul
             "expected route add or route remove",
         )),
     }
+}
+
+pub(crate) fn cmd_liveness(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    if sub.get_flag("cached") {
+        return cmd_android_action(ctx, "liveness", sub);
+    }
+    let target = sub.get_one::<String>("target").map(String::as_str);
+    let (root, state_file) = resolve_mobile_context(ctx)?;
+    let manifest = load_mobile_manifest(&state_file, &root)?;
+    let selected: Vec<MobileSession> = manifest
+        .sessions
+        .into_iter()
+        .filter(|s| s.platform == "android" && target.is_none_or(|t| s.target == t))
+        .collect();
+    if selected.is_empty() {
+        return Err(CliError::new(
+            "SW_MOBILE_UNBOUND",
+            "select a bound Android sandbox with --target",
+        ));
+    }
+    let mut reports = Vec::with_capacity(selected.len());
+    for session in &selected {
+        let report = fetch_android_liveness(ctx, session)?;
+        let mut row = serde_json::Map::new();
+        row.insert("target".to_owned(), Value::String(session.target.clone()));
+        row.insert(
+            "provider".to_owned(),
+            Value::String(session.provider.clone()),
+        );
+        row.insert("report".to_owned(), report);
+        reports.push(Value::Object(row));
+    }
+    let mut res = serde_json::Map::new();
+    res.insert("action".to_owned(), Value::String("liveness".to_owned()));
+    res.insert("live".to_owned(), Value::Bool(true));
+    res.insert("sessions".to_owned(), Value::Array(reports));
+    let res = Value::Object(res);
+    if ctx.opts.format.is_structured() {
+        return write_structured(ctx, &res);
+    }
+    if ctx.opts.format == Format::Quiet || ctx.opts.quiet {
+        for session in &selected {
+            write_line(&mut *ctx.io.stdout, &session.target)?;
+        }
+        return Ok(());
+    }
+    for session in &selected {
+        let entry = res["sessions"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["target"].as_str() == Some(session.target.as_str()))
+            })
+            .and_then(|row| row.get("report"));
+        let state = entry
+            .and_then(|r| r.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let boot_ok = entry
+            .and_then(|r| r.get("boot_ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        write_line(
+            &mut *ctx.io.stdout,
+            format!(
+                "action=liveness target={} state={state} boot_ok={boot_ok}",
+                session.target
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_android_action(
