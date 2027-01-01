@@ -19,7 +19,7 @@ use crate::RegisterError;
 pub use crate::emulators::SimulatorStream;
 use crate::handlers::{Instances, refused};
 use crate::reason;
-use crate::row::MachineName;
+use crate::row::{MachineName, strip_url_token};
 use crate::verb::{Failure, ran};
 
 /// The capability name.
@@ -205,17 +205,21 @@ async fn provider_target(
     if let Some(preview) = &served.preview
         && let Ok(access) = preview.resolve(name, port).await
     {
-        let clean = access.url.trim().trim_end_matches('/').to_owned();
+        let raw_url = access.url.trim();
+        let (clean, stripped_token) = strip_url_token(raw_url);
         if clean.starts_with("http://") || clean.starts_with("https://") {
+            let cookie_exchange_url = access
+                .launch_url
+                .or_else(|| stripped_token.then(|| raw_url.to_owned()));
             target_host = Some(clean.clone());
             upstream_http = Some(UpstreamHttp {
                 url: clean,
                 headers: access.headers,
-                cookie_exchange_url: access.launch_url,
+                cookie_exchange_url,
             });
         }
     }
-    let target_host = target_host.ok_or_else(|| {
+    let mut target_host = target_host.ok_or_else(|| {
         refused(
             reason::SW_MACHINE_GUEST_UNREACHABLE,
             format!("{qualified} has no observed address or preview URL to forward to"),
@@ -224,10 +228,13 @@ async fn provider_target(
     if upstream_http.is_none()
         && (target_host.starts_with("http://") || target_host.starts_with("https://"))
     {
+        let raw_url = target_host.trim().to_owned();
+        let (clean, stripped_token) = strip_url_token(&raw_url);
+        target_host = clean.clone();
         upstream_http = Some(UpstreamHttp {
-            url: target_host.trim_end_matches('/').to_owned(),
+            url: clean,
             headers: BTreeMap::new(),
-            cookie_exchange_url: None,
+            cookie_exchange_url: stripped_token.then_some(raw_url),
         });
     }
 
@@ -417,4 +424,129 @@ pub(crate) fn register(
         },
     ))?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+    use sw_compute::{
+        InstanceId, Inventory, InventoryPage, LifecycleAction, Platform, Preview, PreviewAccess,
+        ProviderError, ProviderKind, Resource, ResourceGeneration, ResourceId,
+    };
+    use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, ProviderClass};
+
+    use super::*;
+    use crate::handlers::{Idleness, Served};
+    use crate::provisioning::Provisioning;
+
+    #[derive(Debug)]
+    struct StaticInventory(Vec<Resource>);
+
+    impl Inventory for StaticInventory {
+        fn observe<'a>(
+            &'a self,
+            _query: InventoryQuery,
+        ) -> EffectFuture<'a, Result<InventoryPage, ProviderError>> {
+            let resources = self.0.clone();
+            Box::pin(async move {
+                Ok(InventoryPage {
+                    resources,
+                    coverage: Vec::new(),
+                    etag: None,
+                    not_modified: false,
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StaticPreview(PreviewAccess);
+
+    impl Preview for StaticPreview {
+        fn resolve<'a>(
+            &'a self,
+            _machine: &'a str,
+            _port: u16,
+        ) -> EffectFuture<'a, Result<PreviewAccess, ProviderError>> {
+            let access = self.0.clone();
+            Box::pin(async move { Ok(access) })
+        }
+    }
+
+    fn running_resource(name: &str) -> Resource {
+        Resource {
+            id: ResourceId(format!("res_{name}")),
+            name: name.into(),
+            external_id: None,
+            generation: ResourceGeneration(1),
+            state: MachineState::Running,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "amd64".into(),
+            },
+            memory_mib: Some(2048),
+            actions: LifecycleAction::both(),
+            idle_since: None,
+            provenance: None,
+            channel: None,
+            address: Some("https://ex.boat.dev".into()),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_target_strips_token_from_upstream_url_and_preserves_cookie_exchange_url() {
+        let id = InstanceId::new("boat-dev").unwrap();
+        let served = Served {
+            emulator_path: None,
+            kind: ProviderKind::new("boat").unwrap(),
+            class: ProviderClass::EvidenceOnly,
+            isolation: sw_compute::Isolation::Container,
+            inventory: Some(Arc::new(StaticInventory(vec![running_resource("sbx-1")]))),
+            lifecycle: None,
+            provisioning: Provisioning::None,
+            ready: None,
+            guest: None,
+            idleness: Idleness::Reported,
+            captures: None,
+            executor: None,
+            file_transfer: None,
+            preview: Some(Arc::new(StaticPreview(PreviewAccess {
+                url: "https://ex.boat.dev?_token=sec&_generation=1".into(),
+                token_protected: true,
+                launch_url: None,
+                headers: BTreeMap::new(),
+            }))),
+            channel: false,
+            restores: None,
+            data_locality: None,
+            cost: None,
+            economics: None,
+        };
+        let now: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let op = OperationContext::unleased(
+            OperationId::from_parts(now, 1),
+            DaemonIdentity::alone(DaemonId::from_parts(now, 1)),
+            CapabilityName::new(FORWARD).unwrap(),
+            None,
+        );
+        let (target_host, upstream_http) = provider_target(&served, &id, "sbx-1", 3000, &op)
+            .await
+            .expect("provider_target resolves");
+        let upstream = upstream_http.expect("upstream_http present");
+        assert!(
+            !target_host.contains("_token"),
+            "target_host leaked token: {target_host}"
+        );
+        assert!(
+            !upstream.url.contains("_token"),
+            "upstream.url leaked token: {}",
+            upstream.url
+        );
+        assert_eq!(upstream.url, "https://ex.boat.dev?_generation=1");
+        assert_eq!(
+            upstream.cookie_exchange_url.as_deref(),
+            Some("https://ex.boat.dev?_token=sec&_generation=1")
+        );
+    }
 }
