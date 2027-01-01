@@ -246,10 +246,10 @@ FAKE
 chmod +x "${fakebin}/sw"
 FAKE_SW="${fakebin}/sw"
 
-# 1. --list-checks lists exactly 30 checks across smoke, standard and full.
+# 1. --list-checks lists exactly 31 checks across smoke, standard and full.
 list_out="$("$qualify" --sw-bin "$FAKE_SW" --list-checks)"
-[ "$(printf '%s\n' "$list_out" | grep -Ec '^(smoke|standard|full) ')" -eq 30 ]
-for check in lifecycle.create transfer.size_20m spill.boundary_2049 server.http_forward project.custom_dir; do
+[ "$(printf '%s\n' "$list_out" | grep -Ec '^(smoke|standard|full) ')" -eq 31 ]
+for check in lifecycle.create confinement.traversal_refused transfer.size_20m spill.boundary_2049 server.http_forward project.custom_dir; do
   printf '%s\n' "$list_out" | grep -q "$check"
 done
 if printf '%s\n' "$list_out" | grep -q 'eval.scripted'; then
