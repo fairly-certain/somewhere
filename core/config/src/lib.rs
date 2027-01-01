@@ -24,6 +24,7 @@
 pub mod bundles;
 pub mod bundles_lock;
 mod context_boundary;
+mod context_resolve;
 pub mod contexts;
 pub mod destinations;
 pub mod format;
@@ -39,8 +40,8 @@ pub use contexts::{
     ACTIVE_CONTEXT_FILE, BoundaryKind, ContextBoundary, ContextBoundaryError, ContextConfig,
     ContextIntegrationsConfig, ContextSource, ContextVpnConfig, ContextVpnMode,
     REASON_CONTEXT_BOUNDARY_VIOLATION, ResolvedContext, active_context_path, clear_active_context,
-    encode_namespace_env, read_active_context, resolve_context, valid_context_name,
-    valid_gcp_account, write_active_context,
+    encode_namespace_env, read_active_context, resolve_context, resolve_context_from_path,
+    resolve_context_with, valid_context_name, valid_gcp_account, write_active_context,
 };
 pub use destinations::{DestinationOverride, valid_destination_name, validate_destination_base};
 pub use format::{discover_workspace_blueprint, discover_workspace_config};

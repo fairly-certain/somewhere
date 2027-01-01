@@ -24,7 +24,7 @@ pub use validate::{
 
 /// Top-level sections that identify a committed project manifest.
 pub const PROJECT_SECTIONS: &[&str] =
-    &["workspace", "services", "workloads", "bindings", "requires"];
+    &["context", "workspace", "services", "workloads", "bindings", "requires"];
 
 /// Which project authoring source was discovered in a repository root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +414,9 @@ impl ProjectRequires {
 pub struct ProjectManifest {
     #[serde(skip)]
     pub root: Option<PathBuf>,
+    /// Optional default context binding for this project (`context = "..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     #[serde(default)]
     pub workspace: ProjectWorkspace,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

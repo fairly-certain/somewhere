@@ -220,13 +220,47 @@ pub fn resolve_backend_name(flag_val: &str, cfg_val: &str, env_val: Option<&str>
     }
 }
 
-/// Resolves the active workspace context at `cwd` with strict precedence:
-/// 1. `explicit` (`--context`)
-/// 2. `env_ctx` (`SOMEWHERE_CONTEXT`)
-/// 3. Longest-prefix directory mapping in `config_path` (`contexts.<name>.directory` / `directories`)
-/// 4. Persisted `active_file`
-/// 5. `default_context` in `config_path`
-/// 6. `"default"`
+/// Resolves the active workspace context at `cwd` with the canonical source-aware resolver
+/// shared with the daemon. Returns the full binding result (name, source, config).
+pub fn resolve_context_binding_at_dir_with_home(
+    explicit: &str,
+    env_ctx: Option<&str>,
+    cwd: &Path,
+    config_path: Option<&Path>,
+    active_file: &Path,
+    home: Option<&Path>,
+) -> Result<sw_config::ResolvedContext, sw_config::ConfigError> {
+    let explicit = explicit.trim();
+    sw_config::resolve_context_from_path(
+        (!explicit.is_empty()).then_some(explicit),
+        env_ctx,
+        Some(cwd),
+        home,
+        config_path,
+        active_file,
+    )
+}
+
+/// Canonical binding resolver using `HOME` as the project-file walk boundary.
+pub fn resolve_context_binding_at_dir(
+    explicit: &str,
+    env_ctx: Option<&str>,
+    cwd: &Path,
+    config_path: Option<&Path>,
+    active_file: &Path,
+) -> Result<sw_config::ResolvedContext, sw_config::ConfigError> {
+    let home = env_non_empty("HOME").map(PathBuf::from);
+    resolve_context_binding_at_dir_with_home(
+        explicit,
+        env_ctx,
+        cwd,
+        config_path,
+        active_file,
+        home.as_deref(),
+    )
+}
+
+/// Resolves the active context at `cwd` with the canonical resolver, returning its name.
 pub fn resolve_context_at_dir(
     explicit: &str,
     env_ctx: Option<&str>,
@@ -234,35 +268,63 @@ pub fn resolve_context_at_dir(
     config_path: Option<&Path>,
     active_file: &Path,
 ) -> String {
-    let explicit_trimmed = explicit.trim();
-    if !explicit_trimmed.is_empty() {
-        return explicit_trimmed.to_owned();
-    }
-    if let Some(env_val) = env_ctx.map(str::trim).filter(|s| !s.is_empty()) {
-        return env_val.to_owned();
-    }
+    resolve_context_binding_at_dir(explicit, env_ctx, cwd, config_path, active_file)
+        .map(|resolved| resolved.name)
+        .unwrap_or_else(|_| {
+            let explicit = explicit.trim();
+            if !explicit.is_empty() {
+                explicit.to_owned()
+            } else if let Some(env) = env_ctx.map(str::trim).filter(|s| !s.is_empty()) {
+                env.to_owned()
+            } else {
+                "default".to_owned()
+            }
+        })
+}
 
-    let cfg_doc = config_path.and_then(load_raw_context_config);
-    if let Some(doc) = &cfg_doc
-        && let Some(matched) = match_context_directory(cwd, doc)
-    {
-        return matched;
-    }
-
-    if let Some(active) = read_active_context_file(active_file) {
-        return active;
-    }
-
-    if let Some(doc) = &cfg_doc
-        && let Some(def) = doc
-            .default_context
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return def.to_owned();
-    }
-    "default".to_owned()
+/// Resolves the active CLI context and binding source using the CLI config path rules.
+pub fn resolve_cli_context(
+    explicit: Option<&str>,
+    env_ctx: Option<&str>,
+    cwd: &Path,
+    config_path: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<sw_config::ResolvedContext, sw_config::ConfigError> {
+    let (cfg_path, active_file) = match config_path {
+        Some(cfg) => {
+            let dir = cfg
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            (Some(cfg.to_path_buf()), dir.join(sw_config::ACTIVE_CONTEXT_FILE))
+        }
+        None => {
+            let cfg = home.map(|h| {
+                let dir = h.join(".config").join("somewhere");
+                let toml = dir.join("config.toml");
+                if toml.exists() {
+                    toml
+                } else {
+                    let yaml = dir.join("config.yaml");
+                    if yaml.exists() { yaml } else { toml }
+                }
+            });
+            let active = cfg
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|d| d.join(sw_config::ACTIVE_CONTEXT_FILE))
+                .unwrap_or_else(default_active_context_file);
+            (cfg, active)
+        }
+    };
+    resolve_context_binding_at_dir_with_home(
+        explicit.unwrap_or(""),
+        env_ctx,
+        cwd,
+        cfg_path.as_deref(),
+        &active_file,
+        home,
+    )
 }
 
 /// Returns true for valid context names: a lowercase-starting [`sw_ident::ContextId`]
@@ -329,120 +391,9 @@ fn lexical_clean(path: &Path) -> PathBuf {
     out
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    if raw == "~" {
-        return home_dir();
-    }
-    PathBuf::from(raw)
-}
-
-#[derive(Debug, Default)]
-struct RawContextDoc {
-    default_context: Option<String>,
-    mappings: Vec<(String, PathBuf)>,
-}
-
-fn load_raw_context_config(path: &Path) -> Option<RawContextDoc> {
-    // Try sw_config::load first when valid; fall back to direct JSON/TOML/YAML parsing so
-    // `directories` arrays or partial configs with unknown keys still resolve cleanly.
-    let mut doc = RawContextDoc::default();
-    if let Ok(cfg) = sw_config::load(path) {
-        doc.default_context = cfg.default_context;
-        for (name, ctx) in cfg.contexts {
-            if let Some(dir) = ctx
-                .directory
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                doc.mappings.push((name, canonical_dir(&expand_tilde(dir))));
-            }
-        }
-    }
-    if let Ok(text) = std::fs::read_to_string(path)
-        && let Some(val) = parse_config_value(path, &text)
-    {
-        if doc.default_context.is_none() {
-            doc.default_context = val
-                .get("default_context")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
-        if let Some(contexts) = val.get("contexts").and_then(Value::as_object) {
-            for (name, ctx_val) in contexts {
-                if let Some(dir) = ctx_val
-                    .get("directory")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    doc.mappings
-                        .push((name.clone(), canonical_dir(&expand_tilde(dir))));
-                }
-                if let Some(dirs) = ctx_val.get("directories").and_then(Value::as_array) {
-                    for item in dirs {
-                        if let Some(dir) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            doc.mappings
-                                .push((name.clone(), canonical_dir(&expand_tilde(dir))));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Some(doc)
-}
-
-fn parse_config_value(path: &Path, text: &str) -> Option<Value> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("toml") => toml::from_str::<Value>(text).ok(),
-        Some("yaml" | "yml") => serde_saphyr::from_str::<Value>(text).ok(),
-        Some("json") => serde_json::from_str::<Value>(text).ok(),
-        _ => toml::from_str::<Value>(text)
-            .ok()
-            .or_else(|| serde_saphyr::from_str::<Value>(text).ok()),
-    }
-}
-
-fn match_context_directory(cwd: &Path, doc: &RawContextDoc) -> Option<String> {
-    let target = canonical_dir(cwd);
-    let mut best: Option<(usize, &str)> = None;
-    for (name, mapped) in &doc.mappings {
-        if target.starts_with(mapped) {
-            let depth = mapped.components().count();
-            match best {
-                None => best = Some((depth, name.as_str())),
-                Some((best_depth, best_name))
-                    if depth > best_depth || (depth == best_depth && name.as_str() < best_name) =>
-                {
-                    best = Some((depth, name.as_str()));
-                }
-                Some(_) => {}
-            }
-        }
-    }
-    best.map(|(_, name)| name.to_owned())
-}
-
-fn read_active_context_file(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use super::*;
 
     #[test]
@@ -570,5 +521,197 @@ directory = "{}"
         assert!(!is_valid_context_name("Work"));
         assert!(!is_valid_context_name("1abc"));
         assert!(!is_valid_context_name("a/b"));
+    }
+
+    #[test]
+    fn cli_and_canonical_daemon_resolvers_have_binding_parity() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let project = home.join("work").join("repo");
+        let nested = project.join("src");
+        let cfg_dir = home.join(".config").join("somewhere");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+default_context = "fallback"
+
+[contexts.flagctx]
+[contexts.envctx]
+[contexts.projctx]
+[contexts.dirmap]
+directories = ["{}"]
+[contexts.persisted]
+[contexts.fallback]
+"#,
+                project.display()
+            ),
+        )
+        .expect("write config");
+        let active = cfg_dir.join("active-context");
+        std::fs::write(&active, "persisted\n").expect("write active");
+        let dot_dir = project.join(".somewhere");
+        std::fs::create_dir_all(&dot_dir).expect("mkdir .somewhere");
+        std::fs::write(dot_dir.join("context"), "projctx\n").expect("write project context");
+        let cfg = sw_config::load(&cfg_path).expect("load config");
+
+        let cases = [
+            (Some("flagctx"), Some("envctx"), "flagctx", sw_config::ContextSource::Flag),
+            (None, Some("envctx"), "envctx", sw_config::ContextSource::Env),
+            (None, None, "projctx", sw_config::ContextSource::ProjectFile),
+        ];
+        for (flag, env, name, source) in cases {
+            let cli = resolve_context_binding_at_dir_with_home(
+                flag.unwrap_or(""),
+                env,
+                &nested,
+                Some(&cfg_path),
+                &active,
+                Some(&home),
+            )
+            .expect("cli resolve");
+            let daemon = sw_config::resolve_context_with(
+                flag,
+                env,
+                Some(&nested),
+                Some(&home),
+                &active,
+                &cfg,
+            )
+            .expect("daemon resolve");
+            assert_eq!((cli.name.as_str(), cli.source), (name, source));
+            assert_eq!((daemon.name.as_str(), daemon.source), (name, source));
+            assert_eq!(cli, daemon);
+        }
+
+        // Project file absent -> directory map.
+        std::fs::remove_file(dot_dir.join("context")).expect("remove project context");
+        let cli = resolve_context_binding_at_dir_with_home(
+            "",
+            None,
+            &nested,
+            Some(&cfg_path),
+            &active,
+            Some(&home),
+        )
+        .expect("cli directory");
+        let daemon = sw_config::resolve_context_with(
+            None,
+            None,
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("daemon directory");
+        assert_eq!((cli.name.as_str(), cli.source), ("dirmap", sw_config::ContextSource::Directory));
+        assert_eq!(cli, daemon);
+
+        // Symlink project binding refused by the CLI binding path too.
+        #[cfg(unix)]
+        {
+            let target = root.path().join("target");
+            std::fs::write(&target, "persisted\n").expect("write target");
+            std::os::unix::fs::symlink(&target, dot_dir.join("context")).expect("symlink");
+            let err = resolve_context_binding_at_dir_with_home(
+                "",
+                None,
+                &nested,
+                Some(&cfg_path),
+                &active,
+                Some(&home),
+            )
+            .expect_err("symlink refused");
+            assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn precedence_property_matches_expected_source(
+            use_flag in any::<bool>(),
+            use_env in any::<bool>(),
+            use_project in any::<bool>(),
+            use_dir in any::<bool>(),
+            use_active in any::<bool>(),
+            use_default in any::<bool>(),
+        ) {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let project = home.join("work").join("repo");
+            let nested = project.join("src");
+            let cfg_dir = home.join(".config").join("somewhere");
+            std::fs::create_dir_all(&nested).expect("mkdir nested");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+            let cfg_path = cfg_dir.join("config.toml");
+            let default_line = if use_default { "default_context = \"fallback\"\n" } else { "" };
+            let dir_line = if use_dir {
+                format!("directories = [\"{}\"]\n", project.display())
+            } else {
+                String::new()
+            };
+            let contexts = format!(
+                r#"{default_line}
+[contexts.flagctx]
+[contexts.envctx]
+[contexts.projctx]
+[contexts.dirmap]
+{dir_line}
+[contexts.persisted]
+[contexts.fallback]
+"#,
+            );
+            std::fs::write(&cfg_path, contexts).expect("write config");
+            let active = cfg_dir.join("active-context");
+            if use_active {
+                std::fs::write(&active, "persisted\n").expect("write active");
+            }
+            if use_project {
+                let dot_dir = project.join(".somewhere");
+                std::fs::create_dir_all(&dot_dir).expect("mkdir .somewhere");
+                std::fs::write(dot_dir.join("context"), "projctx\n").expect("write project");
+            }
+            let flag = use_flag.then_some("flagctx");
+            let env = use_env.then_some("envctx");
+            let expected = if use_flag {
+                ("flagctx", sw_config::ContextSource::Flag)
+            } else if use_env {
+                ("envctx", sw_config::ContextSource::Env)
+            } else if use_project {
+                ("projctx", sw_config::ContextSource::ProjectFile)
+            } else if use_dir {
+                ("dirmap", sw_config::ContextSource::Directory)
+            } else if use_active {
+                ("persisted", sw_config::ContextSource::ActiveFile)
+            } else if use_default {
+                ("fallback", sw_config::ContextSource::DefaultConfig)
+            } else {
+                ("default", sw_config::ContextSource::ImplicitDefault)
+            };
+            let cli = resolve_context_binding_at_dir_with_home(
+                flag.unwrap_or(""),
+                env,
+                &nested,
+                Some(&cfg_path),
+                &active,
+                Some(&home),
+            ).expect("cli resolve");
+            let cfg = sw_config::load(&cfg_path).expect("load");
+            let daemon = sw_config::resolve_context_with(
+                flag,
+                env,
+                Some(&nested),
+                Some(&home),
+                &active,
+                &cfg,
+            ).expect("daemon resolve");
+            proptest::prop_assert_eq!((cli.name.as_str(), cli.source), expected);
+            proptest::prop_assert_eq!(cli, daemon);
+        }
     }
 }

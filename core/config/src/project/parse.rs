@@ -67,6 +67,7 @@ pub(super) fn parse_table(
     table: &toml::map::Map<String, toml::Value>,
 ) -> Result<ProjectManifest, ConfigError> {
     check_known_keys(path, "", table, PROJECT_SECTIONS)?;
+    let context = opt_string(path, "context", table, "context")?;
     let workspace = match table.get("workspace") {
         Some(v) => parse_workspace(path, v)?,
         None => ProjectWorkspace::default(),
@@ -89,6 +90,7 @@ pub(super) fn parse_table(
     };
     Ok(ProjectManifest {
         root: None,
+        context,
         workspace,
         services,
         workloads,

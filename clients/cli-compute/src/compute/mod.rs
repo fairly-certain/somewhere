@@ -19,7 +19,7 @@ use crate::helpers::{
 };
 
 use self::render::format_brief_pool_capacity;
-pub use self::render::render_compute_brief_table;
+pub use self::render::{render_compute_brief_table, render_compute_brief_table_with_source};
 
 const VIEW_COMPUTE_BRIEF: &str = "compute-brief";
 const VIEW_PROVIDERS: &str = "providers";
@@ -336,8 +336,22 @@ fn cmd_brief(ctx: &mut CliCtx<'_>, refresh: bool) -> CliResult<()> {
         return Ok(());
     }
     let ctx_name = ctx.daemon.effective_context().to_owned();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let binding = sw_client_cli_core::context::resolve_cli_context(
+        ctx.opts.context_name.as_deref(),
+        std::env::var("SOMEWHERE_CONTEXT").ok().as_deref(),
+        &cwd,
+        ctx.opts.config_path.as_deref(),
+        home.as_deref(),
+    )
+    .ok();
+    let ctx_source = binding
+        .as_ref()
+        .map(|resolved| resolved.source.as_str())
+        .unwrap_or("default");
     let mut buf = Vec::new();
-    render_compute_brief_table(
+    render_compute_brief_table_with_source(
         &mut buf,
         view.cursor.as_deref().unwrap_or(""),
         &briefs,
@@ -345,6 +359,7 @@ fn cmd_brief(ctx: &mut CliCtx<'_>, refresh: bool) -> CliResult<()> {
         manifest.as_ref(),
         manifest_err.as_deref(),
         &ctx_name,
+        Some(ctx_source),
         false,
         ctx.opts.no_color,
     )

@@ -26,15 +26,51 @@ pub fn render_compute_brief_table(
     unbound_non_default: bool,
     no_color: bool,
 ) -> std::io::Result<()> {
+    render_compute_brief_table_with_source(
+        w,
+        cursor,
+        briefs,
+        manifest_path,
+        manifest,
+        manifest_err,
+        ctx_name,
+        None,
+        unbound_non_default,
+        no_color,
+    )
+}
+
+/// Renders `sw compute brief` including the context binding source when known.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors Go renderComputeBriefTable directly for 1:1 output parity"
+)]
+pub fn render_compute_brief_table_with_source(
+    w: &mut dyn Write,
+    cursor: &str,
+    briefs: &[ComputeBrief],
+    manifest_path: Option<&Path>,
+    manifest: Option<&WorkloadManifest>,
+    manifest_err: Option<&str>,
+    ctx_name: &str,
+    ctx_source: Option<&str>,
+    unbound_non_default: bool,
+    no_color: bool,
+) -> std::io::Result<()> {
     let ctx_label = ctx_name.trim();
     if !ctx_label.is_empty() {
+        let source_note = ctx_source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" (source: {s})"))
+            .unwrap_or_default();
         if unbound_non_default {
             writeln!(
                 w,
-                "CONTEXT: {ctx_label} (non-default context active in unbound repo; switch with 'sw context use default' if unintended)"
+                "CONTEXT: {ctx_label}{source_note} (non-default context active in unbound repo; switch with 'sw context use default' if unintended)"
             )?;
         } else {
-            writeln!(w, "CONTEXT: {ctx_label}")?;
+            writeln!(w, "CONTEXT: {ctx_label}{source_note}")?;
         }
     }
     if let Some(brief) = briefs.first() {
@@ -325,4 +361,29 @@ fn format_brief_profiles(profiles: &[BriefProfile]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_context_binding_source_when_known() {
+        let mut out = Vec::new();
+        render_compute_brief_table_with_source(
+            &mut out,
+            "",
+            &[],
+            None,
+            None,
+            None,
+            "work",
+            Some("project-file"),
+            false,
+            true,
+        )
+        .expect("render");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("CONTEXT: work (source: project-file)"));
+    }
 }

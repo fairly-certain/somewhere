@@ -23,7 +23,7 @@ use sw_client_cli_core::error::CliResult;
 
 pub use crate::compute::{
     ComputeBrief, decode_compute_brief_rows, discover_local_manifest_summary,
-    render_compute_brief_table,
+    render_compute_brief_table, render_compute_brief_table_with_source,
 };
 pub use crate::machine::{
     UNKNOWN_MACHINE_USERNAME, default_machine_username, is_local_compute_provider,

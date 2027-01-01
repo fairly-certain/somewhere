@@ -3,12 +3,12 @@
 //! (Stage 4 Contract #1–#3).
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::{BundleDesiredConfig, Config, ConfigError};
+use crate::{BundleDesiredConfig, ConfigError};
 
 /// Reason code returned when an operation crosses a context boundary.
 pub const REASON_CONTEXT_BOUNDARY_VIOLATION: &str = "SW_CONTEXT_BOUNDARY_VIOLATION";
@@ -109,6 +109,8 @@ pub struct ContextConfig {
     pub blueprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<String>,
     #[serde(default)]
     pub vpn: ContextVpnConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -136,7 +138,7 @@ pub struct ContextConfig {
     pub secrets: crate::SecretsConfig,
 }
 
-fn non_empty(raw: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -378,16 +380,78 @@ pub(crate) fn validate_contexts(
 }
 
 /// Which precedence layer selected the active context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextSource {
     Flag,
     Env,
+    ProjectFile,
     Directory,
     SomewhereEnvFile,
     ActiveFile,
     DefaultConfig,
     ImplicitDefault,
+}
+
+impl ContextSource {
+    /// Stable machine-readable binding source label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "flag",
+            Self::Env => "env",
+            Self::ProjectFile | Self::SomewhereEnvFile => "project-file",
+            Self::Directory => "directory-map",
+            Self::ActiveFile => "active-context",
+            Self::DefaultConfig | Self::ImplicitDefault => "default",
+        }
+    }
+
+    /// Backwards-compatible alias for the directory-map binding source.
+    #[allow(non_upper_case_globals)]
+    pub const DirectoryMap: Self = Self::Directory;
+    /// Backwards-compatible alias for the active-context binding source.
+    #[allow(non_upper_case_globals)]
+    pub const ActiveContext: Self = Self::ActiveFile;
+    /// Alias for the default binding source.
+    #[allow(non_upper_case_globals)]
+    pub const Default: Self = Self::DefaultConfig;
+}
+
+impl Serialize for ContextSource {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "flag" => Ok(Self::Flag),
+            "env" => Ok(Self::Env),
+            "project-file" | "somewhere_env_file" | "somewhere-env-file" => Ok(Self::ProjectFile),
+            "directory-map" | "directory" => Ok(Self::Directory),
+            "active-context" | "active_file" => Ok(Self::ActiveFile),
+            "default" | "default-config" | "default_config" => Ok(Self::DefaultConfig),
+            "implicit_default" | "implicit-default" => Ok(Self::ImplicitDefault),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "flag",
+                    "env",
+                    "project-file",
+                    "directory-map",
+                    "active-context",
+                    "default",
+                ],
+            )),
+        }
+    }
 }
 
 /// Result of deterministic context resolution.
@@ -408,8 +472,11 @@ pub fn active_context_path(config_dir: &Path) -> PathBuf {
 
 /// Reads `<config_dir>/active-context`, returning `None` when absent or empty.
 pub fn read_active_context(config_dir: &Path) -> Result<Option<String>, ConfigError> {
-    let path = active_context_path(config_dir);
-    let text = match std::fs::read_to_string(&path) {
+    read_active_context_file(&active_context_path(config_dir))
+}
+
+pub(crate) fn read_active_context_file(path: &Path) -> Result<Option<String>, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ConfigError::validation(format!("{}: {e}", path.display()))),
@@ -460,117 +527,258 @@ pub fn clear_active_context(config_dir: &Path) -> Result<(), ConfigError> {
     }
 }
 
-fn lexical_clean(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            _ => out.push(comp),
-        }
-    }
-    out
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    lexical_clean(a) == lexical_clean(b)
-}
-
-fn finish_resolved(
-    name: String,
-    source: ContextSource,
-    blueprint_path: Option<PathBuf>,
-    cfg: &Config,
-) -> Result<ResolvedContext, ConfigError> {
-    if !valid_context_name(&name) {
-        return Err(ConfigError::validation(format!(
-            "invalid context name {name:?} (must match ^[a-z][a-z0-9-]{{0,62}}$)"
-        )));
-    }
-    let ctx_cfg = if cfg.contexts.is_empty() {
-        None
-    } else {
-        let Some(found) = cfg.contexts.get(&name).cloned() else {
-            return Err(ConfigError::validation(format!(
-                "context {name:?} is not defined in config.toml"
-            )));
-        };
-        Some(found)
-    };
-    let resolved_bp = blueprint_path.or_else(|| {
-        ctx_cfg
-            .as_ref()
-            .and_then(|c| c.blueprint.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    });
-    Ok(ResolvedContext {
-        name,
-        source,
-        config: ctx_cfg,
-        blueprint_path: resolved_bp,
-    })
-}
-
-/// Resolves the active context using Contract #2's deterministic precedence order:
-/// 1) explicit `--context` flag
-/// 2) `SOMEWHERE_CONTEXT` env var
-/// 3) matching `contexts.<name>.directory` walking up from `cwd`
-/// 4) persisted `<config_dir>/active-context`
-/// 5) `default_context` in `config.toml` (or implicit `"default"`)
-pub fn resolve_context(
-    flag: Option<&str>,
-    env_val: Option<&str>,
-    cwd: Option<&Path>,
-    config_dir: &Path,
-    cfg: &Config,
-) -> Result<ResolvedContext, ConfigError> {
-    if let Some(name) = flag.map(str::trim).filter(|s| !s.is_empty()) {
-        return finish_resolved(name.to_owned(), ContextSource::Flag, None, cfg);
-    }
-    if let Some(name) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
-        return finish_resolved(name.to_owned(), ContextSource::Env, None, cfg);
-    }
-    if let Some(start) = cwd {
-        for dir in start.ancestors() {
-            if let Some((name, ctx)) = cfg.contexts.iter().find(|(_, ctx)| {
-                non_empty(ctx.directory.as_deref()).is_some_and(|d| paths_match(Path::new(d), dir))
-            }) {
-                let bp = non_empty(ctx.blueprint.as_deref()).map(PathBuf::from);
-                return Ok(ResolvedContext {
-                    name: name.clone(),
-                    source: ContextSource::Directory,
-                    config: Some(ctx.clone()),
-                    blueprint_path: bp,
-                });
-            }
-        }
-    }
-    if let Some(active) = read_active_context(config_dir)? {
-        return finish_resolved(active, ContextSource::ActiveFile, None, cfg);
-    }
-    if let Some(default_name) = non_empty(cfg.default_context.as_deref()) {
-        return finish_resolved(
-            default_name.to_owned(),
-            ContextSource::DefaultConfig,
-            None,
-            cfg,
-        );
-    }
-    Ok(ResolvedContext {
-        name: "default".to_owned(),
-        source: ContextSource::ImplicitDefault,
-        config: cfg.contexts.get("default").cloned(),
-        blueprint_path: None,
-    })
-}
+pub use crate::context_resolve::{
+    resolve_context, resolve_context_from_path, resolve_context_with,
+};
 
 pub use crate::context_boundary::{BoundaryKind, ContextBoundary, ContextBoundaryError};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    fn write_config(dir: &Path, body: &str) -> Config {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, body).expect("write config");
+        crate::load(&path).expect("load config")
+    }
+
+    #[test]
+    fn canonical_precedence_covers_project_file_directory_map_active_and_default() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let project = home.join("work").join("repo");
+        let nested = project.join("src").join("nested");
+        let cfg_dir = home.join(".config").join("somewhere");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        let cfg = write_config(
+            &cfg_dir,
+            &format!(
+                r#"
+default_context = "fallback"
+
+[contexts.flagctx]
+[contexts.envctx]
+[contexts.projctx]
+[contexts.tomlctx]
+[contexts.dirmap]
+directories = ["{}"]
+[contexts.persisted]
+[contexts.fallback]
+"#,
+                project.display()
+            ),
+        );
+        let active = cfg_dir.join(ACTIVE_CONTEXT_FILE);
+        std::fs::write(&active, "persisted\n").expect("write active");
+
+        let flag = resolve_context_with(
+            Some("flagctx"),
+            Some("envctx"),
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("flag");
+        assert_eq!(
+            (flag.name.as_str(), flag.source, flag.source.as_str()),
+            ("flagctx", ContextSource::Flag, "flag")
+        );
+
+        let env = resolve_context_with(
+            None,
+            Some("envctx"),
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("env");
+        assert_eq!(
+            (env.name.as_str(), env.source, env.source.as_str()),
+            ("envctx", ContextSource::Env, "env")
+        );
+
+        let dot_dir = project.join(".somewhere");
+        std::fs::create_dir_all(&dot_dir).expect("mkdir .somewhere");
+        std::fs::write(dot_dir.join("context"), "projctx\n").expect("write project context");
+        let project_file = resolve_context_with(
+            None,
+            None,
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("project file");
+        assert_eq!(
+            (
+                project_file.name.as_str(),
+                project_file.source,
+                project_file.source.as_str()
+            ),
+            ("projctx", ContextSource::ProjectFile, "project-file")
+        );
+
+        std::fs::remove_file(dot_dir.join("context")).expect("remove project context");
+        std::fs::write(project.join("somewhere.toml"), "context = \"tomlctx\"\n")
+            .expect("write somewhere.toml");
+        let toml_file = resolve_context_with(
+            None,
+            None,
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("toml file");
+        assert_eq!(
+            (
+                toml_file.name.as_str(),
+                toml_file.source,
+                toml_file.source.as_str()
+            ),
+            ("tomlctx", ContextSource::ProjectFile, "project-file")
+        );
+
+        std::fs::remove_file(project.join("somewhere.toml")).expect("remove somewhere.toml");
+        let directory = resolve_context_with(
+            None,
+            None,
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("directory map");
+        assert_eq!(
+            (
+                directory.name.as_str(),
+                directory.source,
+                directory.source.as_str()
+            ),
+            ("dirmap", ContextSource::Directory, "directory-map")
+        );
+
+        let outside = home.join("elsewhere");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let active_res = resolve_context_with(
+            None,
+            None,
+            Some(&outside),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("active");
+        assert_eq!(
+            (
+                active_res.name.as_str(),
+                active_res.source,
+                active_res.source.as_str()
+            ),
+            ("persisted", ContextSource::ActiveFile, "active-context")
+        );
+
+        std::fs::remove_file(&active).expect("remove active");
+        let default = resolve_context_with(
+            None,
+            None,
+            Some(&outside),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("default context");
+        assert_eq!(
+            (default.name.as_str(), default.source, default.source.as_str()),
+            ("fallback", ContextSource::DefaultConfig, "default")
+        );
+
+        let implicit = resolve_context_with(
+            None,
+            None,
+            Some(&outside),
+            Some(&home),
+            &active,
+            &Config::default(),
+        )
+        .expect("implicit default");
+        assert_eq!(
+            (
+                implicit.name.as_str(),
+                implicit.source,
+                implicit.source.as_str()
+            ),
+            ("default", ContextSource::ImplicitDefault, "default")
+        );
+    }
+
+    #[test]
+    fn canonical_project_walk_stops_at_home_and_refuses_symlinks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let project = home.join("work");
+        let nested = project.join("sub");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        let cfg = Config::default();
+        let active = home.join("missing-active");
+
+        // A project binding above HOME must not leak into a directory under HOME.
+        let above = root.path().join(".somewhere");
+        std::fs::create_dir_all(&above).expect("mkdir above");
+        std::fs::write(above.join("context"), "leak\n").expect("write above");
+        let outside_home = resolve_context_with(
+            None,
+            None,
+            Some(&nested),
+            Some(&home),
+            &active,
+            &cfg,
+        )
+        .expect("resolve under home");
+        assert_eq!(outside_home.name, "default");
+        assert_eq!(outside_home.source, ContextSource::ImplicitDefault);
+
+        // A symlinked project binding is refused rather than followed.
+        let dot_dir = project.join(".somewhere");
+        std::fs::create_dir_all(&dot_dir).expect("mkdir .somewhere");
+        let target = root.path().join("target-context");
+        std::fs::write(&target, "work\n").expect("write target");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dot_dir.join("context")).expect("symlink");
+            let err = resolve_context_with(
+                None,
+                None,
+                Some(&nested),
+                Some(&home),
+                &active,
+                &cfg,
+            )
+            .expect_err("symlink must be refused");
+            assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED");
+            assert!(err.message.contains("refusing symlink"));
+
+            std::fs::remove_file(dot_dir.join("context")).expect("remove symlink");
+            let toml_target = root.path().join("target-somewhere.toml");
+            std::fs::write(&toml_target, "context = \"work\"\n").expect("write toml target");
+            std::os::unix::fs::symlink(&toml_target, project.join("somewhere.toml"))
+                .expect("symlink toml");
+            let err = resolve_context_with(
+                None,
+                None,
+                Some(&nested),
+                Some(&home),
+                &active,
+                &cfg,
+            )
+            .expect_err("symlink toml must be refused");
+            assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED");
+            assert!(err.message.contains("refusing symlink"));
+        }
+    }
+}

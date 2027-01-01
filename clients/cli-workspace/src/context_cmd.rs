@@ -280,7 +280,23 @@ fn run_show(
     config_dir: &Path,
     cwd: &Path,
 ) -> CliResult<()> {
-    let active = active_name(ctx, config_path, config_dir, cwd);
+    let active_file = config_dir.join(sw_client_cli_core::config::ACTIVE_CONTEXT_FILE);
+    let env_ctx = std::env::var("SOMEWHERE_CONTEXT").ok();
+    let binding = sw_client_cli_core::context::resolve_context_binding_at_dir(
+        ctx.opts.context_name.as_deref().unwrap_or(""),
+        env_ctx.as_deref(),
+        cwd,
+        Some(config_path),
+        &active_file,
+    );
+    let active = binding
+        .as_ref()
+        .map(|resolved| resolved.name.clone())
+        .unwrap_or_else(|_| active_name(ctx, config_path, config_dir, cwd));
+    let source = binding
+        .as_ref()
+        .map(|resolved| resolved.source.as_str())
+        .unwrap_or("default");
     let doc = read_raw_config_doc(config_path);
     let cfg_obj = doc
         .get("contexts")
@@ -290,12 +306,14 @@ fn run_show(
         .unwrap_or_else(|| json!({}));
     let payload = json!({
         "name": active,
+        "source": source,
         "config_path": config_path.display().to_string(),
         "active_file": read_active_context(config_dir).ok().flatten(),
         "context": cfg_obj,
     });
     emit_structured_or(ctx, &payload, |ctx| {
         writeln_out(ctx, &format!("context: {active}"))?;
+        writeln_out(ctx, &format!("source: {source}"))?;
         writeln_out(ctx, &format!("config: {}", config_path.display()))
     })
 }
