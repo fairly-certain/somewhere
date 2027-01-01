@@ -282,6 +282,14 @@ fn profile_usd_h(row: &ProviderRow) -> f64 {
     })
 }
 
+fn starts_24h_of(row: &ProviderRow) -> Option<String> {
+    row.economics
+        .as_ref()
+        .and_then(|e| e.quotas.as_ref())
+        .and_then(|q| q.starts_day.as_ref())
+        .map(|w| format!("{}/{}", w.used, w.limit))
+}
+
 fn residency_of(row: &ProviderRow) -> Option<String> {
     row.data_locality
         .as_ref()
@@ -414,7 +422,7 @@ fn build_payload_with_owners(
                         allowance_remaining_usd: None,
                         allowance_limit_usd: None,
                         running,
-                        starts_24h: None,
+                        starts_24h: starts_24h_of(row),
                         paused_usd_h: None,
                         profiles: vec![BriefProfile {
                             id: row.instance.clone(),
@@ -443,7 +451,7 @@ fn build_payload_with_owners(
                         allowance_remaining_usd: None,
                         allowance_limit_usd: None,
                         running,
-                        starts_24h: None,
+                        starts_24h: starts_24h_of(row),
                         paused_usd_h: None,
                         profiles: vec![BriefProfile {
                             id: row.instance.clone(),
@@ -503,11 +511,7 @@ fn build_payload_with_owners(
                         .as_ref()
                         .and_then(|q| q.active_sandboxes.as_ref())
                         .map(|w| format!("{}/{}", w.used, w.limit)),
-                    starts_24h: econ
-                        .quotas
-                        .as_ref()
-                        .and_then(|q| q.starts_day.as_ref())
-                        .map(|w| format!("{}/{}", w.used, w.limit)),
+                    starts_24h: starts_24h_of(row),
                     paused_usd_h: econ.server_ttl_exempt.then_some(0.0),
                     profiles: Vec::new(),
                     profiles_omitted: 0,
@@ -1820,6 +1824,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn starts_24h_surfaces_for_local_free_and_included_pools() {
+        let mut local = local_row();
+        local.1.economics = Some(ProviderEconomics {
+            currency: "USD".into(),
+            billing_model: BillingModel::LocalFree,
+            source: EconomicsSource::ProviderDefault,
+            as_of: None,
+            observed_at: None,
+            tiers: Vec::new(),
+            allowance: None,
+            quotas: Some(Quotas {
+                starts_day: Some(QuotaWindow {
+                    used: 7,
+                    limit: 50,
+                    remaining: Some(43),
+                    overage_usd_per_unit: None,
+                }),
+                ..Quotas::default()
+            }),
+            account_scope: None,
+            server_ttl_exempt: false,
+            data_locality: None,
+            notes: None,
+        });
+        let rows = vec![local, boat_row("boat-dev", "boat-acct", &["rust"])];
+        let payload = build_payload(quiet_host(), &rows, &BTreeMap::new(), Vec::new());
+        let local_pool = payload
+            .active_pools
+            .iter()
+            .find(|p| p.pool == "local")
+            .expect("local pool");
+        assert_eq!(local_pool.starts_24h.as_deref(), Some("7/50"));
+        let boat_pool = payload
+            .active_pools
+            .iter()
+            .find(|p| p.pool == "boat")
+            .expect("boat pool");
+        assert_eq!(boat_pool.starts_24h.as_deref(), Some("38/200"));
     }
 
     #[test]

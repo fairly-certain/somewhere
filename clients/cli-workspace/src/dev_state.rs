@@ -447,6 +447,144 @@ pub fn default_dev_repo_dir(repo_root: &Path) -> String {
     format!("~/workspace/{}", sanitize_slug(base, "repo", 64))
 }
 
+/// Default sliding lease TTL for `sw dev up` sandboxes (two hours).
+pub const DEV_DEFAULT_TTL_SECS: u64 = 2 * 60 * 60;
+
+/// Parses a `--ttl` duration (`0` disables) into the machine lease seconds.
+pub fn parse_dev_ttl(raw: &str) -> CliResult<Option<u64>> {
+    if raw.trim() == "0" {
+        return Ok(None);
+    }
+    let dur = sw_client_cli_core::shorthand::parse_go_duration(raw).map_err(|e| {
+        CliError::new(
+            "SW_MACHINE_TTL_INVALID",
+            format!("invalid --ttl {raw:?}: {e}"),
+        )
+    })?;
+    let secs = dur.as_secs();
+    if secs == 0 {
+        return Ok(None);
+    }
+    if !(60..=30 * 24 * 3600).contains(&secs) {
+        return Err(CliError::new(
+            "SW_MACHINE_TTL_INVALID",
+            "--ttl must be between 1m and 720h (or 0 to disable)",
+        ));
+    }
+    Ok(Some(secs))
+}
+
+fn short_hex(hasher: Sha256, bytes: usize) -> String {
+    let hex = format_hex(&hasher.finalize());
+    hex[..bytes.min(hex.len())].to_owned()
+}
+
+fn hash_text(parts: &[&str]) -> String {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    short_hex(hasher, 8)
+}
+
+/// Hashes the repository's toolchain markers and lockfiles into a stable short fingerprint.
+pub fn toolchain_fingerprint(repo_root: &Path) -> String {
+    let stack = crate::init::detect_repo_stack(repo_root);
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+    let mut hasher = Sha256::new();
+    let mut update = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    update(stack.toolchains.join(",").as_bytes());
+    for rel in [
+        "somewhere.toml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "go.mod",
+        "go.sum",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        ".tool-versions",
+        ".nvmrc",
+        ".python-version",
+    ] {
+        let path = repo_root.join(rel);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        update(rel.as_bytes());
+        update(&bytes);
+    }
+    short_hex(hasher, 8)
+}
+
+fn common_git_dir(git_dir: &Path) -> PathBuf {
+    let mut cur = git_dir;
+    while let Some(parent) = cur.parent() {
+        if cur.file_name().is_some_and(|n| n == "worktrees")
+            && parent.file_name().is_some_and(|n| n == ".git")
+        {
+            return parent.to_path_buf();
+        }
+        cur = parent;
+    }
+    git_dir.to_path_buf()
+}
+
+/// Derives a repo + toolchain fingerprint machine name so worktrees of one repo reuse a
+/// single warm sandbox until the toolchain changes.
+pub fn default_dev_machine_name_for(
+    repo_root: &Path,
+    git_dir: &Path,
+    toolchain_fp: &str,
+) -> String {
+    let common = common_git_dir(git_dir);
+    let main_root = common
+        .parent()
+        .filter(|_| common.file_name().is_some_and(|n| n == ".git"))
+        .unwrap_or(repo_root);
+    let base = main_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let slug = sanitize_slug(base, "repo", 20);
+    let repo_hash = hash_text(&[common.to_string_lossy().as_ref()]);
+    let fp: String = toolchain_fp
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let fp = if fp.is_empty() {
+        "00000000".to_owned()
+    } else {
+        fp
+    };
+    format!("rdev-{slug}-{repo_hash}-{fp}")
+}
+
+/// Derives a worktree-unique guest checkout directory under `~/workspace/`.
+pub fn worktree_dev_repo_dir(repo_root: &Path) -> String {
+    let base = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let slug = sanitize_slug(base, "repo", 40);
+    let hash = hash_text(&[repo_root.to_string_lossy().as_ref()]);
+    format!("~/workspace/{slug}-{hash}")
+}
+
 /// Single-quotes a string for POSIX `sh`/`bash`.
 pub fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

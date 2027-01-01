@@ -12,8 +12,8 @@ use sw_client_cli_core::error::CliResult;
 use sw_client_cli_core::process::CommandSpec;
 
 use crate::dev_state::{
-    DEV_DEFAULT_PROVIDER, default_dev_repo_dir, dev_hash_manifest_path, dev_state_path,
-    is_dev_sandbox_name, load_dev_state, resolve_git_context, shell_quote_remote_path,
+    DEV_DEFAULT_PROVIDER, dev_hash_manifest_path, dev_state_path, is_dev_sandbox_name,
+    load_dev_state, resolve_git_context, shell_quote_remote_path, worktree_dev_repo_dir,
 };
 use crate::helpers::{
     emit_structured_or, machine_bare_name, machine_provider, open_daemon, opt_str,
@@ -69,6 +69,31 @@ pub(crate) fn run_status(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResul
     })
 }
 
+fn down_result_payload(
+    target: &str,
+    state_file: &str,
+    action: &str,
+    destroyed: bool,
+    released: bool,
+    operation: Option<&str>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("bound".to_owned(), Value::Bool(true));
+    map.insert("target".to_owned(), Value::String(target.to_owned()));
+    map.insert(
+        "state_file".to_owned(),
+        Value::String(state_file.to_owned()),
+    );
+    map.insert("action".to_owned(), Value::String(action.to_owned()));
+    map.insert("released".to_owned(), Value::Bool(released));
+    map.insert("destroyed".to_owned(), Value::Bool(destroyed));
+    map.insert(
+        "operation".to_owned(),
+        operation.map_or(Value::Null, |op| Value::String(op.to_owned())),
+    );
+    Value::Object(map)
+}
+
 pub(crate) fn run_down(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let git = resolve_git_context(ctx)?;
     let state_file = dev_state_path(&git.git_dir);
@@ -80,6 +105,7 @@ pub(crate) fn run_down(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         }
         None => st.target,
     };
+    let destroy = matches.get_flag("destroy");
     let dry_run = matches.get_flag("dry-run");
     let state_str = state_file.display().to_string();
     if !bound || dry_run {
@@ -87,6 +113,7 @@ pub(crate) fn run_down(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
             "bound": bound,
             "target": target,
             "state_file": state_str,
+            "destroy": destroy,
             "dry_run": dry_run,
         });
         return emit_structured_or(ctx, &payload, |ctx| {
@@ -101,27 +128,124 @@ pub(crate) fn run_down(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         });
     }
     let client = open_daemon(ctx)?;
-    let args = json!({ "machine": target, "force": true });
-    let (op, _) = submit_and_follow_json(
-        ctx,
-        &client,
-        sw_names::MACHINE_DELETE_V1,
-        &args,
-        None,
-        false,
-    )?;
+    if destroy {
+        let mut args = serde_json::Map::new();
+        args.insert("machine".to_owned(), Value::String(target.clone()));
+        args.insert("force".to_owned(), Value::Bool(true));
+        let (op, _) = submit_and_follow_json(
+            ctx,
+            &client,
+            sw_names::MACHINE_DELETE_V1,
+            &Value::Object(args),
+            None,
+            false,
+        )?;
+        let _ = fs::remove_file(&state_file);
+        let _ = fs::remove_file(dev_hash_manifest_path(&git.git_dir));
+        let payload =
+            down_result_payload(&target, &state_str, "destroyed", true, false, Some(&op.id));
+        return emit_structured_or(ctx, &payload, |ctx| {
+            writeln_out(ctx, &format!("destroyed {target}"))
+        });
+    }
+    let other_bound = other_worktree_binds(ctx, &target, &git.repo_root);
+    let mut stop_op = None;
+    if other_bound {
+        let _ = writeln_err(
+            ctx,
+            &format!("keeping {target} running (still bound by another worktree)"),
+        );
+    } else {
+        match sw_client_cli_core::daemon::machines::resolve_workspace(&client, Some(&target)) {
+            Ok(existing) => {
+                if existing.observed != "stopped" && existing.observed != "destroyed" {
+                    let mut stop_args = existing.intent_args();
+                    if let Some(g) = existing.generation {
+                        stop_args.insert("resource_generation".to_owned(), Value::from(g));
+                    }
+                    match submit_and_follow_json(
+                        ctx,
+                        &client,
+                        sw_names::MACHINE_STOP_V1,
+                        &Value::Object(stop_args),
+                        None,
+                        false,
+                    ) {
+                        Ok((op, _)) => stop_op = Some(op.id),
+                        Err(err) => {
+                            let _ = writeln_err(
+                                ctx,
+                                &format!(
+                                    "warning: could not stop {target} while releasing its binding: {}",
+                                    err.message
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err)
+                if err.code == "SW_MACHINE_NOT_FOUND"
+                    || err.code == "SW_WORKSPACE_TARGET_REQUIRED" => {}
+            Err(err) => return Err(err),
+        }
+    }
     let _ = fs::remove_file(&state_file);
     let _ = fs::remove_file(dev_hash_manifest_path(&git.git_dir));
-    let payload = json!({
-        "bound": true,
-        "target": target,
-        "state_file": state_str,
-        "destroyed": true,
-        "operation": op.id,
-    });
+    let payload = down_result_payload(
+        &target,
+        &state_str,
+        "released",
+        false,
+        true,
+        stop_op.as_deref(),
+    );
     emit_structured_or(ctx, &payload, |ctx| {
-        writeln_out(ctx, &format!("destroyed {target}"))
+        writeln_out(ctx, &format!("released {target}"))
     })
+}
+
+fn other_worktree_binds(ctx: &CliCtx<'_>, target: &str, current_root: &std::path::Path) -> bool {
+    let Ok(out) =
+        ctx.runner
+            .run(&CommandSpec::new("git").args(["worktree", "list", "--porcelain"]))
+    else {
+        return false;
+    };
+    if !out.success {
+        return false;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(wt) = line.trim().strip_prefix("worktree ") else {
+            continue;
+        };
+        if wt.is_empty() || std::path::Path::new(wt) == current_root {
+            continue;
+        }
+        let Ok(gd_out) = ctx.runner.run(
+            &CommandSpec::new("git")
+                .cwd(wt)
+                .args(["rev-parse", "--git-dir"]),
+        ) else {
+            continue;
+        };
+        if !gd_out.success {
+            continue;
+        }
+        let raw_gd = String::from_utf8_lossy(&gd_out.stdout).trim().to_owned();
+        let gd = PathBuf::from(&raw_gd);
+        let gd = if gd.is_absolute() {
+            gd
+        } else {
+            PathBuf::from(wt).join(gd)
+        };
+        if let Ok((st, true)) = load_dev_state(&dev_state_path(&gd))
+            && st.target == target
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn active_worktree_targets(ctx: &CliCtx<'_>) -> BTreeMap<String, String> {
@@ -287,6 +411,10 @@ pub(crate) fn resolve_dev_default_provider(ctx: &CliCtx<'_>) -> String {
     let Ok(rows) = read_provider_rows(&client) else {
         return DEV_DEFAULT_PROVIDER.to_owned();
     };
+    select_dev_default_provider(&rows)
+}
+
+pub(crate) fn select_dev_default_provider(rows: &[Value]) -> String {
     if rows.is_empty() {
         return DEV_DEFAULT_PROVIDER.to_owned();
     }
@@ -347,6 +475,23 @@ fn is_startable_provider(row: &Value) -> bool {
         .and_then(|q| q.get("can_start"))
         .and_then(Value::as_bool)
         != Some(false)
+        && !is_starts_day_exhausted(row)
+}
+
+fn is_starts_day_exhausted(row: &Value) -> bool {
+    let Some(day) = row.pointer("/economics/quotas/starts_day") else {
+        return false;
+    };
+    if day.get("remaining").and_then(Value::as_u64) == Some(0) {
+        return true;
+    }
+    match (
+        day.get("used").and_then(Value::as_u64),
+        day.get("limit").and_then(Value::as_u64),
+    ) {
+        (Some(used), Some(limit)) if limit > 0 => used >= limit,
+        _ => false,
+    }
 }
 
 fn is_included_pool_exhausted(row: &Value) -> bool {
@@ -392,7 +537,7 @@ pub(crate) fn run_exec_like(
         .map(str::to_owned)
         .filter(|s| !s.is_empty())
         .or_else(|| (!st.repo_dir.is_empty()).then_some(st.repo_dir))
-        .unwrap_or_else(|| default_dev_repo_dir(&git.repo_root));
+        .unwrap_or_else(|| worktree_dev_repo_dir(&git.repo_root));
     let argv: Vec<String> = matches
         .get_many::<String>("argv")
         .map(|v| v.cloned().collect())

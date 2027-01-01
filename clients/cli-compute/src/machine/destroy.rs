@@ -1,5 +1,7 @@
 //! `machine destroy` with deterministic `--plan` / `--apply-plan` verification.
 
+use std::collections::HashMap;
+
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
@@ -7,8 +9,9 @@ use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::Format;
 
 use crate::helpers::{
-    ResolvedMachine, confirm_destructive, host_arg, key_arg, no_wait_arg, open_daemon,
-    render_operation_outcome, resolve_machine, submit_intent_cmd, write_line, write_structured,
+    ResolvedMachine, confirm_destructive, host_arg, key_arg, no_wait_arg, open_daemon, read_view,
+    render_operation_outcome, resolve_machine, resolve_machine_from_list, submit_intent_cmd,
+    unwrap_view_row, write_line, write_structured,
 };
 use crate::provider::sign::sha256_hex;
 
@@ -142,6 +145,117 @@ fn render_plan(ctx: &mut CliCtx<'_>, plan: &Value) -> CliResult<()> {
     )
 }
 
+fn row_is_peer(raw: &Value) -> bool {
+    let cur = unwrap_view_row(raw);
+    let source = raw
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cur.get("provider_instance")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("local");
+    source.contains('/')
+}
+
+fn peer_host_label(raw: &Value, m: &ResolvedMachine) -> String {
+    if !m.host.trim().is_empty() && m.host != "local" {
+        return m.host.clone();
+    }
+    if !m.owner.trim().is_empty() && m.owner != "local" {
+        return m.owner.clone();
+    }
+    let cur = unwrap_view_row(raw);
+    let source = raw
+        .get("source")
+        .and_then(Value::as_str)
+        .or_else(|| cur.get("provider_instance").and_then(Value::as_str))
+        .unwrap_or("");
+    source
+        .split_once('/')
+        .map_or_else(|| "peer".to_owned(), |(origin, _)| origin.to_owned())
+}
+
+fn resolve_destroy_machine(
+    client: &sw_client_cli_core::daemon::DaemonClient,
+    target: &str,
+    host_filter: Option<&str>,
+) -> CliResult<(ResolvedMachine, Option<String>)> {
+    if let Some(host) = host_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let m = resolve_machine(client, target, Some(host))?;
+        return Ok((m, None));
+    }
+    let view = read_view(client, "machines", false, HashMap::new())?;
+    let mut local = Vec::new();
+    let mut peers = Vec::new();
+    let mut peer_hosts = HashMap::new();
+    for raw in &view.rows {
+        let Some(m) = ResolvedMachine::from_view_row(raw) else {
+            continue;
+        };
+        if row_is_peer(raw) {
+            peer_hosts.insert(m.machine.clone(), peer_host_label(raw, &m));
+            peers.push(m);
+        } else {
+            local.push(m);
+        }
+    }
+    match resolve_machine_from_list(client, &local, target, None) {
+        Ok(m) => {
+            let trimmed = target.trim();
+            let bare = trimmed
+                .split_once('/')
+                .map_or(trimmed, |(_, name)| name.trim());
+            let peer_note = peers
+                .iter()
+                .find(|p| {
+                    p.name.eq_ignore_ascii_case(bare) || p.machine.eq_ignore_ascii_case(trimmed)
+                })
+                .map(|p| {
+                    let host = peer_hosts
+                        .get(&p.machine)
+                        .cloned()
+                        .unwrap_or_else(|| p.host.clone());
+                    format!(
+                        "note: {target} also exists on peer host {host}; destroying local {}",
+                        m.machine
+                    )
+                });
+            Ok((m, peer_note))
+        }
+        Err(err) if err.code == "SW_MACHINE_NOT_FOUND" => {
+            match resolve_machine_from_list(client, &peers, target, None) {
+                Ok(pm) => {
+                    let host = peer_hosts
+                        .get(&pm.machine)
+                        .cloned()
+                        .unwrap_or_else(|| pm.host.clone());
+                    Err(CliError::new(
+                        "SW_MACHINE_REMOTE_REQUIRES_HOST",
+                        format!(
+                            "machine {} is on peer host {host}, not this host",
+                            pm.machine
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Re-run with `--host {host}` to destroy {} on {host}.",
+                        pm.machine
+                    )))
+                }
+                Err(peer_err) if peer_err.code == "SW_MACHINE_AMBIGUOUS" => Err(CliError::new(
+                    "SW_MACHINE_REMOTE_REQUIRES_HOST",
+                    peer_err.message.clone(),
+                )
+                .with_hint("Name the peer host with --host <host>.")),
+                Err(_) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn cmd_destroy(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
     let (plan_only, expected_plan_hash) = validate_plan_flags(sub)?;
     let target = sub
@@ -155,10 +269,13 @@ pub(crate) fn cmd_destroy(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
     let key = sub.get_one::<String>("key").map(String::as_str);
     let no_wait = sub.get_flag("no-wait");
 
-    let m = {
+    let (m, peer_note) = {
         let client = open_daemon(ctx)?;
-        resolve_machine(&client, target, host)?
+        resolve_destroy_machine(&client, target, host)?
     };
+    if let Some(note) = peer_note {
+        let _ = writeln!(ctx.io.stderr, "{note}");
+    }
 
     if plan_only || expected_plan_hash.is_some() {
         let (plan, replan_cmd) = build_destroy_plan(&ctx.opts.binary_name, &m, force, host)?;
@@ -401,6 +518,135 @@ mod tests {
             "SW_USAGE"
         );
 
+        fake.stop();
+    }
+
+    fn machine_row(machine: &str, host: &str, owner: &str, source: &str, generation: i64) -> Value {
+        let name = machine.split_once('/').map_or(machine, |(_, n)| n);
+        json!({
+            "current": {
+                "machine": machine,
+                "provider_instance": machine.split_once('/').map_or("docker", |(i, _)| i),
+                "observed": "running",
+                "host": host,
+                "resource": { "id": format!("res_{host}_{name}"), "generation": generation },
+                "fleet": { "name": name, "provider": "docker", "state": "running" }
+            },
+            "owner": owner,
+            "source": source
+        })
+    }
+
+    #[test]
+    fn destroy_prefers_local_host_and_requires_host_for_peer_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (fake, paths) = start_fake(dir.path());
+        let local = machine_row("docker/dev-1", "mac", "dmn_local", "local", 7);
+        let peer = machine_row("docker/dev-1", "linux", "dmn_peer", "dmn_peer/docker", 9);
+        let make_view = |rows: Vec<Value>| {
+            json!({
+                "contract_version": 9,
+                "view": "machines",
+                "cursor": "dmn_00000000000000000000000001:1:1",
+                "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                "arguments": {},
+                "budget": { "bytes": 16384 },
+                "contradictions": [],
+                "coverage": [],
+                "rows": rows,
+                "omissions": { "rows": 0 }
+            })
+        };
+
+        // Both hosts hold the name: local wins, with a stderr note naming the peer host.
+        fake.serve_view(
+            "machines".to_owned(),
+            None,
+            make_view(vec![local.clone(), peer.clone()]).to_string(),
+        )
+        .expect("serve machines");
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                format: Format::Json,
+                output: "json".to_owned(),
+                ..GlobalOptions::default()
+            },
+            daemon: paths.clone(),
+            runner: Arc::new(ExecRunner),
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let local_m =
+            destroy_command().get_matches_from(["destroy", "docker/dev-1", "--dry-run", "--yes"]);
+        cmd_destroy(&mut ctx, &local_m).expect("local dry-run");
+        drop(ctx);
+        let out: Value = serde_json::from_slice(&stdout).expect("dry json");
+        assert_eq!(out["resource_generation"], 7);
+        let err_text = String::from_utf8_lossy(&stderr);
+        assert!(
+            err_text.contains("linux"),
+            "expected peer host note: {err_text}"
+        );
+
+        // Peer-only: refused without --host, and allowed when --host names the peer.
+        fake.serve_view(
+            "machines".to_owned(),
+            None,
+            make_view(vec![peer]).to_string(),
+        )
+        .expect("serve peer machines");
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                format: Format::Json,
+                output: "json".to_owned(),
+                ..GlobalOptions::default()
+            },
+            daemon: paths.clone(),
+            runner: Arc::new(ExecRunner),
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let peer_m =
+            destroy_command().get_matches_from(["destroy", "docker/dev-1", "--dry-run", "--yes"]);
+        let err = cmd_destroy(&mut ctx, &peer_m).expect_err("peer-only must refuse");
+        assert_eq!(err.code, "SW_MACHINE_REMOTE_REQUIRES_HOST");
+        assert!(
+            err.message.contains("linux") || err.hint.as_deref().unwrap_or("").contains("linux"),
+            "peer host missing from refusal: {err:?}"
+        );
+
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions {
+                format: Format::Json,
+                output: "json".to_owned(),
+                ..GlobalOptions::default()
+            },
+            daemon: paths,
+            runner: Arc::new(ExecRunner),
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let host_m = destroy_command().get_matches_from([
+            "destroy",
+            "docker/dev-1",
+            "--host",
+            "linux",
+            "--dry-run",
+            "--yes",
+        ]);
+        cmd_destroy(&mut ctx, &host_m).expect("peer dry-run with --host");
+        let out: Value = serde_json::from_slice(&stdout).expect("peer dry json");
+        assert_eq!(out["resource_generation"], 9);
+        assert_eq!(fake.counters().operations, 0);
         fake.stop();
     }
 }
