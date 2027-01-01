@@ -114,8 +114,12 @@ MODE ?= bench
 BENCH_MODE ?= generic
 PROVIDERS ?=
 OUT ?=
+BASELINE ?=
 PROJECT_DIR ?=
 PREFIX ?=
+EVAL_CMD ?=
+CHECK_TIMEOUT ?= 120
+SW_QUALIFY_BIN ?=
 REMOTE_TARGET_FLAGS = $(if $(POOL),--pool "$(POOL)",--provider "$(PROVIDER)")
 
 # `sw provider conform` takes a bundle directory, not a configured instance name.
@@ -148,7 +152,35 @@ provider-matrix:
 provider-roundtrip:
 	bash tools/scripts/provider-roundtrip.sh $(if $(PROVIDERS),--providers "$(PROVIDERS)")
 provider-qualify:
-	bash tools/scripts/provider-qualify.sh --provider "$(PROVIDER)" --tier "$(TIER)" $(if $(OUT),--out "$(OUT)") $(if $(PROJECT_DIR),--project-dir "$(PROJECT_DIR)") $(if $(PREFIX),--prefix "$(PREFIX)") $(if $(filter 1,$(DRY_RUN)),--dry-run)
+	@set -eu; \
+	bin="$(SW_QUALIFY_BIN)"; \
+	if [ -z "$$bin" ]; then \
+	  if command -v sw-qualify >/dev/null 2>&1; then \
+	    bin="$$(command -v sw-qualify)"; \
+	  elif [ -x "../somewhere-providers/bin/sw-qualify" ]; then \
+	    bin="../somewhere-providers/bin/sw-qualify"; \
+	  elif [ -d "../somewhere-providers" ]; then \
+	    echo "provider-qualify: building sw-qualify via make -C ../somewhere-providers build-qualify" >&2; \
+	    make -C ../somewhere-providers build-qualify; \
+	    bin="../somewhere-providers/bin/sw-qualify"; \
+	  else \
+	    echo "provider-qualify: sw-qualify not found; build it with 'make -C ../somewhere-providers build-qualify' or set SW_QUALIFY_BIN" >&2; \
+	    exit 1; \
+	  fi; \
+	fi; \
+	if [ ! -x "$$bin" ]; then \
+	  echo "provider-qualify: sw-qualify binary is not executable: $$bin (build with 'make -C ../somewhere-providers build-qualify')" >&2; \
+	  exit 1; \
+	fi; \
+	set -- --provider "$(PROVIDER)" --tier "$(TIER)"; \
+	if [ -n "$(OUT)" ]; then set -- "$$@" --out "$(OUT)"; fi; \
+	if [ -n "$(BASELINE)" ]; then set -- "$$@" --baseline "$(BASELINE)"; fi; \
+	if [ -n "$(PROJECT_DIR)" ]; then set -- "$$@" --project-dir "$(PROJECT_DIR)"; fi; \
+	if [ -n "$(EVAL_CMD)" ]; then set -- "$$@" --eval-cmd "$(EVAL_CMD)"; fi; \
+	if [ -n "$(CHECK_TIMEOUT)" ]; then set -- "$$@" --check-timeout "$(CHECK_TIMEOUT)"; fi; \
+	if [ -n "$(PREFIX)" ]; then set -- "$$@" --prefix "$(PREFIX)"; fi; \
+	if [ "$(DRY_RUN)" = "1" ]; then set -- "$$@" --dry-run; fi; \
+	exec "$$bin" "$$@"
 remote-dev-up:
 	bash tools/scripts/remote-dev.sh up --provider "$(PROVIDER)" $(if $(NAME),--name "$(NAME)")
 remote-dev-run:
