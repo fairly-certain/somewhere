@@ -1599,7 +1599,7 @@ fn test_forged_serves_the_machines_and_wakes_by_intent() {
     );
     assert_eq!(
         unaccounted(&h),
-        vec!["firecracker/int-9299".to_owned()],
+        vec!["local/int-9299".to_owned()],
         "the running machine this daemon never started is not the one unaccounted"
     );
 

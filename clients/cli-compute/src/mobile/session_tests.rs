@@ -58,6 +58,78 @@ fn dummy_session(target: &str) -> MobileSession {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn liveness_reads_the_bound_guests_retained_stdout_or_reports_its_reference() {
+    use crate::test_mock::SchemaMockDaemon;
+    use serde_json::json;
+    let schema = json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$id":"sw:machine.exec.v1/in",
+        "type":"object", "additionalProperties":false,
+        "required":["machine","instance","argv"],
+        "properties":{
+            "machine":{"const":"boat-android-emu/dup"},
+            "instance":{"const":"boat-android-emu"},
+            "argv":{"const":["/usr/local/bin/sw-android-emu.sh","liveness"]}
+        }
+    });
+    let bound = dummy_session("boat-android-emu/dup");
+    let report = json!({"boot_id":"5f2a1c3e-9b4d-4e6f-8a7b-0c1d2e3f4a5b","note":"ü".repeat(2400)});
+    let text = report.to_string();
+    let id = "ev_01M6GZ0NM81S1D9JQ8GS4GHR6F";
+    for retained in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = SchemaMockDaemon::start_with_exec_evidence(
+            dir.path(),
+            &[(sw_names::MACHINE_EXEC_V1, schema.clone())],
+            json!([]),
+            Some(
+                json!({"status":0,"stdout":{"artifact":id,"selector":"/stdout","omitted_bytes":text.len()}}),
+            ),
+            retained.then(|| (id, text.clone())),
+        );
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ctx = CliCtx {
+            opts: GlobalOptions::default(),
+            daemon: daemon.paths.clone(),
+            runner: Arc::new(ScriptedRunner {
+                replies: Mutex::new(VecDeque::new()),
+            }),
+            io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let result = fetch_android_liveness(&mut ctx, &bound);
+        let sent = daemon.submitted.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["arguments"]["machine"], bound.target);
+        assert_eq!(sent[0]["arguments"]["instance"], bound.provider);
+        drop(sent);
+        daemon.stop();
+        if retained {
+            assert_eq!(result.unwrap(), report);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "SW_EXEC_OUTPUT_UNHYDRATED");
+            assert!(error.message.contains(id));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_and_down_preserve_the_bound_android_instance() {
+    let session = dummy_session("boat-android-emu/dup");
+    assert_eq!(
+        serde_json::to_value(session.delete_args()).expect("delete arguments"),
+        serde_json::json!({
+            "machine":"boat-android-emu/dup", "instance":"boat-android-emu", "force":true
+        })
+    );
+}
+
 #[test]
 fn session_open_refuses_missing_and_ambiguous_bindings() {
     let dir = tempfile::tempdir().expect("tempdir");

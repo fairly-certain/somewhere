@@ -349,11 +349,12 @@ pub(crate) fn cmd_state_action(
     let no_wait = sub.get_flag("no-wait");
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, host)?;
+    let instance = m.instance();
     let op = match capability {
         sw_names::MACHINE_START_V1 => {
             let args = sw_intent_types::machines::MachineStart {
                 machine: m.machine.clone(),
-                instance: None,
+                instance,
                 resource_generation: m.generation.and_then(|g| u64::try_from(g).ok()),
             };
             submit_typed_cmd(ctx, &args, key, no_wait, None)?
@@ -361,14 +362,13 @@ pub(crate) fn cmd_state_action(
         sw_names::MACHINE_STOP_V1 => {
             let args = sw_intent_types::machines::MachineStop {
                 machine: m.machine.clone(),
-                instance: None,
+                instance,
                 resource_generation: m.generation.and_then(|g| u64::try_from(g).ok()),
             };
             submit_typed_cmd(ctx, &args, key, no_wait, None)?
         }
         _ => {
-            let mut args = serde_json::Map::new();
-            args.insert("machine".to_owned(), Value::String(m.machine.clone()));
+            let mut args = m.intent_args();
             if let Some(g) = m.generation {
                 args.insert("resource_generation".to_owned(), Value::from(g));
             }
@@ -394,8 +394,16 @@ pub(crate) fn cmd_resize(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
     let no_wait = sub.get_flag("no-wait");
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, host)?;
-    let args = json!({ "machine": m.machine, "memory_mib": memory_mib });
-    let op = submit_intent_cmd(ctx, sw_names::MACHINE_RESIZE_V1, &args, key, no_wait, None)?;
+    let mut args = m.intent_args();
+    args.insert("memory_mib".to_owned(), json!(memory_mib));
+    let op = submit_intent_cmd(
+        ctx,
+        sw_names::MACHINE_RESIZE_V1,
+        &Value::Object(args),
+        key,
+        no_wait,
+        None,
+    )?;
     render_operation_outcome(ctx, &op, |ctx, op| {
         let res = operation_result_value(op);
         let restarted = res

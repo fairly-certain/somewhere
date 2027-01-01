@@ -44,7 +44,7 @@ pub(super) const BROKER_APPROVALS: &str = "- {principal: \"*@*\", action: \"mach
 pub(super) const BROKER_CEILING: &str = "layer: ceiling\n\
 version: 1\n\
 statements:\n\
-  - {id: own-gitlab, when: {action: \"access.grant.v1\", resources: [\"access:machine:docker/src/gitlab\"]}, effect: allow}\n";
+  - {id: own-gitlab, when: {action: \"access.grant.v1\", resources: [\"access:machine:forge-docker-test-broker/src/gitlab\"]}, effect: allow}\n";
 
 /// Stand-in service tokens held only by `swd` and the stand-in HTTPS server.
 #[derive(Debug, Clone)]
@@ -708,13 +708,13 @@ pub(super) fn await_listening(local: &str, mut read: impl FnMut() -> String) {
     assert!(ok, "nothing in the guest listens on {local}");
 }
 
-pub(super) fn broker_machine_row(h: &Harness, machine: &str) -> Option<serde_json::Value> {
+fn broker_machine_row(h: &Harness, instance: &str, machine: &str) -> Option<serde_json::Value> {
     let (status, data) = h
         .do_request("GET", "/v1/views/machines", None)
         .expect("GET /v1/views/machines");
     assert_eq!(status, 200, "the machines View: {status}");
     let view: serde_json::Value = serde_json::from_slice(&data).expect("decode machines View");
-    let want = format!("docker/{machine}");
+    let want = format!("{instance}/{machine}");
     let rows = view.get("rows").and_then(serde_json::Value::as_array)?;
     for row in rows {
         if let Some(current) = row.get("current")
@@ -726,11 +726,11 @@ pub(super) fn broker_machine_row(h: &Harness, machine: &str) -> Option<serde_jso
     None
 }
 
-pub(super) fn channel_of(h: &Harness, machine: &str) -> String {
+pub(super) fn channel_of(h: &Harness, instance: &str, machine: &str) -> String {
     let mut row = None;
     let mut found = String::new();
     let ok = wait_for_every(Duration::from_secs(60), Duration::from_millis(100), || {
-        row = broker_machine_row(h, machine);
+        row = broker_machine_row(h, instance, machine);
         let Some(ref cur) = row else {
             return false;
         };
@@ -754,7 +754,7 @@ pub(super) fn channel_of(h: &Harness, machine: &str) -> String {
     });
     assert!(
         ok,
-        "docker/{machine} never ran with its socket open: {row:?}"
+        "{BROKER_INSTANCE}/{machine} never ran with its socket open: {row:?}"
     );
     found
 }

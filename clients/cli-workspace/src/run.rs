@@ -3,14 +3,14 @@
 use std::path::Path;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    emit_structured_or, extract_op_result, open_daemon, opt_str, parse_timeout_arg,
-    submit_and_follow_json, writeln_out,
+    emit_structured_or, open_daemon, opt_str, parse_timeout_arg, submit_and_follow_json,
+    writeln_out,
 };
 
 /// Builds the `sw run` clap command.
@@ -148,33 +148,27 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let client = open_daemon(ctx)?;
-    let (op, _) =
+    let (op, body) =
         submit_and_follow_json(ctx, &client, sw_names::OFFLOAD_RUN_V1, &args, key, detach)?;
     if detach {
         let payload = json!({ "operation": op.id, "state": op.state, "detached": true });
         return emit_structured_or(ctx, &payload, |ctx| writeln_out(ctx, &op.id));
     }
-    let result = extract_op_result(&op);
+    let (result, output) = sw_client_cli_core::daemon::exec_result(&body)?;
     if let Some(log_file) = opt_str(matches, "log-file") {
-        let body = format!(
-            "{}{}",
-            result.get("stdout").and_then(Value::as_str).unwrap_or(""),
-            result.get("stderr").and_then(Value::as_str).unwrap_or("")
-        );
+        let body = format!("{}{}", output.stdout, output.stderr);
         sw_client_cli_core::fs::write_atomic(Path::new(log_file), body.as_bytes(), 0o600, 0o700)?;
     }
 
-    emit_structured_or(ctx, &result, |ctx| {
-        if let Some(stdout) = result.get("stdout").and_then(Value::as_str)
-            && !stdout.is_empty()
-        {
+    emit_structured_or(ctx, result, |ctx| {
+        if !output.stdout.is_empty() {
             let tail = matches.get_one::<usize>("tail").copied().unwrap_or(0);
-            let output = if tail > 0 {
-                tail_lines(stdout, tail)
+            let text = if tail > 0 {
+                &tail_lines(&output.stdout, tail)
             } else {
-                stdout.to_owned()
+                &output.stdout
             };
-            write!(ctx.io.stdout, "{output}")
+            write!(ctx.io.stdout, "{text}")
                 .map_err(|e| CliError::new("SW_IO", format!("write stdout: {e}")))?;
             return Ok(());
         }

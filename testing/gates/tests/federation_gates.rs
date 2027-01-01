@@ -1009,6 +1009,84 @@ fn test_pair_enrols_refuses_a_duplicate_identity_and_revokes() {
 // proxy_test.go (3 tests)
 // ---------------------------------------------------------------------------
 
+/// A's replica keeps the journal after B has released the replicated bodies.
+/// Only B can expand a spill. A must still serve the raw result if B goes away.
+#[test]
+fn test_a_reads_both_spilled_exec_streams_from_the_owner_after_replication() {
+    let stdout = "€".repeat(1_000);
+    let stderr = "err".repeat(900);
+    let a = PairSide {
+        config: pair_fake("here"),
+        approvals: Some(WORKFLOW_APPROVALS.into()),
+        ..PairSide::default()
+    };
+    let b = PairSide {
+        config: format!(
+            "instances:\n  - id: fake\n    kind: fake\n    configuration:\n      resources:\n        - {{name: there, state: running}}\n      guest:\n        - when: [emit]\n          stdout: '{stdout}'\n          stderr: '{stderr}'\n          status: 0\n"
+        ),
+        ..PairSide::default()
+    };
+    let Some(mut pair) = Pair::try_start_sides("relay-hydrate", a, b) else {
+        return;
+    };
+    let (here, owner) = enrol_pair(&pair);
+    wait_machine(
+        &pair.a,
+        "fake/there",
+        Duration::from_secs(20),
+        "replicated",
+        |row, _| row["owner"].as_str() == Some(owner.as_str()),
+    );
+    let args = json!({"authority":owner, "machine":"fake/there", "argv":["emit"]});
+    let body = json!({
+        "contract_version": CONTRACT_VERSION, "key": "carry-spill",
+        "capability": "workflow.remote.v1",
+        "schema": schema_in(&pair.a, "workflow.remote.v1"),
+        "authority": here, "arguments":args, "payload_digest": digest_of(&args),
+    });
+    let (status, data) = pair
+        .a
+        .do_request("POST", "/v1/intents", Some(&body))
+        .expect("carry exec");
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&data));
+    let workflow: Operation = serde_json::from_slice(&data).expect("workflow");
+    let mut settled = None;
+    within(Duration::from_secs(15), "the remote exec settling", || {
+        settled = operation_at(&pair.a, workflow.id.as_str()).1;
+        settled.as_ref().is_some_and(|op| {
+            matches!(op.state, OperationState::Succeeded | OperationState::Failed)
+        })
+    });
+    let outcome = serde_json::to_value(settled).expect("settled workflow");
+    let child = &outcome["result"]["children"][0]["child"];
+    assert_eq!(child["authority"], owner, "{outcome}");
+    let id = child["operation"].as_str().expect("owner's operation id");
+    let read = |query: &str| {
+        let path = format!("/v1/operations/{id}{query}");
+        let (status, bytes) = pair
+            .a
+            .do_request("GET", &path, None)
+            .expect("read carried exec");
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&bytes));
+        let answer: Value = serde_json::from_slice(&bytes).expect("operation");
+        assert_eq!(answer["authority"]["daemon"], owner);
+        assert_eq!(answer["id"], id);
+        answer["result"].clone()
+    };
+    let raw = read("");
+    assert!(
+        raw["output_artifact"].is_string() || raw["stdout"].is_object(),
+        "{raw}"
+    );
+    assert_eq!(read("?hydrate_max_bytes=1"), raw);
+    let full = read("?hydrate_max_bytes=65536");
+    assert_eq!(full["stdout"], stdout);
+    assert_eq!(full["stderr"], stderr);
+    assert_eq!(read(""), raw);
+    pair.b.kill();
+    assert_eq!(read("?hydrate_max_bytes=65536"), raw);
+}
+
 #[test]
 fn test_a_relays_result_triggers_the_owners_replication() {
     let Some((p, id_a, id_b)) = try_relay_pair(

@@ -278,12 +278,14 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
         );
         let filled = monotonic_elapsed().saturating_sub(start);
         let members = pool_members(&d.h);
+        let first = format!("{POOL_INSTANCE}/eval-1");
+        let second = format!("{POOL_INSTANCE}/eval-2");
         let cp1 = members
-            .get("docker/eval-1")
+            .get(&first)
             .and_then(|m| m.get("checkpoint"))
             .and_then(Value::as_str);
         let cp2 = members
-            .get("docker/eval-2")
+            .get(&second)
             .and_then(|m| m.get("checkpoint"))
             .and_then(Value::as_str);
         row(
@@ -294,7 +296,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
                 format_go_duration(round_duration_ms(filled)),
                 members.len()
             ),
-            r.success() && members.len() == 2 && cp1 != cp2,
+            r.success() && members.len() == 2 && cp1.is_some() && cp2.is_some() && cp1 != cp2,
         );
         measures_slot
             .lock()
@@ -304,7 +306,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
                 format_go_duration(round_duration_ms(filled))
             ));
         assert!(
-            until_member(&d.h, "docker/eval-1", "free", Duration::from_secs(120)).1,
+            until_member(&d.h, &first, "free", Duration::from_secs(120)).1,
             "eval-1 never stood free"
         );
 
@@ -331,6 +333,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
                 clean.split_whitespace().collect::<Vec<_>>().join(" "),
             ),
             r.success()
+                && a["member"] == first
                 && !borrow_a.is_empty()
                 && first_borrow_dur < Duration::from_secs(10)
                 && answered
@@ -361,7 +364,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
             &format!(
                 "before: {refused}; after the restart: {refused_again}; run-b took {other_member} instead"
             ),
-            !r1.success() && !again.success() && r2.success() && other_member == "docker/eval-2",
+            !r1.success() && !again.success() && r2.success() && other_member == second,
         );
         if let Some(borrow_b) = other.get("borrow").and_then(Value::as_str)
             && !borrow_b.is_empty()
@@ -415,8 +418,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
             &["pool", "return", &borrow_a, "--delegation", &run_a],
         );
         let returned = monotonic_elapsed().saturating_sub(start);
-        let (reset_in, free) =
-            until_member(&d.h, "docker/eval-1", "free", Duration::from_secs(180));
+        let (reset_in, free) = until_member(&d.h, &first, "free", Duration::from_secs(180));
         measures_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -427,15 +429,19 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
         ));
 
         // Row 4: member reset, grant revoked, files restored.
-        let channel = channel_of(&d.h, "eval-1");
+        let channel = channel_of(&d.h, POOL_INSTANCE, "eval-1");
         let (code, body) =
             broker_socket_request(&channel, "GET", "/gitlab/api/v4/user", &[], Some(b"{}"));
         let (_, access_data) =
             d.h.do_request("GET", "/v1/views/access", None)
                 .expect("GET /v1/views/access");
-        let access_text = String::from_utf8_lossy(&access_data);
-        let revoked = access_text.contains(r#""grant:machine:docker/eval-1/gitlab""#)
-            && access_text.contains(r#""revoked""#);
+        let access: Value = serde_json::from_slice(&access_data).expect("access View");
+        let key = format!("grant:machine:{first}/gitlab");
+        let revoked = access["rows"]
+            .as_array()
+            .expect("access rows")
+            .iter()
+            .any(|row| row["current"]["key"] == key && row["current"]["state"] == "revoked");
         let (after, _) = in_pool("eval-1", &format!("{STARTING_STATE}; ls /root"));
         row(
             "the run ends and the machine resets to its clean checkpoint, with the run's grant revoked",
@@ -467,7 +473,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
                 clean.split_whitespace().collect::<Vec<_>>().join(" "),
                 reused.split_whitespace().collect::<Vec<_>>().join(" "),
             ),
-            r.success() && c_member == "docker/eval-1" && reused == clean,
+            r.success() && c_member == first && reused == clean,
         );
         if let Some(borrow_c) = c.get("borrow").and_then(Value::as_str)
             && !borrow_c.is_empty()
@@ -479,7 +485,7 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
             );
         }
         assert!(
-            until_member(&d.h, "docker/eval-2", "free", Duration::from_secs(180)).1,
+            until_member(&d.h, &second, "free", Duration::from_secs(180)).1,
             "eval-2 never stood free again"
         );
 
@@ -492,10 +498,9 @@ fn test_agent_runs_borrow_and_return_warm_pool_machines_on_the_live_engine() {
             .unwrap_or("")
             .to_owned();
         let start = monotonic_elapsed();
-        let (_, back) = until_member(&d.h, "docker/eval-2", "resetting", Duration::from_secs(120));
+        let (_, back) = until_member(&d.h, &second, "resetting", Duration::from_secs(120));
         let ended = monotonic_elapsed().saturating_sub(start);
-        let (free_again, freed) =
-            until_member(&d.h, "docker/eval-2", "free", Duration::from_secs(180));
+        let (free_again, freed) = until_member(&d.h, &second, "free", Duration::from_secs(180));
         let borrow_op: Value =
             d.h.do_request("GET", &format!("/v1/operations/{borrow_d}"), None)
                 .ok()

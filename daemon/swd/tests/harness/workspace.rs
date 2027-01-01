@@ -17,7 +17,7 @@ const APPROVALS: &str =
 
 /// `forged` registers the workspace family over the fake instance's checkout: an edit naming
 /// the machine `int-9313` by its bare name, once the start's read has listed it, steps the
-/// workspace the machines View names, `ws:fake/int-9313#app`, to Generation 1 and writes the
+/// workspace the machines View names, `ws:apple/int-9313#app`, to Generation 1 and writes the
 /// checkout's file; its revert puts the file back from the checkout's revision. Was
 /// TestTwoDelegatedRunsEditOneCheckoutInTurnUnderLeases, its wiring.
 #[test]
@@ -35,8 +35,14 @@ fn an_edit_by_a_bare_machine_name_steps_the_workspace_the_machines_view_names() 
         BOUND,
         |_| {
             let rows = client.get("/v1/views/machines").unwrap().json["rows"].clone();
-            rows.as_array()
-                .is_some_and(|r| r.iter().any(|r| r["current"]["machine"] == "fake/int-9313"))
+            rows.as_array().is_some_and(|r| {
+                r.iter().any(|r| {
+                    let row = &r["current"];
+                    row["machine"] == "apple/int-9313"
+                        && row["provider_instance"] == "apple"
+                        && row["fleet"]["provider"] == "fake"
+                })
+            })
         },
     )
     .unwrap();
@@ -56,7 +62,7 @@ fn an_edit_by_a_bare_machine_name_steps_the_workspace_the_machines_view_names() 
     );
     let op = client.get(&format!("/v1/operations/{edit}")).unwrap();
     assert_eq!(
-        op.json["result"]["workspace"], "ws:fake/int-9313#app",
+        op.json["result"]["workspace"], "ws:apple/int-9313#app",
         "{}",
         op.text
     );

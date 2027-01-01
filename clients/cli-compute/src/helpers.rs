@@ -10,13 +10,16 @@ use clap::{Arg, ArgAction, ArgMatches};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
+pub(crate) use sw_client_cli_core::daemon::machines::{
+    ResolvedMachine, resolve_machine, resolve_machine_from_list, unwrap_view_row,
+};
 use sw_client_cli_core::daemon::{
     DaemonClient, FollowOptions, ViewDocument, is_terminal_state, new_intent_key,
     operation_failure_error, submission_outcome_error,
 };
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::{Format, encode};
-use sw_client_cli_core::shorthand::{parse_go_duration, parse_machine_ref};
+use sw_client_cli_core::shorthand::parse_go_duration;
 use sw_client_core::{HostClock as _, OperationRecord, Outcome, SystemClock};
 
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -183,14 +186,6 @@ pub(crate) fn read_view(
     client.view_all_pages(name, &args)
 }
 
-/// Unwraps `{"current": ...}` envelopes from a View document's rows.
-pub(crate) fn unwrap_view_row(row: &Value) -> &Value {
-    match row.get("current") {
-        Some(cur) if !cur.is_null() => cur,
-        _ => row,
-    }
-}
-
 /// Extracts the parsed JSON body from an [`OperationRecord`].
 pub(crate) fn parse_operation_body(op: &OperationRecord) -> Value {
     serde_json::from_str(&op.body).unwrap_or_else(|_| {
@@ -310,180 +305,6 @@ where
     human(ctx, op)
 }
 
-/// Resolved machine row from the `machines` View.
-#[derive(Debug, Clone)]
-pub(crate) struct ResolvedMachine {
-    pub(crate) machine: String,
-    pub(crate) name: String,
-    pub(crate) provider: String,
-    pub(crate) provider_instance: String,
-    pub(crate) host: String,
-    pub(crate) owner: String,
-    pub(crate) observed: String,
-    pub(crate) generation: Option<i64>,
-    pub(crate) external_id: String,
-    pub(crate) address: String,
-    pub(crate) raw: Value,
-}
-
-impl ResolvedMachine {
-    pub(crate) fn from_view_row(row: &Value) -> Option<Self> {
-        let cur = unwrap_view_row(row);
-        let fleet = cur.get("fleet");
-        let machine = cur
-            .get("machine")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let name = fleet
-            .and_then(|f| f.get("name"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let tail = machine.split_once('/').map_or(machine.as_str(), |(_, n)| n);
-                (!tail.is_empty()).then_some(tail)
-            })
-            .unwrap_or("")
-            .to_owned();
-        if machine.is_empty() && name.is_empty() {
-            return None;
-        }
-        let provider = fleet
-            .and_then(|f| f.get("provider"))
-            .and_then(Value::as_str)
-            .or_else(|| cur.get("provider").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_owned();
-        let provider_instance = cur
-            .get("provider_instance")
-            .and_then(Value::as_str)
-            .or_else(|| machine.split_once('/').map(|(inst, _)| inst))
-            .unwrap_or("")
-            .to_owned();
-        let owner = row
-            .get("owner")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let host = cur
-            .get("host")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(if owner.is_empty() { "local" } else { &owner })
-            .to_owned();
-        let observed = cur
-            .get("observed")
-            .and_then(Value::as_str)
-            .or_else(|| fleet.and_then(|f| f.get("state")).and_then(Value::as_str))
-            .unwrap_or("unknown")
-            .to_owned();
-        let generation = cur
-            .get("resource")
-            .and_then(|r| r.get("generation"))
-            .and_then(Value::as_i64)
-            .or_else(|| cur.get("generation").and_then(Value::as_i64));
-        let external_id = cur
-            .get("external_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let address = cur
-            .get("address")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| fleet.and_then(|f| f.get("address")).and_then(Value::as_str))
-            .unwrap_or("")
-            .to_owned();
-        Some(Self {
-            machine: if machine.is_empty() {
-                name.clone()
-            } else {
-                machine
-            },
-            name,
-            provider,
-            provider_instance,
-            host,
-            owner,
-            observed,
-            generation,
-            external_id,
-            address,
-            raw: cur.clone(),
-        })
-    }
-}
-
-/// Resolves a machine reference (`<name>`, `<instance>/<name>`, or ticket number) against the
-/// daemon's `machines` View.
-pub(crate) fn resolve_machine(
-    client: &DaemonClient,
-    target: &str,
-    host_filter: Option<&str>,
-) -> CliResult<ResolvedMachine> {
-    let view = read_view(client, "machines", false, HashMap::new())?;
-    let candidates: Vec<ResolvedMachine> = view
-        .rows
-        .iter()
-        .filter_map(ResolvedMachine::from_view_row)
-        .collect();
-    resolve_machine_from_list(&candidates, target, host_filter)
-}
-
-/// Pure resolver over a slice of [`ResolvedMachine`] records (easy to unit-test).
-pub(crate) fn resolve_machine_from_list(
-    candidates: &[ResolvedMachine],
-    target: &str,
-    host_filter: Option<&str>,
-) -> CliResult<ResolvedMachine> {
-    let trimmed = target.trim();
-    let (want_inst, want_bare) = match trimmed.split_once('/') {
-        Some((inst, rest)) => (Some(inst), parse_machine_ref(rest)),
-        None => (None, parse_machine_ref(trimmed)),
-    };
-    let host_want = host_filter.map(str::trim).filter(|s| !s.is_empty());
-    let mut matches: Vec<&ResolvedMachine> = candidates
-        .iter()
-        .filter(|m| {
-            if let Some(h) = host_want
-                && !m.host.eq_ignore_ascii_case(h)
-                && !m.owner.eq_ignore_ascii_case(h)
-            {
-                return false;
-            }
-            if m.machine == trimmed {
-                return true;
-            }
-            if let Some(inst) = want_inst {
-                m.provider_instance == inst && m.name.eq_ignore_ascii_case(&want_bare)
-            } else {
-                m.name.eq_ignore_ascii_case(&want_bare) || m.machine.eq_ignore_ascii_case(trimmed)
-            }
-        })
-        .collect();
-    if matches.is_empty() {
-        return Err(CliError::new(
-            "SW_MACHINE_NOT_FOUND",
-            format!("machine {trimmed:?} was not found in the machines View"),
-        ));
-    }
-    if matches.len() > 1 {
-        let names: Vec<String> = matches
-            .iter()
-            .map(|m| format!("{} (host {})", m.machine, m.host))
-            .collect();
-        return Err(CliError::new(
-            "SW_MACHINE_AMBIGUOUS",
-            format!(
-                "machine {trimmed:?} matches multiple machines: {}",
-                names.join(", ")
-            ),
-        )
-        .with_hint("Qualify with <instance>/<name> or pass --host <host>."));
-    }
-    Ok(matches.remove(0).clone())
-}
-
 /// Asks for interactive confirmation unless `yes` is set; fails cleanly when non-interactive.
 pub(crate) fn confirm_destructive(
     ctx: &mut CliCtx<'_>,
@@ -561,48 +382,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_machine_from_list_handles_exact_short_ticket_and_ambiguity() {
-        let mk = |machine: &str, name: &str, inst: &str, host: &str| ResolvedMachine {
-            machine: machine.to_owned(),
-            name: name.to_owned(),
-            provider: inst.to_owned(),
-            provider_instance: inst.to_owned(),
-            host: host.to_owned(),
-            owner: host.to_owned(),
-            observed: "running".to_owned(),
-            generation: Some(3),
-            external_id: "ext_1".to_owned(),
-            address: "10.0.0.1".to_owned(),
-            raw: json!({"machine": machine}),
-        };
-        let list = vec![
-            mk("boat/int-8920", "int-8920", "boat", "host-a"),
-            mk("apple/int-42", "int-42", "apple", "host-a"),
-            mk("docker/dup", "dup", "docker", "host-a"),
-            mk("podman/dup", "dup", "podman", "host-b"),
-        ];
+    fn parse_remote_path_preserves_a_provider_qualified_machine() {
         assert_eq!(
-            resolve_machine_from_list(&list, "8920", None)
-                .expect("ticket")
-                .machine,
-            "boat/int-8920"
+            parse_remote_path("boat-android-emu/x:/tmp/a"),
+            (Some("boat-android-emu/x"), "/tmp/a")
         );
-        assert_eq!(
-            resolve_machine_from_list(&list, "apple/int-42", None)
-                .expect("qualified")
-                .machine,
-            "apple/int-42"
-        );
-        assert_eq!(
-            resolve_machine_from_list(&list, "dup", Some("host-b"))
-                .expect("host filter")
-                .machine,
-            "podman/dup"
-        );
-        let err = resolve_machine_from_list(&list, "dup", None).expect_err("ambiguous");
-        assert_eq!(err.code, "SW_MACHINE_AMBIGUOUS");
-        let missing = resolve_machine_from_list(&list, "nope", None).expect_err("missing");
-        assert_eq!(missing.code, "SW_MACHINE_NOT_FOUND");
     }
 
     #[test]

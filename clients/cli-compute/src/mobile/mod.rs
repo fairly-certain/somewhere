@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::fs::write_atomic;
+use sw_intent_types::machines::MachineDelete;
 
 use crate::helpers::{generate_uuid_v4, random_hex_nonce};
 
@@ -83,6 +84,18 @@ pub(crate) struct MobileSession {
     pub(crate) generation: i64,
     #[serde(default)]
     pub(crate) emulators: Vec<MobileEmulator>,
+}
+
+impl MobileSession {
+    // Cleanup must use the binding that was recorded before create, including on rollback.
+    fn delete_args(&self) -> MachineDelete {
+        MachineDelete {
+            machine: self.target.clone(),
+            instance: Some(self.provider.clone()),
+            force: true,
+            ..MachineDelete::default()
+        }
+    }
 }
 
 fn is_false(v: &bool) -> bool {

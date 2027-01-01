@@ -30,12 +30,46 @@ struct SocketId {
     ino: u64,
 }
 
+impl SocketId {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
 fn socket_id(socket: &Path) -> Option<SocketId> {
-    let meta = std::fs::metadata(socket).ok()?;
-    Some(SocketId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    })
+    Some(SocketId::of(&std::fs::metadata(socket).ok()?))
+}
+
+struct SocketBinding {
+    id: SocketId,
+    // Linux may recycle an unlinked socket's inode immediately, even while a client
+    // stream is open. Keep the directory entry's inode alive until the connection dies.
+    #[cfg(target_os = "linux")]
+    _pin: std::fs::File,
+}
+
+impl SocketBinding {
+    #[cfg(target_os = "linux")]
+    fn capture(socket: &Path) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let pin =
+            std::fs::File::from(open(socket, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?);
+        Some(Self {
+            id: SocketId::of(&pin.metadata().ok()?),
+            _pin: pin,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn capture(socket: &Path) -> Option<Self> {
+        Some(Self {
+            id: socket_id(socket)?,
+        })
+    }
 }
 
 fn monotonic_now() -> Duration {
@@ -57,8 +91,14 @@ pub(super) fn wants_close(headers: &[(String, String)]) -> bool {
 pub(super) struct PooledConn {
     pub(super) sender: HttpSender,
     driver: tokio::task::AbortHandle,
-    socket_id: Option<SocketId>,
+    binding: Option<SocketBinding>,
     idle_since: Duration,
+}
+
+impl PooledConn {
+    fn socket_id(&self) -> Option<SocketId> {
+        self.binding.as_ref().map(|binding| binding.id)
+    }
 }
 
 impl Drop for PooledConn {
@@ -117,7 +157,7 @@ pub(super) fn checkout_conn(socket: &Path) -> Option<PooledConn> {
     if let Some(queue) = guard.get_mut(socket) {
         while let Some(conn) = queue.pop_back() {
             let fresh = now.saturating_sub(conn.idle_since) < IDLE_TTL;
-            let same_socket = current_id.is_some() && conn.socket_id == current_id;
+            let same_socket = current_id.is_some() && conn.socket_id() == current_id;
             if !same_socket {
                 // The socket path was removed or rebound to a different inode; drop all pooled
                 // connections for this path so none talk to an obsolete listener.
@@ -144,7 +184,7 @@ pub(super) fn checkin_conn(socket: &Path, mut conn: PooledConn) {
     if conn.sender.is_closed() {
         return;
     }
-    let Some(expected) = conn.socket_id else {
+    let Some(expected) = conn.socket_id() else {
         return;
     };
     // No stat here: checkout validates the path's current `(dev, ino)` against the
@@ -159,7 +199,7 @@ pub(super) fn checkin_conn(socket: &Path, mut conn: PooledConn) {
     if let Some(queue) = guard.get_mut(socket)
         && queue
             .iter()
-            .any(|existing| existing.socket_id != Some(expected))
+            .any(|existing| existing.socket_id() != Some(expected))
     {
         guard.remove(socket);
     }
@@ -175,14 +215,9 @@ pub(super) async fn dial_conn(socket: &Path) -> Result<PooledConn, std::io::Erro
     // Compare the socket's identity before and after connecting. If the path was rebound
     // during connect, the connection belongs to the old listener, so leave its id unset and
     // never pool it under the new inode.
-    let pre_connect = socket_id(socket);
+    let binding = SocketBinding::capture(socket);
     let stream = UnixStream::connect(socket).await?;
-    let post_connect = socket_id(socket);
-    let socket_id = if pre_connect.is_some() && pre_connect == post_connect {
-        pre_connect
-    } else {
-        None
-    };
+    let binding = binding.filter(|bound| Some(bound.id) == socket_id(socket));
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(std::io::Error::other)?;
@@ -197,7 +232,7 @@ pub(super) async fn dial_conn(socket: &Path) -> Result<PooledConn, std::io::Erro
     Ok(PooledConn {
         sender,
         driver,
-        socket_id,
+        binding,
         idle_since: monotonic_now(),
     })
 }
@@ -212,7 +247,9 @@ mod tests {
         let sock = dir.path().join("pool.sock");
         let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
         let conn = dial_conn(&sock).await.expect("dial");
-        assert_eq!(conn.socket_id, socket_id(&sock));
+        let (_accepted, _) = listener.accept().await.expect("keep old connection live");
+        let old_id = conn.socket_id().expect("record the original socket");
+        assert_eq!(Some(old_id), socket_id(&sock));
         checkin_conn(&sock, conn);
         let conn = checkout_conn(&sock).expect("matching socket identity reuses pooled conn");
         checkin_conn(&sock, conn);
@@ -220,6 +257,15 @@ mod tests {
         drop(listener);
         std::fs::remove_file(&sock).expect("unlink");
         let _listener2 = tokio::net::UnixListener::bind(&sock).expect("rebind");
+        #[cfg(target_os = "linux")]
+        {
+            let pool = conn_pool().lock().expect("pool");
+            let bound = pool[&sock][0].binding.as_ref().expect("pinned");
+            let inode = bound._pin.metadata().expect("original inode lives");
+            assert_eq!(SocketId::of(&inode), old_id);
+            assert_eq!(inode.nlink(), 0);
+            assert_ne!(socket_id(&sock), Some(old_id));
+        }
         assert!(
             checkout_conn(&sock).is_none(),
             "rebound socket must invalidate pooled conn"

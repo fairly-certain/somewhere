@@ -1081,7 +1081,14 @@ async fn p0_1_all_four_seams_create_orphan_reclaim_and_target_parity() {
                 .and_then(Value::as_array)
                 .map(|rows| {
                     rows.iter()
-                        .map(|r| r["current"]["machine"].as_str().unwrap().to_owned())
+                        .map(|r| {
+                            let machine = r["current"]["machine"].as_str().unwrap();
+                            assert_eq!(
+                                machine.split_once('/').unwrap().0,
+                                r["current"]["provider_instance"]
+                            );
+                            machine.to_owned()
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1089,18 +1096,18 @@ async fn p0_1_all_four_seams_create_orphan_reclaim_and_target_parity() {
             names
         }
     };
-    assert_eq!(list_machines("work").await, vec!["localshare/active-work"]);
+    assert_eq!(list_machines("work").await, vec!["local/active-work"]);
     assert_eq!(
         list_machines("ops").await,
-        vec!["mockcloud/orphan-ops", "mockcloud/orphan-unadopted"]
+        vec!["cloud-ops/orphan-ops", "cloud-ops/orphan-unadopted"]
     );
     assert_eq!(
         list_machines("default").await,
         vec![
-            "mockcloud/orphan-def",
-            "mockcloud/orphan-ops",
-            "mockcloud/orphan-unadopted",
-            "mockcloud/untagged-def",
+            "cloud-default/orphan-def",
+            "cloud-default/untagged-def",
+            "cloud-ops/orphan-ops",
+            "cloud-ops/orphan-unadopted",
         ]
     );
     assert!(list_machines("personal").await.is_empty());
@@ -1230,9 +1237,9 @@ async fn p0_1_all_four_seams_create_orphan_reclaim_and_target_parity() {
     assert_eq!(
         list_machines("default").await,
         vec![
-            "mockcloud/orphan-def",
-            "mockcloud/orphan-unadopted",
-            "mockcloud/untagged-def",
+            "cloud-default/orphan-def",
+            "cloud-default/untagged-def",
+            "cloud-ops/orphan-unadopted",
         ]
     );
 

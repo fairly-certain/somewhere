@@ -381,7 +381,14 @@ fn machines_idle_timeout_reaches_the_sweep_that_stops_an_idle_machine() {
     let op = operation(&daemon, &stop);
     assert_eq!(op["capability"], names::MACHINE_STOP_V1, "{op}");
     let key = op["intent"]["key"].as_str().unwrap_or_default();
-    assert!(key.starts_with("idle-sweep:fake/int-9313:"), "{op}");
+    assert_eq!(key, "idle-sweep:apple/int-9313:1", "{op}");
+    assert_eq!(op["arguments"]["machine"], "apple/int-9313", "{op}");
+    assert_eq!(op["arguments"]["instance"], "apple", "{op}");
+    assert_eq!(op["arguments"]["resource_generation"], 1, "{op}");
+    assert_eq!(
+        op["result"]["machine"]["row"]["fleet"]["provider"], "fake",
+        "{op}"
+    );
     let principal = op["intent"]["principal"].as_str().unwrap_or_default();
     assert!(principal.starts_with("dmn_"), "{op}");
     let ledger = daemon.control().get("/ledger?instance=apple").unwrap();

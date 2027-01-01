@@ -1,7 +1,7 @@
 //! `machine destroy` with deterministic `--plan` / `--apply-plan` verification.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::Format;
@@ -72,8 +72,7 @@ fn build_destroy_plan(
     force: bool,
     host: Option<&str>,
 ) -> CliResult<(Value, String)> {
-    let mut params = Map::new();
-    params.insert("machine".to_owned(), json!(m.machine));
+    let mut params = m.intent_args();
     params.insert("force".to_owned(), json!(force));
     if let Some(g) = m.generation {
         params.insert("resource_generation".to_owned(), json!(g));
@@ -213,8 +212,7 @@ pub(crate) fn cmd_destroy(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         ),
     )?;
 
-    let mut args = Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
+    let mut args = m.intent_args();
     if let Some(g) = m.generation {
         args.insert("resource_generation".to_owned(), json!(g));
     }
@@ -345,6 +343,7 @@ mod tests {
         let plan: Value = serde_json::from_slice(&stdout).expect("plan json");
         assert_eq!(plan["mode"], "plan");
         assert_eq!(plan["resolved_target"], "docker/dev-1");
+        assert_eq!(plan["params"]["instance"], "docker");
         assert!(plan["plan_hash"].as_str().unwrap().starts_with("sha256:"));
 
         // --dry-run must also NEVER submit machine.delete.v1.

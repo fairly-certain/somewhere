@@ -234,42 +234,19 @@ pub(crate) fn machine_state(row: &Value) -> &str {
         .unwrap_or("unknown")
 }
 
-/// Extracts a machine's provider instance label.
-pub(crate) fn machine_provider(row: &Value) -> &str {
+/// A fleet's provider kind is not necessarily the instance ID.
+fn instance_id(row: &Value) -> Option<&str> {
     row.get("provider_instance")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            row.get("fleet")
-                .and_then(|f| f.get("provider"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
+        .filter(|id| !id.is_empty())
+        .or_else(|| machine_id(row).split_once('/').map(|(id, _)| id))
 }
 
-/// Matches a machine row against an exact target string (`name`, `provider/name`, or resource ID).
-pub(crate) fn machine_matches(row: &Value, target: &str) -> bool {
-    let t = target.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let full = machine_id(row);
-    let bare = machine_bare_name(row);
-    let res_id = row
-        .get("resource")
-        .and_then(|r| r.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let prov = machine_provider(row);
-    let qualified = if !prov.is_empty() && !bare.is_empty() {
-        format!("{prov}/{bare}")
-    } else {
-        String::new()
-    };
-    t == full
-        || t == bare
-        || (!res_id.is_empty() && t == res_id)
-        || (!qualified.is_empty() && t == qualified)
+/// Label for display on old rows that only named a kind.
+pub(crate) fn machine_provider(row: &Value) -> &str {
+    instance_id(row)
+        .or_else(|| row.pointer("/fleet/provider").and_then(Value::as_str))
+        .unwrap_or("")
 }
 
 /// Resolves a target workspace machine row from `machines` View (or infers from `dir`).
@@ -277,40 +254,13 @@ pub(crate) fn resolve_workspace_machine(
     client: &DaemonClient,
     target_arg: Option<&str>,
     dir: Option<&Path>,
-) -> CliResult<Value> {
-    let rows = read_machine_rows(client)?;
+) -> CliResult<sw_client_cli_core::daemon::machines::ResolvedMachine> {
     let target = target_arg
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| infer_project_workspace_target(dir));
-    if let Some(ref t) = target {
-        let matches: Vec<Value> = rows
-            .iter()
-            .filter(|r| machine_matches(r, t))
-            .cloned()
-            .collect();
-        if matches.len() == 1 {
-            return Ok(matches[0].clone());
-        }
-        if matches.len() > 1 {
-            return Err(CliError::new(
-                "SW_MACHINE_AMBIGUOUS",
-                format!("multiple machines match {t:?}; qualify as <instance>/<name>"),
-            ));
-        }
-        return Err(CliError::new(
-            "SW_MACHINE_NOT_FOUND",
-            format!("no machine named {t:?} found"),
-        ));
-    }
-    if rows.len() == 1 {
-        return Ok(rows[0].clone());
-    }
-    Err(CliError::new(
-        "SW_WORKSPACE_TARGET_REQUIRED",
-        "specify a workspace target (or run inside a project directory with somewhere.toml)",
-    ))
+    sw_client_cli_core::daemon::machines::resolve_workspace(client, target.as_deref())
 }
 
 /// Returns true for forbidden project roots (`/`, `/tmp`, `/var/tmp`, `$HOME`).
@@ -505,29 +455,27 @@ pub(crate) fn match_provider_row<'a>(
     providers: &'a [Value],
     machine_row: &Value,
 ) -> Option<&'a Value> {
-    let inst = machine_row
-        .get("provider_instance")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let fleet_prov = machine_row
-        .get("fleet")
-        .and_then(|f| f.get("provider"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !inst.is_empty()
-        && let Some(found) = providers
+    if let Some(id) = instance_id(machine_row) {
+        if let Some(found) = providers
             .iter()
-            .find(|p| p.get("instance").and_then(Value::as_str) == Some(inst))
-    {
-        return Some(found);
+            .find(|p| p.get("instance").and_then(Value::as_str) == Some(id))
+        {
+            return Some(found);
+        }
+        if machine_row
+            .get("provider_instance")
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            return None;
+        }
     }
-    if !fleet_prov.is_empty() {
-        return providers.iter().find(|p| {
-            p.get("instance").and_then(Value::as_str) == Some(fleet_prov)
-                || p.get("kind").and_then(Value::as_str) == Some(fleet_prov)
-        });
-    }
-    None
+    let kind = machine_row.pointer("/fleet/provider")?.as_str()?;
+    let mut matching = providers
+        .iter()
+        .filter(|p| p.get("kind").and_then(Value::as_str) == Some(kind));
+    let one = matching.next()?;
+    matching.next().is_none().then_some(one)
 }
 
 /// Returns `value` or `"-"` if empty.

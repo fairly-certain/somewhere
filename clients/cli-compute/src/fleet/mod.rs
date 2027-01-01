@@ -423,11 +423,7 @@ fn cmd_fleet_action(
         let client = open_daemon(ctx)?;
         resolve_machine_for_fleet(&client, target, host, &local_name)?
     };
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
-    if !m.provider_instance.is_empty() {
-        args.insert("instance".to_owned(), json!(m.provider_instance));
-    }
+    let mut args = m.intent_args();
     if let Some(g) = m.generation {
         args.insert("resource_generation".to_owned(), json!(g));
     }

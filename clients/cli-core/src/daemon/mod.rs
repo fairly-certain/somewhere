@@ -3,6 +3,7 @@
 mod client;
 mod follow;
 mod intents;
+pub mod machines;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +25,7 @@ use crate::error::{CliError, EXIT_OPERATION_CANCELLED};
 
 pub use self::client::{DEFAULT_REQUEST_TIMEOUT, McpStreamResponse, ViewDocument};
 pub use self::follow::{FollowOptions, extract_interaction_prompt};
-pub use self::intents::is_valid_intent_key;
+pub use self::intents::{exec_output_of, exec_result, is_valid_intent_key};
 
 /// Client wrapper over a pooled [`sw_client_core::session::Session`] and a lazily opened
 /// [`sw_client_core::Core`] (so read-only probes and Views never touch SQLite).

@@ -41,6 +41,7 @@ zeroize.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 sw-client-core = { path = "../core", features = ["fake-daemon"] }
 
 [lints]

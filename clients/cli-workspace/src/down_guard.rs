@@ -9,12 +9,56 @@ use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    discover_somewhere_toml, extract_op_result, is_forbidden_project_root, machine_bare_name,
-    machine_id, machine_provider, machine_state, read_view_unwrapped, sanitize_machine_name,
+    discover_somewhere_toml, is_forbidden_project_root, machine_bare_name, machine_id,
+    machine_provider, machine_state, read_machine_rows, read_view_unwrapped, sanitize_machine_name,
     submit_and_follow_json,
 };
 
 const WORKSPACE_CHECKOUT_CLAIM_TYPE: &str = "workspace.checkout";
+
+fn resource_id(row: &Value) -> &str {
+    row.pointer("/resource/id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+fn display_machine_id(row: &Value) -> String {
+    let provider = machine_provider(row);
+    let bare = machine_bare_name(row);
+    if !provider.is_empty() && !bare.is_empty() {
+        format!("{provider}/{bare}")
+    } else {
+        machine_id(row).to_owned()
+    }
+}
+
+/// Modern rows can be probed by the same qualified name the delete will use.
+/// With an older kind-qualified row, prefer the row's resource ID.
+pub(crate) fn observer_machine_selector(row: &Value) -> Option<&str> {
+    let written = machine_id(row).trim();
+    let resource = resource_id(row);
+    let canonical = written
+        .split_once('/')
+        .is_some_and(|(id, _)| id == machine_provider(row));
+    let selector = if canonical || resource.is_empty() {
+        written
+    } else {
+        resource
+    };
+    (!selector.is_empty()).then_some(selector)
+}
+
+pub(crate) fn observer_selector_matches_row(selector: &str, row: &Value) -> bool {
+    let resource = resource_id(row);
+    let machine = row
+        .get("machine")
+        .and_then(Value::as_str)
+        .unwrap_or(resource);
+    let bare = machine.rsplit_once('/').map_or(machine, |(_, n)| n);
+    !selector.is_empty() && [resource, machine, bare].contains(&selector)
+}
 
 pub(crate) fn resolve_expected_checkout_roots(
     client: &DaemonClient,
@@ -83,7 +127,7 @@ pub(crate) fn verify_remote_workspace_clean(
     row: &Value,
     expected_roots: &[String],
 ) -> CliResult<()> {
-    let m_id = machine_id(row);
+    let m_id = display_machine_id(row);
     let state = machine_state(row);
     if !state.is_empty() && state != "unknown" && state != "running" {
         return Err(CliError::new(
@@ -93,6 +137,35 @@ pub(crate) fn verify_remote_workspace_clean(
             ),
         ));
     }
+    let selector = observer_machine_selector(row).ok_or_else(|| {
+        dirty_workspace_error(
+            &m_id,
+            "cannot determine an observer machine selector for this row",
+        )
+    })?;
+    if selector != m_id || !selector.contains('/') {
+        // IDs can collide between providers. A match from a different instance or
+        // incarnation cannot stand in for the selected machine, even if it is unique now.
+        let rows = read_machine_rows(client).map_err(|e| {
+            dirty_workspace_error(&m_id, &format!("cannot read machines View ({})", e.message))
+        })?;
+        let mut matches = rows
+            .iter()
+            .filter(|r| observer_selector_matches_row(selector, r));
+        if !matches.next().is_some_and(|r| {
+            machine_provider(r) == machine_provider(row)
+                && machine_bare_name(r) == machine_bare_name(row)
+                && r.pointer("/resource/generation") == row.pointer("/resource/generation")
+        }) || matches.next().is_some()
+        {
+            return Err(dirty_workspace_error(
+                &m_id,
+                &format!(
+                    "observer selector {selector:?} no longer identifies this machine uniquely"
+                ),
+            ));
+        }
+    }
     let mut roots = vec!["/workspace".to_owned()];
     for r in expected_roots {
         if !roots.contains(r) {
@@ -100,10 +173,10 @@ pub(crate) fn verify_remote_workspace_clean(
         }
     }
     let obs_args = json!({
-        "machine": m_id,
+        "machine": selector,
         "roots": collapse_overlapping_roots(&roots),
     });
-    let (op, _) = submit_and_follow_json(
+    let (_, body) = submit_and_follow_json(
         ctx,
         client,
         sw_names::WORKSPACE_GIT_OBSERVE_V1,
@@ -113,7 +186,7 @@ pub(crate) fn verify_remote_workspace_clean(
     )
     .map_err(|e| {
         dirty_workspace_error(
-            m_id,
+            &m_id,
             &format!(
                 "{} failed ({})",
                 sw_names::WORKSPACE_GIT_OBSERVE_V1,
@@ -121,10 +194,11 @@ pub(crate) fn verify_remote_workspace_clean(
             ),
         )
     })?;
-    let hydrated = client.hydrated_operation(&op.id).map_err(|e| {
-        dirty_workspace_error(m_id, &format!("output hydration failed ({})", e.message))
-    })?;
-    inspect_strict_git_observe_result(&extract_op_result(&hydrated), row, expected_roots)
+    inspect_strict_git_observe_result(
+        body.get("result").unwrap_or(&Value::Null),
+        row,
+        expected_roots,
+    )
 }
 
 #[derive(Default)]
@@ -144,25 +218,27 @@ pub(crate) fn inspect_strict_git_observe_result(
     row: &Value,
     expected_roots: &[String],
 ) -> CliResult<()> {
-    let m_id = machine_id(row);
+    let m_id = display_machine_id(row);
     let Some(obj) = result.as_object() else {
-        return Err(dirty_workspace_error(m_id, "returned empty result"));
+        return Err(dirty_workspace_error(&m_id, "returned empty result"));
     };
     if let Some(errs) = obj.get("probe_errors").and_then(Value::as_array)
         && !errs.is_empty()
     {
         return Err(dirty_workspace_error(
-            m_id,
+            &m_id,
             &format!("git probe reported {} error(s)", errs.len()),
         ));
     }
-    if obj
+    let observed = obj
         .get("machines_observed")
         .and_then(Value::as_u64)
-        .unwrap_or(0)
-        < 1
-    {
-        return Err(dirty_workspace_error(m_id, "observed 0 machines"));
+        .unwrap_or(0);
+    if observed != 1 {
+        return Err(dirty_workspace_error(
+            &m_id,
+            &format!("observed {observed} machines; expected exactly 1"),
+        ));
     }
 
     let claims = obj
@@ -190,13 +266,13 @@ pub(crate) fn inspect_strict_git_observe_result(
             "dirty" => {
                 let Some(n) = extract_claim_int(claim.get("object")) else {
                     return Err(dirty_workspace_error(
-                        m_id,
+                        &m_id,
                         &format!("malformed dirty claim for {subj}"),
                     ));
                 };
                 if n > 0 {
                     return Err(dirty_workspace_error(
-                        m_id,
+                        &m_id,
                         &format!("{subj} has {n} dirty file(s)"),
                     ));
                 }
@@ -207,13 +283,13 @@ pub(crate) fn inspect_strict_git_observe_result(
             "ahead" => {
                 let Some(n) = extract_claim_int(claim.get("object")) else {
                     return Err(dirty_workspace_error(
-                        m_id,
+                        &m_id,
                         &format!("malformed ahead claim for {subj}"),
                     ));
                 };
                 if n > 0 {
                     return Err(dirty_workspace_error(
-                        m_id,
+                        &m_id,
                         &format!("{subj} has {n} unpushed commit(s) ahead"),
                     ));
                 }
@@ -244,32 +320,32 @@ pub(crate) fn inspect_strict_git_observe_result(
 
     if checkouts.is_empty() {
         return Err(dirty_workspace_error(
-            m_id,
+            &m_id,
             "no git checkouts observed on target machine (pass --force to destroy)",
         ));
     }
     for (subj, st) in &checkouts {
         if !st.has_dirty || st.dirty_count != 0 {
             return Err(dirty_workspace_error(
-                m_id,
+                &m_id,
                 &format!("{subj} missing clean dirty=0 confirmation"),
             ));
         }
         if st.detached_head {
             return Err(dirty_workspace_error(
-                m_id,
+                &m_id,
                 &format!("{subj} is on a detached HEAD"),
             ));
         }
         if !st.has_checked_out_branch {
             return Err(dirty_workspace_error(
-                m_id,
+                &m_id,
                 &format!("{subj} missing live checked_out branch claim"),
             ));
         }
         if !st.has_ahead || st.ahead_count != 0 {
             return Err(dirty_workspace_error(
-                m_id,
+                &m_id,
                 &format!("{subj} missing clean ahead=0 confirmation"),
             ));
         }
@@ -288,7 +364,7 @@ pub(crate) fn inspect_strict_git_observe_result(
         });
         if !matched {
             return Err(dirty_workspace_error(
-                m_id,
+                &m_id,
                 &format!("expected project checkout {req} was not observed clean"),
             ));
         }
@@ -348,25 +424,25 @@ fn is_stale_or_ended_claim(obj: &Value) -> bool {
     false
 }
 
-fn claim_matches_machine(obj: &Value, row: &Value) -> bool {
-    let full = machine_id(row);
-    let bare = machine_bare_name(row);
-    let prov = machine_provider(row);
-    let qualified = if !prov.is_empty() && !bare.is_empty() {
-        format!("{prov}/{bare}")
-    } else {
-        String::new()
-    };
+pub(crate) fn claim_matches_machine(obj: &Value, row: &Value) -> bool {
+    let full = machine_id(row).trim();
+    let bare = machine_bare_name(row).trim();
+    let prov = machine_provider(row).trim();
+    let resource = resource_id(row);
     let matches_tok = |tok: &str| {
+        let tok = tok.trim();
         !tok.is_empty()
-            && (tok == full || tok == bare || (!qualified.is_empty() && tok == qualified))
+            && ([full, bare, resource].contains(&tok)
+                || (!prov.is_empty()
+                    && !bare.is_empty()
+                    && tok.split_once('/') == Some((prov, bare))))
     };
     if let Some(m) = obj.get("machine").and_then(Value::as_str) {
-        return matches_tok(m.trim());
+        return matches_tok(m);
     }
     if let Some(subj) = obj.get("subject").and_then(Value::as_str) {
         let head = subj.split_once("/repo/").map_or(subj, |(h, _)| h);
-        return matches_tok(head.strip_prefix("machine/").unwrap_or(head).trim());
+        return matches_tok(head.strip_prefix("machine/").unwrap_or(head));
     }
     false
 }

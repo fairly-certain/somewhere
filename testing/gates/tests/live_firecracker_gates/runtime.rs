@@ -617,7 +617,7 @@ impl FcDriver {
     }
 
     pub(super) fn listed(&self) -> bool {
-        let needle = format!(r#""firecracker/{}""#, self.machine);
+        let needle = format!(r#""{O6_INSTANCE}/{}""#, self.machine);
         matches!(
             self.h
                 .do_request("GET", "/v1/views/machines?rows=1000&bytes=1048576", None),

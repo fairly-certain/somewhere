@@ -1,5 +1,6 @@
 //! Intent submission, reconciliation, Operation intents, and F205 output hydration.
 
+use sw_client_core::exec_output::{ExecOutput, ExecOutputError};
 use sw_client_core::{CancelStatus, IntentRecord, OperationRecord, ReconcileResult, Submission};
 
 use super::{DaemonClient, core_err_to_cli};
@@ -120,4 +121,39 @@ impl DaemonClient {
             .trigger(op_id.to_owned())
             .map_err(core_err_to_cli)
     }
+}
+
+/// `machine.exec.v1`'s settled output from `record`, through the canonical hydrator.
+///
+/// Free-standing so a caller that already holds the record (an `OperationRecord` from
+/// [`DaemonClient::hydrated_operation`], or one it read itself) needs no client handle.
+pub fn exec_output_of(record: &OperationRecord) -> CliResult<ExecOutput> {
+    let body: serde_json::Value = serde_json::from_str(&record.body).map_err(|e| {
+        CliError::new(
+            "SW_EXEC_OUTPUT_INVALID",
+            format!("the Operation record is not JSON: {e}"),
+        )
+    })?;
+    exec_result(&body).map(|(_, output)| output)
+}
+
+/// Borrow the structured result and read both streams from an already parsed Operation.
+/// The workspace commands receive that body from their submit-and-follow call.
+pub fn exec_result(body: &serde_json::Value) -> CliResult<(&serde_json::Value, ExecOutput)> {
+    let result = body.get("result").unwrap_or(&serde_json::Value::Null);
+    let output = sw_client_core::exec_output::hydrate_exec_output(result, None)
+        .map_err(exec_output_err_to_cli)?;
+    Ok((result, output))
+}
+
+/// Maps a hydrator error to the CLI's refusal, keeping the artifact and field it names.
+fn exec_output_err_to_cli(error: ExecOutputError) -> CliError {
+    let code = match &error {
+        ExecOutputError::UnhydratedBulkStub { .. } => "SW_EXEC_OUTPUT_UNHYDRATED",
+        ExecOutputError::HydrationFailed { .. } => "SW_EXEC_OUTPUT_UNREADABLE",
+        ExecOutputError::InvalidStreamField { .. }
+        | ExecOutputError::InvalidExitStatus { .. }
+        | ExecOutputError::ResultNotAnObject { .. } => "SW_EXEC_OUTPUT_INVALID",
+    };
+    CliError::new(code, error.to_string())
 }

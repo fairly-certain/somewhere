@@ -4,12 +4,12 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
-use sw_client_cli_core::daemon::DaemonClient;
+use sw_client_cli_core::daemon::{DaemonClient, machines};
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    machine_id, machine_matches, machine_provider, machine_state, provider_hourly_rate_known,
-    read_machine_rows, read_provider_rows, read_view_unwrapped, submit_and_follow_json,
+    machine_provider, match_provider_row, provider_hourly_rate_known, read_provider_rows,
+    read_view_unwrapped, submit_and_follow_json,
 };
 
 pub(crate) fn is_claim_target(raw: &str) -> bool {
@@ -46,21 +46,19 @@ pub(crate) fn daemon_offers_tickets_role(client: &DaemonClient) -> bool {
     })
 }
 
+fn local_free_instance(row: &Value) -> Option<&str> {
+    if row.get("health")?.as_str()? != "ok"
+        || row.pointer("/economics/billing_model")?.as_str()? != "local_free"
+    {
+        return None;
+    }
+    row.get("instance")?.as_str()
+}
+
 pub(crate) fn select_local_free_provider(client: &DaemonClient) -> CliResult<(String, f64)> {
     let providers = read_provider_rows(client)?;
-    for row in providers {
-        let health = row.get("health").and_then(Value::as_str).unwrap_or("");
-        let billing = row
-            .get("economics")
-            .and_then(|e| e.get("billing_model"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if health == "ok"
-            && billing == "local_free"
-            && let Some(inst) = row.get("instance").and_then(Value::as_str)
-        {
-            return Ok((inst.to_owned(), 0.0));
-        }
+    if let Some(id) = providers.iter().find_map(local_free_instance) {
+        return Ok((id.to_owned(), 0.0));
     }
     Err(CliError::new(
         "SW_UP_NO_LOCAL_PROVIDER",
@@ -78,41 +76,76 @@ pub(crate) fn ensure_workspace_machine(
     key: Option<&str>,
     no_wait: bool,
 ) -> CliResult<(String, String, f64, Option<String>, bool)> {
-    let providers = read_provider_rows(client).unwrap_or_default();
-    if let Ok(machines) = read_machine_rows(client)
-        && let Some(existing) = machines.iter().find(|r| machine_matches(r, slug))
-    {
-        let m_id = machine_id(existing).to_owned();
-        let prov = machine_provider(existing).to_owned();
-        let rate = providers
+    let providers = read_provider_rows(client)?;
+    let preferred = preferred.filter(|s| !s.is_empty() && *s != "auto");
+    if require_local_free
+        && !providers
             .iter()
-            .find(|p| p.get("instance").and_then(Value::as_str) == Some(prov.as_str()))
-            .map(|p| provider_hourly_rate_known(p).0)
-            .unwrap_or(0.0);
-        if machine_state(existing) == "running" {
-            return Ok((m_id, prov, rate, None, false));
+            .filter_map(local_free_instance)
+            .any(|id| Some(id) == preferred)
+    {
+        return Err(CliError::new(
+            "SW_UP_NO_LOCAL_PROVIDER",
+            "the selected local provider is no longer available",
+        ));
+    }
+    let (prefix, name) = slug
+        .split_once('/')
+        .map_or((None, slug), |(id, name)| (Some(id), name));
+    let requested = preferred.or(prefix);
+    let target = match preferred {
+        Some(id) => format!("{id}/{name}"),
+        None => slug.to_owned(),
+    };
+    match machines::resolve_workspace(client, Some(&target)) {
+        Ok(existing) => {
+            if prefix.is_some_and(|id| id != existing.provider_instance && id != existing.provider)
+            {
+                return Err(CliError::new(
+                    "SW_MACHINE_NAME_INVALID",
+                    format!("{slug:?} conflicts with the requested provider"),
+                ));
+            }
+            let prov = if existing.provider_instance.is_empty() {
+                machine_provider(&existing.raw).to_owned()
+            } else {
+                existing.provider_instance.clone()
+            };
+            let rate = match_provider_row(&providers, &existing.raw)
+                .map(|p| provider_hourly_rate_known(p).0)
+                .unwrap_or(0.0);
+            if existing.observed == "running" {
+                return Ok((existing.machine, prov, rate, None, false));
+            }
+            let args = Value::Object(existing.intent_args());
+            let (op, _) = submit_and_follow_json(
+                ctx,
+                client,
+                sw_names::MACHINE_START_V1,
+                &args,
+                key,
+                no_wait,
+            )?;
+            return Ok((existing.machine, prov, rate, Some(op.id), !op.terminal));
         }
-        let args = json!({ "machine": m_id });
-        let (op, _) =
-            submit_and_follow_json(ctx, client, sw_names::MACHINE_START_V1, &args, key, no_wait)?;
-        return Ok((m_id, prov, rate, Some(op.id), !op.terminal));
+        Err(e) if e.code == "SW_MACHINE_NOT_FOUND" => {}
+        Err(e) => return Err(e),
     }
 
-    let (prov, rate) = if require_local_free {
-        select_local_free_provider(client)?
-    } else if let Some(pref) = preferred.filter(|s| !s.is_empty() && *s != "auto") {
-        let found = providers.iter().find(|p| {
-            p.get("instance").and_then(Value::as_str) == Some(pref)
-                || p.get("kind").and_then(Value::as_str) == Some(pref)
-        });
-        match found {
-            Some(row) => (
-                row.get("instance")
-                    .and_then(Value::as_str)
-                    .unwrap_or(pref)
-                    .to_owned(),
-                provider_hourly_rate_known(row).0,
-            ),
+    let (prov, rate) = if let Some(pref) = requested {
+        match machines::select_provider(&providers, pref)? {
+            Some(row) => {
+                let id = row.get("instance").and_then(Value::as_str).unwrap_or(pref);
+                if prefix
+                    .is_some_and(|q| q != id && row.get("kind").and_then(Value::as_str) != Some(q))
+                {
+                    return Err(CliError::new(
+                        "SW_MACHINE_NAME_INVALID",
+                        format!("{slug:?} conflicts with the requested provider"),
+                    ));
+                }
+                (id.to_owned(), provider_hourly_rate_known(row).0)
+            }
             None if !providers.is_empty() && pref != "local" => {
                 return Err(CliError::new(
                     "SW_UP_PROVIDER_NOT_FOUND",
@@ -135,10 +168,10 @@ pub(crate) fn ensure_workspace_machine(
         ("local".to_owned(), 0.0)
     };
 
-    let machine_ref = if prov != "local" && !slug.contains('/') {
-        format!("{prov}/{slug}")
+    let machine_ref = if prov != "local" || prefix.is_some() {
+        format!("{prov}/{name}")
     } else {
-        slug.to_owned()
+        name.to_owned()
     };
     let mut create_args = json!({ "machine": machine_ref });
     if prov != "local" {

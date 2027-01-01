@@ -1,8 +1,8 @@
 // Read as lib.rs by the mark counts' test: three debt marks of two classes and an inner one,
 // a home and an ok counted as exemptions, a test-time debt mark and a test-time ok, a
 // capability-literal debt mark, the phase 6 invariant and flag marks, two timeout bounds, a
-// timeout debt mark and a timeout ok, and the same text where no linter honours it, none of
-// which counts.
+// timeout debt mark and a timeout ok, a streaming digest home, a durability debt and the
+// same text where no linter honours it, none of which counts.
 #[expect(clippy::disallowed_methods, reason = "debt(time): waits for the socket to appear")]
 fn wait() {}
 
@@ -42,6 +42,13 @@ pub struct State {
     pub done: bool,
     /// Whether it is live.
     pub live: bool, // ast-grep-ignore: no-new-state-flag -- ok(flag): independent of the rest
+}
+
+fn write_chunks(file: &std::fs::File) {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+    let mut hasher = Sha256::new();
+    // ast-grep-ignore: no-silent-persistence-drop -- debt(durable): parent directory sync
+    let _ = file.sync_all();
 }
 
 mod inner {

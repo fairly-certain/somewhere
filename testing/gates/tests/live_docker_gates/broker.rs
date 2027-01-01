@@ -168,7 +168,7 @@ fn test_brokered_access_on_the_live_engine() {
         d.made("src");
         let start_op = d.run("start-src", MACHINE_START_V1, &machine_arg("src"));
         assert_eq!(start_op.state, OperationState::Succeeded, "start src");
-        let channel = channel_of(&d.h, "src");
+        let channel = channel_of(&d.h, BROKER_INSTANCE, "src");
         for destination in ["gitlab", "model", "basic-api", "proget"] {
             let key = format!("grant-src-{destination}");
             let r = run_cli(
@@ -361,7 +361,7 @@ fn test_brokered_access_on_the_live_engine() {
             &json!({"machine": "docker/src", "copies": ["cp1"], "checkpoint": seal_op}),
         );
         assert_eq!(fork_op.state, OperationState::Succeeded, "fork");
-        let copy_channel = channel_of(&d.h, "cp1");
+        let copy_channel = channel_of(&d.h, BROKER_INSTANCE, "cp1");
         let (mounts, _) = guest(
             "cp1",
             "ls -A /run/forge; grep ' /run/forge ' /proc/self/mounts",
@@ -415,7 +415,7 @@ fn test_brokered_access_on_the_live_engine() {
             OperationState::Succeeded,
             "start src again"
         );
-        let again_channel = channel_of(&d.h, "src");
+        let again_channel = channel_of(&d.h, BROKER_INSTANCE, "src");
         let (again_status, again_body) = broker_socket_request(
             &again_channel,
             "GET",
@@ -508,7 +508,10 @@ fn test_brokered_access_on_the_live_engine() {
         row(
             "forge access list reads the access View",
             &format!("{} bytes", r.stdout.len()),
-            r.success() && r.stdout.contains("grant:machine:docker/src/gitlab") && !leaks_token,
+            r.success()
+                && r.stdout
+                    .contains(&format!("grant:machine:{BROKER_INSTANCE}/src/gitlab"))
+                && !leaks_token,
         );
         measures_slot
             .lock()

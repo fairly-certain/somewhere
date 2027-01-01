@@ -96,6 +96,218 @@ fn down_dirty_guard_requires_exact_checkout_and_confirm_prompts() {
     );
 }
 
+#[cfg(test)]
+fn legacy_down_row() -> Value {
+    json!({
+        "machine": "boat/dup",
+        "provider_instance": "boat-android-emu",
+        "resource": { "id": "res_3", "generation": 1 },
+        "fleet": { "name": "dup", "provider": "boat", "state": "running" },
+        "observed": "running"
+    })
+}
+
+#[cfg(test)]
+fn legacy_clean_observe_result(resource_id: &str) -> Value {
+    let checkout = format!("{resource_id}/repo/app/checkout/main");
+    json!({
+        "machines_observed": 1,
+        "claims": [
+            {
+                "subject": checkout,
+                "type": "dirty",
+                "object": { "kind": "value", "value": 0 }
+            },
+            {
+                "subject": checkout,
+                "type": "ahead",
+                "object": { "kind": "value", "value": 0 }
+            },
+            {
+                "subject": checkout,
+                "type": "checked_out",
+                "object": {
+                    "kind": "subject",
+                    "subject": format!("{resource_id}/repo/app/branch/main")
+                }
+            },
+            {
+                "subject": checkout,
+                "type": "path",
+                "object": { "kind": "value", "value": "/workspace/app" }
+            }
+        ]
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn down_legacy_observer_selector_and_claim_matching_use_resource_id() {
+    let row = legacy_down_row();
+    assert_eq!(
+        crate::down_guard::observer_machine_selector(&row),
+        Some("res_3")
+    );
+    assert!(crate::down_guard::observer_selector_matches_row(
+        "res_3", &row
+    ));
+    let sibling = json!({
+        "machine": "daytona/other",
+        "provider_instance": "daytona",
+        "resource": { "id": "res_4" },
+        "fleet": { "name": "other", "provider": "daytona" },
+        "observed": "running"
+    });
+    assert!(!crate::down_guard::observer_selector_matches_row(
+        "res_3", &sibling
+    ));
+
+    let no_resource = json!({
+        "machine": "boat/dup",
+        "fleet": { "name": "dup", "provider": "boat" }
+    });
+    assert_eq!(
+        crate::down_guard::observer_machine_selector(&no_resource),
+        Some("boat/dup")
+    );
+    assert!(crate::down_guard::observer_selector_matches_row(
+        "dup",
+        &no_resource
+    ));
+
+    assert!(crate::down_guard::claim_matches_machine(
+        &json!({ "subject": "res_3", "type": "workspace.checkout" }),
+        &row
+    ));
+    assert!(crate::down_guard::claim_matches_machine(
+        &json!({ "subject": "res_3/repo/app/checkout/main", "type": "dirty" }),
+        &row
+    ));
+    assert!(crate::down_guard::claim_matches_machine(
+        &json!({ "subject": "boat-android-emu/dup", "type": "workspace.checkout" }),
+        &row
+    ));
+    assert!(crate::down_guard::claim_matches_machine(
+        &json!({ "subject": "boat/dup", "type": "workspace.checkout" }),
+        &row
+    ));
+    assert!(!crate::down_guard::claim_matches_machine(
+        &json!({ "subject": "res_4", "type": "workspace.checkout" }),
+        &row
+    ));
+    assert!(!crate::down_guard::claim_matches_machine(
+        &json!({ "subject": "daytona/dup", "type": "workspace.checkout" }),
+        &row
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn down_guard_accepts_legacy_resource_subject_claims_and_rejects_siblings() {
+    let row = legacy_down_row();
+    let roots = ["/workspace/app".to_owned()];
+
+    let clean = legacy_clean_observe_result("res_3");
+    assert!(
+        crate::down::inspect_strict_git_observe_result(&clean, &row, &roots).is_ok(),
+        "clean legacy resource-subject claims must pass"
+    );
+
+    let mut dirty = clean.clone();
+    dirty["claims"][0]["object"]["value"] = json!(2);
+    let err = crate::down::inspect_strict_git_observe_result(&dirty, &row, &roots)
+        .expect_err("dirty legacy claim must fail closed");
+    assert_eq!(err.code, "SW_DOWN_DIRTY_WORKSPACE");
+
+    let sibling_only = legacy_clean_observe_result("res_4");
+    assert!(
+        crate::down::inspect_strict_git_observe_result(&sibling_only, &row, &roots).is_err(),
+        "a sibling's clean claims must not satisfy the legacy target"
+    );
+
+    let mut ambiguous = clean.clone();
+    ambiguous["machines_observed"] = json!(2);
+    let err = crate::down::inspect_strict_git_observe_result(&ambiguous, &row, &roots)
+        .expect_err("two observed machines must fail closed");
+    assert_eq!(err.code, "SW_DOWN_DIRTY_WORKSPACE");
+}
+
+#[cfg(test)]
+fn run_legacy_down(
+    rows: Vec<Value>,
+    observed: u64,
+) -> (
+    sw_client_cli_core::error::CliResult<bool>,
+    Vec<(String, Value)>,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let srv = MockDaemon::start(dir.path(), "down.sock", rows);
+    let mut result = legacy_clean_observe_result("res_3");
+    result["machines_observed"] = json!(observed);
+    srv.set_capability_result(sw_names::WORKSPACE_GIT_OBSERVE_V1, result);
+    let runner = Arc::new(FakeGitRunner {
+        repo_root: dir.path().to_path_buf(),
+        git_dir: dir.path().join(".git"),
+        head_sha: "abc".to_owned(),
+        worktrees: Vec::new(),
+    });
+    let (res, _, _) = run_with_runner(
+        core_commands(),
+        &[
+            "sw",
+            "down",
+            "boat/dup",
+            "--destroy",
+            "--yes",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+        srv.paths.clone(),
+        Format::Json,
+        runner,
+        &[],
+        false,
+    );
+    (res, srv.captured_intents())
+}
+
+#[test]
+fn down_legacy_row_observes_by_resource_id_and_deletes_canonical() {
+    let (res, intents) = run_legacy_down(vec![legacy_down_row()], 1);
+    res.expect("delete the clean workspace");
+    assert_eq!(intents.len(), 2, "intents={intents:?}");
+    assert_eq!(intents[0].0, sw_names::WORKSPACE_GIT_OBSERVE_V1);
+    assert_eq!(intents[0].1["machine"], "res_3");
+    assert_eq!(intents[1].0, sw_names::MACHINE_DELETE_V1);
+    assert_eq!(intents[1].1["machine"], "boat-android-emu/dup");
+    assert_eq!(intents[1].1["instance"], "boat-android-emu");
+}
+
+#[cfg(test)]
+#[test]
+fn down_legacy_row_refuses_ambiguous_resource_selector() {
+    let sibling = json!({"machine":"daytona/other","provider_instance":"daytona",
+        "resource":{"id":"res_3","generation":1},"fleet":{"name":"other","provider":"daytona","state":"running"},"observed":"running"});
+    let (res, intents) = run_legacy_down(vec![legacy_down_row(), sibling], 1);
+    assert_eq!(res.unwrap_err().code, "SW_DOWN_DIRTY_WORKSPACE");
+    assert!(
+        intents.is_empty(),
+        "must not observe or delete: {intents:?}"
+    );
+}
+
+#[test]
+fn down_legacy_row_refuses_observer_reporting_two_machines() {
+    let (res, intents) = run_legacy_down(vec![legacy_down_row()], 2);
+    assert_eq!(res.unwrap_err().code, "SW_DOWN_DIRTY_WORKSPACE");
+    assert_eq!(
+        intents.len(),
+        1,
+        "only observe may be submitted: {intents:?}"
+    );
+    assert_eq!(intents[0].0, sw_names::WORKSPACE_GIT_OBSERVE_V1);
+}
+
 #[test]
 fn strict_daemon_schemas_match_exec_sync_patch_and_offload_payloads() {
     let dir = tempfile::tempdir().expect("tempdir");

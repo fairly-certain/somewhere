@@ -382,7 +382,8 @@ pub(crate) fn cmd_facts(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()>
         .unwrap_or("");
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, None)?;
-    let args = json!({ "machine": m.machine });
+    // `readiness.check.machine.v1` names its subject by provider instance alone.
+    let args = json!({ "instance": m.provider_instance });
     let op = submit_intent_cmd(
         ctx,
         sw_names::READINESS_CHECK_MACHINE_V1,
@@ -407,15 +408,23 @@ pub(crate) fn cmd_diagnose(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<
         .unwrap_or("network");
     let client = open_daemon(ctx)?;
     let m = resolve_machine(&client, target, None)?;
-    let args = json!({ "machine": m.machine, "profile": profile });
-    let op = submit_intent_cmd(
-        ctx,
-        sw_names::DIAGNOSIS_NETWORK_V1,
-        &args,
-        None,
-        false,
-        None,
-    )?;
+    let (capability, args) = match profile {
+        "network" => (
+            sw_names::DIAGNOSIS_NETWORK_V1,
+            Value::Object(m.intent_args()),
+        ),
+        "readiness" => (
+            sw_names::READINESS_CHECK_MACHINE_V1,
+            json!({"instance": m.provider_instance}),
+        ),
+        _ => {
+            return Err(CliError::new(
+                "SW_USAGE",
+                "diagnosis profile must be network or readiness",
+            ));
+        }
+    };
+    let op = submit_intent_cmd(ctx, capability, &args, None, false, None)?;
     crate::helpers::render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,

@@ -1,14 +1,14 @@
 //! Context-aware grant synchronization between the partitioned `access` View, `Access`, and
 //! `BrokerContextGate`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
 use sw_core::Daemon;
 use sw_family_access::{Access, Destination, Destinations};
-use sw_kernel::{Body, ContextId, Seq};
+use sw_kernel::{Body, ContextId, OperationId, Seq};
 
 use crate::SwdError;
 use crate::contexts::{BrokerContextGate, read_broker_view_in_context};
@@ -163,6 +163,9 @@ pub(crate) fn diff_revoked_grants(
 /// Reads the feed after `*seen`, advances `*seen`, and reports whether `machines` or `access`
 /// Views were published (or the follower fell behind).
 pub(crate) fn touched_views(daemon: &Daemon, seen: &mut Seq) -> (bool, bool) {
+    // Bound the cursor before scanning. A publication arriving after the scan
+    // must remain visible to the next wake.
+    let through = daemon.feed().newest();
     let follow = daemon.feed().after(*seen, usize::MAX, |c| {
         matches!(
             &c.entry.body,
@@ -189,10 +192,54 @@ pub(crate) fn touched_views(daemon: &Daemon, seen: &mut Seq) -> (bool, bool) {
         }
         sw_core::Follow::Behind => (true, true),
     };
-    if let Some(newest) = daemon.feed().newest() {
+    if let Some(newest) = through {
         *seen = (*seen).max(newest.seq);
     }
     touched
+}
+
+/// A default-context administrator can write a grant on behalf of another
+/// context. The same grant key can then occur in two View partitions. Compare
+/// their committed results, never context iteration order, wall time or ID.
+async fn current_grants<F: Future<Output = Option<Seq>> + Send>(
+    rows: Vec<(ContextId, Value)>,
+    result_seq: impl Fn(OperationId) -> F + Send,
+) -> Vec<(ContextId, Value)> {
+    use std::collections::btree_map::Entry;
+    let mut current = BTreeMap::<String, Option<(ContextId, Value)>>::new();
+    for row in rows {
+        let Some(key) = row.1["key"].as_str().filter(|_| row.1["kind"] == "grant") else {
+            continue;
+        };
+        match current.entry(key.to_owned()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Some(row));
+            }
+            Entry::Occupied(mut slot) => {
+                let Some((_, prior)) = slot.get() else {
+                    continue;
+                };
+                let operation =
+                    |grant: &Value| grant["operation"].as_str()?.parse::<OperationId>().ok();
+                let order = match (operation(prior), operation(&row.1)) {
+                    (Some(a), Some(b)) => (result_seq(a).await, result_seq(b).await),
+                    _ => (None, None),
+                };
+                match order {
+                    (Some(a), Some(b)) if a < b => {
+                        slot.insert(Some(row));
+                    }
+                    (Some(a), Some(b)) if a > b => {}
+                    _ => {
+                        // A pruned, unreadable or conflicting result cannot prove a grant.
+                        tracing::warn!(key, "access.grant_order_unknown");
+                        slot.insert(None);
+                    }
+                }
+            }
+        }
+    }
+    current.into_values().flatten().collect()
 }
 
 /// Reads the partitioned `access` View across `default` and every configured context,
@@ -212,16 +259,26 @@ pub(crate) async fn sync_grants(
         }
     }
     let mut scoped_grants = Vec::new();
-    let mut raw_grants = Vec::new();
     for ctx in contexts {
         let rows = read_broker_view_in_context(daemon, sw_family_access::VIEW, ctx.clone()).await;
         for row in rows {
             let grant = row.get("current").cloned().unwrap_or(row);
-            scoped_grants.push((ctx.clone(), grant.clone()));
-            raw_grants.push(grant);
+            scoped_grants.push((ctx.clone(), grant));
         }
     }
-    gate.replace_grants_from_rows(&scoped_grants);
+    let grants = current_grants(scoped_grants, |id| async move {
+        match daemon.operation(id).await {
+            Ok(Some(op)) => op.record.result_seq,
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "access.grant_result_unread");
+                None
+            }
+        }
+    })
+    .await;
+    gate.replace_grants_from_rows(&grants);
+    let raw_grants: Vec<_> = grants.into_iter().map(|(_, grant)| grant).collect();
     if load_into_access {
         access.load(&raw_grants);
     }
@@ -233,6 +290,96 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_cross_context_grant_replays_by_committed_result_only() {
+        let at = "2026-11-14T09:00:00Z".parse().unwrap();
+        let admin = OperationId::from_parts(at, 100);
+        let local = OperationId::from_parts(at, 1);
+        let row = |id: OperationId, state: &str| {
+            json!({
+                "kind": "grant", "key": "grant:ctx:work/machine:lane/a/gitlab",
+                "operation": id, "principal": "machine:lane/a", "destination": "gitlab", "state": state,
+            })
+        };
+        let active = (ContextId::default(), row(admin, "active"));
+        let revoked = (ContextId::new("work").unwrap(), row(local, "revoked"));
+        for rows in [
+            vec![active.clone(), revoked.clone()],
+            vec![revoked.clone(), active.clone()],
+        ] {
+            let read = |id| async move {
+                Some(if id == admin {
+                    Seq::new(1)
+                } else {
+                    Seq::new(2)
+                })
+            };
+            assert_eq!(
+                current_grants(rows.clone(), read).await,
+                std::slice::from_ref(&revoked)
+            );
+            let regrant = |id| async move {
+                Some(if id == admin {
+                    Seq::new(3)
+                } else {
+                    Seq::new(2)
+                })
+            };
+            assert_eq!(
+                current_grants(rows.clone(), regrant).await,
+                std::slice::from_ref(&active)
+            );
+            assert!(
+                current_grants(rows, |id| std::future::ready(
+                    (id == admin).then_some(Seq::new(1))
+                ))
+                .await
+                .is_empty()
+            );
+        }
+        // The common case uses the fold directly, even after Operation retention.
+        assert_eq!(
+            current_grants(
+                vec![active.clone()],
+                |_| -> std::future::Ready<Option<Seq>> { panic!("unique grant read the log") }
+            )
+            .await,
+            [active]
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(1000))]
+        #[test]
+        fn broker_replay_matches_the_last_committed_write(
+            writes in proptest::collection::vec((proptest::bool::ANY, proptest::bool::ANY), 1..16),
+            reverse in proptest::bool::ANY,
+        ) {
+            use futures_util::FutureExt;
+            // Each partition remembers its last write. The reference is the last
+            // write in the original journal, independent of partition and ID order.
+            let at = "2026-11-14T09:00:00Z".parse().unwrap();
+            let mut orders = BTreeMap::new();
+            let mut views = BTreeMap::new();
+            for (index, &(admin, active)) in writes.iter().enumerate() {
+                let seq = u64::try_from(index).unwrap() + 1;
+                let id = OperationId::from_parts(at, u128::from(30 - seq));
+                orders.insert(id, Seq::new(seq));
+                let context = if admin { ContextId::default() } else { ContextId::new("work").unwrap() };
+                views.insert(context, json!({
+                    "kind":"grant", "key":"grant:ctx:work/machine:lane/a/gitlab",
+                    "state": if active { "active" } else { "revoked" }, "operation":id,
+                }));
+            }
+            let mut rows: Vec<_> = views.into_iter().collect();
+            if reverse { rows.reverse(); }
+            let actual = current_grants(rows, |id| std::future::ready(orders.get(&id).copied())).now_or_never().unwrap();
+            let expected = if writes.last().unwrap().1 { "active" } else { "revoked" };
+            proptest::prop_assert_eq!(actual.len(), 1);
+            proptest::prop_assert_eq!(&actual[0].1["state"], expected);
+        }
+    }
 
     #[test]
     fn revoking_or_dropping_an_active_grant_emits_broker_revocation() {

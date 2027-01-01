@@ -939,9 +939,14 @@ instances:
     fleet_once_read(&h);
     let rows = machine_rows(&h);
     assert!(
-        rows.get("fake/scratch-9480").is_some_and(|s| !s.is_empty())
-            && rows.get("fake/int-9313").is_some_and(|s| !s.is_empty()),
+        rows.get("apple/scratch-9480")
+            .is_some_and(|s| !s.is_empty())
+            && rows.get("apple/int-9313").is_some_and(|s| !s.is_empty()),
         "the machines View before the delete: {rows:?}"
+    );
+    assert!(
+        !rows.contains_key("fake/scratch-9480") && !rows.contains_key("fake/int-9313"),
+        "kind aliases must not duplicate the apple inventory: {rows:?}"
     );
     let deleted = submit(
         &h,
@@ -956,11 +961,11 @@ instances:
     );
     let rows = machine_rows(&h);
     assert!(
-        !rows.contains_key("fake/scratch-9480"),
+        !rows.contains_key("apple/scratch-9480"),
         "the machines View still lists the deleted machine: {rows:?}"
     );
     assert!(
-        rows.get("fake/int-9313").is_some_and(|s| !s.is_empty()),
+        rows.get("apple/int-9313").is_some_and(|s| !s.is_empty()),
         "the delete took the other machine out of the View too: {rows:?}"
     );
 }

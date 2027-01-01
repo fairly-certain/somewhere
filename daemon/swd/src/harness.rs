@@ -384,7 +384,7 @@ impl Extras for Harness {
         *locked(&self.modules) = Some(extensions.modules().clone());
     }
 
-    /// `workflow.remote.v1`, a composite whose one child wakes a machine at the authority its
+    /// `workflow.remote.v1`, a composite whose one child runs at the authority its
     /// arguments name, carried there under a proxy: the gates' remote child.
     fn register(&self, composer: &mut Composer) -> Result<(), SwdError> {
         composer.adapter("harness");
@@ -656,16 +656,16 @@ async fn hold_peers(State(control): State<Control>, Json(body): Json<Value>) -> 
     read_hold(State(control)).await
 }
 
-/// The gates' remote child: `workflow.remote.v1` takes `{"authority", "machine"}` and its one
-/// child, keyed `wake`, is `machine.start.v1` of that machine at that authority, which the
-/// kernel carries there under a proxy; the composite succeeds when the child did.
+/// The remote child gate wakes a machine, or runs a command when it supplies argv.
+/// Both exercise a composite with one child carried to the named authority.
 fn remote_workflow() -> Result<sw_kernel::CapabilityDecl, Box<dyn std::error::Error>> {
     use sw_kernel::{
         CapabilityDecl, CapabilityName, ChildSpec, Composite, Dispatched, Effect, IntentKey,
         SchemaDoc, WaitPolicy,
     };
-    const INPUT: &str = r#"{"type":"object","required":["authority","machine"],"additionalProperties":false,"properties":{"authority":{"type":"string"},"machine":{"type":"string"}}}"#;
+    const INPUT: &str = r#"{"type":"object","required":["authority","machine"],"additionalProperties":false,"properties":{"authority":{"type":"string"},"machine":{"type":"string"},"argv":{"type":"array","minItems":1,"items":{"type":"string"}}}}"#;
     let start = CapabilityName::new(sw_names::MACHINE_START_V1)?;
+    let exec = CapabilityName::new(sw_names::MACHINE_EXEC_V1)?;
     let key = IntentKey::new("wake")?;
     let mut decl = CapabilityDecl::new(
         CapabilityName::new(REMOTE_WORKFLOW)?,
@@ -676,15 +676,18 @@ fn remote_workflow() -> Result<sw_kernel::CapabilityDecl, Box<dyn std::error::Er
     );
     decl.composite = Some(Composite {
         plan: Arc::new(move |arguments: &Value, _: &[Dispatched]| {
-            let authority = arguments
-                .get("authority")
-                .and_then(Value::as_str)
-                .and_then(|a| a.parse().ok());
-            let machine = arguments.get("machine").cloned().unwrap_or(Value::Null);
+            let authority = arguments["authority"].as_str().and_then(|a| a.parse().ok());
+            let mut args = json!({"machine": arguments["machine"]});
+            let capability = if let Some(argv) = arguments.get("argv") {
+                args["argv"] = argv.clone();
+                exec.clone()
+            } else {
+                start.clone()
+            };
             vec![ChildSpec {
                 key: Some(key.clone()),
-                capability: start.clone(),
-                arguments: json!({"machine": machine}),
+                capability,
+                arguments: args,
                 background: false,
                 after: Vec::new(),
                 authority,
@@ -695,7 +698,7 @@ fn remote_workflow() -> Result<sw_kernel::CapabilityDecl, Box<dyn std::error::Er
         cleanup: None,
     });
     decl.describe = sw_kernel::describe::Describe {
-        summary: "Wake a machine at another daemon through one remote child, machine.start.v1 carried there under a proxy, and compose its outcome.".into(),
+        summary: "Wake a machine or run a command at another daemon through one remote child and compose its outcome.".into(),
         use_when: Some(
             "A gate proves a composite whose child runs at another authority: its proxy, its wait and its settlement.".into(),
         ),
@@ -704,14 +707,9 @@ fn remote_workflow() -> Result<sw_kernel::CapabilityDecl, Box<dyn std::error::Er
         ),
         example: Some(json!({"authority": "dmn_01JBQB3C4D5E6F7G8H9J0K1M2N", "machine": "fake/int-9313"})),
         arguments: sw_kernel::describe::arguments(&[
-            (
-                "authority",
-                "The daemon ID the child runs at, as its daemon View names it.",
-            ),
-            (
-                "machine",
-                "The machine to wake there, as that daemon's machines View names it.",
-            ),
+            ("authority", "The daemon ID the child runs at."),
+            ("machine", "The machine in that daemon's machines View."),
+            ("argv", "Run this command instead of waking the machine."),
         ]),
         ..Default::default()
     };
@@ -741,7 +739,7 @@ impl sw_kernel::Execute for Composed {
                 provider: "harness".into(),
                 native: json!({}),
                 output,
-                summary: "The remote wake settled.".into(),
+                summary: "The remote child settled.".into(),
                 resource_generation: None,
             })
         })

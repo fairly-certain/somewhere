@@ -72,6 +72,15 @@ fn write_output_bytes(w: &mut dyn Write, bytes: &[u8]) -> CliResult<()> {
     }
 }
 
+/// Relay both streams verbatim, using the same pipe convention as structured output.
+pub fn write_exec_streams(
+    io: &mut crate::context::CliIo<'_>,
+    output: &sw_client_core::exec_output::ExecOutput,
+) -> CliResult<()> {
+    write_output_bytes(io.stdout, output.stdout.as_bytes())?;
+    write_output_bytes(io.stderr, output.stderr.as_bytes())
+}
+
 /// Encodes `value` in `format` (`Json`, `Yaml`, or `Quiet`/`Jsonl`) to `w`.
 pub fn encode<T: Serialize + ?Sized>(
     w: &mut dyn Write,
@@ -376,6 +385,28 @@ mod tests {
 
         let parsed: Value = serde_saphyr::from_str(&text).expect("yaml round trip");
         assert_eq!(parsed, input);
+    }
+
+    #[test]
+    fn stream_writes_preserve_unicode_and_fail_on_a_short_sink() {
+        let output = sw_client_core::exec_output::ExecOutput {
+            stdout: "é\r\n".repeat(900),
+            stderr: "stderr without a newline".repeat(120),
+            exit_code: Some(0),
+        };
+        let mut input = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut io = crate::context::CliIo::new(&mut input, &mut stdout, &mut stderr);
+        write_exec_streams(&mut io, &output).unwrap();
+        assert_eq!(stdout, output.stdout.as_bytes());
+        assert_eq!(stderr, output.stderr.as_bytes());
+        let mut short = &mut [0u8; 1][..];
+        let mut io = crate::context::CliIo::new(&mut input, &mut stdout, &mut short);
+        assert_eq!(
+            write_exec_streams(&mut io, &output).unwrap_err().code,
+            "SW_OUTPUT_ENCODE"
+        );
     }
 
     #[test]

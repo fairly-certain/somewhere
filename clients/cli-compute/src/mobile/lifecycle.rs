@@ -8,7 +8,7 @@ use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::output::Format;
 
-use crate::helpers::{submit_intent_cmd, write_line, write_structured};
+use crate::helpers::{submit_typed_cmd, write_line, write_structured};
 use crate::mobile::probe::{ProvisionRequest, provision_android_sessions};
 use crate::mobile::{
     MOBILE_DEFAULT_APK, MOBILE_DEFAULT_PROVIDER, MobileSession, load_mobile_manifest,
@@ -336,15 +336,7 @@ pub(crate) fn cmd_down(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     if !dry_run {
         for s in &selected {
             if s.platform == "android" && !(s.pending && s.resource_id.is_empty()) {
-                let del_args = json!({ "machine": s.target, "force": true });
-                match submit_intent_cmd(
-                    ctx,
-                    sw_names::MACHINE_DELETE_V1,
-                    &del_args,
-                    None,
-                    false,
-                    None,
-                ) {
+                match submit_typed_cmd(ctx, &s.delete_args(), None, false, None) {
                     Ok(_) => {}
                     Err(e)
                         if matches!(

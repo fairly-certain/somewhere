@@ -20,6 +20,7 @@ pub(crate) struct SchemaMockDaemon {
     pub(crate) paths: DaemonPaths,
 }
 
+#[cfg(test)]
 impl SchemaMockDaemon {
     pub(crate) fn start(dir: &Path, schemas: &[(&str, Value)], machines_rows: Value) -> Self {
         Self::start_with_exec_result(dir, schemas, machines_rows, None)
@@ -30,6 +31,16 @@ impl SchemaMockDaemon {
         schemas: &[(&str, Value)],
         machines_rows: Value,
         exec_result: Option<Value>,
+    ) -> Self {
+        Self::start_with_exec_evidence(dir, schemas, machines_rows, exec_result, None)
+    }
+
+    pub(crate) fn start_with_exec_evidence(
+        dir: &Path,
+        schemas: &[(&str, Value)],
+        machines_rows: Value,
+        exec_result: Option<Value>,
+        stdout: Option<(&'static str, String)>,
     ) -> Self {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut daemon_doc: Value = serde_json::from_str(
@@ -124,6 +135,26 @@ impl SchemaMockDaemon {
                     ("GET", "/v1/daemon") => (200, vec![], daemon_doc.to_string()),
                     ("GET", "/v1/views/registry") => (200, vec![], reg_doc.to_string()),
                     ("GET", "/v1/views/machines") => (200, vec![], machines_doc.to_string()),
+                    ("GET", "/v1/views/evidence") if stdout.is_some() => {
+                        let (id, value) = stdout.as_ref().expect("retained stdout");
+                        let query = target.split_once('?').expect("evidence query").1;
+                        assert!(
+                            query
+                                .split('&')
+                                .any(|kv| kv.strip_prefix("ref=") == Some(*id))
+                        );
+                        assert!(query.split('&').any(|kv| kv == "selector=%2Fstdout"));
+                        (
+                            200,
+                            vec![],
+                            json!({
+                                "contract_version":9,
+                                "cursor":format!("{daemon_id}:{epoch}:2"),
+                                "rows":[{"selector":"/stdout","value":value}]
+                            })
+                            .to_string(),
+                        )
+                    }
                     ("GET", p) if p.starts_with("/v1/schemas/") => {
                         let raw = p.trim_start_matches("/v1/schemas/");
                         let decoded = raw.replace("%3A", ":").replace("%3a", ":");
@@ -175,6 +206,7 @@ impl SchemaMockDaemon {
                         let id = p.trim_start_matches("/v1/operations/");
                         let mut op = op_template.clone();
                         op["id"] = json!(id);
+                        op["authority"] = json!({"daemon":daemon_id,"epoch":epoch});
                         op["state"] = json!("succeeded");
                         op["terminal"] = json!(true);
                         if let Some(ref res_val) = exec_result {
@@ -212,7 +244,7 @@ impl SchemaMockDaemon {
         self.stop.store(true, Ordering::Release);
         let _ = std::os::unix::net::UnixStream::connect(&self.paths.socket);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            h.join().expect("schema mock daemon");
         }
     }
 }

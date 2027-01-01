@@ -6,9 +6,16 @@ use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    confirm_destructive, key_arg, no_wait_arg, operation_result_value, render_operation_outcome,
-    submit_intent_cmd, write_line,
+    confirm_destructive, key_arg, no_wait_arg, open_daemon, operation_result_value,
+    render_operation_outcome, resolve_machine, submit_intent_cmd, write_line,
 };
+
+/// Resolves `target` against the `machines` View so every intent carries the canonical
+/// `<instance>/<name>` reference and its provider instance.
+fn resolve_target(ctx: &CliCtx<'_>, target: &str) -> CliResult<crate::helpers::ResolvedMachine> {
+    let client = open_daemon(ctx)?;
+    resolve_machine(&client, target, None)
+}
 
 pub(crate) fn checkpoint_command() -> Command {
     Command::new("checkpoint")
@@ -137,15 +144,31 @@ pub(crate) fn dispatch_checkpoint(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cli
 }
 
 pub(crate) fn cmd_capture(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let machine = sub
+    let target = sub
         .get_one::<String>("machine")
         .map(String::as_str)
         .unwrap_or("");
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(machine));
-    if let Some(inst) = sub.get_one::<String>("instance") {
-        args.insert("instance".to_owned(), json!(inst));
-    }
+    let m = if let Some(instance) = sub.get_one::<String>("instance") {
+        let (prefix, name) = target
+            .split_once('/')
+            .map_or((None, target), |(q, n)| (Some(q), n));
+        let m = resolve_target(ctx, &format!("{instance}/{name}"))?;
+        if !m.provider_instance.eq_ignore_ascii_case(instance)
+            || prefix.is_some_and(|q| {
+                !q.eq_ignore_ascii_case(instance) && !q.eq_ignore_ascii_case(&m.provider)
+            })
+        {
+            return Err(CliError::new(
+                "SW_MACHINE_NAME_INVALID",
+                format!("{target:?} does not name a machine on instance {instance:?}"),
+            ));
+        }
+        m
+    } else {
+        resolve_target(ctx, target)?
+    };
+    let machine = &m.machine;
+    let args = m.intent_args();
     let op = submit_intent_cmd(
         ctx,
         sw_names::MACHINE_CHECKPOINT_V1,
@@ -179,10 +202,12 @@ pub(crate) fn cmd_restore(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
 }
 
 pub(crate) fn cmd_revert(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let machine = sub
+    let target = sub
         .get_one::<String>("machine")
         .map(String::as_str)
         .unwrap_or("");
+    let m = resolve_target(ctx, target)?;
+    let machine = &m.machine;
     let checkpoint = sub.get_one::<String>("checkpoint").map(String::as_str);
     let yes = sub.get_flag("yes");
     let target_desc = checkpoint.unwrap_or("its last sealed checkpoint");
@@ -192,8 +217,7 @@ pub(crate) fn cmd_revert(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
         &format!("Revert {machine} disk state in place to {target_desc}?"),
         &format!("Re-run with `sw machine revert {machine} --yes` to skip confirmation."),
     )?;
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(machine));
+    let mut args = m.intent_args();
     if let Some(cp) = checkpoint {
         args.insert("checkpoint".to_owned(), json!(cp));
     }
@@ -217,10 +241,12 @@ pub(crate) fn cmd_revert(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
 }
 
 pub(crate) fn cmd_fork(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let machine = sub
+    let target = sub
         .get_one::<String>("machine")
         .map(String::as_str)
         .unwrap_or("");
+    let m = resolve_target(ctx, target)?;
+    let machine = &m.machine;
     let copies: Vec<String> = sub
         .get_many::<String>("copy")
         .map(|vals| vals.cloned().collect())
@@ -231,8 +257,7 @@ pub(crate) fn cmd_fork(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
             "name at least one copy with --copy",
         ));
     }
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(machine));
+    let mut args = m.intent_args();
     args.insert("copies".to_owned(), json!(copies));
     if let Some(cp) = sub.get_one::<String>("checkpoint") {
         args.insert("checkpoint".to_owned(), json!(cp));
@@ -313,14 +338,16 @@ pub(crate) fn dispatch_base(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult
 }
 
 pub(crate) fn cmd_upgrade_guest(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let machine = sub
+    let target = sub
         .get_one::<String>("machine")
         .map(String::as_str)
         .unwrap_or("");
+    let m = resolve_target(ctx, target)?;
+    let machine = &m.machine;
     let op = submit_intent_cmd(
         ctx,
-        sw_names::MACHINE_STAGE_COMPANION_V1,
-        &json!({ "machine": machine }),
+        sw_names::GUEST_UPGRADE_V1,
+        &Value::Object(m.intent_args()),
         sub.get_one::<String>("key").map(String::as_str),
         sub.get_flag("no-wait"),
         None,

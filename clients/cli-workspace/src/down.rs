@@ -17,9 +17,9 @@ use crate::down_guard::{
     dirty_workspace_error, resolve_expected_checkout_roots, verify_remote_workspace_clean,
 };
 use crate::helpers::{
-    emit_structured_or, machine_bare_name, machine_id, machine_provider, match_provider_row,
-    open_daemon, opt_str, provider_residual_rate, read_provider_rows, resolve_workspace_machine,
-    submit_and_follow_json, writeln_out,
+    emit_structured_or, machine_provider, match_provider_row, open_daemon, opt_str,
+    provider_residual_rate, read_provider_rows, resolve_workspace_machine, submit_and_follow_json,
+    writeln_out,
 };
 
 /// Structured result emitted by `sw down`.
@@ -65,9 +65,12 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let no_wait = matches.get_flag("no-wait");
 
     let client = open_daemon(ctx)?;
-    let row = resolve_workspace_machine(&client, target_arg, dir_arg)?;
-    let m_id = machine_id(&row).to_owned();
-    let bare = machine_bare_name(&row).to_owned();
+    let machine = resolve_workspace_machine(&client, target_arg, dir_arg)?;
+    let args = Value::Object(machine.intent_args());
+    let m_id = machine.machine;
+    // Keep the row's original aliases for observer/claim matching; deletion uses the
+    // canonical machine and instance in `args` above.
+    let row = machine.raw;
     let providers = read_provider_rows(&client).unwrap_or_default();
     let prov_row = match_provider_row(&providers, &row);
     let prov_name = prov_row
@@ -84,11 +87,10 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             return Err(CliError::new(
                 "SW_DOWN_STOP_UNSUPPORTED",
                 format!(
-                    "provider {prov_name:?} does not support stopping workspaces; run `{cli} down {bare} --destroy` to delete it explicitly"
+                    "provider {prov_name:?} does not support stopping workspaces; run `{cli} down {m_id} --destroy` to delete it explicitly"
                 ),
             ));
         }
-        let args = json!({ "machine": m_id });
         let (op, _) =
             submit_and_follow_json(ctx, &client, sw_names::MACHINE_STOP_V1, &args, key, no_wait)?;
         let (residual_hr, residual_day) = provider_residual_rate(prov_row);
@@ -107,7 +109,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let cli = ctx.opts.binary_name.clone();
-    let hint = format!("Re-run with `{cli} down {bare} --destroy --yes` to skip confirmation.");
+    let hint = format!("Re-run with `{cli} down {m_id} --destroy --yes` to skip confirmation.");
     let prompt = if force {
         format!(
             "Permanently destroy workspace {m_id} ({prov_name}) WITH --force (skipping dirty-workspace checks)?"
@@ -147,7 +149,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let active_offloads = list_active_offload_operations(&client);
-    let mut del_args = json!({ "machine": m_id });
+    let mut del_args = args;
     if force {
         del_args["force"] = json!(true);
     }

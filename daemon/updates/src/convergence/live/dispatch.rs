@@ -544,7 +544,10 @@ impl FleetDispatch for DaemonDispatch {
             let owner = match route {
                 Route::Peer { daemon: peer } => Some(peer.clone()),
                 // A machine another daemon owns goes to that daemon, by the catalogue.
-                Route::Local => daemon.owner_of_call(&name, &arguments).await,
+                Route::Local => match daemon.owner_of_call(&name, &arguments).await {
+                    Ok(owner) => owner,
+                    Err(refusal) => return failed(refusal.reason.as_str(), &refusal),
+                },
             };
             let intent = Intent {
                 principal: ctx.principal.clone(),

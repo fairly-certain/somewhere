@@ -174,7 +174,11 @@ fn listed(h: &Harness, within: Duration) -> Vec<String> {
                     && cur.get("provider_instance").and_then(Value::as_str) == Some("h")
                     && let Some(m) = cur.get("machine").and_then(Value::as_str)
                 {
-                    names.push(m.strip_prefix("hostile/").unwrap_or(m).to_owned());
+                    names.push(
+                        m.strip_prefix("h/")
+                            .expect("machine belongs to instance h")
+                            .to_owned(),
+                    );
                 }
             }
         }

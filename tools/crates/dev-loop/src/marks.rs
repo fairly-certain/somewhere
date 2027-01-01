@@ -134,6 +134,8 @@ mod tests {
             ("devloop.exempt.invariant", 2.0),
             ("devloop.marked.flag", 1.0),
             ("devloop.exempt.flag", 1.0),
+            ("devloop.exempt.digest", 1.0),
+            ("devloop.marked.durable", 1.0),
             ("devloop.marked.rust_test.timeout", 1.0),
             ("devloop.exempt.rust_test.timeout", 1.0),
             ("devloop.bound.rust_test.timeout", 2.0),
@@ -153,7 +155,7 @@ mod tests {
         all.extend(exempt_metrics());
         all.extend(bound_metrics());
         assert_eq!(got, all);
-        assert_eq!(all.len(), 33);
+        assert_eq!(all.len(), 37);
     }
 
     #[test]

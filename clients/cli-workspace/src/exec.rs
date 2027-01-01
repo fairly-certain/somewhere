@@ -1,13 +1,13 @@
 //! `sw exec` command (hidden legacy alias): run a command or script inside a running machine.
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use serde_json::{Value, json};
+use serde_json::json;
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    emit_structured_or, extract_op_result, open_daemon, opt_str, parse_timeout_arg,
-    submit_and_follow_json, writeln_out,
+    emit_structured_or, open_daemon, opt_str, parse_timeout_arg, submit_and_follow_json,
+    writeln_out,
 };
 
 /// Builds the hidden `sw exec` clap command.
@@ -148,20 +148,14 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
 
     let key = opt_str(matches, "key");
     let client = open_daemon(ctx)?;
-    let (op, _) =
+    let (op, body) =
         submit_and_follow_json(ctx, &client, sw_names::MACHINE_EXEC_V1, &args, key, false)?;
-    let result = extract_op_result(&op);
-    let status = result
-        .get("status")
-        .or_else(|| result.get("exit_code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    let stdout = result.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let stderr = result.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let (_, output) = sw_client_cli_core::daemon::exec_result(&body)?;
+    let status = output.exit_code.unwrap_or(0);
     let record = json!({
         "exit_code": status,
-        "stdout": stdout,
-        "stderr": stderr,
+        "stdout": &output.stdout,
+        "stderr": &output.stderr,
         "machine": machine,
         "operation": op.id,
     });
@@ -173,13 +167,8 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     emit_structured_or(ctx, &record, |ctx| {
-        if !stdout.is_empty() {
-            let _ = write!(ctx.io.stdout, "{stdout}");
-        }
-        if !stderr.is_empty() {
-            let _ = write!(ctx.io.stderr, "{stderr}");
-        }
-        if stdout.is_empty() && stderr.is_empty() && status != 0 {
+        sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output)?;
+        if output.stdout.is_empty() && output.stderr.is_empty() && status != 0 {
             writeln_out(ctx, &format!("command exited with status {status}"))?;
         }
         Ok(())

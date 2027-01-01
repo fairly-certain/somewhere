@@ -10,6 +10,10 @@ pub const HINTS: &[Hint] = &[
         "Run sw daemon install, which starts swd with the flags it needs.",
     ),
     hint(
+        "SW_DAEMON_CONFIG",
+        "Check the artifact server's IPv4 address, network prefix and absolute root path before running artifacts.serve.v1 again.",
+    ),
+    hint(
         "SW_DAEMON_SOCKET",
         "Another swd may hold the socket: sw daemon status shows which one runs.",
     ),
@@ -144,6 +148,10 @@ pub const HINTS: &[Hint] = &[
     hint(
         "SW_TERMINAL_WRITE_FAILED",
         "Check whether the session has exited in the operation View, or start a new session with machine.exec.v1.",
+    ),
+    hint(
+        "SW_UPDATES_FAILED",
+        "Check sw daemon logs or the service journal for the first failure of the named update component.",
     ),
     hint(
         "SW_UPDATES_MANIFEST_UNREADABLE",

@@ -352,6 +352,9 @@ impl Brokered {
     /// Runs brokered access for `daemon` until it stops: loads the grants the log holds,
     /// starts `forge-broker` and keeps it running, and follows the machines and access Views.
     pub async fn run(self: Arc<Self>, daemon: Daemon) {
+        // Subscribe first so a write during the partition reads triggers a fresh sync.
+        let mut changes = daemon.feed().changes();
+        let mut seen = daemon.feed().newest().map_or(Seq::ZERO, |c| c.seq);
         let initial =
             crate::access_sync::sync_grants(&self.contexts, &self.access, &daemon, true).await;
         self.apply_grant_sync(initial, false);
@@ -359,8 +362,6 @@ impl Brokered {
         self.epoch.store(epoch, Ordering::Relaxed);
         let mut supervisor = tokio::task::JoinSet::new();
         supervisor.spawn(self.clone().supervise(epoch));
-        let mut changes = daemon.feed().changes();
-        let mut seen = daemon.feed().newest().map_or(Seq::ZERO, |c| c.seq);
         self.reconcile(
             epoch,
             &crate::contexts::read_broker_view(&daemon, "machines").await,

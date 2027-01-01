@@ -189,7 +189,7 @@ fn cmd_session_open(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
                     "select a single bound Android sandbox with --target",
                 )
             })?;
-            let report = fetch_android_liveness(ctx, &selected.target)?;
+            let report = fetch_android_liveness(ctx, &selected)?;
             let transport_ok = report
                 .get("transport_ok")
                 .and_then(Value::as_bool)

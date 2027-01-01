@@ -185,6 +185,7 @@ fn wait_service_and_cp_enforce_schema_and_fail_closed() {
         "required": ["machine", "argv"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "argv": { "type": "array" },
             "timeout_seconds": { "type": "integer" }
         }
@@ -197,6 +198,7 @@ fn wait_service_and_cp_enforce_schema_and_fail_closed() {
         "required": ["machine", "slot"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "slot": { "type": "string" }
         }
     });
@@ -208,6 +210,7 @@ fn wait_service_and_cp_enforce_schema_and_fail_closed() {
         "required": ["machine", "slot"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "slot": { "type": "string" }
         }
     });
@@ -219,6 +222,7 @@ fn wait_service_and_cp_enforce_schema_and_fail_closed() {
         "required": ["machine", "slot"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "slot": { "type": "string" }
         }
     });
@@ -230,6 +234,7 @@ fn wait_service_and_cp_enforce_schema_and_fail_closed() {
         "required": ["machine", "slot", "argv"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "slot": { "type": "string" },
             "argv": { "type": "array" }
         }
@@ -386,6 +391,7 @@ fn wait_fails_on_nonzero_status_in_json_mode() {
         "required": ["machine", "argv"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "argv": { "type": "array" },
             "timeout_seconds": { "type": "integer" }
         }
@@ -443,6 +449,7 @@ fn service_restart_emits_stop_then_ensure() {
         "required": ["machine", "slot"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "slot": { "type": "string" }
         }
     });
@@ -454,6 +461,7 @@ fn service_restart_emits_stop_then_ensure() {
         "required": ["machine", "slot", "argv"],
         "properties": {
             "machine": { "type": "string" },
+            "instance": { "type": "string" },
             "slot": { "type": "string" },
             "argv": { "type": "array" }
         }
@@ -513,7 +521,7 @@ fn service_restart_emits_stop_then_ensure() {
     );
     assert_eq!(
         submitted[0]["arguments"],
-        json!({ "machine": "docker/dev-1", "slot": "web" })
+        json!({ "machine": "docker/dev-1", "instance": "docker", "slot": "web" })
     );
     assert_eq!(
         submitted[1]["capability"],
@@ -521,7 +529,10 @@ fn service_restart_emits_stop_then_ensure() {
     );
     assert_eq!(
         submitted[1]["arguments"],
-        json!({ "machine": "docker/dev-1", "slot": "web", "argv": ["/bin/web", "--port", "8080"] })
+        json!({ "machine": "docker/dev-1", "instance": "docker", "slot": "web", "argv": ["/bin/web", "--port", "8080"] })
     );
     mock.stop();
 }
+
+#[path = "ops_tests/resolve_tests.rs"]
+mod resolve_tests;

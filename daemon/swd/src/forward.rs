@@ -220,7 +220,7 @@ fn warn_upstream_bind_hint(state: &HttpForwardState, status: StatusCode) {
 /// Collects `body` up to `limit` bytes, mapping a breach to `413 Payload Too Large` and any
 /// other body failure to `400 Bad Request`. Split out from [`proxy_http_request`] so the size
 /// cap is testable without a live `Incoming` stream or a 64 MiB allocation.
-async fn collect_limited_body<B>(body: B, limit: usize) -> Result<Bytes, Response<ForwardBody>>
+async fn collect_limited_body<B>(body: B, limit: usize) -> Result<Bytes, Box<Response<ForwardBody>>>
 where
     B: hyper::body::Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -236,10 +236,12 @@ where
             } else {
                 (StatusCode::BAD_REQUEST, "invalid request body")
             };
-            Err(Response::builder()
-                .status(status)
-                .body(full_body(Bytes::from_static(message.as_bytes())))
-                .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))))
+            Err(Box::new(
+                Response::builder()
+                    .status(status)
+                    .body(full_body(Bytes::from_static(message.as_bytes())))
+                    .unwrap_or_else(|_| Response::new(full_body(Bytes::new()))),
+            ))
         }
     }
 }
@@ -269,7 +271,7 @@ async fn proxy_http_request(
     } else {
         match collect_limited_body(req.into_body(), MAX_FORWARD_REQUEST_BYTES).await {
             Ok(bytes) => bytes,
-            Err(response) => return Ok(response),
+            Err(response) => return Ok(*response),
         }
     };
 

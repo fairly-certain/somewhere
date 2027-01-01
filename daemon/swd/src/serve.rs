@@ -1218,13 +1218,14 @@ mod next_actions {
     ];
 
     /// Names that look like reasons and are not: the sweep's kill, which no shipped build has,
-    /// shell script constants, and the environment variables swd reads.
+    /// shell script constants, and the environment variables swd and the reference provider read.
     const NOT_REASONS: &[&str] = &[
         "SW_KILLED",
         "SW_CLEANUP_SCRIPT",
         "SW_ROLLBACK_SCRIPT",
         "SW_SWAP_SCRIPT",
         "SW_STATE_DIR",
+        "SW_REFERENCE_STATE_DIR",
         "SW_IROH_BIND_ADDR",
         "SW_IROH_ENABLE",
         "SW_IROH_RELAYS",

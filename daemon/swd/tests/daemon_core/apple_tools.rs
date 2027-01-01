@@ -193,9 +193,9 @@ fn the_apple_base_row_offers_no_wake_and_a_ticket_row_does() {
     assert_eq!(
         rows,
         [
-            ("apple/base".to_owned(), false, false),
-            ("apple/int-0003-mac".to_owned(), true, false),
-            ("apple/int-0004".to_owned(), true, false),
+            ("local/base".to_owned(), false, false),
+            ("local/int-0003-mac".to_owned(), true, false),
+            ("local/int-0004".to_owned(), true, false),
         ]
     );
 }

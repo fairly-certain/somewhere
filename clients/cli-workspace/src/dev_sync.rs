@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use serde_json::Value;
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::error::{CliError, CliResult};
@@ -17,7 +16,7 @@ use sw_client_core::PersistedArguments;
 use crate::dev_state::{
     DEV_DELETE_BATCH_MAX_ARGS, is_path_missing_err, normalize_fs_sync_guest_dir,
 };
-use crate::helpers::{extract_op_result, is_safe_rel_path, submit_typed_and_follow_json};
+use crate::helpers::{is_safe_rel_path, submit_typed_and_follow_json};
 
 const MAX_EXEC_ARGS_JSON_BYTES: usize = PersistedArguments::MAX - 1024;
 
@@ -153,24 +152,9 @@ fn run_guest_sh(
         timeout_seconds: Some(DEFAULT_SYNC_TIMEOUT_SECS),
         ..sw_intent_types::machines::MachineExec::default()
     };
-    let (op, _) = submit_typed_and_follow_json(ctx, client, &args, None, false)?;
-    let res = extract_op_result(&op);
-    let status = res
-        .get("status")
-        .or_else(|| res.get("exit_code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    let stdout = res
-        .get("stdout")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let stderr = res
-        .get("stderr")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    Ok((status, stdout, stderr))
+    let (_, body) = submit_typed_and_follow_json(ctx, client, &args, None, false)?;
+    let (_, output) = sw_client_cli_core::daemon::exec_result(&body)?;
+    Ok((output.exit_code.unwrap_or(0), output.stdout, output.stderr))
 }
 
 fn build_batched_exec_argvs(

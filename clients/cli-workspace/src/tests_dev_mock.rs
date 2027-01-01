@@ -110,10 +110,11 @@ pub(crate) struct MockDaemon {
     stop: Arc<AtomicBool>,
     captured: Arc<Mutex<Vec<(String, Value)>>>,
     fail_cap: Arc<Mutex<Option<(String, usize)>>>,
-    exec_result: Arc<Mutex<Option<Value>>>,
+    cap_results: Arc<Mutex<BTreeMap<String, Value>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(test)]
 fn strict_schema_for_cap(cap: &str) -> Value {
     let props = match cap {
         sw_names::MACHINE_EXEC_V1 => json!({
@@ -180,6 +181,10 @@ fn strict_schema_for_cap(cap: &str) -> Value {
             "budget_per_hour": { "type": "number" },
             "keep": { "type": "boolean" }
         }),
+        sw_names::WORKSPACE_GIT_OBSERVE_V1 => json!({
+            "machine": { "type": "string" },
+            "roots": { "type": "array" }
+        }),
         _ => json!({}),
     };
     json!({
@@ -201,8 +206,9 @@ impl MockDaemon {
         let cap_srv = Arc::clone(&captured);
         let fail_cap: Arc<Mutex<Option<(String, usize)>>> = Arc::new(Mutex::new(None));
         let fail_srv = Arc::clone(&fail_cap);
-        let exec_result: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let exec_res_srv = Arc::clone(&exec_result);
+        let cap_results: Arc<Mutex<BTreeMap<String, Value>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let cap_res_srv = Arc::clone(&cap_results);
         let handle = std::thread::spawn(move || {
             let mut op_seq = 0u32;
             let mut ops: BTreeMap<String, Value> = BTreeMap::new();
@@ -262,6 +268,7 @@ impl MockDaemon {
                         sw_names::WORKSPACE_SYNC_V1,
                         sw_names::WORKSPACE_PATCH_V1,
                         sw_names::OFFLOAD_RUN_V1,
+                        sw_names::WORKSPACE_GIT_OBSERVE_V1,
                     ] {
                         let schema = strict_schema_for_cap(cap);
                         let schema_bytes = serde_json::to_vec(&schema).expect("schema json");
@@ -294,6 +301,7 @@ impl MockDaemon {
                         sw_names::WORKSPACE_SYNC_V1,
                         sw_names::WORKSPACE_PATCH_V1,
                         sw_names::OFFLOAD_RUN_V1,
+                        sw_names::WORKSPACE_GIT_OBSERVE_V1,
                     ] {
                         let cand = strict_schema_for_cap(cap);
                         use sha2::{Digest as _, Sha256};
@@ -395,8 +403,8 @@ impl MockDaemon {
                     rec["capability"] = json!(cap);
                     rec["arguments"] = args_val;
                     rec["intent"]["key"] = json!(key);
-                    rec["result"] = if cap == sw_names::MACHINE_EXEC_V1
-                        && let Some(custom) = exec_res_srv.lock().expect("lock").clone()
+                    rec["result"] = if let Some(custom) =
+                        cap_res_srv.lock().expect("lock").get(&cap).cloned()
                     {
                         custom
                     } else {
@@ -435,7 +443,7 @@ impl MockDaemon {
             stop,
             captured,
             fail_cap,
-            exec_result,
+            cap_results,
             handle: Some(handle),
         }
     }
@@ -449,7 +457,14 @@ impl MockDaemon {
     }
 
     pub(crate) fn set_exec_result(&self, result: Value) {
-        *self.exec_result.lock().expect("lock") = Some(result);
+        self.set_capability_result(sw_names::MACHINE_EXEC_V1, result);
+    }
+
+    pub(crate) fn set_capability_result(&self, cap: &str, result: Value) {
+        self.cap_results
+            .lock()
+            .expect("lock")
+            .insert(cap.to_owned(), result);
     }
 }
 

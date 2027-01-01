@@ -10,7 +10,7 @@ use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::process::CommandSpec;
 
 use crate::helpers::{
-    emit_structured_or, extract_op_result, machine_id, open_daemon, opt_str, read_view_unwrapped,
+    emit_structured_or, extract_op_result, open_daemon, opt_str, read_view_unwrapped,
     resolve_workspace_machine, submit_and_follow_json, writeln_err, writeln_out,
 };
 
@@ -137,17 +137,15 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         port = 30000;
     }
 
-    let row = resolve_workspace_machine(&client, target_machine.as_deref(), None)?;
-    let m_id = machine_id(&row).to_owned();
+    let m = resolve_workspace_machine(&client, target_machine.as_deref(), None)?;
+    let m_id = &m.machine;
 
     if forward {
-        let mut args = json!({
-            "machine": m_id,
-            "guest_port": port,
-            "listen_host": listen_host,
-        });
+        let mut args = Value::Object(m.intent_args());
+        args["guest_port"] = port.into();
+        args["listen_host"] = listen_host.into();
         if let Some(lp) = listen_port {
-            args["listen_port"] = json!(lp);
+            args["listen_port"] = lp.into();
         }
         if !no_wait && ctx.opts.format == sw_client_cli_core::output::Format::Table {
             let bind_port = listen_port.unwrap_or(port);
@@ -179,9 +177,10 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         });
     }
 
-    let mut url_args = json!({ "machine": m_id, "port": port });
+    let mut url_args = Value::Object(m.intent_args());
+    url_args["port"] = port.into();
     if include_token {
-        url_args["token"] = json!(true);
+        url_args["token"] = true.into();
     }
     let url = match submit_and_follow_json(
         ctx,
@@ -214,7 +213,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
 
     let out = OpenResult {
-        machine: m_id,
+        machine: m.machine,
         port,
         url: final_url,
         opened,

@@ -6,12 +6,13 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::daemon::exec_output_of;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    ResolvedMachine, host_arg, key_arg, no_wait_arg, open_daemon, operation_result_value,
-    parse_optional_duration, read_view, render_operation_outcome, resolve_machine,
-    resolve_machine_from_list, submit_intent_cmd, write_line, write_structured,
+    ResolvedMachine, host_arg, key_arg, no_wait_arg, open_daemon, parse_optional_duration,
+    read_view, render_operation_outcome, resolve_machine, resolve_machine_from_list,
+    submit_intent_cmd, write_line, write_structured,
 };
 
 const ISOLATION_PREFLIGHT_SCRIPT: &str = r#"set -eu; root="$HOME/projects"; marker="$root/services/api/.isolation-test"; if [ -e "$marker" ]; then exit 42; fi; primary=$(git -C "$root/services/api" rev-parse --abbrev-ref HEAD); web=$(git -C "$root/frontends/frontend" rev-parse --abbrev-ref HEAD); printf '%s\n%s\n' "$primary" "$web""#;
@@ -158,6 +159,7 @@ pub(crate) fn cmd_enroll(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
 }
 
 pub(crate) fn cmd_detach(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    // `machine.detach.v1` names an enrolled host directory, not a provider machine.
     let name = sub
         .get_one::<String>("name")
         .map(String::as_str)
@@ -165,7 +167,7 @@ pub(crate) fn cmd_detach(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
     let op = submit_intent_cmd(
         ctx,
         sw_names::MACHINE_DETACH_V1,
-        &json!({ "machine": name }),
+        &json!({ "name": name }),
         None,
         false,
         None,
@@ -198,8 +200,7 @@ pub(crate) fn cmd_forward(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
             sub.get_one::<String>("host").map(String::as_str),
         )?
     };
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
+    let mut args = m.intent_args();
     args.insert("guest_port".to_owned(), json!(guest_port));
     args.insert("listen_port".to_owned(), json!(listen_port));
     args.insert("listen_host".to_owned(), json!(listen_host));
@@ -244,12 +245,11 @@ pub(crate) fn cmd_sync(_ctx: &mut CliCtx<'_>, kind: &str, sub: &ArgMatches) -> C
 
 fn run_guest_exec(
     ctx: &mut CliCtx<'_>,
-    machine: &str,
+    machine: &ResolvedMachine,
     script: &str,
     stdin: Option<&str>,
 ) -> CliResult<(i32, String)> {
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(machine));
+    let mut args = machine.intent_args();
     args.insert("argv".to_owned(), json!(["sh", "-c", script]));
     if let Some(input) = stdin {
         args.insert("stdin".to_owned(), json!(input));
@@ -262,18 +262,8 @@ fn run_guest_exec(
         false,
         None,
     )?;
-    let res = operation_result_value(&op);
-    let status = res
-        .get("status")
-        .and_then(Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or(0);
-    let stdout = res
-        .get("stdout")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    Ok((status, stdout))
+    let output = exec_output_of(&op)?;
+    Ok((output.exit_code.unwrap_or(0), output.stdout))
 }
 
 fn render_isolation_results(ctx: &mut CliCtx<'_>, results: &[IsolationResult]) -> CliResult<()> {
@@ -313,10 +303,8 @@ pub(crate) fn cmd_verify_isolation(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cl
         ));
     }
 
-    let view = {
-        let client = open_daemon(ctx)?;
-        read_view(&client, "machines", false, HashMap::new())?
-    };
+    let client = open_daemon(ctx)?;
+    let view = read_view(&client, "machines", false, HashMap::new())?;
     let candidates: Vec<ResolvedMachine> = view
         .rows
         .iter()
@@ -325,16 +313,7 @@ pub(crate) fn cmd_verify_isolation(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cl
     let mut seen = HashSet::new();
     let mut selected = Vec::with_capacity(names.len());
     for raw in &names {
-        let row = resolve_machine_from_list(&candidates, raw, None).map_err(|e| {
-            if e.code == "SW_RESOURCE_UNKNOWN" {
-                CliError::new(
-                    "SW_MACHINE_NOT_FOUND",
-                    format!("machine {raw:?} does not exist"),
-                )
-            } else {
-                e
-            }
-        })?;
+        let row = resolve_machine_from_list(&client, &candidates, raw, None)?;
         if !seen.insert(row.machine.clone()) {
             return Err(CliError::new(
                 "SW_MACHINE_ISOLATION_DUPLICATE",
@@ -355,8 +334,8 @@ pub(crate) fn cmd_verify_isolation(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cl
 
     let mut results = Vec::with_capacity(selected.len());
     for row in &selected {
-        let (status, stdout) = run_guest_exec(ctx, &row.machine, ISOLATION_PREFLIGHT_SCRIPT, None)
-            .map_err(|e| {
+        let (status, stdout) =
+            run_guest_exec(ctx, row, ISOLATION_PREFLIGHT_SCRIPT, None).map_err(|e| {
                 CliError::new(
                     "SW_MACHINE_ISOLATION_PREFLIGHT_FAILED",
                     format!("cannot inspect marker in {}", row.name),
@@ -394,12 +373,7 @@ pub(crate) fn cmd_verify_isolation(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cl
 
     for (idx, row) in selected.iter().enumerate() {
         let marker_input = format!("{}\n", results[idx].expected_marker);
-        match run_guest_exec(
-            ctx,
-            &row.machine,
-            ISOLATION_WRITE_GUEST,
-            Some(&marker_input),
-        ) {
+        match run_guest_exec(ctx, row, ISOLATION_WRITE_GUEST, Some(&marker_input)) {
             Ok((0, _)) => written.push(row),
             Ok(_) | Err(_) => {
                 probe_err = Some(CliError::new(
@@ -413,7 +387,7 @@ pub(crate) fn cmd_verify_isolation(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cl
 
     if probe_err.is_none() {
         for (idx, row) in selected.iter().enumerate() {
-            match run_guest_exec(ctx, &row.machine, ISOLATION_READ_GUEST, None) {
+            match run_guest_exec(ctx, row, ISOLATION_READ_GUEST, None) {
                 Ok((0, stdout)) => {
                     results[idx].machine_observed = stdout.trim().to_owned();
                     results[idx].isolated =
@@ -439,7 +413,7 @@ pub(crate) fn cmd_verify_isolation(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> Cl
 
     for row in written {
         if !matches!(
-            run_guest_exec(ctx, &row.machine, ISOLATION_CLEANUP_GUEST, None),
+            run_guest_exec(ctx, row, ISOLATION_CLEANUP_GUEST, None),
             Ok((0, _))
         ) && probe_err.is_none()
         {

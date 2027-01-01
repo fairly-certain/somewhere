@@ -526,17 +526,10 @@ trap - EXIT
         &mut ctx.io,
         &ctx.cancel,
     )?;
-    let res = extract_op_result(&settled);
-    let status = res
-        .get("status")
-        .or_else(|| res.get("exit_code"))
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(0) as i32;
+    let output = sw_client_cli_core::daemon::exec_output_of(&settled)?;
+    let status = output.exit_code.unwrap_or(0);
     if status != 0 {
-        let stderr = res
-            .get("stderr")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
+        let stderr = &output.stderr;
         let code = if status == 65 || stderr.contains("mismatch") {
             "SW_FS_WRITE_CHECKSUM_MISMATCH"
         } else {

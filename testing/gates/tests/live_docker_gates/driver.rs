@@ -160,7 +160,7 @@ impl KillDriver {
             .expect("GET /v1/views/ownership");
         assert_eq!(status, 200, "ownership View: {status}");
         let view: Value = serde_json::from_slice(&data).expect("decode ownership View");
-        let target = format!("docker/{machine}");
+        let target = format!("{}/{machine}", self.engine.instance);
         if let Some(rows) = view.get("rows").and_then(Value::as_array) {
             for row in rows {
                 if row.get("resource").and_then(Value::as_str) == Some(target.as_str()) {
@@ -187,7 +187,7 @@ impl KillDriver {
             .expect("GET /v1/views/ownership");
         assert_eq!(status, 200, "ownership View: {status}");
         let view: Value = serde_json::from_slice(&data).expect("decode ownership View");
-        let target = format!("docker/{machine}");
+        let target = format!("{}/{machine}", self.engine.instance);
         if let Some(rows) = view.get("rows").and_then(Value::as_array) {
             for row in rows {
                 if row.get("resource").and_then(Value::as_str) == Some(target.as_str()) {
@@ -603,10 +603,10 @@ impl KillDriver {
             .get("fill")
             .and_then(|f| f.get("members"))
             .and_then(Value::as_array);
+        let expected_machine = format!("{}/{member}", self.engine.instance);
         let valid_member = members.is_some_and(|list| {
             list.len() == 1
-                && list[0].get("machine").and_then(Value::as_str)
-                    == Some(format!("docker/{member}").as_str())
+                && list[0].get("machine").and_then(Value::as_str) == Some(expected_machine.as_str())
                 && list[0]
                     .get("checkpoint")
                     .and_then(Value::as_str)

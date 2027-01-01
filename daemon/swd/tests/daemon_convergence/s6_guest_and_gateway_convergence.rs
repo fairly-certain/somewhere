@@ -567,6 +567,13 @@ instances:
         .await
         .expect("machines view");
     assert_eq!(machines_before.rows.len(), 1);
+    // The guest requests use the unique kind alias. Inventory and rollback evidence
+    // must both name the configured instance even when the daemon accepts that alias.
+    assert_eq!(machines_before.rows[0]["current"]["machine"], "local/m1");
+    assert_eq!(
+        machines_before.rows[0]["current"]["provider_instance"],
+        "local"
+    );
     assert_eq!(
         machines_before.rows[0]["current"]["guestd_version"],
         json!("0.1.0")
@@ -615,6 +622,8 @@ instances:
         })
         .await
         .expect("machines view");
+    assert_eq!(machines_after.rows.len(), 1);
+    assert_eq!(machines_after.rows[0]["current"]["machine"], "local/m1");
     assert_eq!(
         machines_after.rows[0]["current"]["guestd_version"],
         json!("0.2.0")
@@ -650,6 +659,6 @@ instances:
     assert_eq!(guest_ev["schema_version"], json!(1));
     assert_eq!(guest_ev["kind"], json!("guest.upgrade.rolled_back"));
     assert_eq!(guest_ev["boot_id"], json!("boot-s6-42"));
-    assert_eq!(guest_ev["target"], json!("firecracker/m1"));
+    assert_eq!(guest_ev["target"], json!("local/m1"));
     assert_eq!(guest_ev["rollback_ok"], json!(true));
 }

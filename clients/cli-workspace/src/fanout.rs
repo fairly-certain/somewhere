@@ -8,9 +8,8 @@ use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    emit_structured_or, extract_op_result, open_daemon, opt_str, parse_timeout_arg,
-    submit_and_follow_json, submit_typed_and_follow_json, submit_typed_and_follow_json_timeout,
-    writeln_err, writeln_out,
+    emit_structured_or, open_daemon, opt_str, parse_timeout_arg, submit_and_follow_json,
+    submit_typed_and_follow_json, submit_typed_and_follow_json_timeout, writeln_err, writeln_out,
 };
 
 const DEFAULT_FANOUT_MACHINES: usize = 4;
@@ -267,7 +266,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             machines.push(m_ref.clone());
             if let Some(ref cmd) = setup_cmd {
                 let setup_args = build_setup_payload(&m_ref, cmd, setup_timeout);
-                let (setup_op, _) = submit_typed_and_follow_json_timeout(
+                let (_, setup_body) = submit_typed_and_follow_json_timeout(
                     ctx,
                     &client,
                     &setup_args,
@@ -275,13 +274,10 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
                     false,
                     Some(setup_timeout),
                 )?;
-                let setup_res = extract_op_result(&setup_op);
-                let setup_status = setup_res.get("status").and_then(Value::as_i64).unwrap_or(0);
+                let (_, setup_output) = sw_client_cli_core::daemon::exec_result(&setup_body)?;
+                let setup_status = i64::from(setup_output.exit_code.unwrap_or(0));
                 if setup_status != 0 {
-                    let stderr = setup_res
-                        .get("stderr")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let stderr = &setup_output.stderr;
                     let msg = if stderr.trim().is_empty() {
                         format!("fanout setup on {m_ref} exited with status {setup_status}")
                     } else {
@@ -297,7 +293,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         for (idx, job) in jobs.iter().enumerate() {
             let target = &machines[idx % machines.len()];
             let exec_args = build_exec_payload(target, &command, job, timeout);
-            let (op, _) = submit_typed_and_follow_json_timeout(
+            let (op, body) = submit_typed_and_follow_json_timeout(
                 ctx,
                 &client,
                 &exec_args,
@@ -305,8 +301,8 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
                 false,
                 Some(timeout),
             )?;
-            let res = extract_op_result(&op);
-            let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+            let (_, output) = sw_client_cli_core::daemon::exec_result(&body)?;
+            let status = output.exit_code.unwrap_or(0);
             results.push(json!({
                 "job": job,
                 "machine": target,

@@ -4,10 +4,11 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::daemon::exec_output_of;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::process::CommandSpec;
 
-use crate::helpers::{open_daemon, operation_result_value, resolve_machine, submit_intent_cmd};
+use crate::helpers::{open_daemon, resolve_machine, submit_intent_cmd, submit_typed_cmd};
 use crate::mobile::{MOBILE_DEFAULT_APK, MobileManifest, MobileSession, save_mobile_manifest};
 use crate::provider::hash::sha256_hex;
 
@@ -71,22 +72,26 @@ pub(crate) fn is_valid_boot_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-pub(crate) fn fetch_android_liveness(ctx: &mut CliCtx<'_>, target: &str) -> CliResult<Value> {
+pub(crate) fn fetch_android_liveness(
+    ctx: &mut CliCtx<'_>,
+    session: &MobileSession,
+) -> CliResult<Value> {
+    let target = &session.target;
     let args = json!({
         "machine": target,
+        "instance": session.provider,
         "argv": [MOBILE_HELPER, "liveness"],
     });
     let op = submit_intent_cmd(ctx, sw_names::MACHINE_EXEC_V1, &args, None, false, None)?;
-    let res = operation_result_value(&op);
-    let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let output = exec_output_of(&op)?;
+    let status = output.exit_code.unwrap_or(0);
     if status != 0 {
         return Err(CliError::new(
             "SW_MOBILE_NOT_READY",
             format!("Android liveness probe failed on {target} (exit {status})"),
         ));
     }
-    let stdout = res.get("stdout").and_then(Value::as_str).unwrap_or("");
-    serde_json::from_str(stdout).map_err(|e| {
+    serde_json::from_str(&output.stdout).map_err(|e| {
         CliError::new(
             "SW_MOBILE_GUEST",
             format!("invalid Android liveness report on {target}: {e}"),
@@ -174,16 +179,9 @@ pub(crate) fn rollback_android_sessions(
         if manifest.sessions[idx].resource_id.is_empty() {
             continue;
         }
-        let tgt = manifest.sessions[idx].target.clone();
-        let del_args = json!({ "machine": tgt, "force": true });
-        match submit_intent_cmd(
-            ctx,
-            sw_names::MACHINE_DELETE_V1,
-            &del_args,
-            None,
-            false,
-            None,
-        ) {
+        let session = &manifest.sessions[idx];
+        let tgt = &session.target;
+        match submit_typed_cmd(ctx, &session.delete_args(), None, false, None) {
             Ok(_) => {
                 manifest.sessions.remove(idx);
                 if let Err(save_err) = save_mobile_manifest(state_file, manifest) {
@@ -323,4 +321,109 @@ pub(crate) fn provision_android_sessions(
         created.push(s);
     }
     Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use sw_client_core::OperationRecord;
+    use sw_client_core::exec_output::{BulkArtifactReader, hydrate_exec_output};
+
+    use super::*;
+
+    /// A reader over the one body the kernel retained for a spilled `stdout`.
+    struct BodyReader(String);
+
+    impl BulkArtifactReader for BodyReader {
+        fn read_bulk(&self, _artifact: &str, _selector: &str) -> Result<String, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn operation(result: Value) -> OperationRecord {
+        OperationRecord {
+            id: "op_liveness".to_owned(),
+            state: "succeeded".to_owned(),
+            cursor: None,
+            capability: Some(sw_names::MACHINE_EXEC_V1.to_owned()),
+            authority: None,
+            epoch: None,
+            cancel_requested: false,
+            terminal: true,
+            body: json!({ "id": "op_liveness", "result": result }).to_string(),
+        }
+    }
+
+    /// A liveness report over the kernel's 2048-byte inline threshold, as the guest sends it.
+    fn spilled_liveness_report() -> String {
+        json!({
+            "boot_id": "5f2a1c3e-9b4d-4e6f-8a7b-0c1d2e3f4a5b",
+            "sdk": 34,
+            "padding": "x".repeat(4096),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_spilled_liveness_stdout_hydrates_and_extracts_the_boot_id() {
+        let report = spilled_liveness_report();
+        assert!(report.len() > 2048, "the report must spill");
+        let result = json!({
+            "status": 0,
+            "stdout": {
+                "artifact": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6F",
+                "omitted_bytes": report.len(),
+                "selector": "/stdout",
+            },
+        });
+
+        let output = hydrate_exec_output(&result, Some(&BodyReader(report.clone())))
+            .expect("the stub hydrates");
+        assert_eq!(output.stdout, report);
+        assert_eq!(output.exit_code, Some(0));
+
+        let parsed: Value = serde_json::from_str(&output.stdout).expect("liveness JSON");
+        assert_eq!(
+            parsed["boot_id"],
+            json!("5f2a1c3e-9b4d-4e6f-8a7b-0c1d2e3f4a5b")
+        );
+        assert!(is_valid_boot_id(
+            parsed["boot_id"].as_str().expect("boot_id")
+        ));
+    }
+
+    #[test]
+    fn an_unhydrated_liveness_stdout_stub_is_an_explicit_error_never_empty() {
+        let record = operation(json!({
+            "status": 0,
+            "stdout": {
+                "artifact": "ev_01M6GZ0NM81S1D9JQ8GS4GHR6F",
+                "omitted_bytes": 4096,
+                "selector": "/stdout",
+            },
+        }));
+
+        let err = exec_output_of(&record).expect_err("an unresolved stub must not read as output");
+        assert_eq!(err.code, "SW_EXEC_OUTPUT_UNHYDRATED");
+        assert!(
+            err.message.contains("ev_01M6GZ0NM81S1D9JQ8GS4GHR6F"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("EOF while parsing"),
+            "the stub must never be handed to the JSON parser as empty text: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn a_hydrated_liveness_stdout_reads_through_the_operation_record() {
+        let record = operation(json!({ "status": 0, "stdout": spilled_liveness_report() }));
+        let output = exec_output_of(&record).expect("a string member needs no reader");
+        let parsed: Value = serde_json::from_str(&output.stdout).expect("liveness JSON");
+        assert_eq!(
+            parsed["boot_id"],
+            json!("5f2a1c3e-9b4d-4e6f-8a7b-0c1d2e3f4a5b")
+        );
+    }
 }

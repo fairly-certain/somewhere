@@ -439,7 +439,13 @@ pub fn script_with_cancel(
                 }
             }
         } else if let Some(next) = &step.next {
-            match take_next_action(surface, next, &key, cancel) {
+            match take_next_action(
+                surface,
+                next,
+                last.as_ref().and_then(operation_of),
+                &key,
+                cancel,
+            ) {
                 Ok(()) => {}
                 Err(SurfaceError::NotOnSurface(_)) => skipped.push(format!("next {}", next.view)),
                 Err(e) => {
@@ -450,11 +456,7 @@ pub fn script_with_cancel(
                 }
             }
         } else if !step.note.is_empty() {
-            let op = last
-                .as_ref()
-                .and_then(operation_of)
-                .filter(|s| !s.is_empty());
-            let Some(operation) = op else {
+            let Some(operation) = last.as_ref().and_then(operation_of) else {
                 return Ok((
                     skipped,
                     Some(EvalError::Message(format!(
@@ -466,7 +468,7 @@ pub fn script_with_cancel(
             let text = step
                 .note
                 .replace("{{evidence}}", &ev_joined)
-                .replace("{{operation}}", &operation);
+                .replace("{{operation}}", operation);
             let args = json!({
                 "operation": operation,
                 "text": text,
@@ -494,6 +496,7 @@ pub fn script_with_cancel(
 fn take_next_action(
     surface: &mut dyn Surface,
     next: &NextAction,
+    previous: Option<&str>,
     key: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), SurfaceError> {
@@ -504,9 +507,42 @@ fn take_next_action(
         .get("rows")
         .and_then(Value::as_array)
         .ok_or_else(|| SurfaceError::Other(format!("{} has no rows", next.view)))?;
-    for row in rows {
-        if row.get("resource").and_then(Value::as_str) != Some(next.resource.as_str()) {
-            continue;
+    // Scripts name machines by kind. The test world has one configured instance,
+    // and ownership now records that instance. Follow a different spelling only
+    // for the unknown we actually observed, never by bare name or by row order.
+    let recovery = next.resource.split_once('/').and_then(|(kind, name)| {
+        if next.view != "sw://views/ownership"
+            || kind != crate::world::KIND
+            || name.is_empty()
+            || name.contains('/')
+        {
+            return None;
+        }
+        Some((format!("{}/{name}", crate::world::INSTANCE), previous?))
+    });
+    let mut matching = rows.iter().filter(|row| {
+        let resource = row.get("resource").and_then(Value::as_str);
+        let literal = resource == Some(next.resource.as_str());
+        if let Some((canonical, unknown)) = &recovery
+            && row
+                .pointer("/next_action/capability")
+                .and_then(Value::as_str)
+                == Some(sw_names::KERNEL_RESOURCE_RESOLVE_V1)
+        {
+            return (literal || resource == Some(canonical.as_str()))
+                && row
+                    .pointer("/next_action/arguments/unknown")
+                    .and_then(Value::as_str)
+                    == Some(*unknown);
+        }
+        literal
+    });
+    if let Some(row) = matching.next() {
+        if matching.next().is_some() {
+            return Err(SurfaceError::Other(format!(
+                "{} lists multiple actions for {}",
+                next.view, next.resource
+            )));
         }
         let action = row
             .get("next_action")
@@ -586,22 +622,24 @@ fn links(result: &Value) -> Vec<String> {
     out
 }
 
-fn operation_of(result: &Value) -> Option<String> {
+fn operation_of(result: &Value) -> Option<&str> {
     result
         .get("_meta")
         .and_then(|m| m.get(META_OPERATION))
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .filter(|op| !op.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Default)]
     struct FakeSurface {
         calls: Vec<String>,
         keys: Vec<String>,
-        reads: Vec<String>,
+        ownership: Value,
+        resolutions: Vec<Value>,
         lost: usize,
         notes: Vec<String>,
     }
@@ -618,6 +656,9 @@ mod tests {
             key: &str,
         ) -> Result<Value, SurfaceError> {
             self.calls.push(capability.to_owned());
+            if capability == sw_names::KERNEL_RESOURCE_RESOLVE_V1 {
+                self.resolutions.push(arguments.clone());
+            }
             self.keys.push(key.to_owned());
             if capability == "missing.v1" {
                 return Err(SurfaceError::NotOnSurface("missing".to_owned()));
@@ -643,7 +684,9 @@ mod tests {
             if uri.starts_with("sw://views/none") {
                 return Err(SurfaceError::NotOnSurface("none".to_owned()));
             }
-            let _ = &self.reads;
+            if uri == "sw://views/ownership" {
+                return Ok(serde_json::to_vec(&self.ownership).expect("ownership page"));
+            }
             Ok(b"{}".to_vec())
         }
     }
@@ -651,11 +694,8 @@ mod tests {
     #[test]
     fn scripted_agent_retries_skips_and_cites() {
         let mut s = FakeSurface {
-            calls: Vec::new(),
-            keys: Vec::new(),
-            reads: Vec::new(),
             lost: 2,
-            notes: Vec::new(),
+            ..Default::default()
         };
         let steps = vec![
             Step {
@@ -692,11 +732,7 @@ mod tests {
 
         let (_, err) = script(
             &mut FakeSurface {
-                calls: Vec::new(),
-                keys: Vec::new(),
-                reads: Vec::new(),
-                lost: 0,
-                notes: Vec::new(),
+                ..Default::default()
             },
             &[Step {
                 note: "first".to_owned(),
@@ -706,6 +742,67 @@ mod tests {
         )
         .expect("note without call");
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn scripted_recovery_follows_only_the_reported_unknown() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+
+        let steps = [
+            Step {
+                call: sw_names::MACHINE_STOP_V1.to_owned(),
+                arguments: Some(BTreeMap::from([("machine".into(), json!("apple/box"))])),
+                ..Default::default()
+            },
+            Step {
+                next: Some(NextAction {
+                    view: "sw://views/ownership".into(),
+                    resource: "apple/box".into(),
+                    evidence: "lookup available".into(),
+                }),
+                ..Default::default()
+            },
+        ];
+        // The first two rows are this stop under the current and historical names.
+        // The rest are stale attempts, a sibling instance or a different machine.
+        let fixtures = [
+            ("local/box", "op_1"),
+            ("apple/box", "op_1"),
+            ("apple/box", "op_0"),
+            ("local/box", "op_0"),
+            ("other/box", "op_1"),
+            ("local/other", "op_1"),
+        ];
+        let seed = 12_345_678;
+        let mut runner = TestRunner::new(Config {
+            cases: 1000,
+            rng_seed: RngSeed::Fixed(seed),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner.run(&prop::collection::vec(0..fixtures.len(), 0..7), |scenario| {
+            let rows: Vec<_> = scenario.iter().map(|&i| {
+                let (resource, unknown) = fixtures[i];
+                json!({"resource":resource, "next_action":{
+                    "capability": sw_names::KERNEL_RESOURCE_RESOLVE_V1,
+                    "operation": "op_owner", "arguments":{"unknown":unknown,"resolution":"observe_again"}
+                }})
+            }).collect();
+            let mut s = FakeSurface {ownership: json!({"rows":rows}), ..Default::default()};
+            let (skipped, err) = script(&mut s, &steps, "run").expect("script");
+            let unique = scenario.iter().filter(|&&i| i < 2).count() == 1;
+            prop_assert!(skipped.is_empty());
+            prop_assert_eq!(err.is_none(), unique);
+            prop_assert_eq!(s.calls.len(), if unique { 2 } else { 1 });
+            if unique {
+                prop_assert_eq!(s.resolutions, vec![json!({
+                    "unknown":"op_1", "operation":"op_owner", "resolution":"observe_again",
+                    "evidence":"lookup available"
+                })]);
+            }
+            Ok(())
+        }).unwrap_or_else(|e| panic!("seed {seed}, cargo test -p sw-eval --lib scripted_recovery: {e}"));
     }
 
     #[test]

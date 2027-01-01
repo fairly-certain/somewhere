@@ -182,15 +182,18 @@ pub(crate) fn cmd_tunnel(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
     let target = sub.get_one::<String>("target").map(String::as_str);
     let port = sub.get_one::<u16>("port").copied().unwrap_or(5555);
     let listen_port = sub.get_one::<u16>("listen-port").copied().unwrap_or(port);
-    let resolved = if let Some(t) = target {
-        t.to_owned()
+    let (resolved, bound_provider) = if let Some(t) = target {
+        (t.to_owned(), None)
     } else {
         let (root, state_file) = resolve_mobile_context(ctx)?;
         let manifest = load_mobile_manifest(&state_file, &root)?;
         manifest
             .sessions
             .first()
-            .map(|s| s.target.clone())
+            .map(|s| {
+                let provider = (!s.provider.trim().is_empty()).then(|| s.provider.clone());
+                (s.target.clone(), provider)
+            })
             .ok_or_else(|| {
                 CliError::new(
                     "SW_MOBILE_UNBOUND",
@@ -200,13 +203,12 @@ pub(crate) fn cmd_tunnel(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
     };
     let machine = {
         let client = open_daemon(ctx)?;
-        resolve_machine(&client, &resolved, None)?
+        resolve_machine(&client, &resolved, bound_provider.as_deref())?
     };
-    let args = json!({
-        "machine": machine.machine,
-        "guest_port": port,
-        "listen_port": listen_port,
-    });
+    let mut args = machine.intent_args();
+    args.insert("guest_port".into(), serde_json::Value::from(port));
+    args.insert("listen_port".into(), serde_json::Value::from(listen_port));
+    let args = serde_json::Value::Object(args);
     let op = submit_intent_cmd(ctx, sw_names::MACHINE_FORWARD_V1, &args, None, false, None)?;
     crate::helpers::render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(

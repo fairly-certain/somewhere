@@ -57,9 +57,12 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         let client = open_daemon(ctx)?;
         resolve_machine(&client, target, None)?
     };
+    let instance = m.instance();
+    let machine = m.machine;
     if action == "restart" {
         let stop_args = MachineServiceStop {
-            machine: m.machine.clone(),
+            machine: machine.clone(),
+            instance: instance.clone(),
             slot: slot.to_owned(),
             ..MachineServiceStop::default()
         };
@@ -69,7 +72,8 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         "stop" => submit_typed_cmd(
             ctx,
             &MachineServiceStop {
-                machine: m.machine.clone(),
+                machine: machine.clone(),
+                instance,
                 slot: slot.to_owned(),
                 ..MachineServiceStop::default()
             },
@@ -80,7 +84,8 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         "start" | "restart" => submit_typed_cmd(
             ctx,
             &MachineServiceEnsure {
-                machine: m.machine.clone(),
+                machine: machine.clone(),
+                instance,
                 slot: slot.to_owned(),
                 argv,
                 ..MachineServiceEnsure::default()
@@ -92,7 +97,8 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         "inspect" | "status" => submit_typed_cmd(
             ctx,
             &MachineServiceInspect {
-                machine: m.machine.clone(),
+                machine: machine.clone(),
+                instance,
                 slot: slot.to_owned(),
                 ..MachineServiceInspect::default()
             },
@@ -103,7 +109,8 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
         "ready" => submit_typed_cmd(
             ctx,
             &MachineServiceReady {
-                machine: m.machine.clone(),
+                machine: machine.clone(),
+                instance,
                 slot: slot.to_owned(),
                 ..MachineServiceReady::default()
             },
@@ -116,7 +123,7 @@ pub(crate) fn cmd_service(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<(
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,
-            format!("service {action} {slot} on {} ({})", m.machine, op.id),
+            format!("service {action} {slot} on {machine} ({})", op.id),
         )
     })
 }

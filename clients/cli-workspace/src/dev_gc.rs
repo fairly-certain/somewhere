@@ -16,8 +16,8 @@ use crate::dev_state::{
     is_dev_sandbox_name, load_dev_state, resolve_git_context, shell_quote_remote_path,
 };
 use crate::helpers::{
-    emit_structured_or, extract_op_result, machine_bare_name, machine_provider, open_daemon,
-    opt_str, parse_timeout_arg, provider_hourly_rate_known, read_machine_rows, read_provider_rows,
+    emit_structured_or, machine_bare_name, machine_provider, open_daemon, opt_str,
+    parse_timeout_arg, provider_hourly_rate_known, read_machine_rows, read_provider_rows,
     submit_and_follow_json, writeln_err, writeln_out,
 };
 
@@ -446,24 +446,12 @@ pub(crate) fn run_exec_like(
         args["timeout_seconds"] = json!(dur.as_secs().max(1));
     }
     let client = open_daemon(ctx)?;
-    let (op, _) =
+    let (_, body) =
         submit_and_follow_json(ctx, &client, sw_names::MACHINE_EXEC_V1, &args, None, false)?;
-    let result = extract_op_result(&op);
-    let status = result
-        .get("status")
-        .or_else(|| result.get("exit_code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    let stdout = result.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let stderr = result.get("stderr").and_then(Value::as_str).unwrap_or("");
-    emit_structured_or(ctx, &result, |ctx| {
-        if !stdout.is_empty() {
-            let _ = write!(ctx.io.stdout, "{stdout}");
-        }
-        if !stderr.is_empty() {
-            let _ = write!(ctx.io.stderr, "{stderr}");
-        }
-        Ok(())
+    let (result, output) = sw_client_cli_core::daemon::exec_result(&body)?;
+    let status = output.exit_code.unwrap_or(0);
+    emit_structured_or(ctx, result, |ctx| {
+        sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output)
     })?;
     if status != 0 {
         return Err(sw_client_cli_core::error::CliError::new(

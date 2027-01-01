@@ -439,15 +439,12 @@ pub(crate) fn run_fs_run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResul
         args["max_output_bytes"] = json!(m);
     }
     let client = open_daemon(ctx)?;
-    let (op, _) =
+    let (_, body) =
         submit_and_follow_json(ctx, &client, sw_names::WORKSPACE_RUN_V1, &args, None, false)?;
-    let result = extract_op_result(&op);
-    emit_structured_or(ctx, &result, |ctx| {
-        if let Some(out) = result.get("stdout").and_then(Value::as_str)
-            && !out.is_empty()
-        {
-            let _ = write!(ctx.io.stdout, "{out}");
-            return Ok(());
+    let (result, output) = sw_client_cli_core::daemon::exec_result(&body)?;
+    emit_structured_or(ctx, result, |ctx| {
+        if !output.stdout.is_empty() || !output.stderr.is_empty() {
+            return sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output);
         }
         writeln_out(ctx, &result.to_string())
     })

@@ -1,13 +1,13 @@
 //! `sw sh` command (alias `ssh`): interactive shell or single command inside a running machine.
 
 use clap::{Arg, ArgMatches, Command};
-use serde_json::{Value, json};
+use serde_json::json;
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
 
 use crate::helpers::{
-    emit_structured_or, extract_op_result, machine_id, open_daemon, opt_str,
-    resolve_workspace_machine, submit_and_follow_json, writeln_out,
+    emit_structured_or, open_daemon, opt_str, resolve_workspace_machine, submit_and_follow_json,
+    writeln_out,
 };
 
 /// Builds the `sw sh` clap command.
@@ -48,8 +48,8 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let key = opt_str(matches, "key");
 
     let client = open_daemon(ctx)?;
-    let row = resolve_workspace_machine(&client, target_arg, None)?;
-    let m_id = machine_id(&row).to_owned();
+    let m = resolve_workspace_machine(&client, target_arg, None)?;
+    let m_id = &m.machine;
 
     let mut argv: Vec<String> = if let Some(cmd_str) = command_str {
         vec![
@@ -67,7 +67,7 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         ]
     };
 
-    let mut args = json!({ "machine": m_id });
+    let mut args = serde_json::Value::Object(m.intent_args());
     if let Some(dir) = cwd {
         if dir.starts_with('/') {
             let mut wrapped = vec![
@@ -94,32 +94,21 @@ pub fn run(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
         args["terminal"] = term;
     }
 
-    let (op, _) =
+    let (op, body) =
         submit_and_follow_json(ctx, &client, sw_names::MACHINE_EXEC_V1, &args, key, false)?;
-    let result = extract_op_result(&op);
-    let status = result
-        .get("status")
-        .or_else(|| result.get("exit_code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0) as i32;
-    let stdout = result.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let stderr = result.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let (_, output) = sw_client_cli_core::daemon::exec_result(&body)?;
+    let status = output.exit_code.unwrap_or(0);
 
     let payload = json!({
         "machine": m_id,
         "status": status,
-        "stdout": stdout,
-        "stderr": stderr,
+        "stdout": &output.stdout,
+        "stderr": &output.stderr,
         "operation": op.id,
     });
     emit_structured_or(ctx, &payload, |ctx| {
-        if !stdout.is_empty() {
-            let _ = write!(ctx.io.stdout, "{stdout}");
-        }
-        if !stderr.is_empty() {
-            let _ = write!(ctx.io.stderr, "{stderr}");
-        }
-        if stdout.is_empty() && stderr.is_empty() && command_str.is_none() {
+        sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output)?;
+        if output.stdout.is_empty() && output.stderr.is_empty() && command_str.is_none() {
             writeln_out(ctx, &format!("Connected to {m_id} (op={})", op.id))?;
         }
         Ok(())

@@ -67,21 +67,20 @@ const NAMES_MARK: MarkKind = MarkKind {
     bound: "",
 };
 
-const INVARIANT_MARK: MarkKind = MarkKind {
-    suffixes: &[".rs"],
-    classes: &["invariant"],
-    prefix: "devloop.marked.",
-    exempt: "devloop.exempt.",
-    bound: "",
-};
+const fn rust_rule(classes: &'static [&'static str]) -> MarkKind {
+    MarkKind {
+        suffixes: &[".rs"],
+        classes,
+        prefix: "devloop.marked.",
+        exempt: "devloop.exempt.",
+        bound: "",
+    }
+}
 
-const STATE_FLAG_MARK: MarkKind = MarkKind {
-    suffixes: &[".rs"],
-    classes: &["flag"],
-    prefix: "devloop.marked.",
-    exempt: "devloop.exempt.",
-    bound: "",
-};
+const INVARIANT_MARK: MarkKind = rust_rule(&["invariant"]);
+const STATE_FLAG_MARK: MarkKind = rust_rule(&["flag"]);
+const DIGEST_MARK: MarkKind = rust_rule(&["digest"]);
+const DURABLE_MARK: MarkKind = rust_rule(&["durable"]);
 
 const ALL_MARK_KINDS: &[MarkKind] = &[
     RUST_REASON,
@@ -91,6 +90,8 @@ const ALL_MARK_KINDS: &[MarkKind] = &[
     NAMES_MARK,
     INVARIANT_MARK,
     STATE_FLAG_MARK,
+    DIGEST_MARK,
+    DURABLE_MARK,
 ];
 
 /// Returns every [`MarkKind`] counted across Rust, Go, and Swift sources.
@@ -173,6 +174,8 @@ fn rule_kind(rule_id: &str) -> Option<&'static MarkKind> {
         | "no-debug-check-outside-invariant"
         | "proptest-names-an-invariant" => Some(&INVARIANT_MARK),
         "no-new-state-flag" => Some(&STATE_FLAG_MARK),
+        "no-hand-rolled-sha256" => Some(&DIGEST_MARK),
+        "no-silent-persistence-drop" => Some(&DURABLE_MARK),
         "no-real-timeout-in-tests" | "no-real-timeout-in-test-files" => Some(&RUST_TIMEOUT),
         id if id.starts_with("no-capability-literal-") => Some(&NAMES_MARK),
         _ => None,
@@ -412,4 +415,28 @@ pub fn count_marks(
         *counts.entry(m.metric()).or_insert(0) += 1;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_and_durability_marks_are_not_interchangeable() {
+        for (rule, wrong) in [
+            ("no-hand-rolled-sha256", "durable"),
+            ("no-silent-persistence-drop", "digest"),
+            ("no-real-time-in-tests", "digest"),
+        ] {
+            let mark = format!("// ast-grep-ignore: {rule} -- debt({wrong}): planted");
+            let mut counts = BTreeMap::new();
+            let error =
+                count_marks("src/lib.rs", mark.as_bytes(), &mut counts).expect_err("wrong class");
+            assert!(
+                error.to_string().contains("the mark names the class"),
+                "{error}"
+            );
+            assert!(counts.is_empty());
+        }
+    }
 }

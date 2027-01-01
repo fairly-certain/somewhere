@@ -4,6 +4,7 @@
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
+use sw_client_cli_core::daemon::exec_output_of;
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::process::CommandSpec;
 
@@ -30,6 +31,7 @@ pub(crate) fn ssh_config_command() -> Command {
 
 pub(crate) fn exec_command() -> Command {
     Command::new("exec")
+        .arg(host_arg())
         .about("Run a command inside a machine through swd")
         .arg(Arg::new("machine").required(true))
         .arg(Arg::new("cwd").long("cwd"))
@@ -51,6 +53,7 @@ pub(crate) fn cp_command() -> Command {
         .arg(Arg::new("mode").long("mode"))
         .arg(Arg::new("resume").long("resume").action(ArgAction::SetTrue))
         .arg(Arg::new("network-scope").long("network-scope"))
+        .arg(host_arg())
         .arg(
             Arg::new("no-network")
                 .long("no-network")
@@ -233,7 +236,11 @@ pub(crate) fn cmd_exec(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     let timeout = parse_optional_duration(sub, "timeout")?;
     let m = {
         let client = open_daemon(ctx)?;
-        resolve_machine(&client, target, None)?
+        resolve_machine(
+            &client,
+            target,
+            sub.get_one::<String>("host").map(String::as_str),
+        )?
     };
     let dir = sub
         .get_one::<String>("cwd")
@@ -241,11 +248,13 @@ pub(crate) fn cmd_exec(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let timeout_seconds = timeout.map(|dur| dur.as_secs().clamp(1, 86_400));
+    let instance = m.instance();
     let args = sw_intent_types::machines::MachineExec {
-        machine: m.machine,
+        machine: m.machine.clone(),
         argv,
         dir,
         timeout_seconds,
+        instance,
         ..sw_intent_types::machines::MachineExec::default()
     };
     let op = submit_typed_cmd(
@@ -255,25 +264,21 @@ pub(crate) fn cmd_exec(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
         sub.get_flag("no-wait"),
         timeout,
     )?;
-    render_operation_outcome(ctx, &op, |ctx, op| {
-        let res = operation_result_value(op);
-        if let Some(out) = res.get("stdout").and_then(Value::as_str) {
-            ctx.io
-                .stdout
-                .write_all(out.as_bytes())
-                .map_err(|e| CliError::new("SW_IO", e.to_string()))?;
-        }
-        if let Some(err) = res.get("stderr").and_then(Value::as_str) {
-            let _ = ctx.io.stderr.write_all(err.as_bytes());
-        }
-        let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+    if sub.get_flag("no-wait") {
+        return render_operation_outcome(ctx, &op, |ctx, op| {
+            write_line(&mut *ctx.io.stdout, &op.id)
+        });
+    }
+    let output = exec_output_of(&op)?;
+    render_operation_outcome(ctx, &op, |ctx, _| {
+        sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output)?;
+        let status = output.exit_code.unwrap_or(0);
         if status != 0 {
-            let code = i32::try_from(status).unwrap_or(1);
             return Err(CliError::new(
                 "SW_EXEC_FAILED",
-                format!("command exited with status {code}"),
+                format!("command exited with status {status}"),
             )
-            .with_exit_code(code)
+            .with_exit_code(status)
             .with_quiet());
         }
         Ok(())
@@ -322,7 +327,11 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
     let timeout = parse_optional_duration(sub, "timeout")?;
     let m = {
         let client = open_daemon(ctx)?;
-        resolve_machine(&client, machine_ref, None)?
+        resolve_machine(
+            &client,
+            machine_ref,
+            sub.get_one::<String>("host").map(String::as_str),
+        )?
     };
     let mode = if let Some(mode_raw) = sub.get_one::<String>("mode") {
         let parsed = u32::from_str_radix(mode_raw.trim(), 8).map_err(|_| {
@@ -347,7 +356,8 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         sub.get_one::<String>("network-scope").cloned()
     };
     let args = sw_intent_types::machines::MachineTransfer {
-        machine: m.machine,
+        machine: m.machine.clone(),
+        instance: m.instance(),
         direction: direction.to_owned(),
         local_path: local_path.to_owned(),
         remote_path: remote_path.to_owned(),
@@ -385,12 +395,8 @@ pub(crate) fn cmd_url(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
             sub.get_one::<String>("host").map(String::as_str),
         )?
     };
-    let mut args = serde_json::Map::new();
-    args.insert("machine".to_owned(), json!(m.machine));
+    let mut args = m.intent_args();
     args.insert("port".to_owned(), json!(port));
-    if !m.provider_instance.is_empty() {
-        args.insert("instance".to_owned(), json!(m.provider_instance));
-    }
     let op = submit_intent_cmd(
         ctx,
         sw_names::MACHINE_URL_V1,
@@ -475,13 +481,14 @@ done
         machine: m.machine.clone(),
         argv,
         timeout_seconds: Some(timeout_secs),
+        instance: m.instance(),
         ..sw_intent_types::machines::MachineExec::default()
     };
     let op = submit_typed_cmd(ctx, &args, None, false, timeout)?;
-    let res = operation_result_value(&op);
-    let status = res.get("status").and_then(Value::as_i64).unwrap_or(0);
+    let output = exec_output_of(&op)?;
+    let status = output.exit_code.unwrap_or(0);
     if status != 0 {
-        let stderr = res.get("stderr").and_then(Value::as_str).unwrap_or("");
+        let stderr = output.stderr;
         let msg = if stderr.trim().is_empty() {
             format!(
                 "timed out waiting for HTTP 2xx/3xx on {}:{}",
@@ -490,7 +497,7 @@ done
         } else {
             stderr.trim().to_owned()
         };
-        return Err(CliError::new("SW_WAIT_TIMEOUT", msg).with_exit_code(status as i32));
+        return Err(CliError::new("SW_WAIT_TIMEOUT", msg).with_exit_code(status));
     }
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
@@ -524,20 +531,20 @@ pub(crate) fn cmd_top(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         resolve_machine(&client, target, None)?
     };
     let args = sw_intent_types::machines::MachineExec {
-        machine: m.machine,
+        machine: m.machine.clone(),
         argv: vec![
             "ps".to_owned(),
             "-eo".to_owned(),
             "pid,rss,comm".to_owned(),
             "--sort=-rss".to_owned(),
         ],
+        instance: m.instance(),
         ..sw_intent_types::machines::MachineExec::default()
     };
     let op = submit_typed_cmd(ctx, &args, None, false, None)?;
-    render_operation_outcome(ctx, &op, |ctx, op| {
-        let res = operation_result_value(op);
-        let stdout = res.get("stdout").and_then(Value::as_str).unwrap_or("");
-        for line in stdout.lines().take(limit + 1) {
+    let output = exec_output_of(&op)?;
+    render_operation_outcome(ctx, &op, |ctx, _| {
+        for line in output.stdout.lines().take(limit.saturating_add(1)) {
             write_line(&mut *ctx.io.stdout, line)?;
         }
         Ok(())
@@ -562,6 +569,7 @@ pub(crate) fn cmd_kill(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     let args = sw_intent_types::machines::MachineExec {
         machine: m.machine.clone(),
         argv: vec!["kill".to_owned(), sig.to_owned(), pid.to_string()],
+        instance: m.instance(),
         ..sw_intent_types::machines::MachineExec::default()
     };
     let op = submit_typed_cmd(ctx, &args, None, false, None)?;
