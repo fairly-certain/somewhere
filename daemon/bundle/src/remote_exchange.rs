@@ -11,10 +11,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sw_compute::{Action, Clock, InstanceId, ProviderError, ProviderRefusal, reason};
 
-use crate::availability::CallBudget;
+use crate::availability::{CallBudget, map_link_failure};
 use crate::frame::{CallError, Conn};
 use crate::remote::{
-    CONFIGURE_TIMEOUT, Class, Direction, Link, Shared, Written, lock, not_running,
+    CONFIGURE_TIMEOUT, Class, Configured, Direction, LOOKUP_WAIT, Link, Shared, Written, lock,
+    not_running,
 };
 use crate::wire::{self, Bytes, Method, PART, Part, WireTransfer, method};
 
@@ -164,7 +165,27 @@ pub(crate) async fn send_stream_chunks(
     }
 }
 
+/// One successful `instance.configure` reply. A candidate process has its own replies
+/// until publication. Rebuilding an instance invalidates replies even on a prepared link.
+#[derive(Clone)]
+pub(crate) struct InstanceReply {
+    config: std::sync::Weak<Configured>,
+    pub(crate) transfer: Option<sw_compute::TransferCapabilities>,
+    pub(crate) force_stop: bool,
+}
+
 impl Shared {
+    pub(crate) fn advertised(&self, instance: &InstanceId) -> Option<InstanceReply> {
+        let link = self.link.borrow();
+        let reply = lock(&link.as_ref()?.configured).get(instance)?.clone();
+        let current = self.configured(instance)?;
+        (reply.config.as_ptr() == Arc::as_ptr(&current)).then_some(reply)
+    }
+
+    pub(crate) fn configured(&self, instance: &InstanceId) -> Option<Arc<Configured>> {
+        lock(&self.instances).get(instance).cloned()
+    }
+
     /// Atomically publishes `link` together with `availability = Serving` and clears `woken`
     /// under `link_guard`, refusing any out-of-order publication whose epoch is older than the
     /// currently serving link.
@@ -189,6 +210,41 @@ impl Shared {
         Ok(previous)
     }
 
+    /// Configure a serving link without sending an inventory or execution request.
+    /// Planning needs the same provider reply and wait budget as the transfer itself.
+    pub(crate) async fn configured_link(
+        &self,
+        instance: &InstanceId,
+        method: &str,
+        class: &Class,
+        after: Option<u64>,
+        timing: (&dyn Clock, &CallBudget),
+    ) -> Result<Link, ProviderError> {
+        let (clock, budget) = timing;
+        let left = budget.remaining_wait(clock);
+        let link = {
+            let _w = self.wait_stage(method, "link", clock);
+            self.link_checked(left, after).await
+        }
+        .map_err(|failure| {
+            map_link_failure(
+                failure,
+                &self.provider.bundle,
+                &class.action(),
+                matches!(class, Class::Lookup) && after.is_some(),
+                LOOKUP_WAIT,
+                left,
+                &self.availability,
+            )
+        })?;
+        let cfg_wait = CONFIGURE_TIMEOUT.min(budget.remaining_wait(clock));
+        {
+            let _w = self.wait_stage(method, "configure", clock);
+            self.configure_within(&link, instance, cfg_wait).await?;
+        }
+        Ok(link)
+    }
+
     /// Configures `instance` on the process `link` reaches, unless it is already.
     pub(crate) async fn configure(
         &self,
@@ -206,9 +262,6 @@ impl Shared {
         instance: &InstanceId,
         timeout: Duration,
     ) -> Result<(), ProviderError> {
-        if lock(&link.configured).contains(instance) {
-            return Ok(());
-        }
         let Some(configured) = self.configured(instance) else {
             return Err(ProviderRefusal::new(
                 reason::SW_PROVIDER_CONFIGURATION,
@@ -216,6 +269,12 @@ impl Shared {
             )
             .into());
         };
+        if lock(&link.configured)
+            .get(instance)
+            .is_some_and(|reply| reply.config.as_ptr() == Arc::as_ptr(&configured))
+        {
+            return Ok(());
+        }
         if timeout.is_zero() {
             return Err(not_running(
                 &Action::named("configure"),
@@ -231,17 +290,35 @@ impl Shared {
         );
         match tokio::time::timeout(timeout, call).await {
             Ok(Ok(reply)) => {
-                if let Some(raw_caps) = reply.get("file_transfer")
-                    && let Ok(caps) = serde_json::from_value(raw_caps.clone())
+                let transfer = reply
+                    .get("file_transfer")
+                    .map(crate::remote_transfer::parse_configure_caps)
+                    .transpose()
+                    .map_err(|why| {
+                        ProviderError::from(ProviderRefusal::new(
+                            reason::SW_PROVIDER_CONFIGURATION,
+                            format!("invalid file transfer capabilities for {instance}: {why}"),
+                        ))
+                    })?;
+                let mut replies = lock(&link.configured);
+                if !self
+                    .configured(instance)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &configured))
                 {
-                    lock(&self.transfer_caps).insert(instance.clone(), caps);
+                    return Err(ProviderRefusal::new(
+                        reason::SW_PROVIDER_CONFIGURATION,
+                        format!("the {instance} instance changed during configuration"),
+                    )
+                    .into());
                 }
-                if reply.get("force_stop").and_then(Value::as_bool) == Some(true) {
-                    lock(&self.force_stop_instances).insert(instance.clone());
-                } else {
-                    lock(&self.force_stop_instances).remove(instance);
-                }
-                lock(&link.configured).insert(instance.clone());
+                replies.insert(
+                    instance.clone(),
+                    InstanceReply {
+                        config: Arc::downgrade(&configured),
+                        transfer,
+                        force_stop: reply.get("force_stop").and_then(Value::as_bool) == Some(true),
+                    },
+                );
                 Ok(())
             }
             Ok(Err(CallError::Answered(error))) => {

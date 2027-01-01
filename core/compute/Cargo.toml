@@ -23,6 +23,7 @@ rustix = { workspace = true, features = ["fs", "process"] }
 # The tests build attempt identities, which only the kernel's `faults` feature presents.
 sw-kernel-types = { path = "../../core/kernel-types", features = ["faults"] }
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

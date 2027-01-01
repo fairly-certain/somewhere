@@ -246,6 +246,7 @@ mod tests {
         let member = json!({
             "kind": "k",
             "verbs": ["inventory"],
+            "file_transfer": true,
             "constraints": {
                 "architectures": ["amd64"],
                 "isolation": "container",
@@ -293,7 +294,12 @@ mod tests {
                 match req.method.as_str() {
                     method::CONFIGURE => {
                         if configure_ok {
-                            let _ = peer.answer(req.id, Ok(json!({})));
+                            let mut caps =
+                                sw_compute::TransferCapabilities::bounded_exec_baseline(1);
+                            caps.atomic_file_replace = tag != "v1";
+                            caps.max_request_bytes = if tag == "v1" { 65536 } else { 1024 };
+                            peer.answer(req.id, Ok(json!({"file_transfer": caps})))
+                                .expect("configure reply");
                         } else {
                             let _ = peer.answer(
                                 req.id,
@@ -363,6 +369,9 @@ mod tests {
         )
         .unwrap();
         let inv = inst.inventory.clone().unwrap();
+        let ft = inst.file_transfer.clone().expect("transfer");
+        let cold = ft.capabilities();
+        assert!(cold.atomic_file_replace && !cold.binary_stream);
 
         let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
         let (conn1, h1) = spawn_responder(true, true, Some(gate_rx), "v1");
@@ -372,6 +381,11 @@ mod tests {
             .unwrap();
         assert_eq!(session.active_epoch(), Some(ep1));
 
+        let v1 = ft.capabilities();
+        assert!(!v1.atomic_file_replace);
+        assert_eq!(ft.configured_capabilities().await.unwrap(), v1);
+        assert_eq!(v1.max_request_bytes, 65536);
+
         // Failing candidate (probe ready=false) does not disrupt v1.
         let (bad_conn, h_bad) = spawn_responder(true, false, None, "bad");
         let err = session
@@ -379,6 +393,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("not ready"), "{err}");
+        assert_eq!(ft.capabilities(), v1);
         assert_eq!(session.active_epoch(), Some(ep1));
         assert_eq!(session.active_generation().as_deref(), Some("gen-v1"));
 
@@ -408,6 +423,11 @@ mod tests {
             .unwrap();
         assert_eq!(session.active_epoch(), Some(ep1));
 
+        assert_eq!(
+            ft.capabilities(),
+            v1,
+            "the prepared link cannot change active caps"
+        );
         // Let v1's in-flight RPC finish and verify drain succeeds.
         let _ = gate_tx.send(());
         assert_eq!(session.drain_flights(Duration::from_secs(1)).await, Ok(()));
@@ -420,6 +440,33 @@ mod tests {
         assert_eq!(session.active_generation().as_deref(), Some("gen-v2"));
         let page2 = inv.observe(InventoryQuery::default()).await.unwrap();
         assert_eq!(page2.resources[0].name, "v2");
+
+        assert_eq!(ft.capabilities().max_request_bytes, 1024);
+        assert!(ft.capabilities().atomic_file_replace);
+        let rebuilt = (factory.build)(
+            &factory,
+            &InstanceConfig {
+                id: InstanceId::new("inst-1").unwrap(),
+                kind: factory.kind.clone(),
+                configuration: json!({"revision": 2}),
+            },
+            &deps,
+        )
+        .expect("rebuild");
+        let ft = rebuilt.file_transfer.expect("rebuilt transfer");
+        assert_eq!(
+            ft.capabilities(),
+            cold,
+            "rebuild invalidates the old answer"
+        );
+        // A plan may be the first call after rebuild. No inventory round trip
+        // or running guest is required to learn the configured 1 KiB ceiling.
+        let planned = ft.configured_capabilities().await.expect("reconfigure");
+        assert_eq!(planned.max_request_bytes, 1024);
+        assert_eq!(planned, ft.capabilities());
+        assert_eq!(ft.capabilities().max_request_bytes, 1024);
+        session.detach(session.active_epoch().expect("attached"));
+        assert_eq!(ft.capabilities(), cold);
 
         h1.abort();
         h_bad.abort();

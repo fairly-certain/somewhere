@@ -1,5 +1,12 @@
 {
   "bundle": "sw-kind-docker",
+  "caps": [
+    "http_broker",
+    "stdio",
+    "docker_socket",
+    "file_transfer",
+    "captures"
+  ],
   "configuration": "sha256:739a99a6413aa72fcdaf094b4de995839ffca2c4d9ff2e73dba817f233c499c3",
   "devices": [],
   "host": "subprocess",

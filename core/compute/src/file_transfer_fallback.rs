@@ -231,13 +231,14 @@ fn map_exit_error(machine: &str, path: &str, code: i32) -> ProviderError {
 
 impl FileTransfer for ExecutorTransferFallback {
     fn capabilities(&self) -> TransferCapabilities {
-        let mut caps = TransferCapabilities::bounded_exec_baseline(4);
-        caps.max_request_bytes = self.max_chunk_bytes;
-        caps.durable_resume = false;
-        // Generic POSIX fallback cannot guarantee kernel descriptor-relative publication on
-        // minimal guests lacking python3, so advertise atomic_file_replace honestly as false.
-        caps.atomic_file_replace = false;
-        caps
+        // Both guest paths verify a file staged in the destination directory, then
+        // publish by rename (os.replace or mv). Neither overwrites the live file in place.
+        TransferCapabilities {
+            max_request_bytes: self.max_chunk_bytes,
+            max_response_bytes: self.max_chunk_bytes,
+            durable_resume: false,
+            ..TransferCapabilities::bounded_exec_baseline(4)
+        }
     }
 
     fn stat_file<'a>(
@@ -579,7 +580,10 @@ mod tests {
         }
     }
 
-    struct LocalShExec(PathBuf);
+    struct LocalShExec {
+        dir: PathBuf,
+        path: Option<PathBuf>,
+    }
     impl Executor for LocalShExec {
         fn run<'a>(
             &'a self,
@@ -588,8 +592,11 @@ mod tests {
         ) -> EffectFuture<'a, Result<RunReply, ProviderError>> {
             Box::pin(async move {
                 let mut cmd = std::process::Command::new(&request.argv[0]);
+                if let Some(path) = &self.path {
+                    cmd.env("PATH", path);
+                }
                 cmd.args(&request.argv[1..])
-                    .current_dir(&self.0)
+                    .current_dir(&self.dir)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -660,7 +667,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sw-ft-fallback-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec(dir.clone())));
+        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec {
+            dir: dir.clone(),
+            path: None,
+        }));
         let op = test_op();
 
         // Finding #1: nested path, nested path with spaces, and leading-dash filename.
@@ -845,10 +855,134 @@ mod tests {
         ))
         .expect_err("sync failure must fail closed");
         assert!(matches!(err, ProviderError::Failed { .. }));
-        assert!(
-            !sync_fail.capabilities().atomic_file_replace,
-            "generic fallback must advertise atomic_file_replace = false"
+    }
+
+    /// The same shell runs both tests. Restrict its PATH so a python3 installed on the
+    /// host cannot accidentally make the POSIX test exercise the Python implementation.
+    fn transfer_path(dir: &std::path::Path, python: bool) -> PathBuf {
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let path = std::env::var_os("PATH").expect("PATH");
+        let tools = [
+            "sh",
+            "tr",
+            "rm",
+            "cat",
+            "wc",
+            "mktemp",
+            "dd",
+            "base64",
+            "sha256sum",
+            "shasum",
+            "openssl",
+            "awk",
+            "stat",
+            "chmod",
+            "mv",
+            "mkdir",
+            "sync",
+        ];
+        for tool in tools.into_iter().chain(python.then_some("python3")) {
+            if let Some(found) = std::env::split_paths(&path)
+                .map(|p| p.join(tool))
+                .find(|p| p.is_file())
+            {
+                std::os::unix::fs::symlink(found, bin.join(tool)).expect("link tool");
+            }
+        }
+        assert_eq!(bin.join("python3").exists(), python);
+        bin
+    }
+
+    fn replace_file(python: bool) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().expect("transfer home");
+        let dir = root.path();
+        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec {
+            dir: dir.to_owned(),
+            path: Some(transfer_path(dir, python)),
+        }))
+        .with_max_chunk_bytes(1024);
+        let caps = fb.capabilities();
+        assert!(caps.atomic_file_replace && !caps.binary_stream && !caps.durable_resume);
+        assert_eq!(
+            (caps.max_request_bytes, caps.max_response_bytes),
+            (1024, 1024)
         );
+        let op = test_op();
+        let data = b"replacement-payload\x00\xff";
+        let digest = sha256_hex(data);
+        let upload = |path: &str, stage_id: &str| {
+            let staged = block_on(fb.stage_write_range(
+                &op,
+                StageWriteRequest {
+                    machine: "m".into(),
+                    stage_id: stage_id.into(),
+                    path: path.into(),
+                    offset: 0,
+                    data: data.to_vec(),
+                },
+            ))?;
+            let FileTransferReply::Ok(receipt) = staged else {
+                panic!("guest stopped")
+            };
+            assert_eq!(receipt.bytes_written, data.len() as u64);
+            assert_eq!(receipt.chunk_sha256, digest);
+            block_on(fb.commit_staged_file(
+                &op,
+                CommitStagedRequest {
+                    machine: "m".into(),
+                    stage_id: stage_id.into(),
+                    path: path.into(),
+                    expected_size: data.len() as u64,
+                    expected_sha256: digest.clone(),
+                    mode: 0o640,
+                },
+            ))
+        };
+
+        // A hard link to the original inode distinguishes rename from an in-place write.
+        let out = dir.join("out.bin");
+        let previous = dir.join("previous.bin");
+        std::fs::write(&out, b"unchanged").expect("original");
+        std::fs::hard_link(&out, &previous).expect("preserve inode");
+        let FileTransferReply::Ok(receipt) = upload("out.bin", "replace").expect("publish") else {
+            panic!("guest stopped")
+        };
+        assert_eq!(receipt.sha256, digest);
+        assert_eq!(std::fs::read(&out).expect("new file"), data);
+        assert_eq!(
+            std::fs::metadata(&out).expect("stat").permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(std::fs::read(&previous).expect("old file"), b"unchanged");
+        assert!(std::fs::read_dir(dir).expect("listing").all(|entry| {
+            !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".sw-stage-")
+        }));
+
+        let link = dir.join("link.bin");
+        symlink(&previous, &link).expect("symlink");
+        let err = upload("link.bin", "symlink").expect_err("symlink must be refused");
+        assert!(
+            matches!(err, ProviderError::Refused(ref r) if r.reason == transfer_reason::SW_TRANSFER_PATH_UNSAFE),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_link(link).expect("still a symlink"), previous);
+        assert_eq!(std::fs::read(previous).expect("target"), b"unchanged");
+    }
+
+    #[test]
+    fn replace_file_with_python_preserves_the_old_inode_and_refuses_symlinks() {
+        replace_file(true);
+    }
+
+    #[test]
+    fn replace_file_with_only_posix_tools_preserves_the_old_inode_and_refuses_symlinks() {
+        replace_file(false);
     }
 
     struct GenerationInventory {
@@ -906,8 +1040,11 @@ mod tests {
         let inv = Arc::new(GenerationInventory {
             generation: std::sync::atomic::AtomicU64::new(1),
         });
-        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec(dir.clone())))
-            .with_inventory(inv.clone());
+        let fb = ExecutorTransferFallback::new(Arc::new(LocalShExec {
+            dir: dir.clone(),
+            path: None,
+        }))
+        .with_inventory(inv.clone());
         let op = test_op();
 
         block_on(fb.stage_write_range(

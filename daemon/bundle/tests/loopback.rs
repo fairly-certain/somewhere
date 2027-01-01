@@ -626,7 +626,13 @@ fn role() -> Role {
 
 /// The daemon's instance of the memo kind over `engine`, built through the adapter.
 fn instance(daemon_factory: Factory, engine: Arc<Engine>) -> Instance {
-    configured(daemon_factory, engine, "local", json!({}))
+    configured(
+        daemon_factory,
+        engine,
+        "local",
+        json!({}),
+        Arc::new(SystemClock),
+    )
 }
 
 /// The instance `id` with `configuration`.
@@ -635,11 +641,12 @@ fn configured(
     engine: Arc<Engine>,
     id: &str,
     configuration: Value,
+    clock: Arc<dyn sw_compute::Clock>,
 ) -> Instance {
     let mut registry = InstanceRegistry::new();
     registry.register(daemon_factory).expect("the factory");
     let deps = Deps {
-        clock: Arc::new(SystemClock),
+        clock,
         process: None,
         http: Some(engine),
         secrets: None,
@@ -908,6 +915,7 @@ async fn deps_http_refuses_the_daemons_own_sockets_before_any_exchange() {
             engine.clone(),
             &format!("own-{n}"),
             json!({"socket": socket}),
+            Arc::new(SystemClock),
         );
         let refused = own
             .inventory
@@ -1207,12 +1215,20 @@ async fn a_silent_attached_terminal_observes_its_deadline() {
 async fn p2_compute_session_obeys_attempt_budget_across_pre_send_and_post_send_reply() {
     let engine = Arc::new(Engine::default());
     let (_session, built, _looped) = loopback(factory(), &role(), 2).await;
-    let inst = instance(built, engine.clone());
+    // Keep the nested HTTP request pending. Its own clock must not beat the
+    // session's paused Tokio timer and turn this into a provider error reply.
+    let now: jiff::Timestamp = "2026-12-08T10:00:00Z".parse().expect("ts");
+    let inst = configured(
+        built,
+        engine.clone(),
+        "local",
+        json!({}),
+        Arc::new(sw_compute::ManualClock::new(now)),
+    );
     let allocator = inst.allocator.clone().expect("allocator");
 
     // 1. Pre-send expired AttemptBudget on a compute write MUST refuse as SW_EXTENSION_NOT_RUNNING
     //    (never OutcomeUnknown).
-    let now: jiff::Timestamp = "2026-12-08T10:00:00Z".parse().expect("ts");
     let expired = sw_kernel_types::AttemptBudget::with_clock(
         now - SignedDuration::from_secs(10),
         SignedDuration::from_secs(5),
@@ -1225,6 +1241,14 @@ async fn p2_compute_session_obeys_attempt_budget_across_pre_send_and_post_send_r
     assert!(
         matches!(pre_err, ProviderError::Refused(ref r) if r.reason == sw_bundle::remote::NOT_RUNNING),
         "pre-send compute write timeout must refuse NOT_RUNNING, got {pre_err:?}"
+    );
+
+    assert!(
+        engine
+            .machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     );
 
     // 2. Post-send hanging compute write under a 150 ms AttemptBudget MUST return OutcomeUnknown
@@ -1243,7 +1267,9 @@ async fn p2_compute_session_obeys_attempt_budget_across_pre_send_and_post_send_r
         write_budget.clone(),
         async move { alloc_clone.apply(&op(41), plan2).await },
     ));
-    engine.held.notified().await;
+    tokio::time::timeout(WAIT, engine.held.notified())
+        .await
+        .expect("the provider must receive the write");
     for _ in 0..10_000 {
         if write_budget
             .wait_evidence()
@@ -1260,12 +1286,18 @@ async fn p2_compute_session_obeys_attempt_budget_across_pre_send_and_post_send_r
     assert_eq!(ev.role, "compute");
     assert_eq!(ev.stage, "reply");
 
-    let post_err = write_task
+    // Bound both sides of the 150 ms budget in virtual time. A missing reply
+    // timeout should fail this test without waiting for the engine to return.
+    tokio::time::advance(std::time::Duration::from_millis(149)).await;
+    tokio::task::yield_now().await;
+    assert!(!write_task.is_finished(), "write ended before the deadline");
+    let post_err = tokio::time::timeout(std::time::Duration::from_millis(4), write_task)
         .await
+        .expect("reply must time out at the attempt deadline")
         .expect("joined")
         .expect_err("hanging compute write must time out");
     assert!(
-        matches!(post_err, ProviderError::OutcomeUnknown { .. }),
+        matches!(post_err, ProviderError::OutcomeUnknown { operation, .. } if operation == op(41).attempt.operation),
         "post-send compute write timeout must return OutcomeUnknown, got {post_err:?}"
     );
     engine.hold.add_permits(1);

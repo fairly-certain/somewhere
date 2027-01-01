@@ -51,6 +51,11 @@ fn check_capabilities(transfer: &dyn FileTransfer, is_native: bool) -> Part {
             "TransferCapabilities max_request_bytes, max_response_bytes, and max_parallel must be non-zero",
         ));
     }
+    if !is_native && !caps.atomic_file_replace {
+        return Err(fail(
+            "executor fallback must support atomic file replacement",
+        ));
+    }
     if !is_native && caps.binary_stream {
         return Err(fail(
             "fallback FileTransfer adapter must not advertise binary_stream = true",
@@ -368,6 +373,44 @@ async fn check_round_trip_and_integrity(
                 "commit after abort_staged_file must fail with SW_PROVIDER_TARGET_ABSENT: {other:?}"
             )));
         }
+    }
+
+    // 7. A `ReplaceFile` upload replaces an existing regular file's content, digest and mode.
+    let replace = bin_path;
+    let second = b"second-and-longer";
+    stage_and_commit(
+        transfer,
+        op,
+        machine,
+        "replace-2",
+        replace,
+        second,
+        0o640,
+        16,
+    )
+    .await?;
+    let FileTransferReply::Ok(replaced) = transfer
+        .stat_file(
+            op,
+            TransferStatRequest {
+                machine: machine.to_owned(),
+                path: replace.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| fail(format!("stat_file after replace failed: {e}")))?
+    else {
+        return Err(fail("stat after replace returned NotRunning"));
+    };
+    if !replaced.exists
+        || replaced.kind != Some(TransferEntryKind::Regular)
+        || replaced.size != second.len() as u64
+        || replaced.sha256.as_deref() != Some(sha256_hex(second).as_str())
+        || replaced.mode != Some(0o640)
+    {
+        return Err(fail(format!(
+            "ReplaceFile did not replace the existing file: {replaced:?}"
+        )));
     }
 
     Ok(())

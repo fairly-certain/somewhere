@@ -17,7 +17,7 @@
 //! - **The daemon's answer.** The daemon's instance ID is the provider of every observation
 //!   and receipt, and the bundle's Generation sits in each observation's native answer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,13 +36,12 @@ use sw_compute::{
 use sw_kernel_types::{Disposition, EffectFuture, OperationId, Reason};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
-use crate::availability::{
-    AvailabilityCell, AvailabilityHandle, CallBudget, LinkFailure, map_link_failure,
-};
+use crate::availability::{AvailabilityCell, AvailabilityHandle, CallBudget, LinkFailure};
 pub use crate::docker_socket::Forbidden;
 use crate::docker_socket::{SocketResolutionError, is_own_broker_socket, resolve_allowed_socket};
 use crate::frame::{CallError, Conn, Detail, FAILED, Incoming, Listen, RpcError};
 use crate::limit::{Busy, Calls, Limit, READ_WAIT};
+use crate::remote_exchange::InstanceReply;
 use crate::role::{AllowedSocket, Provider};
 use crate::wire::{
     self, Asked, HTTP_LIMIT, Method, WireDisposition, WireHttp, WireHttpAnswer, WireLookup, WireOp,
@@ -76,7 +75,7 @@ pub(crate) struct Link {
     pub(crate) epoch: u64,
     pub(crate) runtime: tokio::runtime::Handle,
     /// The instances configured on this process.
-    pub(crate) configured: Arc<Mutex<BTreeSet<InstanceId>>>,
+    pub(crate) configured: Arc<Mutex<BTreeMap<InstanceId, InstanceReply>>>,
     /// Ends the process as a crash does, when the module host gave a way to.
     pub(crate) end: Option<End>,
     /// The process's own broker socket announced in `hello`, allowed through `deps.http`
@@ -119,8 +118,6 @@ pub(crate) struct Shared {
     pub(crate) link_guard: Mutex<()>,
     pub(crate) availability: Arc<AvailabilityCell>,
     pub(crate) instances: Mutex<BTreeMap<InstanceId, Arc<Configured>>>,
-    pub(crate) transfer_caps: Mutex<BTreeMap<InstanceId, sw_compute::TransferCapabilities>>,
-    pub(crate) force_stop_instances: Mutex<BTreeSet<InstanceId>>,
     pub(crate) flights: Mutex<HashMap<(u64, i64), Flight>>,
     pub(crate) epochs: AtomicU64,
     handles: AtomicU64,
@@ -186,8 +183,6 @@ impl Session {
                 link_guard: Mutex::new(()),
                 availability: Arc::new(AvailabilityCell::new()),
                 instances: Mutex::default(),
-                transfer_caps: Mutex::default(),
-                force_stop_instances: Mutex::default(),
                 flights: Mutex::default(),
                 epochs: AtomicU64::new(0),
                 handles: AtomicU64::new(0),
@@ -479,10 +474,6 @@ pub(crate) struct Answered {
 }
 
 impl Shared {
-    pub(crate) fn configured(&self, instance: &InstanceId) -> Option<Arc<Configured>> {
-        lock(&self.instances).get(instance).cloned()
-    }
-
     /// Asks the module host to start the bundle, at most once each [`WAKE_EVERY`], when no
     /// process serves.
     fn wake(&self) {
@@ -576,27 +567,15 @@ impl Shared {
         let budget = CallBudget::for_session(class.deadline(), wait_cap, clock.as_ref());
         let mut after = None;
         loop {
-            let left = budget.remaining_wait(clock.as_ref());
-            let link = {
-                let _w = self.wait_stage(request.method, "link", clock.as_ref());
-                self.link_checked(left, after).await
-            }
-            .map_err(|failure| {
-                map_link_failure(
-                    failure,
-                    &self.provider.bundle,
-                    &action,
-                    matches!(class, Class::Lookup) && after.is_some(),
-                    LOOKUP_WAIT,
-                    left,
-                    &self.availability,
+            let link = self
+                .configured_link(
+                    instance,
+                    request.method,
+                    &class,
+                    after,
+                    (clock.as_ref(), &budget),
                 )
-            })?;
-            let cfg_wait = CONFIGURE_TIMEOUT.min(budget.remaining_wait(clock.as_ref()));
-            {
-                let _w = self.wait_stage(request.method, "configure", clock.as_ref());
-                self.configure_within(&link, instance, cfg_wait).await?;
-            }
+                .await?;
             let permit_wait = budget.remaining_wait(clock.as_ref());
             let permit = {
                 let _w = self.wait_stage(request.method, "permit", clock.as_ref());
@@ -1078,7 +1057,9 @@ impl Allocator for Remote {
 
 impl Lifecycle for Remote {
     fn supports_force_stop(&self) -> bool {
-        lock(&self.shared.force_stop_instances).contains(&self.instance)
+        self.shared
+            .advertised(&self.instance)
+            .is_some_and(|reply| reply.force_stop)
     }
 
     fn transition<'a>(

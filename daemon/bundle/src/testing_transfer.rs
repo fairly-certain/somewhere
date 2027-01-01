@@ -16,6 +16,16 @@ impl FileTransfer for Settled {
         inner.capabilities()
     }
 
+    fn configured_capabilities(
+        &self,
+    ) -> sw_kernel_types::EffectFuture<'_, Result<TransferCapabilities, sw_compute::ProviderError>>
+    {
+        let Some(inner) = &self.instance.file_transfer else {
+            missing()
+        };
+        self.settle(inner.configured_capabilities())
+    }
+
     fn stat_file<'a>(
         &'a self,
         op: &'a OperationContext,

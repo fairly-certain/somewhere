@@ -146,8 +146,17 @@ pub type TransferFuture<'a, T> = EffectFuture<'a, Result<FileTransferReply<T>, P
 /// Implementations never start a stopped machine, never follow escaping symlinks, and never
 /// publish a file whose byte count or SHA-256 digest differs from what the caller declared.
 pub trait FileTransfer: Send + Sync {
-    /// Truthful directional transfer capabilities reported by this adapter.
+    /// A snapshot of this adapter's transfer capabilities. A cold adapter can only
+    /// report the baseline of its transport until the provider is configured.
     fn capabilities(&self) -> TransferCapabilities;
+
+    /// Resolve the configured limits before planning a transfer or choosing a chunk.
+    /// In-process adapters already know their limits, even for stopped guests.
+    fn configured_capabilities(
+        &self,
+    ) -> EffectFuture<'_, Result<TransferCapabilities, ProviderError>> {
+        Box::pin(std::future::ready(Ok(self.capabilities())))
+    }
 
     fn stat_file<'a>(
         &'a self,
