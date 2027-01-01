@@ -127,7 +127,7 @@ pub(crate) fn doctor_command() -> Command {
     Command::new("doctor").about("Inspect machine inventory health and daemon reachability")
 }
 
-pub(crate) fn cmd_enroll(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+pub(crate) fn enroll_args(sub: &ArgMatches) -> Value {
     let dir = sub
         .get_one::<String>("dir")
         .map(String::as_str)
@@ -137,19 +137,34 @@ pub(crate) fn cmd_enroll(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
         .map(String::as_str)
         .unwrap_or("");
     let mut args = serde_json::Map::new();
-    args.insert("directory".to_owned(), json!(dir));
+    args.insert("path".to_owned(), json!(dir));
     args.insert("name".to_owned(), json!(name));
     if let Some(realm) = sub.get_one::<String>("realm") {
         args.insert("realm".to_owned(), json!(realm));
     }
-    let op = submit_intent_cmd(
-        ctx,
-        sw_names::MACHINE_ENROLL_V1,
-        &Value::Object(args),
-        None,
-        false,
-        None,
-    )?;
+    Value::Object(args)
+}
+
+pub(crate) fn detach_args(sub: &ArgMatches) -> Value {
+    // `machine.detach.v1` names an enrolled host directory, not a provider machine.
+    let name = sub
+        .get_one::<String>("name")
+        .map(String::as_str)
+        .unwrap_or("");
+    json!({ "name": name })
+}
+
+pub(crate) fn cmd_enroll(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
+    let dir = sub
+        .get_one::<String>("dir")
+        .map(String::as_str)
+        .unwrap_or("");
+    let name = sub
+        .get_one::<String>("name")
+        .map(String::as_str)
+        .unwrap_or("");
+    let args = enroll_args(sub);
+    let op = submit_intent_cmd(ctx, sw_names::MACHINE_ENROLL_V1, &args, None, false, None)?;
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(
             &mut *ctx.io.stdout,
@@ -159,19 +174,12 @@ pub(crate) fn cmd_enroll(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()
 }
 
 pub(crate) fn cmd_detach(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    // `machine.detach.v1` names an enrolled host directory, not a provider machine.
     let name = sub
         .get_one::<String>("name")
         .map(String::as_str)
         .unwrap_or("");
-    let op = submit_intent_cmd(
-        ctx,
-        sw_names::MACHINE_DETACH_V1,
-        &json!({ "name": name }),
-        None,
-        false,
-        None,
-    )?;
+    let args = detach_args(sub);
+    let op = submit_intent_cmd(ctx, sw_names::MACHINE_DETACH_V1, &args, None, false, None)?;
     render_operation_outcome(ctx, &op, |ctx, op| {
         write_line(&mut *ctx.io.stdout, format!("detached {name} ({})", op.id))
     })
@@ -447,4 +455,101 @@ pub(crate) fn cmd_doctor(ctx: &mut CliCtx<'_>, _sub: &ArgMatches) -> CliResult<(
         &mut *ctx.io.stdout,
         format!("daemon {} contract=v{} status=ok", info.id, info.contract),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use super::*;
+
+    fn skill_ref_fields(capability: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/skills/sw-machines/references")
+            .join(format!("{capability}.md"));
+        let text = std::fs::read_to_string(&path).expect("read skill reference");
+        let mut declared = BTreeSet::new();
+        let mut required = BTreeSet::new();
+        let mut in_args = false;
+        for line in text.lines() {
+            if line == "- Arguments:" {
+                in_args = true;
+                continue;
+            }
+            if !in_args {
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("  - `") else {
+                if !line.trim().is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let Some((field, tail)) = rest.split_once('`') else {
+                continue;
+            };
+            declared.insert(field.to_owned());
+            if tail.contains(", required:") {
+                required.insert(field.to_owned());
+            }
+        }
+        (declared, required)
+    }
+
+    fn assert_matches_declared_schema(capability: &str, args: &Value) {
+        let (declared, required) = skill_ref_fields(capability);
+        assert!(
+            !declared.is_empty(),
+            "parsed no arguments for {capability} reference"
+        );
+        let obj = args.as_object().expect("intent arguments must be object");
+        for key in obj.keys() {
+            assert!(
+                declared.contains(key),
+                "{capability}: undeclared argument {key:?}; declared={declared:?}"
+            );
+        }
+        for req in &required {
+            assert!(
+                obj.contains_key(req),
+                "{capability}: missing required argument {req:?}; got={obj:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enroll_args_match_machine_enroll_v1_schema() {
+        let bare = enroll_command().get_matches_from(["enroll", "/tmp/my-app", "--name", "my-app"]);
+        let bare_args = enroll_args(&bare);
+        assert_eq!(
+            bare_args,
+            json!({ "name": "my-app", "path": "/tmp/my-app" })
+        );
+        assert!(bare_args.get("directory").is_none());
+        assert_matches_declared_schema(sw_names::MACHINE_ENROLL_V1, &bare_args);
+
+        let with_realm = enroll_command().get_matches_from([
+            "enroll",
+            "/tmp/my-app",
+            "--name",
+            "my-app",
+            "--realm",
+            "local",
+        ]);
+        let realm_args = enroll_args(&with_realm);
+        assert_eq!(
+            realm_args,
+            json!({ "name": "my-app", "path": "/tmp/my-app", "realm": "local" })
+        );
+        assert_matches_declared_schema(sw_names::MACHINE_ENROLL_V1, &realm_args);
+    }
+
+    #[test]
+    fn detach_args_match_machine_detach_v1_schema() {
+        let matches = detach_command().get_matches_from(["detach", "my-app"]);
+        let args = detach_args(&matches);
+        assert_eq!(args, json!({ "name": "my-app" }));
+        assert_matches_declared_schema(sw_names::MACHINE_DETACH_V1, &args);
+    }
 }
