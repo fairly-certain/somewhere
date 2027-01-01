@@ -171,16 +171,36 @@ pub fn resolve_machine(
     target: &str,
     host_filter: Option<&str>,
 ) -> CliResult<ResolvedMachine> {
-    resolve_machine_from_list(client, &machine_rows(client)?, target, host_filter)
+    let (rows, local_daemon) = machine_rows_with_authority(client)?;
+    resolve_in_view(
+        &rows,
+        target,
+        host_filter,
+        local_daemon.as_deref(),
+        Names::Machine,
+        |q| configured(client, q),
+    )
 }
 
-fn machine_rows(client: &DaemonClient) -> CliResult<Vec<ResolvedMachine>> {
+fn cursor_authority(cursor: Option<&str>) -> Option<String> {
+    cursor
+        .and_then(|c| c.split(':').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn machine_rows_with_authority(
+    client: &DaemonClient,
+) -> CliResult<(Vec<ResolvedMachine>, Option<String>)> {
     let view = client.view_all_pages("machines", &HashMap::new())?;
-    Ok(view
+    let local_daemon = cursor_authority(view.cursor.as_deref());
+    let rows = view
         .rows
         .iter()
         .filter_map(ResolvedMachine::from_view_row)
-        .collect())
+        .collect();
+    Ok((rows, local_daemon))
 }
 
 /// Workspace commands accept resource IDs and literal slugs. Only a sole row
@@ -189,11 +209,16 @@ pub fn resolve_workspace(
     client: &DaemonClient,
     target: Option<&str>,
 ) -> CliResult<ResolvedMachine> {
-    let mut rows = machine_rows(client)?;
+    let (mut rows, local_daemon) = machine_rows_with_authority(client)?;
     if let Some(target) = target {
-        return resolve_in_view(&rows, target, None, Names::Workspace, |q| {
-            configured(client, q)
-        });
+        return resolve_in_view(
+            &rows,
+            target,
+            None,
+            local_daemon.as_deref(),
+            Names::Workspace,
+            |q| configured(client, q),
+        );
     }
     if rows.len() == 1 {
         return Ok(rows.remove(0));
@@ -222,7 +247,7 @@ pub fn resolve_machine_from_list(
     target: &str,
     host_filter: Option<&str>,
 ) -> CliResult<ResolvedMachine> {
-    resolve_in_view(candidates, target, host_filter, Names::Machine, |q| {
+    resolve_in_view(candidates, target, host_filter, None, Names::Machine, |q| {
         configured(client, q)
     })
 }
@@ -237,6 +262,7 @@ fn resolve_in_view(
     candidates: &[ResolvedMachine],
     target: &str,
     host_filter: Option<&str>,
+    local_daemon: Option<&str>,
     names: Names,
     configured: impl FnOnce(&str) -> CliResult<bool>,
 ) -> CliResult<ResolvedMachine> {
@@ -293,9 +319,7 @@ fn resolve_in_view(
                         m.name.eq_ignore_ascii_case(ticket)
                             || m.machine.eq_ignore_ascii_case(trimmed)
                     }
-                    None => {
-                        m.name == bare || (qualifier.is_none() && matches_raw_id(m, trimmed))
-                    }
+                    None => m.name == bare || (qualifier.is_none() && matches_raw_id(m, trimmed)),
                 }
         })
         .collect();
@@ -307,13 +331,14 @@ fn resolve_in_view(
             .filter(|m| allowed(m) && matches_raw_id(m, trimmed))
             .collect();
     }
-    one_machine(matches, trimmed, candidates)
+    one_machine(matches, trimmed, candidates, local_daemon)
 }
 
-fn is_local_machine(m: &ResolvedMachine) -> bool {
+fn is_local_machine(m: &ResolvedMachine, local_daemon: Option<&str>) -> bool {
     m.owner.is_empty()
         || m.owner.eq_ignore_ascii_case("local")
         || m.host.eq_ignore_ascii_case("local")
+        || local_daemon.is_some_and(|id| m.owner.eq_ignore_ascii_case(id))
 }
 
 fn is_cloud_provider(m: &ResolvedMachine) -> bool {
@@ -330,8 +355,7 @@ fn mirror_id<'a>(m: &'a ResolvedMachine, key: &str, ptr: &str) -> Option<&'a str
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            (key == "external_id" && !m.external_id.is_empty())
-                .then_some(m.external_id.as_str())
+            (key == "external_id" && !m.external_id.is_empty()).then_some(m.external_id.as_str())
         })
 }
 
@@ -339,8 +363,7 @@ fn mirror_ids(m: &ResolvedMachine) -> [Option<&str>; 3] {
     [
         mirror_id(m, "external_id", "/resource/external_id"),
         mirror_id(m, "provider_id", "/resource/provider_id"),
-        mirror_id(m, "id", "/resource/id")
-            .or_else(|| mirror_id(m, "resource_id", "/resource/id")),
+        mirror_id(m, "id", "/resource/id").or_else(|| mirror_id(m, "resource_id", "/resource/id")),
     ]
 }
 
@@ -362,8 +385,14 @@ fn same_cloud_mirror(a: &ResolvedMachine, b: &ResolvedMachine) -> bool {
 
 /// When exactly one matched row is local and every other row is a pairwise-consistent
 /// mirror of the same cloud machine, the local row answers.
-fn shared_mirror_local<'a>(matches: &[&'a ResolvedMachine]) -> Option<&'a ResolvedMachine> {
-    let mut locals = matches.iter().copied().filter(|m| is_local_machine(m));
+fn shared_mirror_local<'a>(
+    matches: &[&'a ResolvedMachine],
+    local_daemon: Option<&str>,
+) -> Option<&'a ResolvedMachine> {
+    let mut locals = matches
+        .iter()
+        .copied()
+        .filter(|m| is_local_machine(m, local_daemon));
     let local = locals.next()?;
     if locals.next().is_some() {
         return None;
@@ -381,7 +410,10 @@ fn matches_raw_id(m: &ResolvedMachine, id: &str) -> bool {
         || is(m.raw.get("resource_id").and_then(Value::as_str))
         || is(m.raw.get("external_id").and_then(Value::as_str))
         || is(m.raw.pointer("/resource/id").and_then(Value::as_str))
-        || is(m.raw.pointer("/resource/external_id").and_then(Value::as_str))
+        || is(m
+            .raw
+            .pointer("/resource/external_id")
+            .and_then(Value::as_str))
         || is((!m.external_id.is_empty()).then_some(m.external_id.as_str()))
 }
 
@@ -390,6 +422,7 @@ fn one_machine(
     mut matches: Vec<&ResolvedMachine>,
     trimmed: &str,
     candidates: &[ResolvedMachine],
+    local_daemon: Option<&str>,
 ) -> CliResult<ResolvedMachine> {
     if matches.is_empty() {
         return Err(CliError::new(
@@ -399,7 +432,7 @@ fn one_machine(
         .with_hint(unknown_qualifier_hint(candidates)));
     }
     if matches.len() > 1 {
-        if let Some(local) = shared_mirror_local(&matches) {
+        if let Some(local) = shared_mirror_local(&matches, local_daemon) {
             return Ok(local.clone());
         }
         matches.sort_by(|a, b| a.machine.cmp(&b.machine).then_with(|| a.host.cmp(&b.host)));
@@ -449,7 +482,7 @@ mod tests {
         target: &str,
         host: Option<&str>,
     ) -> CliResult<ResolvedMachine> {
-        resolve_in_view(rows, target, host, Names::Machine, |_| Ok(false))
+        resolve_in_view(rows, target, host, None, Names::Machine, |_| Ok(false))
     }
 
     #[test]
@@ -575,7 +608,7 @@ mod tests {
     #[test]
     fn empty_configured_instances_still_outrank_kind_aliases() {
         let rows = [machine_row("boat-android-emu", "boat", "only", "host-b")];
-        let error = resolve_in_view(&rows, "boat/only", None, Names::Machine, |id| {
+        let error = resolve_in_view(&rows, "boat/only", None, None, Names::Machine, |id| {
             Ok(id == "boat")
         })
         .unwrap_err();
@@ -665,7 +698,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_account_mirrors_prefer_the_local_row_but_host_local_and_distinct_rows_stay_ambiguous() {
+    fn shared_account_mirrors_prefer_the_local_row_but_host_local_and_distinct_rows_stay_ambiguous()
+    {
         let row = |instance: &str, kind: &str, name: &str, owner: &str, host: &str, ext: &str| {
             ResolvedMachine::from_view_row(&json!({
                 "owner": owner,
@@ -682,13 +716,13 @@ mod tests {
             .expect("row")
         };
 
-        for (instance, kind, ext) in [("boat", "boat", "sbx_123"), ("daytona", "daytona", "sbx_456")] {
+        for (instance, kind, ext) in [
+            ("boat", "boat", "sbx_123"),
+            ("daytona", "daytona", "sbx_456"),
+        ] {
             let local = row(instance, kind, "cloud-1", "local", "local", ext);
             let peer = row(instance, kind, "cloud-1", "dmn_peer", "host-b", ext);
-            for rows in [
-                vec![local.clone(), peer.clone()],
-                vec![peer, local.clone()],
-            ] {
+            for rows in [vec![local.clone(), peer.clone()], vec![peer, local.clone()]] {
                 let found = resolve_rows(&rows, "cloud-1", None).expect("mirror resolves local");
                 assert_eq!(found.owner, "local");
                 assert_eq!(found.machine, format!("{instance}/cloud-1"));
@@ -847,8 +881,13 @@ mod tests {
                 None => name.to_owned(),
             };
             let ids = INSTANCES.map(|(id, _)| id);
-            let got = resolve_in_view(&rows, &target, host, Names::Machine, |q| Ok(ids.contains(&q)));
-            let workspace = resolve_in_view(&rows, &target, host, Names::Workspace, |q| Ok(ids.contains(&q)));
+            let got = resolve_in_view(&rows, &target, host, None, Names::Machine, |q| {
+                Ok(ids.contains(&q))
+            });
+            let workspace =
+                resolve_in_view(&rows, &target, host, None, Names::Workspace, |q| {
+                    Ok(ids.contains(&q))
+                });
             prop_assert_eq!(
                 workspace.as_ref().map(|m| &m.machine).map_err(|e| &e.code),
                 got.as_ref().map(|m| &m.machine).map_err(|e| &e.code),
@@ -928,7 +967,9 @@ mod tests {
         };
         let rows = [row("boat-android-emu", "123")];
         let by = |rows: &[ResolvedMachine], target: &str| {
-            resolve_in_view(rows, target, None, Names::Workspace, |q| Ok(q == "boat"))
+            resolve_in_view(rows, target, None, None, Names::Workspace, |q| {
+                Ok(q == "boat")
+            })
         };
         for target in ["123", "res_1", "boat-android-emu/123"] {
             let m = by(&rows, target).unwrap();
@@ -944,5 +985,50 @@ mod tests {
             assert_eq!(by(&both, target).unwrap_err().code, "SW_MACHINE_AMBIGUOUS");
         }
         assert_eq!(by(&both, "boat/123").unwrap().provider_instance, "boat");
+    }
+
+    #[test]
+    fn shared_cloud_mirror_matches_local_daemon_id_from_cursor() {
+        let local_id = cursor_authority(Some("dmn_01M8W66JHC0PKSDS59VTH2D95J:148:4409158"));
+        assert_eq!(local_id.as_deref(), Some("dmn_01M8W66JHC0PKSDS59VTH2D95J"));
+        let rows = [
+            ResolvedMachine::from_view_row(&json!({
+                "key": "bx_7wp5jxtg",
+                "owner": "dmn_01M8W66JHC0PKSDS59VTH2D95J",
+                "current": {
+                    "machine": "boat/qblood-boat",
+                    "provider_instance": "boat",
+                    "host": "micheals-macbook-pro",
+                    "fleet": {"provider": "boat", "name": "qblood-boat", "state": "running"},
+                    "resource": {"id": "bx_7wp5jxtg"},
+                    "external_id": "bx_7wp5jxtg"
+                }
+            }))
+            .unwrap(),
+            ResolvedMachine::from_view_row(&json!({
+                "key": "bx_7wp5jxtg",
+                "owner": "dmn_01M8Q3HAEDKPJBW74TDR9J5YK8",
+                "current": {
+                    "machine": "boat/qblood-boat",
+                    "provider_instance": "boat",
+                    "host": "actuallymaybe-linux",
+                    "fleet": {"provider": "boat", "name": "qblood-boat", "state": "running"},
+                    "resource": {"id": "bx_7wp5jxtg"},
+                    "external_id": "bx_7wp5jxtg"
+                }
+            }))
+            .unwrap(),
+        ];
+        let resolved = resolve_in_view(
+            &rows,
+            "boat/qblood-boat",
+            None,
+            local_id.as_deref(),
+            Names::Machine,
+            |_| Ok(true),
+        )
+        .expect("local daemon ID from cursor disambiguates mirrored cloud row");
+        assert_eq!(resolved.host, "micheals-macbook-pro");
+        assert_eq!(resolved.owner, "dmn_01M8W66JHC0PKSDS59VTH2D95J");
     }
 }
