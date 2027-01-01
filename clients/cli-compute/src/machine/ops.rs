@@ -1,6 +1,8 @@
 //! `machine ssh`, `ssh-config`, `exec`, `cp`, `url`, `wait`, `open`, `top`, `kill`,
 //! `service`, and `component`.
 
+use std::path::{Component, Path, PathBuf};
+
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
@@ -271,46 +273,61 @@ pub(crate) fn cmd_exec(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> 
     }
     let output = exec_output_of(&op)?;
     render_operation_outcome(ctx, &op, |ctx, _| {
-        sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output)?;
-        let status = output.exit_code.unwrap_or(0);
-        if status != 0 {
-            return Err(CliError::new(
-                "SW_EXEC_FAILED",
-                format!("command exited with status {status}"),
-            )
-            .with_exit_code(status)
-            .with_quiet());
+        sw_client_cli_core::output::write_exec_streams(&mut ctx.io, &output)
+    })?;
+    let status = output.exit_code.unwrap_or(0);
+    if status != 0 {
+        return Err(CliError::new(
+            "SW_EXEC_FAILED",
+            format!("command exited with status {status}"),
+        )
+        .with_exit_code(status)
+        .with_quiet());
+    }
+    Ok(())
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
         }
-        Ok(())
-    })
+    }
+    normalized
+}
+
+fn resolve_local_transfer_path(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(CliError::new("SW_CP_TARGET_INVALID", "local path must not be empty or contain NUL bytes"));
+    }
+    let path = Path::new(trimmed);
+    let abs = if path.is_absolute() { path.to_path_buf() } else {
+        std::env::current_dir()
+            .map_err(|e| CliError::new("SW_IO", format!("read current directory: {e}")))?
+            .join(path)
+    };
+    let file = abs.file_name().ok_or_else(|| CliError::new("SW_CP_TARGET_INVALID", format!("local path {raw:?} must name a file")))?;
+    let parent = abs.parent().unwrap_or_else(|| Path::new("/"));
+    let resolved = std::fs::canonicalize(parent).unwrap_or_else(|_| lexical_normalize(parent));
+    Ok(resolved.join(file).to_string_lossy().into_owned())
 }
 
 pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
-    let src = sub
-        .get_one::<String>("source")
-        .map(String::as_str)
-        .unwrap_or("");
-    let dst = sub
-        .get_one::<String>("destination")
-        .map(String::as_str)
-        .unwrap_or("");
+    let src = sub.get_one::<String>("source").map_or("", String::as_str);
+    let dst = sub.get_one::<String>("destination").map_or("", String::as_str);
     let (src_m, src_p) = parse_remote_path(src);
     let (dst_m, dst_p) = parse_remote_path(dst);
     let (machine_ref, direction, local_path, remote_path) = match (src_m, dst_m) {
         (None, Some(m)) => (m, "upload", src_p, dst_p),
         (Some(m), None) => (m, "download", dst_p, src_p),
-        (None, None) => {
-            return Err(CliError::new(
-                "SW_CP_TARGET_INVALID",
-                "at least one of <source> or <destination> must be a remote <machine>:<path>",
-            ));
-        }
-        (Some(_), Some(_)) => {
-            return Err(CliError::new(
-                "SW_CP_UNSUPPORTED",
-                "direct cross-machine transfer via machine.transfer.v1 requires a local staging path",
-            ));
-        }
+        (None, None) => return Err(CliError::new("SW_CP_TARGET_INVALID", "at least one of <source> or <destination> must be a remote <machine>:<path>")),
+        (Some(_), Some(_)) => return Err(CliError::new("SW_CP_UNSUPPORTED", "direct cross-machine transfer via machine.transfer.v1 requires a local staging path")),
     };
     if remote_path.trim().is_empty() || local_path.trim().is_empty() {
         return Err(CliError::new(
@@ -318,6 +335,7 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
             "both local and remote paths must not be empty",
         ));
     }
+    let local_path = resolve_local_transfer_path(local_path)?;
     if sub.get_flag("resume") {
         return Err(CliError::new(
             "SW_CP_RESUME_UNSUPPORTED",
@@ -359,7 +377,7 @@ pub(crate) fn cmd_cp(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResult<()> {
         machine: m.machine.clone(),
         instance: m.instance(),
         direction: direction.to_owned(),
-        local_path: local_path.to_owned(),
+        local_path,
         remote_path: remote_path.to_owned(),
         mode,
         network_scope,

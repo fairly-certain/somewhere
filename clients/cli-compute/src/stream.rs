@@ -88,7 +88,7 @@ where
         && let Some(existing_id) =
             lookup_existing_operation(&client, explicit_key, capability, args)?
     {
-        if !ctx.opts.quiet && ctx.opts.format != Format::Quiet {
+        if !ctx.opts.quiet && ctx.opts.format == Format::Table {
             let line = format!(
                 "Following {existing_id}: {} ({capability}, key {explicit_key})",
                 opts.announce_label
@@ -136,7 +136,7 @@ where
         )
     })?;
 
-    if !ctx.opts.quiet && ctx.opts.format != Format::Quiet {
+    if !ctx.opts.quiet && ctx.opts.format == Format::Table {
         let verb = if sub.new_operation {
             "Accepted"
         } else {

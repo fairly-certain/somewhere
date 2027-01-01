@@ -338,7 +338,7 @@ pub fn run_dynamic_capability(
 
     let opts = FollowOptions {
         non_interactive: ctx.opts.non_interactive,
-        quiet: ctx.opts.quiet || ctx.opts.format == Format::Quiet,
+        quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
         timeout: None,
         poll_interval_ms: 50,
     };

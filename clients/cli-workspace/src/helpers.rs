@@ -22,7 +22,7 @@ pub(crate) fn open_daemon(ctx: &CliCtx<'_>) -> CliResult<DaemonClient> {
 pub(crate) fn follow_opts(ctx: &CliCtx<'_>) -> FollowOptions {
     FollowOptions {
         non_interactive: ctx.opts.non_interactive,
-        quiet: ctx.opts.quiet || ctx.opts.format == Format::Quiet,
+        quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
         timeout: None,
         poll_interval_ms: 50,
     }

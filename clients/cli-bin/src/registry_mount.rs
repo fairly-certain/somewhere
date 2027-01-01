@@ -10,6 +10,7 @@ use sw_client_cli_core::config::{ACTIVE_CONTEXT_FILE, global_path};
 use sw_client_cli_core::context::{
     DaemonPaths, default_active_context_file, resolve_context_at_dir,
 };
+use sw_client_cli_core::error::CliResult;
 use sw_client_cli_core::daemon::DaemonClient;
 use sw_client_cli_core::registry::{
     RegistryEntry, load_cache, mount_dynamic_commands, refresh_cache, registry_cache_path,
@@ -84,7 +85,7 @@ pub(crate) fn resolve_startup_context(
     config_flag: Option<&Path>,
     home_dir: Option<&Path>,
     cwd: &Path,
-) -> String {
+) -> CliResult<String> {
     let (cfg_path, active_file) = if let Some(cfg) = config_flag {
         let dir = cfg
             .parent()

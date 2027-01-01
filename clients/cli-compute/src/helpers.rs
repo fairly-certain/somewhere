@@ -161,7 +161,7 @@ pub(crate) fn write_line(out: &mut dyn Write, text: impl AsRef<str>) -> CliResul
 pub(crate) fn follow_opts(ctx: &CliCtx<'_>, timeout: Option<Duration>) -> FollowOptions {
     FollowOptions {
         non_interactive: ctx.opts.non_interactive,
-        quiet: ctx.opts.quiet || ctx.opts.format == Format::Quiet,
+        quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
         timeout,
         poll_interval_ms: 50,
     }
@@ -235,7 +235,7 @@ pub(crate) fn submit_intent_cmd(
                 format!("accepted intent {key_owned} carried no operation record"),
             )
         })?;
-        if !ctx.opts.quiet && ctx.opts.format != Format::Quiet {
+        if !ctx.opts.quiet && ctx.opts.format == Format::Table {
             let verb = if sub.new_operation {
                 "Accepted"
             } else {

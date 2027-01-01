@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 
+use crate::error::{CliError, CliResult};
 use crate::output::Format;
 use crate::process::CommandRunner;
 use crate::role::Role;
@@ -260,26 +261,25 @@ pub fn resolve_context_binding_at_dir(
     )
 }
 
+/// Maps a configuration refusal into the CLI's structured error envelope.
+pub fn config_error_to_cli(err: sw_config::ConfigError) -> CliError {
+    CliError::new(err.reason, err.message)
+}
+
 /// Resolves the active context at `cwd` with the canonical resolver, returning its name.
+///
+/// Configuration refusals (symlinked bindings, malformed project manifests, invalid or
+/// undefined context names) fail closed instead of falling back to `"default"`.
 pub fn resolve_context_at_dir(
     explicit: &str,
     env_ctx: Option<&str>,
     cwd: &Path,
     config_path: Option<&Path>,
     active_file: &Path,
-) -> String {
+) -> CliResult<String> {
     resolve_context_binding_at_dir(explicit, env_ctx, cwd, config_path, active_file)
         .map(|resolved| resolved.name)
-        .unwrap_or_else(|_| {
-            let explicit = explicit.trim();
-            if !explicit.is_empty() {
-                explicit.to_owned()
-            } else if let Some(env) = env_ctx.map(str::trim).filter(|s| !s.is_empty()) {
-                env.to_owned()
-            } else {
-                "default".to_owned()
-            }
-        })
+        .map_err(config_error_to_cli)
 }
 
 /// Resolves the active CLI context and binding source using the CLI config path rules.
@@ -447,6 +447,8 @@ mod tests {
                 r#"
 default_context = "fallback"
 
+[contexts.override]
+[contexts.envctx]
 [contexts.work]
 directory = "{}"
 
@@ -476,39 +478,46 @@ directory = "{}"
                 &work_sub,
                 Some(&cfg_path),
                 &active_file
-            ),
+            )
+            .expect("resolve explicit"),
             "override"
         );
         // 2. env beats dir/active/default
         assert_eq!(
-            resolve_context_at_dir("", Some("envctx"), &work_sub, Some(&cfg_path), &active_file),
+            resolve_context_at_dir("", Some("envctx"), &work_sub, Some(&cfg_path), &active_file)
+                .expect("resolve env"),
             "envctx"
         );
         // 3. longest directory prefix wins
         assert_eq!(
-            resolve_context_at_dir("", None, &work_sub, Some(&cfg_path), &active_file),
+            resolve_context_at_dir("", None, &work_sub, Some(&cfg_path), &active_file)
+                .expect("resolve work-sub"),
             "work-sub"
         );
         assert_eq!(
-            resolve_context_at_dir("", None, &work_root, Some(&cfg_path), &active_file),
+            resolve_context_at_dir("", None, &work_root, Some(&cfg_path), &active_file)
+                .expect("resolve work"),
             "work"
         );
         // 4. active-context file beats default_context
         let other = dir.path().join("other");
         std::fs::create_dir_all(&other).expect("mkdir other");
         assert_eq!(
-            resolve_context_at_dir("", None, &other, Some(&cfg_path), &active_file),
+            resolve_context_at_dir("", None, &other, Some(&cfg_path), &active_file)
+                .expect("resolve active"),
             "personal"
         );
         // 5. default_context when active file missing
         let missing_active = dir.path().join("no-active");
         assert_eq!(
-            resolve_context_at_dir("", None, &other, Some(&cfg_path), &missing_active),
+            resolve_context_at_dir("", None, &other, Some(&cfg_path), &missing_active)
+                .expect("resolve default"),
             "fallback"
         );
         // 6. implicit "default" when neither config nor active file exists
         assert_eq!(
-            resolve_context_at_dir("", None, &other, None, &missing_active),
+            resolve_context_at_dir("", None, &other, None, &missing_active)
+                .expect("resolve implicit"),
             "default"
         );
     }
@@ -626,6 +635,67 @@ directories = ["{}"]
             )
             .expect_err("symlink refused");
             assert_eq!(err.reason, "SW_CONFIG_VALIDATION_FAILED");
+        }
+    }
+
+    #[test]
+    fn resolve_context_at_dir_fails_closed_on_bad_bindings() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = root.path().join("home");
+        let project = home.join("work").join("repo");
+        let nested = project.join("src");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        let cfg_path = home.join("config.toml");
+        std::fs::write(&cfg_path, "[contexts.work]\n").expect("write config");
+        let active = home.join("active-context");
+        let resolve = |cwd: &Path| {
+            resolve_context_at_dir("", None, cwd, Some(&cfg_path), &active)
+        };
+
+        // Undefined context in project binding.
+        let dot_dir = project.join(".somewhere");
+        std::fs::create_dir_all(&dot_dir).expect("mkdir .somewhere");
+        std::fs::write(dot_dir.join("context"), "missing\n").expect("write context");
+        let err = resolve(&nested).expect_err("undefined context refused");
+        assert_eq!(err.code, "SW_CONFIG_VALIDATION_FAILED");
+
+        // Invalid context name in project binding.
+        std::fs::write(dot_dir.join("context"), "Bad/Name\n").expect("write bad context");
+        let err = resolve(&nested).expect_err("invalid context refused");
+        assert_eq!(err.code, "SW_CONFIG_VALIDATION_FAILED");
+
+        // Malformed somewhere.toml.
+        std::fs::remove_file(dot_dir.join("context")).expect("remove context");
+        std::fs::write(project.join("somewhere.toml"), "context = [\n").expect("write malformed");
+        let err = resolve(&nested).expect_err("malformed manifest refused");
+        assert_eq!(err.code, "SW_CONFIG_VALIDATION_FAILED");
+        std::fs::remove_file(project.join("somewhere.toml")).expect("remove malformed");
+
+        #[cfg(unix)]
+        {
+            // Symlinked .somewhere/context.
+            let target = root.path().join("target-context");
+            std::fs::write(&target, "work\n").expect("write target");
+            std::os::unix::fs::symlink(&target, dot_dir.join("context")).expect("symlink context");
+            let err = resolve(&nested).expect_err("symlink context refused");
+            assert_eq!(err.code, "SW_CONFIG_VALIDATION_FAILED");
+            std::fs::remove_file(dot_dir.join("context")).expect("remove symlink");
+
+            // Symlinked somewhere.toml.
+            std::os::unix::fs::symlink(&target, project.join("somewhere.toml"))
+                .expect("symlink manifest");
+            let err = resolve(&nested).expect_err("symlink manifest refused");
+            assert_eq!(err.code, "SW_CONFIG_VALIDATION_FAILED");
+            std::fs::remove_file(project.join("somewhere.toml")).expect("remove symlink");
+
+            // Symlinked .somewhere directory.
+            let real_dot = root.path().join("real-dot");
+            std::fs::create_dir_all(&real_dot).expect("mkdir real dot");
+            std::fs::write(real_dot.join("context"), "work\n").expect("write real context");
+            std::fs::remove_dir_all(&dot_dir).expect("remove dot dir");
+            std::os::unix::fs::symlink(&real_dot, &dot_dir).expect("symlink dot dir");
+            let err = resolve(&nested).expect_err("symlink dot dir refused");
+            assert_eq!(err.code, "SW_CONFIG_VALIDATION_FAILED");
         }
     }
 

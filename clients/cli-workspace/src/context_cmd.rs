@@ -10,7 +10,9 @@ use sw_client_cli_core::config::{
     clear_active_context, edit, global_path, read_active_context, valid_context_name,
     write_active_context,
 };
-use sw_client_cli_core::context::{CliCtx, canonical_dir, resolve_context_at_dir};
+use sw_client_cli_core::context::{
+    CliCtx, canonical_dir, config_error_to_cli, resolve_context_at_dir,
+};
 use sw_client_cli_core::error::{CliError, CliResult};
 use sw_client_cli_core::table::HumanTable;
 
@@ -146,22 +148,40 @@ fn resolve_config_paths(ctx: &CliCtx<'_>) -> CliResult<(PathBuf, PathBuf)> {
     Ok((cfg, dir))
 }
 
-fn read_raw_config_doc(config_path: &Path) -> Value {
-    let Ok(text) = std::fs::read_to_string(config_path) else {
-        return json!({});
+fn read_raw_config_doc(config_path: &Path) -> CliResult<Value> {
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Value::Object(serde_json::Map::new()));
+        }
+        Err(e) => {
+            return Err(CliError::new(
+                "SW_CONFIG_READ_FAILED",
+                format!("cannot read configuration {}: {e}", config_path.display()),
+            ));
+        }
     };
     let ext = config_path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
-        Some("json") => serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({})),
-        _ => sw_client_cli_core::config::parse_document_value(config_path, &text)
-            .unwrap_or_else(|_| json!({})),
+        Some("json") => serde_json::from_str::<Value>(&text).map_err(|e| {
+            CliError::new(
+                "SW_CONFIG_INVALID",
+                format!("cannot parse JSON configuration {}: {e}", config_path.display()),
+            )
+        }),
+        _ => sw_client_cli_core::config::parse_document_value(config_path, &text),
     }
 }
 
-fn active_name(ctx: &CliCtx<'_>, config_path: &Path, config_dir: &Path, cwd: &Path) -> String {
+fn active_name(
+    ctx: &CliCtx<'_>,
+    config_path: &Path,
+    config_dir: &Path,
+    cwd: &Path,
+) -> CliResult<String> {
     let active_file = config_dir.join(sw_client_cli_core::config::ACTIVE_CONTEXT_FILE);
     let env_ctx = std::env::var("SOMEWHERE_CONTEXT").ok();
     resolve_context_at_dir(
@@ -179,8 +199,8 @@ fn run_list(
     config_dir: &Path,
     cwd: &Path,
 ) -> CliResult<()> {
-    let doc = read_raw_config_doc(config_path);
-    let active = active_name(ctx, config_path, config_dir, cwd);
+    let doc = read_raw_config_doc(config_path)?;
+    let active = active_name(ctx, config_path, config_dir, cwd)?;
     let default_ctx = doc
         .get("default_context")
         .and_then(Value::as_str)
@@ -288,16 +308,11 @@ fn run_show(
         cwd,
         Some(config_path),
         &active_file,
-    );
-    let active = binding
-        .as_ref()
-        .map(|resolved| resolved.name.clone())
-        .unwrap_or_else(|_| active_name(ctx, config_path, config_dir, cwd));
-    let source = binding
-        .as_ref()
-        .map(|resolved| resolved.source.as_str())
-        .unwrap_or("default");
-    let doc = read_raw_config_doc(config_path);
+    )
+    .map_err(config_error_to_cli)?;
+    let active = binding.name.clone();
+    let source = binding.source.as_str();
+    let doc = read_raw_config_doc(config_path)?;
     let cfg_obj = doc
         .get("contexts")
         .and_then(Value::as_object)
@@ -324,7 +339,7 @@ fn run_current(
     config_dir: &Path,
     cwd: &Path,
 ) -> CliResult<()> {
-    let active = active_name(ctx, config_path, config_dir, cwd);
+    let active = active_name(ctx, config_path, config_dir, cwd)?;
     let payload = json!({ "context": active });
     emit_structured_or(ctx, &payload, |ctx| writeln_out(ctx, &active))
 }
@@ -354,7 +369,7 @@ fn run_use(
             format!("invalid context name {name:?} (must match ^[a-z][a-z0-9-]{{0,62}}$)"),
         ));
     }
-    let doc = read_raw_config_doc(config_path);
+    let doc = read_raw_config_doc(config_path)?;
     if let Some(contexts) = doc.get("contexts").and_then(Value::as_object)
         && !contexts.is_empty()
         && !contexts.contains_key(name)

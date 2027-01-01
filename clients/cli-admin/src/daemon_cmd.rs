@@ -192,7 +192,7 @@ fn submit_peer_write(
         .map_err(|e| CliError::new("SW_INTENT_ARGUMENTS", e.to_string()))?;
     let opts = FollowOptions {
         non_interactive: ctx.opts.non_interactive,
-        quiet: ctx.opts.quiet,
+        quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
         timeout: None,
         poll_interval_ms: 50,
     };

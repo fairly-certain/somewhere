@@ -156,7 +156,12 @@ fn exec_cp_and_url_emit_strict_schema_valid_payloads() {
     let cp_args = &submitted[1]["arguments"];
     assert_eq!(cp_args["machine"], "docker/dev-1");
     assert_eq!(cp_args["direction"], "upload");
-    assert_eq!(cp_args["local_path"], "./app.tgz");
+    let local_path = cp_args["local_path"].as_str().expect("local_path");
+    assert!(
+        std::path::Path::new(local_path).is_absolute(),
+        "relative local path must be resolved: {local_path}"
+    );
+    assert!(local_path.ends_with("/app.tgz"));
     assert_eq!(cp_args["remote_path"], "/tmp/app.tgz");
     assert_eq!(cp_args["mode"], 0o644);
     assert_eq!(cp_args["network_scope"], "local_only");
@@ -536,3 +541,71 @@ fn service_restart_emits_stop_then_ensure() {
 
 #[path = "ops_tests/resolve_tests.rs"]
 mod resolve_tests;
+
+#[test]
+fn exec_nonzero_exit_in_json_mode_prints_document_and_exits_with_status() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exec_schema: Value = serde_json::from_str(
+        r#"{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "sw:machine.exec.v1/in",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["machine", "argv"],
+            "properties": {
+                "machine": { "type": "string" },
+                "instance": { "type": "string" },
+                "argv": { "type": "array" },
+                "dir": { "type": "string" },
+                "timeout_seconds": { "type": "integer" }
+            }
+        }"#,
+    )
+    .expect("schema");
+    let machines: Value = serde_json::from_str(
+        r#"[{
+            "current": {
+                "machine": "docker/dev-1",
+                "provider_instance": "docker",
+                "observed": "running",
+                "resource": { "id": "res_1", "generation": 3 },
+                "fleet": { "name": "dev-1", "provider": "docker", "state": "running" }
+            },
+            "owner": "local"
+        }]"#,
+    )
+    .expect("machines");
+    let result: Value =
+        serde_json::from_str(r#"{"status": 7, "stdout": "partial\n", "stderr": "boom\n"}"#)
+            .expect("result");
+    let mock = SchemaMockDaemon::start_with_exec_result(
+        dir.path(),
+        &[(sw_names::MACHINE_EXEC_V1, exec_schema)],
+        machines,
+        Some(result),
+    );
+    let mut stdin = std::io::empty();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ctx = CliCtx {
+        opts: GlobalOptions {
+            format: Format::Json,
+            output: "json".to_owned(),
+            ..GlobalOptions::default()
+        },
+        daemon: mock.paths.clone(),
+        runner: Arc::new(ExecRunner),
+        io: CliIo::new(&mut stdin, &mut stdout, &mut stderr),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let err = cmd_exec(
+        &mut ctx,
+        &exec_command().get_matches_from(["exec", "docker/dev-1", "--", "false"]),
+    )
+    .expect_err("non-zero command must fail");
+    assert_eq!(err.code, "SW_EXEC_FAILED");
+    assert_eq!(err.status, 7);
+    let doc: Value = serde_json::from_slice(&stdout).expect("valid json document on stdout");
+    assert_eq!(doc["result"]["status"], 7);
+    mock.stop();
+}

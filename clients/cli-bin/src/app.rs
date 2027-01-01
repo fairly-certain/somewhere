@@ -183,13 +183,25 @@ pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> 
             .unwrap_or_else(|| build_root_command(&deps.binary_name, Vec::new()));
         (cmd, BTreeMap::new(), None)
     } else {
-        let startup_ctx = resolve_startup_context(
+        let startup_ctx = match resolve_startup_context(
             pre.context.as_deref(),
             deps.env_context.as_deref(),
             pre.config.as_deref(),
             deps.home_dir.as_deref(),
             &deps.cwd,
-        );
+        ) {
+            Ok(ctx) => ctx,
+            Err(_) if is_context_recovery_command(&rewritten) => "default".to_owned(),
+            Err(cli_err) => {
+                let mut tracker = TrackingWriter::new(io.stdout);
+                return emit_error(
+                    &mut tracker,
+                    io.stderr,
+                    pre.requested_structured_format(),
+                    &cli_err,
+                );
+            }
+        };
         deps.daemon.context_name = startup_ctx.clone();
         if let Some(explicit) = pre.context.as_deref().filter(|s| !s.trim().is_empty()) {
             deps.daemon.explicit_context = Some(explicit.trim().to_owned());
@@ -264,13 +276,24 @@ pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> 
     {
         prev.to_owned()
     } else {
-        resolve_startup_context(
+        match resolve_startup_context(
             context_flag.as_deref(),
             deps.env_context.as_deref(),
             config_path.as_deref(),
             deps.home_dir.as_deref(),
             &deps.cwd,
-        )
+        ) {
+            Ok(ctx) => ctx,
+            Err(_) if is_context_recovery_command(&rewritten) => "default".to_owned(),
+            Err(cli_err) => {
+                let structured = matches!(
+                    format,
+                    Format::Json | Format::Yaml | Format::Jsonl
+                )
+                .then_some(format);
+                return emit_error(&mut tracker, stderr, structured, &cli_err);
+            }
+        }
     };
     deps.daemon.context_name = final_ctx.clone();
     deps.daemon.explicit_context = context_flag.clone();
@@ -354,6 +377,43 @@ pub(crate) fn run_app(mut deps: AppDeps, raw_args: &[String], io: CliIo<'_>) -> 
             emit_error(&mut tracker, stderr, structured, &cli_err)
         }
     }
+}
+
+/// Returns true for `sw context` subcommands that must still run when startup context
+/// resolution fails, so users can recover from a broken persisted active-context.
+fn is_context_recovery_command(args: &[String]) -> bool {
+    let mut i = 0;
+    let mut saw_context = false;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if s == "--" {
+            return false;
+        }
+        if matches!(
+            s,
+            "--config" | "--context" | "--backend" | "--output" | "-o"
+        ) {
+            if args.get(i + 1).is_none_or(|v| v.starts_with('-')) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if s.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if !saw_context {
+            if s != "context" {
+                return false;
+            }
+            saw_context = true;
+        } else {
+            return matches!(s, "clear" | "use" | "remove");
+        }
+        i += 1;
+    }
+    false
 }
 
 fn dispatch_root(

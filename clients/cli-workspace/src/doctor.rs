@@ -352,19 +352,37 @@ fn assess_kvm_dri(
         message: kvm_message,
         fix: kvm_fix,
     });
+    let (kvm_group_level, kvm_group_message, kvm_group_fix) = if in_kvm_group {
+        (
+            "ok",
+            "user is in the kvm group".to_owned(),
+            None,
+        )
+    } else if kvm_access == DeviceAccess::ReadWrite {
+        (
+            "ok",
+            format!(
+                "user is not in the kvm group, but {} is readable and writable (for example via POSIX ACL)",
+                kvm_path.display()
+            ),
+            None,
+        )
+    } else {
+        (
+            "warn",
+            "user is not in the kvm group".to_owned(),
+            Some(
+                "Add your user to the kvm group (`sudo usermod -aG kvm $USER`) and sign in again"
+                    .to_owned(),
+            ),
+        )
+    };
     checks.push(DoctorCheck {
         subject: "host".to_owned(),
         name: "kvm group".to_owned(),
-        level: if in_kvm_group { "ok" } else { "warn" }.to_owned(),
-        message: if in_kvm_group {
-            "user is in the kvm group".to_owned()
-        } else {
-            "user is not in the kvm group".to_owned()
-        },
-        fix: (!in_kvm_group).then(|| {
-            "Add your user to the kvm group (`sudo usermod -aG kvm $USER`) and sign in again"
-                .to_owned()
-        }),
+        level: kvm_group_level.to_owned(),
+        message: kvm_group_message,
+        fix: kvm_group_fix,
     });
 
     let accessible: Vec<String> = render_nodes
@@ -653,6 +671,25 @@ mod tests {
         );
         assert!(checks.iter().all(|c| c.level == "ok" && c.fix.is_none()));
         assert!(checks.iter().any(|c| c.name == "dri" && c.message.contains("renderD128")));
+    }
+
+    #[test]
+    fn kvm_group_is_ok_when_device_accessible_via_acl_without_group() {
+        let render = vec![(PathBuf::from("/dev/dri/renderD128"), DeviceAccess::ReadWrite)];
+        let groups = vec!["render".to_owned()];
+        let checks = assess_kvm_dri(
+            Path::new("/dev/kvm"),
+            DeviceAccess::ReadWrite,
+            &render,
+            &groups,
+        );
+        let kvm_group = checks
+            .iter()
+            .find(|c| c.name == "kvm group")
+            .expect("kvm group check");
+        assert_eq!(kvm_group.level, "ok");
+        assert!(kvm_group.message.contains("POSIX ACL"));
+        assert!(kvm_group.fix.is_none());
     }
 
     #[test]

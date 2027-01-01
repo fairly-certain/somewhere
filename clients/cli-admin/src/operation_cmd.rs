@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::daemon::{FollowOptions, refusal_to_cli};
 use sw_client_cli_core::error::{CliError, CliResult};
-use sw_client_cli_core::output::encode;
+use sw_client_cli_core::output::{Format, encode};
 use sw_client_cli_core::table::HumanTable;
 
 use crate::helpers::{
@@ -175,7 +175,7 @@ pub(crate) fn dispatch_operation(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> 
             let cancel = std::sync::Arc::clone(&ctx.cancel);
             let opts = FollowOptions {
                 non_interactive: ctx.opts.non_interactive,
-                quiet: ctx.opts.quiet,
+                quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
                 timeout: None,
                 poll_interval_ms: 50,
             };
@@ -195,7 +195,7 @@ pub(crate) fn dispatch_operation(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> 
                 let cancel = std::sync::Arc::clone(&ctx.cancel);
                 let opts = FollowOptions {
                     non_interactive: ctx.opts.non_interactive,
-                    quiet: ctx.opts.quiet,
+                    quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
                     timeout: None,
                     poll_interval_ms: 50,
                 };
@@ -239,7 +239,7 @@ pub(crate) fn dispatch_operation(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> 
                     let cancel = std::sync::Arc::clone(&ctx.cancel);
                     let opts = FollowOptions {
                         non_interactive: ctx.opts.non_interactive,
-                        quiet: ctx.opts.quiet,
+                        quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
                         timeout: None,
                         poll_interval_ms: 50,
                     };

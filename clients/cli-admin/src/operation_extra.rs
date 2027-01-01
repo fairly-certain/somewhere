@@ -117,7 +117,7 @@ pub(crate) fn dispatch_answer(ctx: &mut CliCtx<'_>, sub: &ArgMatches) -> CliResu
         let cancel = std::sync::Arc::clone(&ctx.cancel);
         let opts = FollowOptions {
             non_interactive: ctx.opts.non_interactive,
-            quiet: ctx.opts.quiet,
+            quiet: ctx.opts.quiet || ctx.opts.format != Format::Table,
             timeout: None,
             poll_interval_ms: 50,
         };
