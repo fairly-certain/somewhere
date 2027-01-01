@@ -24,7 +24,7 @@
 //! [`STOP_GRACE`] and kills its group, then removes its directory.
 //!
 //! An invocation takes one of the module's places ([`Limit`]: the manifest's
-//! `limits.in_flight`), waiting in arrival order up to its deadline behind at most four
+//! `limits.in_flight`), waiting in arrival order up to its deadline behind at most sixteen
 //! times as many callers, or fails `SW_EXTENSION_BUSY` with nothing run; it is bounded by the manifest's timeout in
 //! wall-clock time, past which it fails `SW_EXTENSION_TIMEOUT` and the process is asked to
 //! cancel when the manifest allows a cancel during the effect. An ask from the process

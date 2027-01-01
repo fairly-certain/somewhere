@@ -159,6 +159,37 @@ struct HttpForwardState {
     pool: mpsc::UnboundedSender<BoxFuture<'static, ()>>,
 }
 
+fn strip_query_param(url: &str, key: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.to_owned();
+    };
+    if parsed.query().is_none() {
+        return url.to_owned();
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let kept: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(k, _)| k != key)
+        .cloned()
+        .collect();
+    if kept.len() == pairs.len() {
+        return url.to_owned();
+    }
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut query = parsed.query_pairs_mut();
+        query.clear();
+        for (k, v) in kept {
+            query.append_pair(&k, &v);
+        }
+    }
+    parsed.into()
+}
+
 fn build_target_url(upstream_url: &str, uri: &hyper::Uri) -> String {
     let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let Ok(mut url) = reqwest::Url::parse(upstream_url) else {
@@ -260,6 +291,11 @@ async fn proxy_http_request(
     state: HttpForwardState,
 ) -> Result<Response<ForwardBody>, Infallible> {
     let target_url = build_target_url(&state.upstream.url, req.uri());
+    let target_url = if state.cookie_header.is_some() {
+        strip_query_param(&target_url, "_generation")
+    } else {
+        target_url
+    };
     let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
         Ok(m) => m,
         Err(_) => {
@@ -459,7 +495,7 @@ impl PortForwarder for TcpForwarder {
                 .unwrap_or(spec.listen_port);
 
             let (pool_tx, mut pool_rx) = mpsc::unbounded_channel::<BoxFuture<'static, ()>>();
-            let http_state = if let (None, Some(upstream)) = (&peer, spec.upstream_http) {
+            let http_state = if let (None, Some(mut upstream)) = (&peer, spec.upstream_http) {
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(Duration::from_secs(10))
@@ -489,6 +525,9 @@ impl PortForwarder for TcpForwarder {
                     }
                     _ => None,
                 };
+                if cookie.is_some() {
+                    upstream.url = strip_query_param(&upstream.url, "_generation");
+                }
                 Some(HttpForwardState {
                     client,
                     upgrade_client,
@@ -991,6 +1030,143 @@ mod tests {
         let report = report.expect("forward report");
         assert_eq!(report.connections, 2);
         assert!(!report.target_host.contains("ws-test-value"));
+    }
+
+    #[tokio::test]
+    async fn cookie_exchange_strips_generation_query_to_avoid_boat_redirect_loop() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let upstream_server = async move {
+            for _ in 0..2 {
+                let (stream, _) = upstream_listener.accept().await.unwrap();
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let query = req.uri().query().unwrap_or("");
+                    if query.contains("_token=secret") {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header("Location", "/")
+                                .header("Set-Cookie", "_port_auth=MQ.test; Path=/; HttpOnly")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+                    if query.contains("_generation=") {
+                        return Ok(Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header("Location", "/")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap());
+                    }
+                    let cookie = req
+                        .headers()
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if req.uri().path() == "/" && cookie.contains("_port_auth=MQ.test") {
+                        return Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(b"boat-forward-ok")))
+                            .unwrap());
+                    }
+                    Ok(Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap())
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        };
+
+        let clock: Arc<dyn Clock> = Arc::new(sw_compute::SystemClock);
+        let forwarder = TcpForwarder::new(clock.clone());
+        let base = format!("http://127.0.0.1:{upstream_port}");
+        let forward = forwarder.forward(
+            "op_01J00000000000000000000009".parse().unwrap(),
+            ForwardSpec {
+                listen_host: "127.0.0.1".into(),
+                listen_port,
+                target_host: base.clone(),
+                target_port: 30000,
+                duration: Some(jiff::SignedDuration::from_millis(500)),
+                simulator: None,
+                peer: None,
+                upstream_http: Some(UpstreamHttp {
+                    url: format!("{base}?_generation=1"),
+                    headers: BTreeMap::new(),
+                    cookie_exchange_url: Some(format!("{base}/?_token=secret&_generation=1")),
+                }),
+            },
+        );
+
+        let client = async move {
+            let http = reqwest::Client::new();
+            let resp = {
+                let mut last_err = None;
+                let mut connected = None;
+                for attempt in 0..30 {
+                    match http
+                        .get(format!("http://127.0.0.1:{listen_port}/?_generation=2"))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => {
+                            connected = Some(r);
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt + 1 < 30 {
+                                clock.sleep(jiff::SignedDuration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                }
+                connected.unwrap_or_else(|| {
+                    panic!("client did not connect to forward listener: {last_err:?}")
+                })
+            };
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.text().await.unwrap(), "boat-forward-ok");
+        };
+
+        let (report, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(forward, upstream_server, client)
+        })
+        .await
+        .expect("cookie exchange forward test timed out");
+        let report = report.expect("forward report");
+        assert_eq!(report.connections, 1);
+    }
+
+    #[test]
+    fn strip_query_param_matches_percent_encoded_keys() {
+        assert_eq!(
+            strip_query_param(
+                "http://127.0.0.1:30000/?%5Fgeneration=1&foo=bar",
+                "_generation"
+            ),
+            "http://127.0.0.1:30000/?foo=bar"
+        );
+        assert_eq!(
+            strip_query_param("http://127.0.0.1:30000/?%5Fgeneration=1", "_generation"),
+            "http://127.0.0.1:30000/"
+        );
+        assert_eq!(
+            strip_query_param(
+                "http://127.0.0.1:30000/?_generation=2&foo=bar",
+                "_generation"
+            ),
+            "http://127.0.0.1:30000/?foo=bar"
+        );
     }
 
     #[test]

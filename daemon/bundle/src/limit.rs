@@ -14,7 +14,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 /// never waits behind the effects it recovers.
 pub const LOOKUP_PLACES: usize = 2;
 /// How many callers may wait for a place, as a multiple of the places.
-pub const WAITING_PER_PLACE: usize = 4;
+pub const WAITING_PER_PLACE: usize = 16;
 /// The longest a read waits for a place.
 pub const READ_WAIT: Duration = Duration::from_secs(30);
 
@@ -458,13 +458,14 @@ mod tests {
         let _a = limit.place(Calls::Verb, soon(100)).await.expect("a place");
         let _b = limit.place(Calls::Verb, soon(100)).await.expect("a place");
         let mut waiting = Vec::new();
-        for _ in 0..8 {
+        let waiters = 2 * WAITING_PER_PLACE;
+        for _ in 0..waiters {
             let limit = limit.clone();
             waiting.push(tokio::spawn(async move {
                 limit.place(Calls::Verb, soon(2_000)).await.map(drop)
             }));
         }
-        queued(&limit, 8).await;
+        queued(&limit, waiters).await;
         // The refusal is at once: the call answers at its first poll, with nothing awaited.
         let mut refusal = std::pin::pin!(limit.place(Calls::Verb, soon(2_000)));
         let polled = refusal
@@ -477,7 +478,7 @@ mod tests {
             answer.expect_err("busy"),
             Busy::Full {
                 places: 2,
-                waiting: 8
+                waiting: waiters
             }
         );
         // Lookups have their own places, free while every verb's are taken.
