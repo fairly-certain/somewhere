@@ -686,10 +686,12 @@ fn the_conformance_suite_passes_over_command_fakes() {
         instance.faults = Some(faults.clone());
         Ok(instance)
     });
+    let home = tempfile::tempdir().expect("temp home");
     let mut harness = Harness::new(InstanceId::new("local").expect("an ID"), clock.clone());
     harness.configuration = json!({
         "image": "local/somewhere-dev-base:2026-10-15",
         "reserved": ["base"],
+        "home": home.path(),
     });
     harness.seeded = Some("int-0004".into());
     harness.no_partial = Some(

@@ -581,8 +581,15 @@ impl PortForwarder for TcpForwarder {
                                             .serve_connection(io, service)
                                             .with_upgrades()
                                             .await;
-                                    } else if let Ok(mut outbound) = TcpStream::connect(&target).await {
-                                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                                    } else {
+                                        match TcpStream::connect(&target).await {
+                                            Ok(mut outbound) => {
+                                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(%target, %err, "tcp forward outbound connect failed");
+                                            }
+                                        }
                                     }
                                 }));
                             }

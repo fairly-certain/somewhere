@@ -8,9 +8,13 @@
 //! - **Delete.** Deletes a stopped or broken machine (`container machine delete <name>`) and
 //!   clears any stray runtime helpers.
 //! - **Reconcile.** Reads `container machine ls --format json`: a create completes once the
-//!   machine is listed; a delete completes once the machine at the requested Generation is gone.
+//!   machine is listed and the recorded attempt (persisted under `home` when configured,
+//!   otherwise in memory) matches; otherwise it returns `Unknown`. A delete completes once the
+//!   machine at the requested Generation is gone.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use serde_json::json;
 use sw_compute::{
@@ -18,12 +22,82 @@ use sw_compute::{
     LookupContext, MachineState, OperationContext, Platform, ProviderError, ProviderRefusal,
     Resource, ResourceGeneration, ResourceId, Standing, Verb, reason,
 };
-use sw_kernel_types::{Disposition, EffectFuture};
+use sw_kernel_types::{Attempt, Disposition, EffectFuture};
 
 use crate::instance::{Apple, before, refuse};
 use crate::seeds;
 
 const ID_PREFIX: &str = "res_apple_";
+const MAX_CREATE_ATTEMPT_BYTES: u64 = 256;
+const CREATE_ATTEMPTS_REL_COMPONENTS: &[&str] = &[
+    "Library",
+    "Application Support",
+    "com.apple.container",
+    "plugin-state",
+    "machine-apiserver",
+    "forge-create-attempts",
+];
+
+fn attempt_token(attempt: &Attempt) -> String {
+    format!("{}:{}", attempt.operation, attempt.restart.get())
+}
+
+fn create_attempt_key(attempt: &Attempt, action: &Action) -> String {
+    format!("{}:{action}", attempt_token(attempt))
+}
+
+fn create_attempts_path(home: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name == "." || name.contains(['/', '\\', '\0']) || name.contains("..") {
+        return Err(format!("invalid machine name for create attempt: {name:?}"));
+    }
+    let mut cur = home.to_path_buf();
+    for component in CREATE_ATTEMPTS_REL_COMPONENTS {
+        cur.push(component);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlink parent directory {}",
+                    cur.display()
+                ));
+            }
+            Ok(m) if !m.file_type().is_dir() => {
+                return Err(format!(
+                    "refusing non-directory parent path {}",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat create attempts parent {}: {e}", cur.display())),
+        }
+    }
+    Ok(cur.join(format!("{name}.attempt")))
+}
+
+fn read_failed(message: String) -> ProviderError {
+    ProviderError::Failed {
+        reason: reason::SW_PROVIDER_READ_FAILED,
+        message,
+    }
+}
+
+fn read_create_attempt(home: &Path, name: &str) -> Result<Option<String>, String> {
+    let path = create_attempts_path(home, name)?;
+    let Some(bytes) = sw_store::durable::read_bounded_nofollow(&path, MAX_CREATE_ATTEMPT_BYTES)
+        .map_err(|e| format!("read create attempt {}: {e}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|e| format!("parse create attempt {}: {e}", path.display()))
+}
+
+fn write_create_attempt(home: &Path, name: &str, token: &str) -> Result<(), String> {
+    let path = create_attempts_path(home, name)?;
+    sw_store::durable::replace_private(&path, token.as_bytes())
+        .map_err(|e| format!("write create attempt {}: {e}", path.display()))
+}
 
 fn named(key: &AttemptKey) -> String {
     format!("machine-{}", &key.as_str()[..12])
@@ -53,6 +127,78 @@ fn gone(name: &str, id: &ResourceId, generation: ResourceGeneration) -> Resource
 }
 
 impl Apple {
+    fn record_create_attempt(&self, name: &str, attempt: &Attempt) -> Result<(), ProviderError> {
+        let Some(home) = self.home.as_deref() else {
+            return Ok(());
+        };
+        let token = attempt_token(attempt);
+        let _guard = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        write_create_attempt(home, name, &token).map_err(read_failed)
+    }
+
+    fn rollback_create_attempt(&self, name: &str, key: Option<&str>) {
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        match key {
+            Some(k) => {
+                asked.remove(k);
+            }
+            None => {
+                let suffix = format!(":{}", Action::CREATE);
+                asked.retain(|k, v| !(v == name && k.ends_with(&suffix)));
+            }
+        }
+        let Some(home) = self.home.as_deref() else {
+            return;
+        };
+        match create_attempts_path(home, name) {
+            Ok(path) => {
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(machine = %name, %err, "failed to remove apple create attempt marker");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(machine = %name, %err, "failed to remove apple create attempt marker");
+            }
+        }
+    }
+
+    fn create_attempt_matches(
+        &self,
+        name: &str,
+        key: &str,
+        attempt: &Attempt,
+    ) -> Result<bool, ProviderError> {
+        if let Some(home) = self.home.as_deref() {
+            let expected = attempt_token(attempt);
+            let _guard = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            return Ok(
+                read_create_attempt(home, name)
+                    .map_err(read_failed)?
+                    .as_deref()
+                    == Some(expected.as_str()),
+            );
+        }
+        Ok(self.asked(key).as_deref() == Some(name))
+    }
+
+    fn create_error(
+        &self,
+        op: &OperationContext,
+        action: &Action,
+        name: &str,
+        key: &str,
+        e: crate::tools::ToolError,
+    ) -> ProviderError {
+        if e.ambiguous() {
+            Self::unknown(op, action, e)
+        } else {
+            self.rollback_create_attempt(name, Some(key));
+            refuse(action, reason::SW_PROVIDER_FAILED, name, e.to_string())
+        }
+    }
+
     fn plan_allocation(&self, request: AllocationRequest) -> Result<AllocationPlan, ProviderError> {
         match &request {
             AllocationRequest::Create { name, spec, .. } => {
@@ -169,7 +315,7 @@ impl Apple {
         match plan.request {
             AllocationRequest::Create { name, spec, .. } => {
                 let name = name.unwrap_or_else(|| named(&op.key));
-                let key = Self::key(op, &action);
+                let key = create_attempt_key(&op.attempt, &action);
                 if let Some(prior) = self.asked(&key)
                     && prior != name
                 {
@@ -177,7 +323,10 @@ impl Apple {
                         &action,
                         reason::SW_PROVIDER_KEY_CONFLICT,
                         &name,
-                        format!("attempt {} already allocated {prior}", op.attempt.operation),
+                        format!(
+                            "attempt {} already allocated {prior}",
+                            attempt_token(&op.attempt)
+                        ),
                     ));
                 }
                 let existing = self
@@ -185,7 +334,7 @@ impl Apple {
                     .await
                     .map_err(|e| before(&action, e))?;
                 if let Some(found) = existing {
-                    if self.asked(&key).as_deref() == Some(name.as_str()) {
+                    if self.create_attempt_matches(&name, &key, &op.attempt)? {
                         return Ok(AllocationReceipt {
                             action,
                             resource: self.resource(&found),
@@ -195,7 +344,6 @@ impl Apple {
                     }
                     Verb::Allocate.admit(&name, &Standing::Listed(found.state()))?;
                 }
-                self.remember(key, name.clone());
                 let cpus = spec.cpus.or(self.cpus);
                 let mut native = json!({"machine": name});
                 // Fresh Macs run PhasedSeed with default `source = "base"` before any base seed
@@ -210,11 +358,9 @@ impl Apple {
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound
                         )
                     });
-                let seed_source = if base_seed_fallback {
-                    None
-                } else {
-                    spec.source.as_deref()
-                };
+                let seed_source = (!base_seed_fallback)
+                    .then_some(spec.source.as_deref())
+                    .flatten();
                 if let Some(seed_name) = seed_source {
                     let Some(seeds_dir) = self.seeds_dir.as_deref() else {
                         return Err(ProviderRefusal::new(
@@ -239,15 +385,11 @@ impl Apple {
                         seeds::stored_seed(seeds_dir, seed_name, self.user.as_deref()).map_err(
                             |why| refuse(&action, reason::SW_PROVIDER_TARGET_ABSENT, &name, why),
                         )?;
+                    self.record_create_attempt(&name, &op.attempt)?;
+                    self.remember(key.clone(), name.clone());
                     seeds::copy_stored_seed(&self.tools, home, &seed, &disk, &name, cpus, deadline)
                         .await
-                        .map_err(|e| {
-                            if e.ambiguous() {
-                                Self::unknown(op, &action, e)
-                            } else {
-                                refuse(&action, reason::SW_PROVIDER_FAILED, &name, e.to_string())
-                            }
-                        })?;
+                        .map_err(|e| self.create_error(op, &action, &name, &key, e))?;
                     native["seed"] = json!(seed.seed);
                     native["seed_version"] = json!(seed.version);
                 } else {
@@ -260,18 +402,14 @@ impl Apple {
                         .resource(name.as_str())
                         .into());
                     };
+                    self.record_create_attempt(&name, &op.attempt)?;
+                    self.remember(key.clone(), name.clone());
                     // `container machine create` pulls uncached registry images natively on a
                     // fresh host, whereas `container image inspect` fails on a cold image cache.
                     self.tools
                         .create_machine(&name, image, cpus, deadline)
                         .await
-                        .map_err(|e| {
-                            if e.ambiguous() {
-                                Self::unknown(op, &action, e)
-                            } else {
-                                refuse(&action, reason::SW_PROVIDER_FAILED, &name, e.to_string())
-                            }
-                        })?;
+                        .map_err(|e| self.create_error(op, &action, &name, &key, e))?;
                     native["image"] = json!(image);
                     if base_seed_fallback {
                         native["seed_fallback"] = json!("base");
@@ -355,6 +493,7 @@ impl Apple {
                             refuse(&action, reason::SW_PROVIDER_FAILED, name, e.to_string())
                         }
                     })?;
+                self.rollback_create_attempt(name, None);
                 if let Ok(pids) = self.tools.helpers(name, None).await
                     && !pids.is_empty()
                 {
@@ -380,23 +519,38 @@ impl Apple {
         match request {
             AllocationRequest::Create { name, .. } => {
                 let name = name.clone().unwrap_or_else(|| named(&at.key));
+                let key = create_attempt_key(&at.attempt, &action);
                 let found = self
                     .find(&name, None)
                     .await
                     .map_err(|e| before(&action, e))?;
                 match found {
                     Some(machine) => {
-                        let native = json!({"machine": name, "state": machine.state().to_string(), "at": now});
-                        let receipt = AllocationReceipt {
-                            action,
-                            resource: self.resource(&machine),
-                            repeated: true,
-                            native: native.clone(),
-                        };
-                        Ok(Disposition::Completed {
-                            outcome: receipt.receipt(&self.id),
-                            observation: self.observation(native),
-                        })
+                        if self.create_attempt_matches(&name, &key, &at.attempt)? {
+                            let native = json!({"machine": name, "state": machine.state().to_string(), "at": now});
+                            let receipt = AllocationReceipt {
+                                action,
+                                resource: self.resource(&machine),
+                                repeated: true,
+                                native: native.clone(),
+                            };
+                            Ok(Disposition::Completed {
+                                outcome: receipt.receipt(&self.id),
+                                observation: self.observation(native),
+                            })
+                        } else {
+                            Ok(Disposition::Unknown {
+                                observation: self.observation(json!({
+                                    "machine": name,
+                                    "state": machine.state().to_string(),
+                                    "at": now,
+                                    "reason": format!(
+                                        "{} lists {name}, but attempt {} is not recorded as its creator",
+                                        self.id, attempt_token(&at.attempt)
+                                    ),
+                                })),
+                            })
+                        }
                     }
                     None => Ok(Disposition::absent_from_state(
                         self.observation(json!({"machine": name, "listed": false, "at": now})),
@@ -419,6 +573,7 @@ impl Apple {
                     .map_err(|e| before(&action, e))?;
                 match found {
                     None => {
+                        self.rollback_create_attempt(name, None);
                         let native = json!({"machine": name, "deleted": true, "at": now});
                         let receipt = AllocationReceipt {
                             action,
@@ -499,6 +654,7 @@ mod tests {
     struct FakeSeedRunner {
         home: PathBuf,
         image_cached: bool,
+        fail_create: Mutex<bool>,
         machines: Mutex<Vec<serde_json::Value>>,
         commands: Mutex<Vec<Vec<String>>>,
     }
@@ -512,6 +668,7 @@ mod tests {
             Arc::new(Self {
                 home,
                 image_cached,
+                fail_create: Mutex::new(false),
                 machines: Mutex::new(Vec::new()),
                 commands: Mutex::new(Vec::new()),
             })
@@ -576,6 +733,16 @@ mod tests {
                         ..,
                     ],
                 ) => {
+                    if *self.fail_create.lock().unwrap() {
+                        return Box::pin(async move {
+                            Ok(ProcessOutput {
+                                status: 1,
+                                stdout: Vec::new(),
+                                stderr: b"simulated create failure".to_vec(),
+                                truncated: 0,
+                            })
+                        });
+                    }
                     let image = *args.last().unwrap();
                     let dir = crate::seeds::machine_directory(&self.home, name).unwrap();
                     std::fs::create_dir_all(&dir).unwrap();
@@ -685,17 +852,21 @@ mod tests {
         }
     }
 
-    fn op(clock: &ManualClock, seed: u128) -> OperationContext {
+    fn op_with_restart(clock: &ManualClock, seed: u128, restart: u32) -> OperationContext {
         OperationContext::new(
             sw_kernel_types::faults::attempt(
                 OperationId::from_parts(clock.now(), seed),
-                RestartCount::ZERO,
+                RestartCount::new(restart),
                 1,
             ),
             DaemonIdentity::alone(DaemonId::from_parts(jiff::Timestamp::UNIX_EPOCH, 1)),
             CapabilityName::new("machine.create.v1").unwrap(),
             None,
         )
+    }
+
+    fn op(clock: &ManualClock, seed: u128) -> OperationContext {
+        op_with_restart(clock, seed, 0)
     }
 
     fn block<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -989,5 +1160,205 @@ mod tests {
         let err = block(provider.apply(&op(&clock, 14), plan))
             .expect_err("missing base without configured image");
         assert_eq!(err.reason(), reason::SW_PROVIDER_TARGET_ABSENT, "{err:?}");
+    }
+
+    #[test]
+    fn reconcile_create_requires_matching_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let runner = FakeSeedRunner::new(dir.path().to_path_buf());
+        let provider = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            None,
+            Some("ubuntu:24.04"),
+        );
+
+        let req = create_request("dup-1", None);
+        let plan = provider.plan(req.clone()).unwrap();
+        let create_op = op(&clock, 100);
+        let receipt = block(provider.apply(&create_op, plan)).unwrap();
+        assert_eq!(receipt.resource.name, "dup-1");
+
+        // Same attempt reconciles as Completed.
+        let same = block(provider.reconcile(&create_op.lookup(), &req)).unwrap();
+        let Disposition::Completed { outcome, .. } = same else {
+            panic!("expected Completed for matching attempt, got {same:?}");
+        };
+        assert_eq!(resource_of(&outcome).unwrap().name, "dup-1");
+
+        // Different attempt must NOT adopt the existing machine.
+        let other_op = op(&clock, 200);
+        let other = block(provider.reconcile(&other_op.lookup(), &req)).unwrap();
+        let Disposition::Unknown { observation } = other else {
+            panic!("expected Unknown for different attempt, got {other:?}");
+        };
+        assert_eq!(observation.native["machine"], json!("dup-1"));
+        assert_eq!(observation.native["state"], json!("stopped"));
+        assert!(
+            observation.native["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains(&attempt_token(&other_op.attempt))),
+            "expected reason mentioning attempt token, got {}",
+            observation.native
+        );
+
+        // Same OperationId with a different restart count must NOT adopt (persisted).
+        let restart_op = op_with_restart(&clock, 100, 1);
+        let restart_rec = block(provider.reconcile(&restart_op.lookup(), &req)).unwrap();
+        assert!(
+            matches!(restart_rec, Disposition::Unknown { .. }),
+            "expected Unknown for different restart count, got {restart_rec:?}"
+        );
+
+        // Restarted provider sharing `home` recovers the matching attempt.
+        let restarted = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            None,
+            Some("ubuntu:24.04"),
+        );
+        let recovered = block(restarted.reconcile(&create_op.lookup(), &req)).unwrap();
+        let Disposition::Completed { outcome, .. } = recovered else {
+            panic!("expected Completed after restart with shared home, got {recovered:?}");
+        };
+        assert_eq!(resource_of(&outcome).unwrap().name, "dup-1");
+
+        // Restarted provider sharing `home` still rejects a different attempt and different restart.
+        let restarted_other = block(restarted.reconcile(&other_op.lookup(), &req)).unwrap();
+        assert!(
+            matches!(restarted_other, Disposition::Unknown { .. }),
+            "expected Unknown for different attempt after restart, got {restarted_other:?}"
+        );
+        let restarted_restart = block(restarted.reconcile(&restart_op.lookup(), &req)).unwrap();
+        assert!(
+            matches!(restarted_restart, Disposition::Unknown { .. }),
+            "expected Unknown for different restart count after restart, got {restarted_restart:?}"
+        );
+
+        // In-memory mode (`home: None`) also rejects same OperationId with different restart count.
+        let mem_provider = Apple {
+            id: InstanceId::new("mac").unwrap(),
+            tools: Tools::new(
+                runner.clone(),
+                clock.clone(),
+                PathBuf::from("/usr/local/bin/container"),
+            ),
+            reserved: BTreeSet::from(["base".to_owned()]),
+            image: Some("ubuntu:24.04".into()),
+            cpus: Some(4),
+            max_memory_mib: Some(16384),
+            user: Some("example".into()),
+            home: None,
+            seeds_dir: None,
+            asked: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        };
+        let mem_req = create_request("mem-1", None);
+        let mem_op = op(&clock, 300);
+        let mem_plan = mem_provider.plan(mem_req.clone()).unwrap();
+        block(mem_provider.apply(&mem_op, mem_plan)).unwrap();
+        let mem_same = block(mem_provider.reconcile(&mem_op.lookup(), &mem_req)).unwrap();
+        assert!(
+            matches!(mem_same, Disposition::Completed { .. }),
+            "expected Completed for matching in-memory attempt, got {mem_same:?}"
+        );
+        let mem_restart_op = op_with_restart(&clock, 300, 1);
+        let mem_restart =
+            block(mem_provider.reconcile(&mem_restart_op.lookup(), &mem_req)).unwrap();
+        assert!(
+            matches!(mem_restart, Disposition::Unknown { .. }),
+            "expected Unknown for different restart count in memory, got {mem_restart:?}"
+        );
+
+        // Fresh provider without `home` or in-memory state returns Unknown.
+        let fresh_no_home = Apple {
+            id: InstanceId::new("mac").unwrap(),
+            tools: Tools::new(
+                runner.clone(),
+                clock.clone(),
+                PathBuf::from("/usr/local/bin/container"),
+            ),
+            reserved: BTreeSet::from(["base".to_owned()]),
+            image: Some("ubuntu:24.04".into()),
+            cpus: Some(4),
+            max_memory_mib: Some(16384),
+            user: Some("example".into()),
+            home: None,
+            seeds_dir: None,
+            asked: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        };
+        let without_state = block(fresh_no_home.reconcile(&create_op.lookup(), &req)).unwrap();
+        assert!(
+            matches!(without_state, Disposition::Unknown { .. }),
+            "expected Unknown when attempt is not recorded, got {without_state:?}"
+        );
+
+        // Failed create_machine clears its claim so an unrelated machine with the same name is NOT adopted.
+        let fail_req = create_request("fail-1", None);
+        let fail_op = op(&clock, 400);
+        *runner.fail_create.lock().unwrap() = true;
+        let fail_plan = provider.plan(fail_req.clone()).unwrap();
+        assert!(block(provider.apply(&fail_op, fail_plan)).is_err());
+        *runner.fail_create.lock().unwrap() = false;
+        assert!(
+            !create_attempts_path(dir.path(), "fail-1")
+                .unwrap()
+                .exists(),
+            "failed create must remove attempt marker file"
+        );
+        runner.machines.lock().unwrap().push(json!({
+            "id": "fail-1",
+            "status": "stopped",
+            "createdDate": "2026-11-21T11:00:00Z",
+            "memory": 8_589_934_592_u64
+        }));
+        let fail_rec = block(provider.reconcile(&fail_op.lookup(), &fail_req)).unwrap();
+        assert!(
+            matches!(fail_rec, Disposition::Unknown { .. }),
+            "expected Unknown for unrelated machine after failed create, got {fail_rec:?}"
+        );
+
+        // Delete reconciliation when absent clears the attempt claim.
+        let attempt_file = create_attempts_path(dir.path(), "dup-1").unwrap();
+        assert!(attempt_file.exists());
+        runner.machines.lock().unwrap().retain(|m| m["id"] != "dup-1");
+        let del_req = AllocationRequest::Delete {
+            id: receipt.resource.id.clone(),
+            generation: receipt.resource.generation,
+        };
+        let del_op = op(&clock, 500);
+        let del_rec = block(provider.reconcile(&del_op.lookup(), &del_req)).unwrap();
+        assert!(
+            matches!(del_rec, Disposition::Completed { .. }),
+            "expected Completed for absent delete reconcile, got {del_rec:?}"
+        );
+        assert!(
+            !attempt_file.exists(),
+            "delete reconciliation when absent must clear attempt marker file"
+        );
+    }
+
+    #[test]
+    fn create_attempts_path_rejects_bad_names_and_symlink_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in ["", ".", "..", "a/b", "a\\b", "foo..bar", "bad\0name"] {
+            assert!(
+                create_attempts_path(dir.path(), bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert!(create_attempts_path(dir.path(), "valid-1").is_ok());
+
+        // Symlinked intermediate directory inside `home` must be rejected.
+        let real = dir.path().join("real-target");
+        std::fs::create_dir_all(&real).unwrap();
+        let lib = dir.path().join("Library");
+        std::os::unix::fs::symlink(&real, &lib).unwrap();
+        assert!(
+            create_attempts_path(dir.path(), "valid-1").is_err(),
+            "expected symlink parent inside home to be rejected"
+        );
     }
 }
