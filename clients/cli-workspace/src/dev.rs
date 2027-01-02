@@ -74,6 +74,12 @@ pub fn command() -> Command {
                         .help("Destroy a newly created sandbox when initial sync fails"),
                 )
                 .arg(
+                    Arg::new("no-credentials")
+                        .long("no-credentials")
+                        .action(ArgAction::SetTrue)
+                        .help("Skip pushing host credentials and base-baked org provisioning into the dev sandbox"),
+                )
+                .arg(
                     Arg::new("dry-run")
                         .long("dry-run")
                         .action(ArgAction::SetTrue),
@@ -206,6 +212,7 @@ fn run_up(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     }
     let reuse = !matches.get_flag("no-reuse");
     let destroy_on_error = matches.get_flag("destroy-on-error");
+    let no_credentials = matches.get_flag("no-credentials");
     let ttl_raw = opt_str(matches, "ttl").unwrap_or("2h");
     let ttl_secs = parse_dev_ttl(ttl_raw)?;
 
@@ -288,6 +295,9 @@ fn run_up(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     if need_create {
         let mut create_args = serde_json::Map::new();
         create_args.insert("machine".to_owned(), Value::String(resolved_target.clone()));
+        if no_credentials {
+            create_args.insert("no_credentials".to_owned(), Value::Bool(true));
+        }
         if !prov.is_empty() {
             create_args.insert("instance".to_owned(), Value::String(prov.clone()));
         }
@@ -724,6 +734,7 @@ mod tests {
                             "properties": {
                                 "machine": {"type": "string"},
                                 "instance": {"type": "string"},
+                                "no_credentials": {"type": "boolean"},
                                 "memory_mib": {"type": "integer"},
                                 "resource_profile": {"type": "string"},
                                 "ttl_seconds": {"type": "integer"},
@@ -969,6 +980,59 @@ mod tests {
         assert!(bound);
         assert_eq!(st.repo_dir, worktree_dev_repo_dir(dir.path()));
         assert_ne!(worktree_dev_repo_dir(dir.path()), "~/workspace/repo");
+    }
+
+    #[test]
+    fn dev_up_omits_no_credentials_by_default_and_passes_it_with_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = git_setup(dir.path());
+        let make_runner = || {
+            Arc::new(TestGitRunner {
+                repo_root: dir.path().to_path_buf(),
+                git_dir: git_dir.clone(),
+                head_sha: "abc123".to_owned(),
+                ls_files: Vec::new(),
+            })
+        };
+
+        let srv_default = TestDaemon::start(dir.path(), "creds-default.sock", Vec::new(), None);
+        let (res, _, _) = run_with_runner(
+            legacy_commands(),
+            &["sw", "dev", "up", "--provider", "local"],
+            srv_default.paths.clone(),
+            Format::Json,
+            make_runner(),
+            &[],
+            false,
+        );
+        assert!(res.is_ok(), "default dev up failed: {res:?}");
+        let intents = srv_default.captured_intents();
+        assert_eq!(intents[0].0, sw_names::MACHINE_CREATE_V1);
+        assert!(
+            intents[0].1.get("no_credentials").is_none(),
+            "default sw dev up must omit no_credentials in machine.create.v1 args: {:?}",
+            intents[0].1
+        );
+
+        let srv_flag = TestDaemon::start(dir.path(), "nocreds.sock", Vec::new(), None);
+        let (res, _, _) = run_with_runner(
+            legacy_commands(),
+            &["sw", "dev", "up", "--provider", "local", "--no-credentials"],
+            srv_flag.paths.clone(),
+            Format::Json,
+            make_runner(),
+            &[],
+            false,
+        );
+        assert!(res.is_ok(), "dev up --no-credentials failed: {res:?}");
+        let intents = srv_flag.captured_intents();
+        assert_eq!(intents[0].0, sw_names::MACHINE_CREATE_V1);
+        assert_eq!(
+            intents[0].1["no_credentials"],
+            Value::Bool(true),
+            "sw dev up --no-credentials must pass no_credentials: true in machine.create.v1 args: {:?}",
+            intents[0].1
+        );
     }
 
     #[test]
