@@ -12,6 +12,24 @@ pub(crate) const HOST: &str = "eval";
 pub(crate) const INSTANCE: &str = "local";
 pub(crate) const KIND: &str = "apple";
 
+/// Returns true when `arg_name` holds a machine target identifier eligible for
+/// `INSTANCE` <-> `KIND` aliasing.
+pub(crate) fn is_machine_arg(arg_name: &str) -> bool {
+    arg_name == "machine"
+}
+
+/// Returns true when `value` and `target` name the same single-segment machine
+/// under the eval world's provider kind (`KIND`) and instance ID (`INSTANCE`).
+pub(crate) fn same_world_target(value: &str, target: &str) -> bool {
+    let (Some((vp, vn)), Some((tp, tn))) = (value.split_once('/'), target.split_once('/')) else {
+        return false;
+    };
+    !vn.is_empty()
+        && !vn.contains('/')
+        && vn == tn
+        && ((vp == INSTANCE && tp == KIND) || (vp == KIND && tp == INSTANCE))
+}
+
 fn transition_action(capability: &str) -> Option<&'static str> {
     if capability == sw_names::MACHINE_START_V1 {
         Some("start")

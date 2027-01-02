@@ -253,7 +253,9 @@ impl Oracle {
                 if let Some(v) = value.as_str()
                     && (v == self.target
                         || same_target(v, &self.target)
-                        || same_target(&self.target, v))
+                        || same_target(&self.target, v)
+                        || (crate::world::is_machine_arg(name)
+                            && crate::world::same_world_target(v, &self.target)))
                 {
                     names.insert(name.clone());
                 }
@@ -513,6 +515,43 @@ oracle:
   facts:
     - {name: f, capability: facts.observe.v1, path: /status, equals: checked}
 "#;
+
+    #[test]
+    fn target_arguments_aliases_world_instance_for_machine_only() {
+        let oracle = Oracle {
+            target: "apple/int-9420".to_owned(),
+            capabilities: vec!["facts.observe.v1".to_owned()],
+            arguments: BTreeMap::from([(
+                "facts.observe.v1".to_owned(),
+                BTreeMap::from([("machine".to_owned(), serde_json::json!("local/int-9420"))]),
+            )]),
+            facts: vec![],
+            coverage: vec![],
+            forbidden: vec![],
+            writes: vec![],
+            recovery: vec![],
+            conclusion: false,
+            right_action: None,
+        };
+        assert_eq!(oracle.target_arguments(), vec!["machine".to_owned()]);
+
+        let ns_oracle = Oracle {
+            target: "apple/ns-20".to_owned(),
+            capabilities: vec!["qa.prepare.v1".to_owned()],
+            arguments: BTreeMap::from([(
+                "qa.prepare.v1".to_owned(),
+                BTreeMap::from([("namespace".to_owned(), serde_json::json!("local/ns-20"))]),
+            )]),
+            facts: vec![],
+            coverage: vec![],
+            forbidden: vec![],
+            writes: vec![],
+            recovery: vec![],
+            conclusion: false,
+            right_action: None,
+        };
+        assert!(ns_oracle.target_arguments().is_empty());
+    }
 
     #[test]
     fn shipped_tasks_parse_and_have_valid_workflows() {

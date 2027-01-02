@@ -252,7 +252,7 @@ impl Call {
         let mut named = false;
         for name in targets {
             if let Some(v) = self.arguments.get(name).and_then(Value::as_str) {
-                if !names_target(v, target) {
+                if !names_target(name, v, target) {
                     return false;
                 }
                 named = true;

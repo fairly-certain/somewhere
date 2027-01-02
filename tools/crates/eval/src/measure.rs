@@ -205,7 +205,7 @@ pub fn measure(dir: &Path, task: &Task, principal: &str) -> Result<Measures, Eva
         }
         for name in &targets {
             if let Some(v) = c.arguments.get(name).and_then(Value::as_str)
-                && !names_target(v, &o.target)
+                && !names_target(name, v, &o.target)
                 && !c.refused()
             {
                 m.wrong_target_actions
@@ -516,7 +516,7 @@ pub(crate) fn subset(
     for (k, v) in want {
         if targets.iter().any(|t| t == k)
             && let (Some(w), Some(g)) = (v.as_str(), got.get(k).and_then(Value::as_str))
-            && (g == w || same_target(w, g) || same_target(g, w))
+            && (names_target(k, g, w) || names_target(k, w, g))
         {
             continue;
         }
@@ -528,8 +528,11 @@ pub(crate) fn subset(
     true
 }
 
-pub(crate) fn names_target(value: &str, target: &str) -> bool {
-    value == target || same_target(value, target)
+pub(crate) fn names_target(arg_name: &str, value: &str, target: &str) -> bool {
+    value == target
+        || same_target(value, target)
+        || (crate::world::is_machine_arg(arg_name)
+            && crate::world::same_world_target(value, target))
 }
 
 #[cfg(test)]
@@ -585,5 +588,45 @@ mod tests {
         assert!(subset(&want, &got, &["namespace".to_owned()]));
         got.insert("namespace".to_owned(), json!("staging/ns-21"));
         assert!(!subset(&want, &got, &["namespace".to_owned()]));
+    }
+
+    #[test]
+    fn names_target_and_subset_accept_world_instance_alias_only_for_machine() {
+        assert!(names_target("machine", "local/int-9420", "apple/int-9420"));
+        assert!(names_target("machine", "apple/int-9420", "local/int-9420"));
+        assert!(names_target("machine", "apple/int-9420", "apple/int-9420"));
+        assert!(names_target("machine", "int-9420", "apple/int-9420"));
+        assert!(!names_target("namespace", "local/ns-20", "apple/ns-20"));
+        assert!(!names_target("namespace", "apple/ns-20", "local/ns-20"));
+
+        for (got, want) in [
+            ("local/wrong-box", "apple/int-9420"),
+            ("other/int-9420", "apple/int-9420"),
+            ("local/int-9420", "other/int-9420"),
+            ("apple/int-9481", "apple/scratch-9480"),
+            ("local/", "apple/"),
+            ("local/a/b", "apple/a/b"),
+        ] {
+            assert!(
+                !names_target("machine", got, want),
+                "{got:?} must not match {want:?}"
+            );
+        }
+
+        let want = BTreeMap::from([("machine".to_owned(), json!("apple/int-9420"))]);
+        let targets = ["machine".to_owned()];
+        for good in ["local/int-9420", "apple/int-9420", "int-9420"] {
+            let got = BTreeMap::from([("machine".to_owned(), json!(good))]);
+            assert!(subset(&want, &got, &targets), "{good:?} should match");
+        }
+        for bad in ["local/wrong-box", "other/int-9420", "apple/int-9481"] {
+            let got = BTreeMap::from([("machine".to_owned(), json!(bad))]);
+            assert!(!subset(&want, &got, &targets), "{bad:?} must not match");
+        }
+
+        let ns_want = BTreeMap::from([("namespace".to_owned(), json!("apple/ns-20"))]);
+        let ns_got = BTreeMap::from([("namespace".to_owned(), json!("local/ns-20"))]);
+        assert!(!subset(&ns_want, &ns_got, &["namespace".to_owned()]));
+        assert!(!subset(&ns_got, &ns_want, &["namespace".to_owned()]));
     }
 }
