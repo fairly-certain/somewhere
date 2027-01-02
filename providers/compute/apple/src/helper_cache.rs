@@ -9,7 +9,7 @@ use sw_compute::MachineState;
 use super::Machine;
 
 /// How long a resolved runtime helper identity stays cached before re-checking `ls` + `ps`.
-pub(super) const HELPER_CACHE_TTL: SignedDuration = SignedDuration::from_secs(10);
+pub(crate) const HELPER_CACHE_TTL: SignedDuration = SignedDuration::from_secs(10);
 
 #[derive(Debug, Clone)]
 struct CachedHelper {
@@ -22,12 +22,20 @@ struct State {
     entries: HashMap<String, CachedHelper>,
     generations: HashMap<String, u64>,
     global_gen: u64,
+    reset_gen: u64,
 }
 
 impl State {
     fn current_gen(&self, name: &str) -> (u64, u64) {
         (
             self.global_gen,
+            self.generations.get(name).copied().unwrap_or(0),
+        )
+    }
+
+    fn target_gen(&self, name: &str) -> (u64, u64) {
+        (
+            self.reset_gen,
             self.generations.get(name).copied().unwrap_or(0),
         )
     }
@@ -41,6 +49,7 @@ impl State {
     fn bump_all(&mut self) {
         self.entries.clear();
         self.global_gen = self.global_gen.wrapping_add(1);
+        self.reset_gen = self.reset_gen.wrapping_add(1);
     }
 }
 
@@ -53,6 +62,13 @@ impl HelperCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .current_gen(name)
+    }
+
+    pub(super) fn target_gen(&self, name: &str) -> (u64, u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .target_gen(name)
     }
 
     pub(super) fn get(&self, name: &str, now: Timestamp) -> Option<String> {

@@ -5,17 +5,22 @@
 //! generation-bound [`ExecutorTransferFallback`] over the same `AppleGuest` executor for ranged
 //! reads, large files, writes, staging, commit, and guests without the companion command.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use jiff::Timestamp;
 use serde::Deserialize;
 use sw_compute::{
     AbortStagedRequest, Action, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
     DownloadRangeRequest, ExecChunk, Executor, ExecutorTransferFallback, FileTransfer,
-    FileTransferReply, Inventory, MAX_TRANSFER_CHUNK_BYTES, NetworkScope, OperationContext,
-    ProviderError, ProviderRefusal, RunReply, RunRequest, StageWriteReply, StageWriteRequest,
-    TransferCapabilities, TransferFuture, TransferStatReply, TransferStatRequest, reason,
-    sha256_hex, transfer, validate_transfer_path,
+    FileTransferReply, Inventory, InventoryPage, InventoryQuery, MAX_TRANSFER_CHUNK_BYTES,
+    MachineState, NetworkScope, OperationContext, ProviderError, ProviderRefusal, RunReply,
+    RunRequest, StageWriteReply, StageWriteRequest, TransferCapabilities, TransferFuture,
+    TransferStatReply, TransferStatRequest, reason, sha256_hex, transfer, validate_transfer_path,
 };
+use sw_kernel_types::EffectFuture;
+
+use crate::tools::Tools;
 
 const COMPANION_BIN: &str = "/usr/local/bin/somewhere";
 const MAX_WIRE_HEADER_BYTES: usize = 4096;
@@ -35,10 +40,107 @@ enum SendFileOutcome {
     Fallback,
 }
 
+#[derive(Debug, Clone)]
+struct CachedTargetPage {
+    page: InventoryPage,
+    target_gen: (u64, u64),
+    cached_at: Timestamp,
+}
+
+/// Generation- and helper-cache-guarded single-machine inventory cache used by
+/// [`ExecutorTransferFallback`] during multi-chunk uploads so a 20 MiB upload does not run
+/// `container machine ls --format json` once per 512 KiB chunk.
+///
+/// Entries are served only while [`Tools::cached_helper`] is warm and [`Tools::target_gen`] is
+/// unchanged, so lifecycle transitions, `list()` seeing a stopped/missing machine, and host-side
+/// helper errors all invalidate immediately. `commit_staged_file` and `abort_staged_file` always
+/// bypass this cache to verify the live machine generation before publishing or removing staging
+/// files.
+struct CachedTargetInventory {
+    inner: Arc<dyn Inventory>,
+    tools: Tools,
+    entries: Mutex<HashMap<String, CachedTargetPage>>,
+}
+
+impl std::fmt::Debug for CachedTargetInventory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedTargetInventory")
+            .field("tools", &self.tools)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CachedTargetInventory {
+    fn new(inner: Arc<dyn Inventory>, tools: Tools) -> Self {
+        Self {
+            inner,
+            tools,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn invalidate(&self, machine: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(machine);
+    }
+}
+
+impl Inventory for CachedTargetInventory {
+    fn observe(
+        &self,
+        query: InventoryQuery,
+    ) -> EffectFuture<'_, Result<InventoryPage, ProviderError>> {
+        Box::pin(async move {
+            let single_name = (query.if_none_match.is_none() && query.names.len() == 1)
+                .then(|| query.names[0].clone());
+            let Some(name) = single_name else {
+                return self.inner.observe(query).await;
+            };
+            let now = self.tools.now();
+            let target_gen = self.tools.target_gen(&name);
+            let ttl = self.tools.helper_cache_ttl();
+            if self.tools.cached_helper(&name).is_some()
+                && let Some(cached) = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&name)
+                    .filter(|e| e.target_gen == target_gen && now.duration_since(e.cached_at) < ttl)
+                    .map(|e| e.page.clone())
+            {
+                return Ok(cached);
+            }
+            let gen_before = self.tools.target_gen(&name);
+            let page = self.inner.observe(query).await?;
+            let cacheable = page.coverage.iter().all(|c| c.complete)
+                && page.resources.len() == 1
+                && page.resources[0].name == name
+                && page.resources[0].state == MachineState::Running;
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            if cacheable && self.tools.target_gen(&name) == gen_before {
+                entries.insert(
+                    name,
+                    CachedTargetPage {
+                        page: page.clone(),
+                        target_gen: gen_before,
+                        cached_at: self.tools.now(),
+                    },
+                );
+            } else {
+                entries.remove(&name);
+            }
+            Ok(page)
+        })
+    }
+}
+
 /// Native Apple Virtualization [`FileTransfer`] adapter.
 pub(crate) struct AppleFileTransfer {
     executor: Arc<dyn Executor>,
     fallback: ExecutorTransferFallback,
+    cached_inventory: Option<Arc<CachedTargetInventory>>,
 }
 
 impl std::fmt::Debug for AppleFileTransfer {
@@ -48,15 +150,29 @@ impl std::fmt::Debug for AppleFileTransfer {
 }
 
 impl AppleFileTransfer {
-    pub(crate) fn new(executor: Arc<dyn Executor>, inventory: Arc<dyn Inventory>) -> Self {
-        let fallback = ExecutorTransferFallback::new(executor.clone()).with_inventory(inventory);
-        Self { executor, fallback }
+    pub(crate) fn new(
+        executor: Arc<dyn Executor>,
+        inventory: Arc<dyn Inventory>,
+        tools: Tools,
+    ) -> Self {
+        let cached = Arc::new(CachedTargetInventory::new(inventory, tools));
+        let fallback =
+            ExecutorTransferFallback::new(executor.clone()).with_inventory(cached.clone());
+        Self {
+            executor,
+            fallback,
+            cached_inventory: Some(cached),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn from_executor(executor: Arc<dyn Executor>) -> Self {
         let fallback = ExecutorTransferFallback::new(executor.clone());
-        Self { executor, fallback }
+        Self {
+            executor,
+            fallback,
+            cached_inventory: None,
+        }
     }
 
     async fn try_native_send_file(
@@ -321,7 +437,16 @@ impl FileTransfer for AppleFileTransfer {
         op: &'a OperationContext,
         request: StageWriteRequest,
     ) -> TransferFuture<'a, StageWriteReply> {
-        self.fallback.stage_write_range(op, request)
+        let machine = request.machine.clone();
+        Box::pin(async move {
+            let reply = self.fallback.stage_write_range(op, request).await?;
+            if matches!(reply, FileTransferReply::NotRunning(_))
+                && let Some(cache) = &self.cached_inventory
+            {
+                cache.invalidate(&machine);
+            }
+            Ok(reply)
+        })
     }
 
     fn commit_staged_file<'a>(
@@ -329,6 +454,10 @@ impl FileTransfer for AppleFileTransfer {
         op: &'a OperationContext,
         request: CommitStagedRequest,
     ) -> TransferFuture<'a, CommitStagedReply> {
+        // Always re-read live machine generation before committing a staged file.
+        if let Some(cache) = &self.cached_inventory {
+            cache.invalidate(&request.machine);
+        }
         self.fallback.commit_staged_file(op, request)
     }
 
@@ -337,6 +466,9 @@ impl FileTransfer for AppleFileTransfer {
         op: &'a OperationContext,
         request: AbortStagedRequest,
     ) -> TransferFuture<'a, ()> {
+        if let Some(cache) = &self.cached_inventory {
+            cache.invalidate(&request.machine);
+        }
         self.fallback.abort_staged_file(op, request)
     }
 }
@@ -500,6 +632,217 @@ mod tests {
             pulled.load(Ordering::SeqCst),
             1,
             "must abort after reading oversized header without draining subsequent chunks"
+        );
+    }
+
+    #[test]
+    fn multi_chunk_upload_reuses_cached_generation_and_rechecks_on_commit_and_stop() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+        use sw_compute::{
+            Clock, InstanceId, ManualClock, ProcessError, ProcessOutput, ProcessRequest,
+            ProcessRunner,
+        };
+        use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId};
+
+        struct UploadRunner {
+            ls_calls: AtomicUsize,
+            ps_calls: AtomicUsize,
+            exec_calls: AtomicUsize,
+            status: Mutex<String>,
+            created_date: Mutex<String>,
+        }
+
+        impl std::fmt::Debug for UploadRunner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("UploadRunner").finish_non_exhaustive()
+            }
+        }
+
+        impl ProcessRunner for UploadRunner {
+            fn run<'a>(
+                &'a self,
+                request: ProcessRequest,
+            ) -> EffectFuture<'a, Result<ProcessOutput, ProcessError>> {
+                Box::pin(async move {
+                    if request.args.starts_with(&["machine".into(), "ls".into()]) {
+                        self.ls_calls.fetch_add(1, Ordering::SeqCst);
+                        let status = self.status.lock().unwrap().clone();
+                        let created = self.created_date.lock().unwrap().clone();
+                        let body = format!(
+                            r#"[{{"id":"vm-1","status":"{status}","createdDate":"{created}"}}]"#
+                        );
+                        return Ok(ProcessOutput {
+                            status: 0,
+                            stdout: body.into_bytes(),
+                            stderr: Vec::new(),
+                            truncated: 0,
+                        });
+                    }
+                    if request.program.to_string_lossy() == "/bin/ps" {
+                        self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                        return Ok(ProcessOutput {
+                            status: 0,
+                            stdout: b"42 /x/container-runtime-linux start --uuid vm-1-abcdef\n"
+                                .to_vec(),
+                            stderr: Vec::new(),
+                            truncated: 0,
+                        });
+                    }
+                    if request.args.first().map(String::as_str) == Some("exec") {
+                        self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                        let is_commit = request.args.iter().any(|a| a.contains("mv -f"));
+                        let out = if is_commit {
+                            let expected_size = request
+                                .args
+                                .iter()
+                                .rev()
+                                .nth(2)
+                                .cloned()
+                                .unwrap_or_default();
+                            let expected_sha = request
+                                .args
+                                .iter()
+                                .rev()
+                                .nth(1)
+                                .cloned()
+                                .unwrap_or_default();
+                            format!("{expected_size}\t{expected_sha}\n")
+                        } else {
+                            let expected_len = request
+                                .args
+                                .iter()
+                                .rev()
+                                .nth(1)
+                                .cloned()
+                                .unwrap_or_default();
+                            let expected_sha = request.args.last().cloned().unwrap_or_default();
+                            format!("{expected_len}\t{expected_sha}\n")
+                        };
+                        return Ok(ProcessOutput {
+                            status: 0,
+                            stdout: out.into_bytes(),
+                            stderr: Vec::new(),
+                            truncated: 0,
+                        });
+                    }
+                    Ok(ProcessOutput {
+                        status: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        truncated: 0,
+                    })
+                })
+            }
+        }
+
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("unexpected pending future"),
+            }
+        }
+
+        let runner = Arc::new(UploadRunner {
+            ls_calls: AtomicUsize::new(0),
+            ps_calls: AtomicUsize::new(0),
+            exec_calls: AtomicUsize::new(0),
+            status: Mutex::new("running".into()),
+            created_date: Mutex::new("2026-12-20T10:00:00Z".into()),
+        });
+        let clock = Arc::new(ManualClock::new("2026-12-20T10:00:00Z".parse().unwrap()));
+        let tools = Tools::new(
+            runner.clone(),
+            clock.clone(),
+            PathBuf::from("/usr/local/bin/container"),
+        );
+        let id = InstanceId::new("apple-mac").unwrap();
+        let inventory = Arc::new(crate::instance::Apple {
+            id: id.clone(),
+            tools: tools.clone(),
+            reserved: BTreeSet::new(),
+            image: None,
+            cpus: None,
+            max_memory_mib: None,
+            user: Some("dev".into()),
+            home: None,
+            seeds_dir: None,
+            asked: Mutex::new(BTreeMap::new()),
+        });
+        let exec = crate::guest::executor(id, tools.clone(), Some("dev".into()));
+        let ft = AppleFileTransfer::new(exec, inventory, tools.clone());
+        let op = OperationContext::unleased(
+            OperationId::from_parts(clock.now(), 1),
+            DaemonIdentity::alone(DaemonId::from_parts(clock.now(), 1)),
+            CapabilityName::new("machine.transfer.v1").unwrap(),
+            None,
+        );
+
+        // Simulate 20 MiB upload as 40 x 512 KiB chunks.
+        let chunk = vec![b'a'; 512 * 1024];
+        let full_sha = sha256_hex(&chunk);
+        for i in 0..40u64 {
+            let reply = block_on(ft.stage_write_range(
+                &op,
+                StageWriteRequest {
+                    machine: "vm-1".into(),
+                    stage_id: "stage-20m".into(),
+                    path: "out/big.bin".into(),
+                    offset: i * chunk.len() as u64,
+                    data: chunk.clone(),
+                },
+            ))
+            .unwrap();
+            assert!(matches!(reply, FileTransferReply::Ok(_)));
+        }
+        assert_eq!(
+            runner.ls_calls.load(Ordering::SeqCst),
+            2,
+            "40 chunks within TTL must issue only initial inventory + helper discovery ls calls"
+        );
+        assert_eq!(runner.ps_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.exec_calls.load(Ordering::SeqCst), 40);
+
+        // Commit always bypasses the cache for a fresh live generation check.
+        let committed = block_on(ft.commit_staged_file(
+            &op,
+            CommitStagedRequest {
+                machine: "vm-1".into(),
+                stage_id: "stage-20m".into(),
+                path: "out/big.bin".into(),
+                expected_size: 40 * chunk.len() as u64,
+                expected_sha256: full_sha,
+                mode: 0o644,
+            },
+        ))
+        .unwrap();
+        assert!(matches!(committed, FileTransferReply::Ok(_)));
+        assert_eq!(runner.ls_calls.load(Ordering::SeqCst), 3);
+
+        // Stop invalidates both HelperCache and CachedTargetInventory -> next stage sees NotRunning.
+        *runner.status.lock().unwrap() = "stopped".into();
+        let _ = block_on(tools.stop("vm-1", None));
+        let stopped_reply = block_on(ft.stage_write_range(
+            &op,
+            StageWriteRequest {
+                machine: "vm-1".into(),
+                stage_id: "stage-after-stop".into(),
+                path: "out/big.bin".into(),
+                offset: 0,
+                data: b"x".to_vec(),
+            },
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                stopped_reply,
+                FileTransferReply::NotRunning(MachineState::Stopped)
+            ),
+            "expected NotRunning after stop, got {stopped_reply:?}"
         );
     }
 }

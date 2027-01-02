@@ -251,18 +251,34 @@ fn resolve_host_pressure(
     }
 }
 
+fn profile_mem_and_usd_h(row: &ProviderRow) -> (u64, f64) {
+    // Pick memory and hourly rate from the SAME available tier so multi-tier providers (e.g.
+    // Boat) never pair the largest tier's RAM with the cheapest tier's price.
+    if let Some(tier) = row.economics.as_ref().and_then(|e| e.tier_for(None)) {
+        let mem = if tier.memory_mib > 0 {
+            tier.memory_mib
+        } else {
+            row.capacity.memory_mib
+        };
+        let usd_h = if tier.running_usd_per_hour.is_finite() && tier.running_usd_per_hour > 0.0 {
+            round4(tier.running_usd_per_hour)
+        } else {
+            0.0
+        };
+        return (mem, usd_h);
+    }
+    let usd_h = row.cost.as_ref().map_or(0.0, |c| {
+        if c.per_hour.is_finite() && c.per_hour > 0.0 {
+            round4(c.per_hour)
+        } else {
+            0.0
+        }
+    });
+    (row.capacity.memory_mib, usd_h)
+}
+
 fn profile_mem_mib(row: &ProviderRow) -> u64 {
-    row.economics
-        .as_ref()
-        .and_then(|e| {
-            e.tiers
-                .iter()
-                .filter(|t| t.available != Some(false))
-                .map(|t| t.memory_mib)
-                .max()
-        })
-        .filter(|&m| m > 0)
-        .unwrap_or(row.capacity.memory_mib)
+    profile_mem_and_usd_h(row).0
 }
 
 fn profile_cost(row: &ProviderRow) -> Option<Cost> {
@@ -270,16 +286,6 @@ fn profile_cost(row: &ProviderRow) -> Option<Cost> {
         .as_ref()
         .and_then(|e| e.effective_hourly_cost(None))
         .or_else(|| row.cost.clone())
-}
-
-fn profile_usd_h(row: &ProviderRow) -> f64 {
-    profile_cost(row).map_or(0.0, |c| {
-        if c.per_hour.is_finite() && c.per_hour > 0.0 {
-            round4(c.per_hour)
-        } else {
-            0.0
-        }
-    })
 }
 
 fn starts_24h_of(row: &ProviderRow) -> Option<String> {
@@ -481,10 +487,11 @@ fn build_payload_with_owners(
                     scope_key,
                     owner_context.as_deref().unwrap_or("")
                 );
+                let (mem_mib, usd_h) = profile_mem_and_usd_h(row);
                 let profile = BriefProfile {
                     id: row.instance.clone(),
-                    mem_mib: profile_mem_mib(row),
-                    usd_h: profile_usd_h(row),
+                    mem_mib,
+                    usd_h,
                     tags: row.tags.clone(),
                 };
                 let entry = pools_by_key.entry(group_key).or_insert_with(|| BriefPool {
@@ -1901,5 +1908,73 @@ mod tests {
                 "owner_context must survive budget trimming: {pool:?}"
             );
         }
+    }
+
+    #[test]
+    fn multi_tier_profile_pairs_memory_and_price_from_same_tier() {
+        let mut row = boat_row("boat", "boat-acct", &["boat"]);
+        let econ = row.1.economics.as_mut().unwrap();
+        econ.tiers = vec![
+            PriceTier {
+                size: "small".into(),
+                vcpu: 2,
+                memory_mib: 4096,
+                running_usd_per_hour: 0.018,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+            PriceTier {
+                size: "medium".into(),
+                vcpu: 4,
+                memory_mib: 8192,
+                running_usd_per_hour: 0.036,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+            PriceTier {
+                size: "large".into(),
+                vcpu: 8,
+                memory_mib: 16384,
+                running_usd_per_hour: 0.072,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(true),
+                unavailable_reason: None,
+            },
+            PriceTier {
+                size: "xlarge".into(),
+                vcpu: 16,
+                memory_mib: 32768,
+                running_usd_per_hour: 0.144,
+                stopped_usd_per_day: Some(0.0),
+                available: Some(false),
+                unavailable_reason: Some("plan limit".into()),
+            },
+        ];
+
+        let payload = build_payload(quiet_host(), &[row.clone()], &BTreeMap::new(), Vec::new());
+        let profile = &payload.active_pools[0].profiles[0];
+        assert_eq!(
+            (profile.mem_mib, profile.usd_h),
+            (4096, 0.018),
+            "multi-tier profile must match memory and hourly rate from the same tier"
+        );
+
+        // When no tier is available, fall back to capacity memory and row cost cleanly.
+        for tier in &mut row.1.economics.as_mut().unwrap().tiers {
+            tier.available = Some(false);
+        }
+        row.1.capacity.memory_mib = 8192;
+        row.1.cost = Some(Cost {
+            per_hour: 0.036,
+            currency: "USD".into(),
+        });
+        let fallback_payload = build_payload(quiet_host(), &[row], &BTreeMap::new(), Vec::new());
+        let fallback_profile = &fallback_payload.active_pools[0].profiles[0];
+        assert_eq!(
+            (fallback_profile.mem_mib, fallback_profile.usd_h),
+            (8192, 0.036)
+        );
     }
 }

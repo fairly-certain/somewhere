@@ -12,9 +12,16 @@
 //!   otherwise in memory) matches; otherwise it returns `Unknown`. A delete completes once the
 //!   machine at the requested Generation is gone.
 
+#[path = "create_attempts.rs"]
+mod create_attempts;
+
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+
+#[cfg(test)]
+use create_attempts::create_attempts_path;
+use create_attempts::{
+    CreateAttemptMatch, attempt_token, create_attempt_key, machine_matches_requested_memory,
+};
 
 use serde_json::json;
 use sw_compute::{
@@ -22,82 +29,12 @@ use sw_compute::{
     LookupContext, MachineState, OperationContext, Platform, ProviderError, ProviderRefusal,
     Resource, ResourceGeneration, ResourceId, Standing, Verb, reason,
 };
-use sw_kernel_types::{Attempt, Disposition, EffectFuture};
+use sw_kernel_types::{Disposition, EffectFuture};
 
 use crate::instance::{Apple, before, refuse};
 use crate::seeds;
 
 const ID_PREFIX: &str = "res_apple_";
-const MAX_CREATE_ATTEMPT_BYTES: u64 = 256;
-const CREATE_ATTEMPTS_REL_COMPONENTS: &[&str] = &[
-    "Library",
-    "Application Support",
-    "com.apple.container",
-    "plugin-state",
-    "machine-apiserver",
-    "forge-create-attempts",
-];
-
-fn attempt_token(attempt: &Attempt) -> String {
-    format!("{}:{}", attempt.operation, attempt.restart.get())
-}
-
-fn create_attempt_key(attempt: &Attempt, action: &Action) -> String {
-    format!("{}:{action}", attempt_token(attempt))
-}
-
-fn create_attempts_path(home: &Path, name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() || name == "." || name.contains(['/', '\\', '\0']) || name.contains("..") {
-        return Err(format!("invalid machine name for create attempt: {name:?}"));
-    }
-    let mut cur = home.to_path_buf();
-    for component in CREATE_ATTEMPTS_REL_COMPONENTS {
-        cur.push(component);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing symlink parent directory {}",
-                    cur.display()
-                ));
-            }
-            Ok(m) if !m.file_type().is_dir() => {
-                return Err(format!(
-                    "refusing non-directory parent path {}",
-                    cur.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("stat create attempts parent {}: {e}", cur.display())),
-        }
-    }
-    Ok(cur.join(format!("{name}.attempt")))
-}
-
-fn read_failed(message: String) -> ProviderError {
-    ProviderError::Failed {
-        reason: reason::SW_PROVIDER_READ_FAILED,
-        message,
-    }
-}
-
-fn read_create_attempt(home: &Path, name: &str) -> Result<Option<String>, String> {
-    let path = create_attempts_path(home, name)?;
-    let Some(bytes) = sw_store::durable::read_bounded_nofollow(&path, MAX_CREATE_ATTEMPT_BYTES)
-        .map_err(|e| format!("read create attempt {}: {e}", path.display()))?
-    else {
-        return Ok(None);
-    };
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|e| format!("parse create attempt {}: {e}", path.display()))
-}
-
-fn write_create_attempt(home: &Path, name: &str, token: &str) -> Result<(), String> {
-    let path = create_attempts_path(home, name)?;
-    sw_store::durable::replace_private(&path, token.as_bytes())
-        .map_err(|e| format!("write create attempt {}: {e}", path.display()))
-}
 
 fn named(key: &AttemptKey) -> String {
     format!("machine-{}", &key.as_str()[..12])
@@ -127,62 +64,6 @@ fn gone(name: &str, id: &ResourceId, generation: ResourceGeneration) -> Resource
 }
 
 impl Apple {
-    fn record_create_attempt(&self, name: &str, attempt: &Attempt) -> Result<(), ProviderError> {
-        let Some(home) = self.home.as_deref() else {
-            return Ok(());
-        };
-        let token = attempt_token(attempt);
-        let _guard = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        write_create_attempt(home, name, &token).map_err(read_failed)
-    }
-
-    fn rollback_create_attempt(&self, name: &str, key: Option<&str>) {
-        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        match key {
-            Some(k) => {
-                asked.remove(k);
-            }
-            None => {
-                let suffix = format!(":{}", Action::CREATE);
-                asked.retain(|k, v| !(v == name && k.ends_with(&suffix)));
-            }
-        }
-        let Some(home) = self.home.as_deref() else {
-            return;
-        };
-        match create_attempts_path(home, name) {
-            Ok(path) => {
-                if let Err(err) = std::fs::remove_file(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(machine = %name, %err, "failed to remove apple create attempt marker");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(machine = %name, %err, "failed to remove apple create attempt marker");
-            }
-        }
-    }
-
-    fn create_attempt_matches(
-        &self,
-        name: &str,
-        key: &str,
-        attempt: &Attempt,
-    ) -> Result<bool, ProviderError> {
-        if let Some(home) = self.home.as_deref() {
-            let expected = attempt_token(attempt);
-            let _guard = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-            return Ok(
-                read_create_attempt(home, name)
-                    .map_err(read_failed)?
-                    .as_deref()
-                    == Some(expected.as_str()),
-            );
-        }
-        Ok(self.asked(key).as_deref() == Some(name))
-    }
-
     fn create_error(
         &self,
         op: &OperationContext,
@@ -334,13 +215,38 @@ impl Apple {
                     .await
                     .map_err(|e| before(&action, e))?;
                 if let Some(found) = existing {
-                    if self.create_attempt_matches(&name, &key, &op.attempt)? {
-                        return Ok(AllocationReceipt {
-                            action,
-                            resource: self.resource(&found),
-                            repeated: true,
-                            native: json!({"machine": name, "repeated": true}),
-                        });
+                    match self.create_attempt_match(&name, &key, &op.attempt)? {
+                        CreateAttemptMatch::Matched
+                            if machine_matches_requested_memory(&found, spec.memory_mib) =>
+                        {
+                            return Ok(AllocationReceipt {
+                                action,
+                                resource: self.resource(&found),
+                                repeated: true,
+                                native: json!({"machine": name, "repeated": true}),
+                            });
+                        }
+                        CreateAttemptMatch::Incomplete => {
+                            return Err(Self::unknown(
+                                op,
+                                &action,
+                                format!(
+                                    "{name} exists from an incomplete create attempt whose set_memory and rollback delete both failed"
+                                ),
+                            ));
+                        }
+                        CreateAttemptMatch::Matched => {
+                            return Err(Self::unknown(
+                                op,
+                                &action,
+                                format!(
+                                    "{name} exists with {:?} MiB, not requested {:?} MiB",
+                                    found.memory.map(|b| b >> 20),
+                                    spec.memory_mib
+                                ),
+                            ));
+                        }
+                        CreateAttemptMatch::Unmatched => {}
                     }
                     Verb::Allocate.admit(&name, &Standing::Listed(found.state()))?;
                 }
@@ -416,16 +322,41 @@ impl Apple {
                     }
                 }
                 if let Some(mib) = spec.memory_mib {
-                    self.tools
-                        .set_memory(&name, mib, deadline)
-                        .await
-                        .map_err(|e| {
-                            if e.ambiguous() {
-                                Self::unknown(op, &action, e)
-                            } else {
-                                refuse(&action, reason::SW_PROVIDER_FAILED, &name, e.to_string())
+                    if let Err(e) = self.tools.set_memory(&name, mib, deadline).await {
+                        if e.ambiguous() {
+                            return Err(Self::unknown(op, &action, e));
+                        }
+                        return match self.tools.delete_machine(&name, None).await {
+                            Ok(()) => {
+                                self.rollback_create_attempt(&name, Some(&key));
+                                Err(refuse(
+                                    &action,
+                                    reason::SW_PROVIDER_FAILED,
+                                    &name,
+                                    e.to_string(),
+                                ))
                             }
-                        })?;
+                            Err(del_err) if del_err.not_found() => {
+                                self.rollback_create_attempt(&name, Some(&key));
+                                Err(refuse(
+                                    &action,
+                                    reason::SW_PROVIDER_FAILED,
+                                    &name,
+                                    e.to_string(),
+                                ))
+                            }
+                            Err(del_err) => {
+                                self.mark_create_incomplete(&name, &key, &op.attempt);
+                                Err(Self::unknown(
+                                    op,
+                                    &action,
+                                    format!(
+                                        "set memory failed ({e}) and rollback delete failed ({del_err})"
+                                    ),
+                                ))
+                            }
+                        };
+                    }
                     native["memory_mib"] = json!(mib);
                 }
                 let after = self
@@ -517,41 +448,20 @@ impl Apple {
         let action = request.action();
         let now = self.tools.now();
         match request {
-            AllocationRequest::Create { name, .. } => {
+            AllocationRequest::Create { name, spec, .. } => {
                 let name = name.clone().unwrap_or_else(|| named(&at.key));
-                let key = create_attempt_key(&at.attempt, &action);
                 let found = self
                     .find(&name, None)
                     .await
                     .map_err(|e| before(&action, e))?;
                 match found {
-                    Some(machine) => {
-                        if self.create_attempt_matches(&name, &key, &at.attempt)? {
-                            let native = json!({"machine": name, "state": machine.state().to_string(), "at": now});
-                            let receipt = AllocationReceipt {
-                                action,
-                                resource: self.resource(&machine),
-                                repeated: true,
-                                native: native.clone(),
-                            };
-                            Ok(Disposition::Completed {
-                                outcome: receipt.receipt(&self.id),
-                                observation: self.observation(native),
-                            })
-                        } else {
-                            Ok(Disposition::Unknown {
-                                observation: self.observation(json!({
-                                    "machine": name,
-                                    "state": machine.state().to_string(),
-                                    "at": now,
-                                    "reason": format!(
-                                        "{} lists {name}, but attempt {} is not recorded as its creator",
-                                        self.id, attempt_token(&at.attempt)
-                                    ),
-                                })),
-                            })
-                        }
-                    }
+                    Some(machine) => self.reconcile_create_found(
+                        action,
+                        &name,
+                        &at.attempt,
+                        spec.memory_mib,
+                        &machine,
+                    ),
                     None => Ok(Disposition::absent_from_state(
                         self.observation(json!({"machine": name, "listed": false, "at": now})),
                         format!("{} did not list {name} at {now}", self.id),
@@ -655,6 +565,8 @@ mod tests {
         home: PathBuf,
         image_cached: bool,
         fail_create: Mutex<bool>,
+        fail_set_memory: Mutex<Option<Result<i32, ProcessError>>>,
+        fail_delete: Mutex<bool>,
         machines: Mutex<Vec<serde_json::Value>>,
         commands: Mutex<Vec<Vec<String>>>,
     }
@@ -669,6 +581,8 @@ mod tests {
                 home,
                 image_cached,
                 fail_create: Mutex::new(false),
+                fail_set_memory: Mutex::new(None),
+                fail_delete: Mutex::new(false),
                 machines: Mutex::new(Vec::new()),
                 commands: Mutex::new(Vec::new()),
             })
@@ -796,6 +710,19 @@ mod tests {
                     }
                 }
                 ("container", ["machine", "set", "-n", name, mem]) => {
+                    if let Some(failure) = self.fail_set_memory.lock().unwrap().clone() {
+                        return match failure {
+                            Ok(status) => Box::pin(async move {
+                                Ok(ProcessOutput {
+                                    status,
+                                    stdout: Vec::new(),
+                                    stderr: b"simulated set_memory failure".to_vec(),
+                                    truncated: 0,
+                                })
+                            }),
+                            Err(err) => Box::pin(async move { Err(err) }),
+                        };
+                    }
                     if let Some(mib) = mem
                         .strip_prefix("memory=")
                         .and_then(|s| s.strip_suffix('M'))
@@ -817,6 +744,16 @@ mod tests {
                     }
                 }
                 ("container", ["machine", "delete", name]) => {
+                    if *self.fail_delete.lock().unwrap() {
+                        return Box::pin(async move {
+                            Ok(ProcessOutput {
+                                status: 1,
+                                stdout: Vec::new(),
+                                stderr: b"simulated delete failure".to_vec(),
+                                truncated: 0,
+                            })
+                        });
+                    }
                     self.machines.lock().unwrap().retain(|m| m["id"] != *name);
                     ProcessOutput {
                         status: 0,
@@ -1303,9 +1240,7 @@ mod tests {
         assert!(block(provider.apply(&fail_op, fail_plan)).is_err());
         *runner.fail_create.lock().unwrap() = false;
         assert!(
-            !create_attempts_path(dir.path(), "fail-1")
-                .unwrap()
-                .exists(),
+            !create_attempts_path(dir.path(), "fail-1").unwrap().exists(),
             "failed create must remove attempt marker file"
         );
         runner.machines.lock().unwrap().push(json!({
@@ -1323,7 +1258,11 @@ mod tests {
         // Delete reconciliation when absent clears the attempt claim.
         let attempt_file = create_attempts_path(dir.path(), "dup-1").unwrap();
         assert!(attempt_file.exists());
-        runner.machines.lock().unwrap().retain(|m| m["id"] != "dup-1");
+        runner
+            .machines
+            .lock()
+            .unwrap()
+            .retain(|m| m["id"] != "dup-1");
         let del_req = AllocationRequest::Delete {
             id: receipt.resource.id.clone(),
             generation: receipt.resource.generation,
@@ -1359,6 +1298,163 @@ mod tests {
         assert!(
             create_attempts_path(dir.path(), "valid-1").is_err(),
             "expected symlink parent inside home to be rejected"
+        );
+    }
+
+    #[test]
+    fn allocate_rolls_back_vm_when_set_memory_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new("2026-11-21T10:00:00Z".parse().unwrap()));
+        let runner = FakeSeedRunner::new(dir.path().to_path_buf());
+        let provider = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            None,
+            Some("ubuntu:24.04"),
+        );
+
+        let req = |name: &str| AllocationRequest::Create {
+            name: Some(name.into()),
+            spec: Spec {
+                memory_mib: Some(8192),
+                ..Spec::default()
+            },
+            purpose: None,
+            metadata: Default::default(),
+            ttl_seconds: None,
+            reap_action: None,
+            lease_until: None,
+        };
+
+        // 1. Non-ambiguous set_memory failure deletes newly created VM and clears attempt marker.
+        *runner.fail_set_memory.lock().unwrap() = Some(Ok(1));
+        let r1 = req("mem-rollback-1");
+        let plan1 = provider.plan(r1.clone()).unwrap();
+        let op1 = op(&clock, 600);
+        let err1 = block(provider.apply(&op1, plan1)).expect_err("set_memory failed");
+        assert_eq!(err1.reason(), reason::SW_PROVIDER_FAILED, "{err1:?}");
+        assert!(
+            runner.machines.lock().unwrap().is_empty(),
+            "newly created VM must be deleted when set_memory fails"
+        );
+        assert!(
+            !create_attempts_path(dir.path(), "mem-rollback-1")
+                .unwrap()
+                .exists(),
+            "attempt marker must be removed after successful rollback delete"
+        );
+
+        // 2. If rollback delete also fails, return OutcomeUnknown and retain the attempt marker.
+        *runner.fail_delete.lock().unwrap() = true;
+        let r2 = req("mem-rollback-2");
+        let plan2 = provider.plan(r2.clone()).unwrap();
+        let op2 = op(&clock, 601);
+        let err2 = block(provider.apply(&op2, plan2)).expect_err("set_memory + delete failed");
+        assert!(
+            matches!(err2, ProviderError::OutcomeUnknown { .. }),
+            "expected OutcomeUnknown when rollback delete fails, got {err2:?}"
+        );
+        assert!(
+            create_attempts_path(dir.path(), "mem-rollback-2")
+                .unwrap()
+                .exists(),
+            "attempt marker must remain when rollback delete fails"
+        );
+        assert!(
+            runner
+                .machines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "mem-rollback-2"),
+            "machine stayed listed after failed rollback delete"
+        );
+        // Subsequent reconciliation (in-process and after restart) must NOT report Completed.
+        let rec2 = block(provider.reconcile(&op2.lookup(), &r2)).unwrap();
+        assert!(
+            matches!(rec2, Disposition::Unknown { .. }),
+            "failed set_memory + failed rollback delete must not reconcile as Completed, got {rec2:?}"
+        );
+        let restarted = test_provider(
+            runner.clone(),
+            clock.clone(),
+            dir.path().to_path_buf(),
+            None,
+            Some("ubuntu:24.04"),
+        );
+        let rec2_restarted = block(restarted.reconcile(&op2.lookup(), &r2)).unwrap();
+        assert!(
+            matches!(rec2_restarted, Disposition::Unknown { .. }),
+            "restarted provider must not reconcile incomplete create as Completed, got {rec2_restarted:?}"
+        );
+        // Even a retry of apply() must not adopt the incomplete VM as repeated: true.
+        let retry2 = block(provider.apply(&op2, provider.plan(r2.clone()).unwrap()));
+        assert!(
+            matches!(retry2, Err(ProviderError::OutcomeUnknown { .. })),
+            "retry of apply must not return repeated receipt for incomplete VM, got {retry2:?}"
+        );
+        *runner.fail_delete.lock().unwrap() = false;
+        runner.machines.lock().unwrap().clear();
+
+        // 2b. Even if the VM exists with the matching attempt token (e.g. crash before set_memory),
+        //     mismatched memory_mib must NOT reconcile as Completed.
+        let r_mismatch = AllocationRequest::Create {
+            name: Some("mem-mismatch-2b".into()),
+            spec: Spec {
+                memory_mib: Some(12288),
+                ..Spec::default()
+            },
+            purpose: None,
+            metadata: Default::default(),
+            ttl_seconds: None,
+            reap_action: None,
+            lease_until: None,
+        };
+        let op_mismatch = op(&clock, 603);
+        provider
+            .record_create_attempt("mem-mismatch-2b", &op_mismatch.attempt)
+            .unwrap();
+        runner.machines.lock().unwrap().push(json!({
+            "id": "mem-mismatch-2b",
+            "status": "stopped",
+            "createdDate": "2026-11-21T10:00:00Z",
+            "memory": 8_589_934_592_u64
+        }));
+        let rec_mismatch = block(provider.reconcile(&op_mismatch.lookup(), &r_mismatch)).unwrap();
+        assert!(
+            matches!(rec_mismatch, Disposition::Unknown { .. }),
+            "mismatched memory_mib must not reconcile as Completed, got {rec_mismatch:?}"
+        );
+        runner.machines.lock().unwrap().clear();
+
+        // 3. Ambiguous set_memory error returns OutcomeUnknown without deleting the VM.
+        *runner.fail_set_memory.lock().unwrap() = Some(Err(ProcessError::Timeout {
+            program: "/usr/local/bin/container".into(),
+            timeout: jiff::SignedDuration::from_secs(30),
+        }));
+        let r3 = req("mem-ambig-3");
+        let plan3 = provider.plan(r3.clone()).unwrap();
+        let op3 = op(&clock, 602);
+        let err3 = block(provider.apply(&op3, plan3)).expect_err("ambiguous set_memory");
+        assert!(
+            matches!(err3, ProviderError::OutcomeUnknown { .. }),
+            "expected OutcomeUnknown on ambiguous set_memory, got {err3:?}"
+        );
+        assert!(
+            runner
+                .machines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "mem-ambig-3"),
+            "must not delete VM when set_memory outcome is ambiguous"
+        );
+        assert!(
+            create_attempts_path(dir.path(), "mem-ambig-3")
+                .unwrap()
+                .exists(),
+            "attempt marker must remain when set_memory outcome is ambiguous"
         );
     }
 }

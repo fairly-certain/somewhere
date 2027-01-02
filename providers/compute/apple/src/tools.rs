@@ -295,6 +295,14 @@ impl Tools {
         self.helper_cache.lifecycle_gen(name)
     }
 
+    pub(crate) fn target_gen(&self, name: &str) -> (u64, u64) {
+        self.helper_cache.target_gen(name)
+    }
+
+    pub(crate) fn helper_cache_ttl(&self) -> SignedDuration {
+        helper_cache::HELPER_CACHE_TTL
+    }
+
     pub(crate) fn cached_helper(&self, name: &str) -> Option<String> {
         self.helper_cache.get(name, self.clock.now())
     }

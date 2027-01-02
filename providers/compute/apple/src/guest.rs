@@ -34,6 +34,35 @@ impl std::fmt::Debug for AppleGuest {
     }
 }
 
+fn is_helper_failure(output: &sw_compute::ProcessOutput) -> bool {
+    if !(0..=255).contains(&output.status) {
+        return true;
+    }
+    if output.status == 0 {
+        return false;
+    }
+    // Apple's `container exec` prints host-side diagnostics on stderr when the runtime helper
+    // vanishes or the VM stops; ordinary guest exit codes (1..=255) keep the cached helper valid.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr.lines().any(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.starts_with("cannot exec: container is not running")
+            || trimmed.strip_prefix("Error:").is_some_and(|rest| {
+                let msg = rest.trim_start().to_ascii_lowercase();
+                msg.contains("notfound")
+                    || msg.contains("no such container")
+                    || msg.contains("container is not running")
+                    || msg.contains("cannot exec")
+                    || msg.contains("invalidstate")
+                    || msg.contains("connection refused")
+                    || msg.contains("failed to connect")
+                    || msg.contains("broken pipe")
+                    || msg.contains("does not exist")
+            })
+    })
+}
+
 fn unread(error: &ToolError) -> ProviderError {
     ProviderError::Failed {
         reason: if matches!(
@@ -151,7 +180,7 @@ impl AppleGuest {
             .await
         {
             Ok(out) => {
-                if out.status != 0 {
+                if is_helper_failure(&out) {
                     self.tools.invalidate_helper(name);
                 }
                 out
@@ -227,6 +256,7 @@ mod tests {
         calls: Mutex<Vec<Vec<String>>>,
         fail_exec: Mutex<bool>,
         exec_status: Mutex<i32>,
+        exec_stderr: Mutex<Vec<u8>>,
         list_status: Mutex<String>,
         on_ps: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
@@ -276,7 +306,7 @@ mod tests {
                 Ok(ProcessOutput {
                     status: *self.exec_status.lock().unwrap(),
                     stdout: b"ok\n".to_vec(),
-                    stderr: b"plain exit\n".to_vec(),
+                    stderr: self.exec_stderr.lock().unwrap().clone(),
                     truncated: 0,
                 })
             })
@@ -300,6 +330,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             fail_exec: Mutex::new(false),
             exec_status: Mutex::new(0),
+            exec_stderr: Mutex::new(b"plain exit\n".to_vec()),
             list_status: Mutex::new("running".into()),
             on_ps: Mutex::new(None),
         });
@@ -346,12 +377,52 @@ mod tests {
         let _ = block_on(guest.reply(req.clone())).unwrap();
         assert_eq!(runner.calls.lock().unwrap().len(), 15);
 
-        // Non-zero exit invalidates cache without matching stderr strings and without replaying.
+        // Normal non-zero guest exits (e.g. 1, 127) keep the cached helper valid.
         *runner.exec_status.lock().unwrap() = 1;
+        *runner.exec_stderr.lock().unwrap() = b"plain exit\n".to_vec();
         let reply = block_on(guest.reply(req.clone())).unwrap();
         assert!(matches!(reply, RunReply::Ran(_)));
         assert_eq!(runner.calls.lock().unwrap().len(), 16);
-        assert!(tools.cached_helper("vm-1").is_none());
+        assert!(
+            tools.cached_helper("vm-1").is_some(),
+            "normal non-zero guest exit 1 must not invalidate HelperCache"
+        );
+
+        *runner.exec_status.lock().unwrap() = 127;
+        *runner.exec_stderr.lock().unwrap() = b"sh: /usr/local/bin/somewhere: not found\n".to_vec();
+        let reply = block_on(guest.reply(req.clone())).unwrap();
+        assert!(matches!(reply, RunReply::Ran(_)));
+        assert_eq!(runner.calls.lock().unwrap().len(), 17);
+        assert!(
+            tools.cached_helper("vm-1").is_some(),
+            "guest exit 127 must not invalidate HelperCache"
+        );
+
+        // Host-side container exec helper-missing errors DO invalidate HelperCache.
+        *runner.exec_status.lock().unwrap() = 1;
+        *runner.exec_stderr.lock().unwrap() = b"Error: notFound: \"no such container\"\n".to_vec();
+        let reply = block_on(guest.reply(req.clone())).unwrap();
+        assert!(matches!(reply, RunReply::Ran(_)));
+        assert_eq!(runner.calls.lock().unwrap().len(), 18);
+        assert!(
+            tools.cached_helper("vm-1").is_none(),
+            "host container notFound error must invalidate HelperCache"
+        );
+
+        // Re-populate then verify abnormal signal/negative exit invalidates HelperCache.
+        *runner.exec_status.lock().unwrap() = 0;
+        *runner.exec_stderr.lock().unwrap() = Vec::new();
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 21);
+        assert!(tools.cached_helper("vm-1").is_some());
+
+        *runner.exec_status.lock().unwrap() = -1;
+        let _ = block_on(guest.reply(req.clone())).unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 22);
+        assert!(
+            tools.cached_helper("vm-1").is_none(),
+            "abnormal exit status outside 0..=255 must invalidate HelperCache"
+        );
 
         // Discovery racing with stop() must not populate the cache.
         *runner.exec_status.lock().unwrap() = 0;

@@ -180,7 +180,9 @@ fn build(
     instance.lifecycle = Some(provider.clone());
     instance.executor = Some(guest_exec.clone());
     instance.file_transfer = Some(Arc::new(file_transfer::AppleFileTransfer::new(
-        guest_exec, provider,
+        guest_exec,
+        provider.clone(),
+        provider.tools.clone(),
     )));
     instance.host = Some(Arc::new(host::Host { tools, image }));
     instance.economics = Some(Arc::new(sw_compute::LocalFreeEconomics::new(Some(
