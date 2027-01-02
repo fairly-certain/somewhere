@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Lean Apple container machine profile. The OCI image owns the toolchain;
 # Somewhere supplies repositories, credentials and generic guest setup.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; printf "apple provision: line %d failed (exit %d): %s\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2; exit "$rc"' ERR
 
 phase=${1:?usage: provision-apple.sh prepare|activate BRANCH | units|quiesce|seal}
 branch=${2:-}
@@ -86,8 +87,11 @@ ZENV
       echo 'apple provision: oh-my-zsh unavailable; zsh starts with a plain prompt' >&2
   fi
   local zsh_path
-  zsh_path=$(command -v zsh)
-  [[ "$(getent passwd "$guest_user" | cut -d: -f7)" == "$zsh_path" ]] || sudo chsh -s "$zsh_path" "$guest_user"
+  if zsh_path=$(command -v zsh); then
+    [[ "$(getent passwd "$guest_user" | cut -d: -f7)" == "$zsh_path" ]] || sudo chsh -s "$zsh_path" "$guest_user"
+  else
+    echo 'apple provision: zsh is not installed; keeping current login shell' >&2
+  fi
 }
 
 install_container_tools() {

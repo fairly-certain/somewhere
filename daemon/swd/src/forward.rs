@@ -170,11 +170,7 @@ fn strip_query_param(url: &str, key: &str) -> String {
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    let kept: Vec<(String, String)> = pairs
-        .iter()
-        .filter(|(k, _)| k != key)
-        .cloned()
-        .collect();
+    let kept: Vec<(String, String)> = pairs.iter().filter(|(k, _)| k != key).cloned().collect();
     if kept.len() == pairs.len() {
         return url.to_owned();
     }
@@ -1138,6 +1134,7 @@ mod tests {
             assert_eq!(resp.text().await.unwrap(), "boat-forward-ok");
         };
 
+        // ast-grep-ignore: no-real-timeout-in-tests -- bound(timeout): bounds live loopback forward test
         let (report, (), ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(forward, upstream_server, client)
         })

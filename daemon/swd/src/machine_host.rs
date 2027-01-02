@@ -15,6 +15,163 @@ use sw_kernel::{Code, EffectError, EffectFuture, Reason};
 const RESIZE_FAILED: Reason = Reason::new("SW_MACHINE_MEMORY_CAP_FAILED");
 const RESERVED_NAME: Reason = Reason::new("SW_MACHINE_RESERVED");
 const CONTAINER_BIN: &str = "/usr/local/bin/container";
+const DEFAULT_CONFIG_YAML: &str = include_str!("../../../clients/assets/default-config.yaml");
+const MAX_GIT_INCLUDE_DEPTH: u8 = 4;
+
+fn parse_git_config_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\x08'),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            '#' | ';' if !in_quotes => break,
+            _ => out.push(ch),
+        }
+    }
+    if in_quotes {
+        out
+    } else {
+        out.trim().to_owned()
+    }
+}
+
+fn read_git_config_file(
+    path: &Path,
+    home: &Path,
+    depth: u8,
+    name: &mut Option<String>,
+    email: &mut Option<String>,
+) {
+    if depth >= MAX_GIT_INCLUDE_DEPTH {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.len() > 65_536 {
+        return;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut text = String::new();
+    if std::io::Read::read_to_string(&mut std::io::Read::take(file, 65_536), &mut text).is_err() {
+        return;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        User,
+        Include,
+    }
+    let mut section = Section::Other;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((header, _)) = rest.split_once(']') {
+                let header = header.trim();
+                section = if header.eq_ignore_ascii_case("user") {
+                    Section::User
+                } else if header.eq_ignore_ascii_case("include") {
+                    Section::Include
+                } else {
+                    Section::Other
+                };
+            }
+            continue;
+        }
+        let Some((key, raw_value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = parse_git_config_value(raw_value);
+        if value.is_empty() {
+            continue;
+        }
+        match section {
+            Section::User if key.eq_ignore_ascii_case("name") => *name = Some(value),
+            Section::User if key.eq_ignore_ascii_case("email") => *email = Some(value),
+            Section::Include if key.eq_ignore_ascii_case("path") => {
+                let included = if let Some(rest) = value.strip_prefix("~/") {
+                    home.join(rest)
+                } else {
+                    let candidate = PathBuf::from(&value);
+                    if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        path.parent().unwrap_or(home).join(candidate)
+                    }
+                };
+                read_git_config_file(&included, home, depth + 1, name, email);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_host_git_identity(home: &Path) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut email = None;
+    for candidate in [home.join(".config/git/config"), home.join(".gitconfig")] {
+        read_git_config_file(&candidate, home, 0, &mut name, &mut email);
+    }
+    (name, email)
+}
+
+fn extract_mcp_version(path: &Path, text: &str) -> Option<String> {
+    let doc = sw_config::format::parse_document(path, text).ok()?;
+    doc.get("toolchain")
+        .and_then(|t| t.get("chrome_devtools_mcp"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn chrome_devtools_mcp_version(config_path: &Path) -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string(config_path)
+        && let Some(version) = extract_mcp_version(config_path, &text)
+    {
+        return Some(version);
+    }
+    extract_mcp_version(Path::new("default-config.yaml"), DEFAULT_CONFIG_YAML)
+}
+
+fn populate_host_provision_env(
+    provision_env: &mut BTreeMap<String, String>,
+    home: &Path,
+    config_path: &Path,
+    env_get: impl Fn(&str) -> Option<String>,
+) {
+    let (host_name, host_email) = read_host_git_identity(home);
+    let non_empty_env = |key| {
+        env_get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(name) = non_empty_env("SOMEWHERE_GIT_NAME").or(host_name) {
+        provision_env.insert("SOMEWHERE_GIT_NAME".into(), name);
+    }
+    if let Some(email) = non_empty_env("SOMEWHERE_GIT_EMAIL").or(host_email) {
+        provision_env.insert("SOMEWHERE_GIT_EMAIL".into(), email);
+    }
+    if let Some(version) = non_empty_env("SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION")
+        .or_else(|| chrome_devtools_mcp_version(config_path))
+    {
+        provision_env.insert("SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION".into(), version);
+    }
+}
 
 /// Builds the shipped Firecracker factory wired with `sw_store::durable::replace` for
 /// atomic `metadata_path` persistence.
@@ -367,6 +524,9 @@ pub(crate) fn guest_profile_for_context(
     {
         provision_env.insert("SOMEWHERE_GIT_MIRROR".into(), mirror_url.to_owned());
     }
+    populate_host_provision_env(&mut provision_env, home, &cfg_override, |key| {
+        std::env::var(key).ok()
+    });
     Some(GuestProfile {
         flow,
         backend_label: kind.to_owned(),
@@ -461,5 +621,66 @@ mod tests {
         );
         assert_eq!(overridden.url_domain.as_deref(), Some("dev.example.test"));
         assert_eq!(overridden.env_file, PathBuf::from("/home/me/personal.env"));
+    }
+
+    #[test]
+    fn populate_host_provision_env_reads_gitconfig_includes_and_mcp_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".config/git")).expect("xdg git dir");
+        std::fs::write(
+            home.join(".config/git/config"),
+            "[user]\n  name = XDG Name\n  email = xdg@example.test\n",
+        )
+        .expect("xdg gitconfig");
+        std::fs::write(
+            home.join(".gitconfig.local"),
+            "[user]\n  email = \"grace@example.org\" # work email\n",
+        )
+        .expect("included gitconfig");
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[user]\n  name = \"Grace Hopper\"\n[user \"alt\"]\n  email = ignore@example.test\n[include]\n  path = ~/.gitconfig.local\n",
+        )
+        .expect("gitconfig");
+
+        let cfg_path = home.join("config.yaml");
+        let mut env = BTreeMap::new();
+        populate_host_provision_env(&mut env, home, &cfg_path, |_| None);
+        assert_eq!(
+            env.get("SOMEWHERE_GIT_NAME").map(String::as_str),
+            Some("Grace Hopper")
+        );
+        assert_eq!(
+            env.get("SOMEWHERE_GIT_EMAIL").map(String::as_str),
+            Some("grace@example.org")
+        );
+        let default_mcp =
+            extract_mcp_version(Path::new("default-config.yaml"), DEFAULT_CONFIG_YAML)
+                .expect("default mcp");
+        assert_eq!(
+            env.get("SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION")
+                .map(String::as_str),
+            Some(default_mcp.as_str())
+        );
+
+        std::fs::write(&cfg_path, "toolchain:\n  chrome_devtools_mcp: \"1.99.0\"\n")
+            .expect("config yaml");
+        let mut configured_env = BTreeMap::new();
+        populate_host_provision_env(&mut configured_env, home, &cfg_path, |k| {
+            (k == "SOMEWHERE_GIT_EMAIL").then(|| "override@example.net".into())
+        });
+        assert_eq!(
+            configured_env
+                .get("SOMEWHERE_GIT_EMAIL")
+                .map(String::as_str),
+            Some("override@example.net")
+        );
+        assert_eq!(
+            configured_env
+                .get("SOMEWHERE_CHROME_DEVTOOLS_MCP_VERSION")
+                .map(String::as_str),
+            Some("1.99.0")
+        );
     }
 }
