@@ -24,11 +24,10 @@ fn finalize_download_file(
     stage_file: File,
     temp_path: &Path,
     local_path: &Path,
-    requested_mode: Option<u32>,
-    final_mode: u32,
+    mode_to_apply: Option<u32>,
     stage_only: bool,
 ) -> Result<(), Failure> {
-    if requested_mode.is_some() || final_mode != 0 {
+    if let Some(final_mode) = mode_to_apply {
         stage_file
             .set_permissions(std::fs::Permissions::from_mode(final_mode))
             .map_err(|e| {
@@ -109,11 +108,12 @@ pub(super) async fn run_download(
             .await
         {
             Ok(FileTransferReply::Ok(dl)) => {
-                let final_mode = match requested_mode {
-                    Some(m) => validate_transfer_mode(m, &name.name).inspect_err(|_| {
+                let final_mode = match (requested_mode, dl.mode) {
+                    (Some(m), _) => validate_transfer_mode(m, &name.name).inspect_err(|_| {
                         let _ = std::fs::remove_file(&temp_path);
                     })?,
-                    None => match ft
+                    (None, Some(m)) => m & 0o777,
+                    (None, None) => match ft
                         .stat_file(
                             op,
                             TransferStatRequest {
@@ -156,8 +156,7 @@ pub(super) async fn run_download(
                     stage_file,
                     &temp_path,
                     local_path,
-                    requested_mode,
-                    final_mode,
+                    Some(final_mode),
                     stage_only,
                 )?;
                 return Ok((dl.size, dl.sha256, final_mode));
@@ -238,8 +237,7 @@ pub(super) async fn run_download(
         stage_file,
         &temp_path,
         local_path,
-        requested_mode,
-        final_mode,
+        Some(final_mode),
         stage_only,
     )?;
     Ok((committed.size, committed.sha256, final_mode))

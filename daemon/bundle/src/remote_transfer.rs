@@ -466,6 +466,7 @@ impl FileTransfer for Remote {
             Ok(FileTransferReply::Ok(DownloadFileReply {
                 size: actual_size,
                 sha256: actual_sha256,
+                mode: wire.mode,
             }))
         })
     }
@@ -832,6 +833,7 @@ mod tests {
                 FileTransferReply::Ok(DownloadFileReply {
                     size: payload.len() as u64,
                     sha256: sha.clone(),
+                    mode: None,
                 })
             );
             task.abort();

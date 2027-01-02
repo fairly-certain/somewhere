@@ -18,6 +18,8 @@ pub(crate) struct WireDownloadRangeReply {
     pub(crate) total_size: u64,
     pub(crate) eof: bool,
     pub(crate) chunk_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<u32>,
 }
 
 impl From<DownloadRangeReply> for WireDownloadRangeReply {
@@ -28,6 +30,7 @@ impl From<DownloadRangeReply> for WireDownloadRangeReply {
             total_size: r.total_size,
             eof: r.eof,
             chunk_sha256: r.chunk_sha256,
+            mode: None,
         }
     }
 }

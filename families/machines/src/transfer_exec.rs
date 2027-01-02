@@ -1015,6 +1015,7 @@ mod tests {
                     Ok(FileTransferReply::Ok(sw_compute::DownloadFileReply {
                         size: data.len() as u64,
                         sha256: sha256_hex(&data),
+                        mode: None,
                     }))
                 })
             }
@@ -1267,6 +1268,7 @@ mod tests {
                     Ok(FileTransferReply::Ok(sw_compute::DownloadFileReply {
                         size: data.len() as u64,
                         sha256: sha256_hex(&data),
+                        mode: None,
                     }))
                 })
             }
@@ -1360,6 +1362,226 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
+            0o000
+        );
+    }
+
+    #[tokio::test]
+    async fn run_download_skips_stat_file_when_download_file_reports_mode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ModeInReplyFt {
+            caps: TransferCapabilities,
+            remote_bytes: Vec<u8>,
+            stat_calls: Arc<AtomicUsize>,
+        }
+
+        impl FileTransfer for ModeInReplyFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                self.caps.clone()
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                self.stat_calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async {
+                    unreachable!("stat_file must not be called when dl.mode is Some")
+                })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                Box::pin(async { unreachable!() })
+            }
+            fn download_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: DownloadFileRequest,
+            ) -> TransferFuture<'a, sw_compute::DownloadFileReply> {
+                let data = self.remote_bytes.clone();
+                Box::pin(async move {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test mock writes streamed file"
+                    )]
+                    std::fs::write(&req.local_path, &data).unwrap();
+                    Ok(FileTransferReply::Ok(sw_compute::DownloadFileReply {
+                        size: data.len() as u64,
+                        sha256: sha256_hex(&data),
+                        mode: Some(0o755),
+                    }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("tool.sh");
+        let mut caps = TransferCapabilities::bounded_exec_baseline(1);
+        caps.binary_stream = true;
+        let stat_calls = Arc::new(AtomicUsize::new(0));
+        let ft = ModeInReplyFt {
+            caps,
+            remote_bytes: b"#!/bin/sh\necho ok\n".to_vec(),
+            stat_calls: Arc::clone(&stat_calls),
+        };
+        let (_, _, mode) = run_download(
+            &ft,
+            &dummy_op(),
+            &MachineName {
+                kind: Some("modal".into()),
+                name: "vm-1".into(),
+            },
+            "modal/vm-1",
+            &dst,
+            "tool.sh",
+            "tx_mode_fast",
+            None,
+            4096,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stat_calls.load(Ordering::Acquire), 0);
+        assert_eq!(mode, 0o755);
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[tokio::test]
+    async fn run_download_applies_provider_reported_zero_mode_without_stat() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct ZeroModeInReplyFt {
+            caps: TransferCapabilities,
+            remote_bytes: Vec<u8>,
+            stat_calls: Arc<AtomicUsize>,
+        }
+
+        impl FileTransfer for ZeroModeInReplyFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                self.caps.clone()
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                self.stat_calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async {
+                    unreachable!("stat_file must not be called when dl.mode is Some(0o000)")
+                })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                Box::pin(async { unreachable!() })
+            }
+            fn download_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: DownloadFileRequest,
+            ) -> TransferFuture<'a, sw_compute::DownloadFileReply> {
+                let data = self.remote_bytes.clone();
+                Box::pin(async move {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test mock writes streamed file"
+                    )]
+                    std::fs::write(&req.local_path, &data).unwrap();
+                    Ok(FileTransferReply::Ok(sw_compute::DownloadFileReply {
+                        size: data.len() as u64,
+                        sha256: sha256_hex(&data),
+                        mode: Some(0o000),
+                    }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("locked.bin");
+        let mut caps = TransferCapabilities::bounded_exec_baseline(1);
+        caps.binary_stream = true;
+        let stat_calls = Arc::new(AtomicUsize::new(0));
+        let ft = ZeroModeInReplyFt {
+            caps,
+            remote_bytes: b"secret".to_vec(),
+            stat_calls: Arc::clone(&stat_calls),
+        };
+        let (_, _, mode) = run_download(
+            &ft,
+            &dummy_op(),
+            &MachineName {
+                kind: Some("modal".into()),
+                name: "vm-1".into(),
+            },
+            "modal/vm-1",
+            &dst,
+            "locked.bin",
+            "tx_mode_zero",
+            None,
+            4096,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stat_calls.load(Ordering::Acquire), 0);
+        assert_eq!(mode, 0o000);
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
             0o000
         );
     }

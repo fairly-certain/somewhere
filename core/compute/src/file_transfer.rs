@@ -168,6 +168,9 @@ pub struct DownloadFileReply {
     pub size: u64,
     /// Lowercase 64-hex SHA-256 digest of the downloaded file.
     pub sha256: String,
+    /// Unix permission bits (`0o000..=0o777`) when reported by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 /// A file transfer call's future.
