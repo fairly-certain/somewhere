@@ -296,7 +296,8 @@ fn decide(
     match destination.header(&secret) {
         Ok(header) => Verdict::Allow {
             base: destination.base.clone(),
-            header,
+            header: Some(header),
+            rewrite_path: None,
             limits: None,
         },
         Err(e) => refuse("SW_ACCESS_SECRET", e.to_string()),
