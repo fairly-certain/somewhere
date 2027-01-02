@@ -267,6 +267,15 @@ fn is_companion_unavailable(exit_code: i32, stderr: &str) -> bool {
         || lower.contains("no such file or directory") && lower.contains("somewhere")
 }
 
+/// Older Go-based guest companions print Cobra parent help text to stdout and exit 0
+/// when invoked as `somewhere internal send-file` without that subcommand.
+fn is_companion_help_output(stdout: &[u8]) -> bool {
+    let head = &stdout[..stdout.len().min(MAX_WIRE_HEADER_BYTES)];
+    let text = String::from_utf8_lossy(head);
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Usage:") && trimmed.contains("help for internal")
+}
+
 fn parse_send_file_output(
     machine: &str,
     exit_code: Option<i32>,
@@ -313,6 +322,10 @@ fn parse_send_file_output(
             reason: reason::SW_PROVIDER_FAILED,
             message: format!("guest send-file failed (exit {code})"),
         });
+    }
+
+    if is_companion_help_output(stdout) {
+        return Ok(SendFileOutcome::Fallback);
     }
 
     let Some(nl) = stdout.iter().position(|b| *b == b'\n') else {
@@ -659,6 +672,20 @@ mod tests {
         )
         .expect("path outside guest home falls back");
         assert_eq!(outside_home, SendFileOutcome::Fallback);
+
+        // Exact stdout observed on older Go guest companion images when `internal send-file`
+        // is missing: Cobra prints `internal` help to stdout and exits 0.
+        let cobra_help = b"Usage:\n\nFlags:\n  -h, --help   help for internal\n\nGlobal Flags:\n      --backend string   Machine provider: apple or firecracker\n";
+        let unsupported = parse_send_file_output("vm-1", Some(0), cobra_help, b"", 4096)
+            .expect("unsupported companion printing help falls back");
+        assert_eq!(unsupported, SendFileOutcome::Fallback);
+
+        let corrupt_header = parse_send_file_output("vm-1", Some(0), b"not-json\n", b"", 4096)
+            .expect_err("corrupt JSON header must still fail");
+        assert!(matches!(
+            corrupt_header,
+            ProviderError::Failed { reason, .. } if reason == transfer::reason::SW_TRANSFER_INTEGRITY
+        ));
     }
 
     #[test]
