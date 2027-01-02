@@ -561,6 +561,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phased_seed_repositories_skip_gitlab_when_no_credentials_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));
+        let fake = FakeGuest::new();
+        let verbs = test_verbs(&fake);
+        let mut profile = test_profile(dir.path().to_path_buf(), clock.clone());
+        profile.flow = ProvisionFlow::PhasedSeed;
+        profile.backend_label = "apple".into();
+        profile.gitlab_ssh_base_url = None;
+        let mut req = test_request();
+        req.no_credentials = true;
+        let op = test_op(&clock);
+
+        let report = run_stage(&verbs, &profile, &op, &req, Stage::Repositories)
+            .await
+            .unwrap();
+        assert!(report.ran);
+        assert_eq!(report.result["skipped"], json!("no_credentials"));
+        {
+            let calls = fake.calls.lock().unwrap();
+            let prepare_call = calls
+                .iter()
+                .find(|c| {
+                    c.argv.first().map(String::as_str) == Some("bash")
+                        && c.argv
+                            .get(1)
+                            .is_some_and(|a| a.ends_with("/guest/provision-apple.sh"))
+                })
+                .expect("provision-apple.sh prepare call");
+            assert_eq!(prepare_call.argv[2], "prepare");
+            assert_eq!(prepare_call.argv[3], "INT-42");
+            assert_eq!(
+                prepare_call.env.get("SOMEWHERE_NO_CREDENTIALS").map(String::as_str),
+                Some("1")
+            );
+            assert!(
+                calls.iter().all(|c| {
+                    !c.argv.iter().any(|a| {
+                        a.contains("known_hosts.gitlab")
+                            || a.contains("apple-repository.sh")
+                            || a.contains("provision-steps.json")
+                    })
+                }),
+                "unexpected GitLab or provision-steps call under no_credentials: {calls:?}"
+            );
+        }
+
+        // Reconcile lookup stays Absent rather than probing repositories or assuming prepare ran.
+        let lookup = lookup_stage(&verbs, &profile, &op.lookup(), &req, Stage::Repositories)
+            .await
+            .unwrap();
+        assert!(
+            matches!(lookup, StageLookup::Absent { .. }),
+            "expected Absent lookup under no_credentials, got {lookup:?}"
+        );
+
+        // Without no_credentials, missing gitlab_ssh_base_url still fails with SW_PROVIDER_CONFIGURATION.
+        req.no_credentials = false;
+        let err = run_stage(&verbs, &profile, &op, &req, Stage::Repositories)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProviderError::Failed {
+                    ref reason,
+                    ref message,
+                } if *reason == reason::SW_PROVIDER_CONFIGURATION
+                    && message.contains("GitLab SSH base URL is not configured")
+            ),
+            "expected SW_PROVIDER_CONFIGURATION error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn firecracker_services_propagate_inherited_recipe_transport_failure() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(jiff::Timestamp::UNIX_EPOCH));

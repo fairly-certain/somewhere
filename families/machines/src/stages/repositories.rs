@@ -2,8 +2,9 @@
 //! - On `Refresh`: fetches and fast-forwards git repositories under `$HOME/workspace` or
 //!   `$HOME/stack` on their requested or default branch.
 //! - On `PhasedSeed` create/provision: pushes the provisioning bundle, runs
-//!   `provision-apple.sh prepare`, copies the host's trusted Git SSH host key, selects
-//!   each manifest repository via `apple-repository.sh`, and records `provision-steps.json`.
+//!   `provision-apple.sh prepare`, and unless `request.no_credentials` is set, copies the host's
+//!   trusted Git SSH host key, selects each manifest repository via `apple-repository.sh`, and
+//!   records `provision-steps.json`.
 //! - Lookup reads `provision-steps.json` and verifies each repository's checked-out branch
 //!   and commit via `git rev-parse`.
 
@@ -482,6 +483,14 @@ pub(crate) async fn run_repositories(
         &format!("prepare guest {}", request.machine),
     )
     .await?;
+    if request.no_credentials {
+        result.insert("skipped".into(), json!("no_credentials"));
+        return Ok(StageReport {
+            stage: Stage::Repositories,
+            ran: true,
+            result,
+        });
+    }
     if let Err(e) = push_gitlab_host_key(executor, profile, op, &request.machine).await
         && !request.offline
     {
@@ -530,6 +539,14 @@ pub(crate) async fn lookup_repositories(
     if request.operation == LifecycleKind::Refresh || profile.flow != ProvisionFlow::PhasedSeed {
         return Ok(StageLookup::Absent {
             read: format!("{} repositories stage must run", request.machine),
+        });
+    }
+    if request.no_credentials {
+        return Ok(StageLookup::Absent {
+            read: format!(
+                "{} repositories stage skipped GitLab under no_credentials; rerun prepare to reconcile",
+                request.machine
+            ),
         });
     }
     let branch = GuestProfile::branch_of(request);
