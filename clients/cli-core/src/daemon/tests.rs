@@ -218,16 +218,7 @@ fn refusal_and_operation_failure_deduplicate_code_prefixes() {
         epoch: None,
         cancel_requested: false,
         terminal: true,
-        body: json!({
-            "result": {
-                "error": {
-                    "code": "provider-failed",
-                    "reason": "SW_PROVIDER_FAILED",
-                    "message": "SW_PROVIDER_FAILED: start failed"
-                }
-            }
-        })
-        .to_string(),
+        body: r#"{"result":{"error":{"code":"provider-failed","reason":"SW_PROVIDER_FAILED","message":"SW_PROVIDER_FAILED: start failed"}}}"#.to_owned(),
     };
     let op_err = operation_failure_error(&op);
     assert_eq!(op_err.message, "start failed");
