@@ -322,18 +322,37 @@ pub(crate) fn format_brief_pool_capacity(pool: &BriefPool) -> String {
 fn format_brief_pool_allowance(pool: &BriefPool) -> String {
     let mut parts = Vec::new();
     if let (Some(rem), Some(lim)) = (pool.allowance_remaining_usd, pool.allowance_limit_usd) {
-        parts.push(format!("${rem:.2}/${lim:.2}"));
+        parts.push(format!("${rem:.2}/${lim:.2} left"));
     } else if let Some(rem) = pool.allowance_remaining_usd {
         parts.push(format!("${rem:.2} left"));
     }
     if let Some(paused) = pool.paused_usd_h {
-        parts.push(format!("paused=${paused:.3}/h"));
+        parts.push(format!("idle=${paused:.3}/h"));
     }
     if parts.is_empty() {
         "-".to_owned()
     } else {
         parts.join(" ")
     }
+}
+
+fn has_hex_hash_suffix(s: &str) -> bool {
+    let Some((_, suffix)) = s.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() >= 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn compact_brief_tag(tag: &str) -> Option<&str> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = trimmed.strip_prefix("from ").unwrap_or(trimmed);
+    if has_hex_hash_suffix(candidate) {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn format_brief_profiles(profiles: &[BriefProfile]) -> String {
@@ -350,8 +369,9 @@ fn format_brief_profiles(profiles: &[BriefProfile]) -> String {
             if p.usd_h > 0.0 {
                 meta.push(format!("${:.3}/h", p.usd_h));
             }
-            if !p.tags.is_empty() {
-                meta.push(format!("[{}]", p.tags.join(",")));
+            let tags: Vec<&str> = p.tags.iter().filter_map(|t| compact_brief_tag(t)).collect();
+            if !tags.is_empty() {
+                meta.push(format!("[{}]", tags.join(",")));
             }
             if meta.is_empty() {
                 p.id.clone()
@@ -385,5 +405,49 @@ mod tests {
         .expect("render");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("CONTEXT: work (source: project-file)"));
+    }
+
+    #[test]
+    fn formats_allowance_left_idle_rate_and_strips_snapshot_hash_tags() {
+        let pool = BriefPool {
+            pool: "boat".to_owned(),
+            kind: "boat".to_owned(),
+            billing_model: "included_pool".to_owned(),
+            allowance_remaining_usd: Some(5.44),
+            allowance_limit_usd: Some(20.0),
+            paused_usd_h: Some(0.012),
+            profiles: vec![
+                BriefProfile {
+                    id: "boat-android-emu".to_owned(),
+                    mem_mib: 16384,
+                    usd_h: 0.018,
+                    tags: vec![
+                        "android-emu".to_owned(),
+                        "forge-boat-android-emu-e21aa1244bb1bf8c10461d44".to_owned(),
+                    ],
+                },
+                BriefProfile {
+                    id: "boat-snap".to_owned(),
+                    mem_mib: 8192,
+                    usd_h: 0.036,
+                    tags: vec!["from forge-boat-android-emu-e21aa1244bb1bf8c10461d44".to_owned()],
+                },
+                BriefProfile {
+                    id: "local".to_owned(),
+                    mem_mib: 18432,
+                    usd_h: 0.0,
+                    tags: vec!["sw-apple-base".to_owned()],
+                },
+            ],
+            ..BriefPool::default()
+        };
+        assert_eq!(
+            format_brief_pool_allowance(&pool),
+            "$5.44/$20.00 left idle=$0.012/h"
+        );
+        assert_eq!(
+            format_brief_profiles(&pool.profiles),
+            "boat-android-emu (16384MiB $0.018/h [android-emu]), boat-snap (8192MiB $0.036/h), local (18432MiB [sw-apple-base])"
+        );
     }
 }

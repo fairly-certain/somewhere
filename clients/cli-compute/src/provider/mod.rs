@@ -57,7 +57,11 @@ pub(crate) fn command() -> Command {
 /// Dispatches `sw provider <subcommand>`.
 pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     match matches.subcommand() {
-        Some(("list", sub)) => list::cmd_list(ctx, sub.get_flag("refresh")),
+        Some(("list", sub)) => list::cmd_list(
+            ctx,
+            sub.get_flag("refresh"),
+            sub.get_flag("include-previous"),
+        ),
         Some(("status", sub)) => list::cmd_status(ctx, sub),
         Some(("inspect", sub)) => list::cmd_inspect(ctx, sub),
         Some(("health", sub)) => list::cmd_health(ctx, sub),
@@ -79,7 +83,7 @@ pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<
         Some(("lock", _)) => registry::cmd_lock(ctx),
         Some(("signer", sub)) => sign::cmd_signer(ctx, sub),
         Some(("sign", sub)) => sign::cmd_sign(ctx, sub),
-        None => list::cmd_list(ctx, false),
+        None => list::cmd_list(ctx, false, false),
         Some((other, _)) => Err(CliError::new(
             "SW_UNKNOWN_COMMAND",
             format!("unknown provider subcommand {other:?}"),

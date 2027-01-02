@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 
-use clap::{Arg, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Value, json};
 use sw_client_cli_core::context::CliCtx;
 use sw_client_cli_core::error::{CliError, CliResult};
@@ -29,6 +29,12 @@ pub(crate) fn list_command() -> Command {
         .arg(refresh_arg(
             "Ask swd to re-observe providers now and wait for that read",
         ))
+        .arg(
+            Arg::new("include-previous")
+                .long("include-previous")
+                .action(ArgAction::SetTrue)
+                .help("Include each row's previous observation snapshot in structured output"),
+        )
 }
 
 pub(crate) fn status_command() -> Command {
@@ -58,15 +64,20 @@ pub(crate) fn test_command() -> Command {
         .arg(Arg::new("instance").value_name("INSTANCE"))
 }
 
-pub(crate) fn cmd_list(ctx: &mut CliCtx<'_>, refresh: bool) -> CliResult<()> {
+pub(crate) fn cmd_list(
+    ctx: &mut CliCtx<'_>,
+    refresh: bool,
+    include_previous: bool,
+) -> CliResult<()> {
     let client = open_daemon(ctx)?;
     let view = read_view(&client, VIEW_PROVIDERS, refresh, HashMap::new())?;
     if ctx.opts.format.is_structured() {
+        let rows = strip_previous_rows(&view.rows, include_previous);
         let payload = json!({
             "contract_version": sw_client_cli_core::error::CONTRACT_VERSION,
             "view": VIEW_PROVIDERS,
             "cursor": view.cursor,
-            "rows": view.rows,
+            "rows": rows,
             "cached": view.cached,
         });
         return write_structured(ctx, &payload);
@@ -228,6 +239,22 @@ fn filter_provider_rows(rows: &[Value], target: Option<&str>) -> CliResult<Vec<V
         ));
     }
     Ok(filtered)
+}
+
+fn strip_previous_rows(rows: &[Value], include_previous: bool) -> Vec<Value> {
+    if include_previous {
+        return rows.to_vec();
+    }
+    rows.iter()
+        .map(|row| match row {
+            Value::Object(map) if map.contains_key("previous") => {
+                let mut filtered = map.clone();
+                filtered.remove("previous");
+                Value::Object(filtered)
+            }
+            other => other.clone(),
+        })
+        .collect()
 }
 
 fn default_benchmark_dir(state_dir: &Path) -> std::path::PathBuf {
@@ -455,5 +482,29 @@ mod tests {
         assert!(text.contains("$10.00/$20.00 pool"));
         assert!(text.contains("1/8 running"));
         assert!(text.contains("3/200 starts/24h"));
+    }
+
+    #[test]
+    fn list_structured_output_omits_previous_by_default_and_preserves_with_flag() {
+        let rows = vec![json!({
+            "key": "boat",
+            "current": {"instance": "boat", "health": "ok"},
+            "previous": {"instance": "boat", "health": "stale"}
+        })];
+
+        let default_matches = list_command().get_matches_from(["list"]);
+        assert!(!default_matches.get_flag("include-previous"));
+        let stripped = strip_previous_rows(&rows, default_matches.get_flag("include-previous"));
+        let stripped_json = serde_json::to_string(&stripped).expect("serialize stripped");
+        let parsed_stripped: Value = serde_json::from_str(&stripped_json).expect("parse stripped");
+        assert!(parsed_stripped[0].get("previous").is_none());
+        assert_eq!(parsed_stripped[0]["current"]["instance"], "boat");
+
+        let include_matches = list_command().get_matches_from(["list", "--include-previous"]);
+        assert!(include_matches.get_flag("include-previous"));
+        let kept = strip_previous_rows(&rows, include_matches.get_flag("include-previous"));
+        let kept_json = serde_json::to_string(&kept).expect("serialize kept");
+        let parsed_kept: Value = serde_json::from_str(&kept_json).expect("parse kept");
+        assert_eq!(parsed_kept[0]["previous"]["health"], "stale");
     }
 }

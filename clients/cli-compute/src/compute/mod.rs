@@ -254,7 +254,13 @@ pub(crate) fn command() -> Command {
         .subcommand(
             Command::new("providers")
                 .about("List active compute pools and providers")
-                .arg(refresh_arg("Ask swd to refresh provider telemetry first")),
+                .arg(refresh_arg("Ask swd to refresh provider telemetry first"))
+                .arg(
+                    Arg::new("include-previous")
+                        .long("include-previous")
+                        .action(ArgAction::SetTrue)
+                        .help("Include previous observation snapshot in structured output"),
+                ),
         )
         .subcommand(
             Command::new("plan")
@@ -305,7 +311,11 @@ pub(crate) fn command() -> Command {
 pub(crate) fn dispatch(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     match matches.subcommand() {
         Some(("brief", sub)) | Some(("status", sub)) => cmd_brief(ctx, sub.get_flag("refresh")),
-        Some(("providers", sub)) => crate::provider::list::cmd_list(ctx, sub.get_flag("refresh")),
+        Some(("providers", sub)) => crate::provider::list::cmd_list(
+            ctx,
+            sub.get_flag("refresh"),
+            sub.get_flag("include-previous"),
+        ),
         Some(("plan", sub)) => cmd_plan(ctx, sub),
         Some(("recommend", sub)) => cmd_recommend(ctx, sub),
         Some(("usage", sub)) => cmd_usage(ctx, sub.get_flag("refresh")),
@@ -614,7 +624,7 @@ mod tests {
             "POLICY: auto_offload=[included_pool] payg_requires_approval=true cursor=dmn:1:7"
         ));
         assert!(text.contains("boat"));
-        assert!(text.contains("$12.50/$20.00"));
+        assert!(text.contains("$12.50/$20.00 left"));
         assert!(text.contains("ALERT: near daily start budget"));
         assert!(text.contains("PAYG: 1 (daytona) — approval required"));
         assert!(text.contains("CATALOG OMITTED: 12"));
@@ -661,5 +671,24 @@ mod tests {
         assert!(path.is_some());
         let m = manifest.expect("manifest");
         assert_eq!(m.workloads["test"].command, "cargo test");
+    }
+
+    #[test]
+    fn providers_subcommand_parses_include_previous_flag() {
+        let with_flag = command()
+            .try_get_matches_from(["compute", "providers", "--include-previous"])
+            .expect("parse with --include-previous");
+        let sub = with_flag
+            .subcommand_matches("providers")
+            .expect("providers subcommand");
+        assert!(sub.get_flag("include-previous"));
+
+        let default = command()
+            .try_get_matches_from(["compute", "providers"])
+            .expect("parse without --include-previous");
+        let sub = default
+            .subcommand_matches("providers")
+            .expect("providers subcommand");
+        assert!(!sub.get_flag("include-previous"));
     }
 }
