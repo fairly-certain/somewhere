@@ -162,7 +162,8 @@ pub fn refusal_to_cli(refusal: &Refusal, operation_override: Option<&str>) -> Cl
         .and_then(Value::as_bool)
         .unwrap_or(refusal.status == 429 || refusal.status == 503);
 
-    let mut err = CliError::new(code.clone(), refusal.message.clone()).with_retryable(retryable);
+    let message = crate::error::strip_code_prefix(&code, &refusal.message);
+    let mut err = CliError::new(code.clone(), message).with_retryable(retryable);
     if let Some(op_id) = operation_override.or_else(|| extract_operation_id(error_obj)) {
         err = err.with_operation(op_id);
     }
@@ -271,7 +272,8 @@ pub fn operation_failure_error(op: &OperationRecord) -> CliError {
             .get("retryable")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut err = CliError::new(code, msg)
+        let message = crate::error::strip_code_prefix(&code, msg);
+        let mut err = CliError::new(code, message)
             .with_operation(&op.id)
             .with_retryable(retryable)
             .with_details(err_val.clone());

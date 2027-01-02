@@ -167,6 +167,77 @@ fn error_mapping_preserves_codes_hints_and_operation_ids() {
 }
 
 #[test]
+fn refusal_and_operation_failure_deduplicate_code_prefixes() {
+    let refusal_prefixed = Refusal {
+        status: 500,
+        code: "provider-failed".to_owned(),
+        reason: Some("SW_PROVIDER_FAILED".to_owned()),
+        message: "SW_PROVIDER_FAILED: boat returned 502".to_owned(),
+        hint: None,
+        body: String::new(),
+    };
+    let cli = refusal_to_cli(&refusal_prefixed, None);
+    assert_eq!(cli.message, "boat returned 502");
+    assert_eq!(cli.to_string(), "SW_PROVIDER_FAILED: boat returned 502");
+
+    let refusal_paren = Refusal {
+        status: 500,
+        code: "provider-failed".to_owned(),
+        reason: Some("SW_PROVIDER_FAILED".to_owned()),
+        message: "SW_PROVIDER_FAILED (transient): boat returned 502".to_owned(),
+        hint: None,
+        body: String::new(),
+    };
+    let cli_paren = refusal_to_cli(&refusal_paren, None);
+    assert_eq!(
+        cli_paren.to_string(),
+        "SW_PROVIDER_FAILED (transient): boat returned 502"
+    );
+
+    let refusal_plain = Refusal {
+        status: 500,
+        code: "provider-failed".to_owned(),
+        reason: Some("SW_PROVIDER_FAILED".to_owned()),
+        message: "boat returned 502".to_owned(),
+        hint: None,
+        body: String::new(),
+    };
+    let cli_plain = refusal_to_cli(&refusal_plain, None);
+    assert_eq!(cli_plain.message, "boat returned 502");
+    assert_eq!(
+        cli_plain.to_string(),
+        "SW_PROVIDER_FAILED: boat returned 502"
+    );
+
+    let op = OperationRecord {
+        id: "op_01JBQ8K3N2Z5X7Y9W1V385T7R1".to_owned(),
+        state: "failed".to_owned(),
+        cursor: None,
+        capability: Some("machine.start.v1".to_owned()),
+        authority: None,
+        epoch: None,
+        cancel_requested: false,
+        terminal: true,
+        body: json!({
+            "result": {
+                "error": {
+                    "code": "provider-failed",
+                    "reason": "SW_PROVIDER_FAILED",
+                    "message": "SW_PROVIDER_FAILED: start failed"
+                }
+            }
+        })
+        .to_string(),
+    };
+    let op_err = operation_failure_error(&op);
+    assert_eq!(op_err.message, "start failed");
+    assert_eq!(
+        op_err.to_string(),
+        "SW_PROVIDER_FAILED: start failed (operation op_01JBQ8K3N2Z5X7Y9W1V385T7R1)"
+    );
+}
+
+#[test]
 fn hydrated_operation_uses_conservative_core_hydrator_and_preserves_partial_pointers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut paths = test_paths(dir.path(), "sw.sock");

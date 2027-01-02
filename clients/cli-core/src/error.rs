@@ -181,7 +181,7 @@ impl CliError {
 
     /// Returns `(code, message_with_cause, hint)` for daemon/journal coding.
     pub fn coded(&self) -> (&str, String, &str) {
-        let mut msg = self.0.message.clone();
+        let mut msg = strip_code_prefix(self.0.code.as_ref(), &self.0.message).to_owned();
         if let Some(cause) = &self.0.cause {
             let ct = cause.to_string();
             if ct != self.0.message {
@@ -197,10 +197,39 @@ impl CliError {
     }
 }
 
+/// Returns `true` when `message` already starts with `{code}:` or `{code} (`.
+pub(crate) fn message_has_code_prefix(code: &str, message: &str) -> bool {
+    if code.is_empty() {
+        return false;
+    }
+    message
+        .strip_prefix(code)
+        .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(" ("))
+}
+
+/// Strips a redundant leading `{code}:` prefix (and following whitespace) from `message`
+/// when a non-empty remainder follows.
+pub(crate) fn strip_code_prefix<'a>(code: &str, message: &'a str) -> &'a str {
+    if code.is_empty() {
+        return message;
+    }
+    if let Some(after_code) = message.strip_prefix(code)
+        && let Some(after_colon) = after_code.strip_prefix(':')
+    {
+        let trimmed = after_colon.trim_start();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    message
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut rendered = String::new();
-        if !self.0.code.is_empty() {
+        if !self.0.code.is_empty()
+            && !message_has_code_prefix(self.0.code.as_ref(), &self.0.message)
+        {
             rendered.push_str(self.0.code.as_ref());
             rendered.push_str(": ");
         }
@@ -388,5 +417,27 @@ mod tests {
         assert_eq!(val["contract_version"], "v9");
         assert_eq!(val["error"]["code"], "SW_UNKNOWN_COMMAND");
         assert_eq!(val["next_command"], "sw --help");
+    }
+
+    #[test]
+    fn cli_error_deduplicates_code_prefixes() {
+        let colon = CliError::new("SW_PROVIDER_FAILED", "SW_PROVIDER_FAILED: boom");
+        assert_eq!(colon.to_string(), "SW_PROVIDER_FAILED: boom");
+        assert_eq!(colon.coded().1, "boom");
+
+        let paren = CliError::new(
+            "SW_PROVIDER_FAILED",
+            "SW_PROVIDER_FAILED (transient): timeout",
+        );
+        assert_eq!(paren.to_string(), "SW_PROVIDER_FAILED (transient): timeout");
+
+        let plain = CliError::new("SW_PROVIDER_FAILED", "timeout");
+        assert_eq!(plain.to_string(), "SW_PROVIDER_FAILED: timeout");
+
+        let extended = CliError::new("SW_PROVIDER_FAILED", "SW_PROVIDER_FAILED_EXTRA: boom");
+        assert_eq!(
+            extended.to_string(),
+            "SW_PROVIDER_FAILED: SW_PROVIDER_FAILED_EXTRA: boom"
+        );
     }
 }
