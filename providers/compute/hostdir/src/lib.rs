@@ -17,6 +17,8 @@
 )]
 
 mod exec;
+mod file_transfer;
+mod file_transfer_io;
 mod fs;
 mod fs_patch;
 mod fs_patch_tx;
@@ -27,6 +29,8 @@ mod registry;
 mod routes_validate;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_file_transfer;
 #[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
@@ -239,12 +243,17 @@ fn build_with(
     ));
     let workspace_fs = Arc::new(fs::HostdirWorkspaceFs::new(
         config.id.clone(),
-        registry,
+        registry.clone(),
         deps.clock.clone(),
+    ));
+    let file_transfer = Arc::new(file_transfer::HostdirFileTransfer::new(
+        config.id.clone(),
+        registry,
     ));
     instance.inventory = Some(provider);
     instance.executor = Some(executor);
     instance.workspace_fs = Some(workspace_fs);
+    instance.file_transfer = Some(file_transfer);
     instance.economics = Some(Arc::new(LocalFreeEconomics::new(Some(
         "Enrolled local host directories ($0/h, process isolation, network-only boundary).".into(),
     ))));

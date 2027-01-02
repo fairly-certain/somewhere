@@ -34,6 +34,7 @@ pub(super) fn build_instance(
     (fac.build)(&fac, &cfg, &Deps::clock(test_clock())).expect("instance")
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_start_time(pid: u32) -> String {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("proc stat");
     let (_, rest) = stat.rsplit_once(") ").expect("stat paren");
@@ -43,11 +44,16 @@ fn read_proc_start_time(pid: u32) -> String {
         .to_owned()
 }
 
+#[cfg(target_os = "macos")]
+fn read_proc_start_time(pid: u32) -> String {
+    crate::managed_services::read_proc_state_and_start_macos(pid)
+        .expect("macOS ps start time")
+        .1
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_boot_id() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .expect("boot_id")
-        .trim()
-        .to_owned()
+    crate::managed_services::read_boot_id().expect("boot_id")
 }
 
 fn spawn_setsid_sleeper() -> std::process::Child {
@@ -367,6 +373,132 @@ fn managed_services_stop_on_detach_and_reconcile_orphans_on_open() {
     )
     .expect("json");
     assert_eq!(orphan_json["state"], "stopped");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn managed_services_escalates_sigterm_to_sigkill_and_respects_boot_id() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path().join("state");
+    let svc_dir = tmp.path().join("svc");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    std::fs::create_dir_all(&svc_dir).expect("svc_dir");
+    let boot = read_boot_id();
+
+    // Process ignoring SIGTERM must be escalated to SIGKILL.
+    let mut stubborn = std::process::Command::new("sh")
+        .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+        .process_group(0)
+        .spawn()
+        .expect("spawn stubborn");
+    let stubborn_start = read_proc_start_time(stubborn.id());
+    write_service_handle(
+        &svc_dir,
+        "host:app:stubborn",
+        stubborn.id(),
+        &stubborn_start,
+        &boot,
+    );
+
+    // Process whose handle records a stale boot_id must NOT be killed.
+    let mut wrong_boot = spawn_setsid_sleeper();
+    let wrong_boot_start = read_proc_start_time(wrong_boot.id());
+    write_service_handle(
+        &svc_dir,
+        "host:app:wrongboot",
+        wrong_boot.id(),
+        &wrong_boot_start,
+        "stale-boot-id",
+    );
+
+    let reg = HostdirRegistry::open_with_service_state_dir(state, svc_dir.clone()).expect("open");
+    reg.enroll("app", &repo, None, &[]).expect("enroll");
+    reg.detach("app").expect("detach");
+
+    let status = stubborn.wait().expect("stubborn killed");
+    assert!(!status.success());
+    let stubborn_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(svc_dir.join("host:app:stubborn/state.json")).unwrap(),
+    )
+    .expect("json");
+    assert_eq!(stubborn_json["state"], "stopped");
+    assert_eq!(stubborn_json["pid"], 0);
+
+    assert!(
+        wrong_boot
+            .try_wait()
+            .expect("try_wait wrong_boot")
+            .is_none(),
+        "process with mismatched boot_id must not be killed"
+    );
+    let _ = wrong_boot.kill();
+    let _ = wrong_boot.wait();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn actuator_macos_handle_matches_hostdir_and_stops_on_detach() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path().join("state");
+    let svc_dir = tmp.path().join("svc");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    std::fs::create_dir_all(&svc_dir).expect("svc_dir");
+
+    let actuator = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../families/machines/src/service_verbs/actuator.sh.inc");
+    let out = std::process::Command::new("sh")
+        .arg(&actuator)
+        .args(["sleep", "60"])
+        .env("SOMEWHERE_SVC_ACTION", "ensure")
+        .env("SOMEWHERE_SVC_SLOT", "host:app:act")
+        .env("SOMEWHERE_SVC_STATE_DIR", &svc_dir)
+        .env("SOMEWHERE_SVC_FORCE_BACKEND", "setsid")
+        .env("SOMEWHERE_SVC_REQUEST_ID", "req-act-1")
+        .env("SOMEWHERE_SVC_LAUNCH_KEY", "lk-act-1")
+        .env("SOMEWHERE_SVC_FENCE", "1")
+        .env("SOMEWHERE_SVC_NEW_INVOCATION_ID", "inv-act-1")
+        .env("SOMEWHERE_SVC_ENV_KEYS", "PATH")
+        .output()
+        .expect("run actuator.sh.inc");
+    assert!(
+        out.status.success(),
+        "actuator failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let handle_path = svc_dir.join("host:app:act/state.json");
+    let handle: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&handle_path).expect("read state.json"))
+            .expect("parse state.json");
+    let pid = u32::try_from(handle["pid"].as_u64().expect("pid")).expect("u32 pid");
+    let raw_pid = rustix::process::Pid::from_raw(pid as i32).expect("Pid");
+    assert!(pid > 1);
+    assert_eq!(handle["boot_id"].as_str(), Some(read_boot_id().as_str()));
+    assert_eq!(
+        handle["start_time"].as_str(),
+        Some(read_proc_start_time(pid).as_str())
+    );
+    assert!(
+        rustix::process::test_kill_process(raw_pid).is_ok(),
+        "launched process must be alive before detach"
+    );
+
+    let reg = HostdirRegistry::open_with_service_state_dir(state, svc_dir).expect("open");
+    reg.enroll("app", &repo, None, &[]).expect("enroll");
+    reg.detach("app").expect("detach");
+
+    assert!(
+        rustix::process::test_kill_process(raw_pid).is_err(),
+        "detach must actually terminate the process launched by actuator.sh.inc"
+    );
+    let stopped: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&handle_path).expect("read stopped"))
+            .expect("parse stopped");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["pid"], 0);
 }
 
 #[test]

@@ -13,7 +13,7 @@ sw-kernel-types = { path = "../../../core/kernel-types" }
 sw-store = { path = "../../../core/store" }
 jiff.workspace = true
 regress.workspace = true
-rustix = { workspace = true, features = ["event", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

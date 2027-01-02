@@ -33,6 +33,9 @@ boot_id="unknown-boot"
 if [ -r /proc/sys/kernel/random/boot_id ]; then
   b="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '[:space:]')"
   [ -n "$b" ] && boot_id="$b"
+elif command -v sysctl >/dev/null 2>&1; then
+  b="$(sysctl -n kern.boottime 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  [ -n "$b" ] && boot_id="$b"
 fi
 
 json_escape() {
@@ -123,14 +126,24 @@ read_json_array() {
 }
 
 proc_stat_fields() {
-  # Prints "<state> <pgid> <starttime>" from /proc/<pid>/stat safely even if comm has spaces/parens.
+  # Prints "<state> <pgid> <starttime>" from /proc/<pid>/stat safely even if comm has spaces/parens,
+  # or on macOS/BSD from `ps` + UTC epoch seconds via `date -j` (matching hostdir managed_services).
   p="$1"
-  [ -r "/proc/$p/stat" ] || return 1
-  rest="$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null)" || return 1
-  [ -n "$rest" ] || return 1
-  awk '{print $1 " " $3 " " $20}' <<EOF
+  if [ -r "/proc/$p/stat" ]; then
+    rest="$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null)" || return 1
+    [ -n "$rest" ] || return 1
+    awk '{print $1 " " $3 " " $20}' <<EOF
 $rest
 EOF
+  else
+    meta="$(LC_ALL=C ps -o stat=,pgid= -p "$p" 2>/dev/null | awk 'NR==1{print $1 " " $2}')" || return 1
+    [ -n "$meta" ] || return 1
+    ls_raw="$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$p" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')" || return 1
+    [ -n "$ls_raw" ] || return 1
+    st_epoch="$(TZ=UTC0 LC_ALL=C date -j -f "%a %b %e %T %Y" "$ls_raw" +%s 2>/dev/null || true)"
+    [ -n "$st_epoch" ] || return 1
+    printf '%s %s\n' "$meta" "$st_epoch"
+  fi
 }
 
 is_owned_alive() {
@@ -145,7 +158,7 @@ is_owned_alive() {
   set -- $fields
   pstate="${1:-}"
   actual_start="${3:-}"
-  [ "$pstate" != "Z" ] || return 1
+  case "$pstate" in Z*|X*) return 1 ;; esac
   [ "$actual_start" = "$expected_start" ]
 }
 
@@ -887,8 +900,9 @@ case "$action" in
             pg=$(printf "%s\n" "$rest" | awk '\''{print $3}'\'')
             st=$(printf "%s\n" "$rest" | awk '\''{print $20}'\'')
           else
-            pg=$$
-            st=0
+            pg=$(LC_ALL=C ps -o pgid= -p "$$" 2>/dev/null | tr -d "[:space:]")
+            ls_raw=$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$$" 2>/dev/null | sed "s/^[[:space:]]*//; s/[[:space:]]*$//")
+            st=$(TZ=UTC0 LC_ALL=C date -j -f "%a %b %e %T %Y" "$ls_raw" +%s 2>/dev/null || echo 0)
           fi
           printf "%s %s %s\n" "$$" "${pg:-0}" "${st:-0}" >"$SOMEWHERE_SVC_PIDINFO.tmp" && mv -f "$SOMEWHERE_SVC_PIDINFO.tmp" "$SOMEWHERE_SVC_PIDINFO"
           unset SOMEWHERE_SVC_PIDINFO SOMEWHERE_SVC_ACTION SOMEWHERE_SVC_SLOT SOMEWHERE_SVC_ENV_KEYS SOMEWHERE_SVC_READY_ARGV_JSON \
@@ -927,7 +941,8 @@ case "$action" in
             rest=$(sed "s/^.*) //" "/proc/$$/stat" 2>/dev/null || true)
             st=$(printf "%s\n" "$rest" | awk '\''{print $20}'\'')
           else
-            st=0
+            ls_raw=$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$$" 2>/dev/null | sed "s/^[[:space:]]*//; s/[[:space:]]*$//")
+            st=$(TZ=UTC0 LC_ALL=C date -j -f "%a %b %e %T %Y" "$ls_raw" +%s 2>/dev/null || echo 0)
           fi
           printf "%s 0 %s\n" "$$" "${st:-0}" >"$SOMEWHERE_SVC_PIDINFO.tmp" && mv -f "$SOMEWHERE_SVC_PIDINFO.tmp" "$SOMEWHERE_SVC_PIDINFO"
           unset SOMEWHERE_SVC_PIDINFO SOMEWHERE_SVC_ACTION SOMEWHERE_SVC_SLOT SOMEWHERE_SVC_ENV_KEYS SOMEWHERE_SVC_READY_ARGV_JSON \

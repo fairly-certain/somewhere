@@ -9,16 +9,18 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 const HANDLE_FILE: &str = "state.json";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TERM_WAIT: Duration = Duration::from_secs(2);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_WAIT: Duration = Duration::from_secs(1);
+#[cfg(target_os = "macos")]
+const MACOS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ManagedServiceHandle {
@@ -351,7 +353,72 @@ fn stop_setsid_handle(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn wait_for_exit_macos(pid: u32, expected_start_time: &str, timeout: Duration) {
+    use rustix::event::{Timespec, poll};
+
+    let step = MACOS_POLL_INTERVAL;
+    let max_iters = timeout.as_millis().div_ceil(step.as_millis()).max(1);
+    let ts = Timespec {
+        tv_sec: i64::try_from(step.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(step.subsec_nanos()),
+    };
+    for _ in 0..max_iters {
+        if !is_owned_alive(pid, expected_start_time) {
+            return;
+        }
+        let _ = poll(&mut [], Some(&ts));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stop_setsid_handle(
+    handle: &ManagedServiceHandle,
+    current_boot: Option<&str>,
+) -> Result<(), String> {
+    let Some(boot) = current_boot else {
+        return Ok(());
+    };
+    if handle.boot_id.is_empty() || handle.boot_id != boot {
+        return Ok(());
+    }
+    if handle.pid <= 1 || handle.start_time.is_empty() {
+        return Ok(());
+    }
+    if !is_owned_alive(handle.pid, &handle.start_time) {
+        return Ok(());
+    }
+
+    let kill_group = handle.group_owned && handle.pgid > 1 && handle.pgid == handle.pid;
+    signal_owned(
+        handle.pid,
+        handle.pgid,
+        kill_group,
+        rustix::process::Signal::TERM,
+    );
+    wait_for_exit_macos(handle.pid, &handle.start_time, TERM_WAIT);
+    if !is_owned_alive(handle.pid, &handle.start_time) {
+        return Ok(());
+    }
+
+    signal_owned(
+        handle.pid,
+        handle.pgid,
+        kill_group,
+        rustix::process::Signal::KILL,
+    );
+    wait_for_exit_macos(handle.pid, &handle.start_time, KILL_WAIT);
+    if is_owned_alive(handle.pid, &handle.start_time) {
+        Err(format!(
+            "verified process pid={} (start_time={}) remained alive after SIGTERM and SIGKILL",
+            handle.pid, handle.start_time
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn stop_setsid_handle(
     _handle: &ManagedServiceHandle,
     _current_boot: Option<&str>,
@@ -359,7 +426,7 @@ fn stop_setsid_handle(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn signal_owned(pid: u32, pgid: u32, kill_group: bool, signal: rustix::process::Signal) {
     if kill_group
         && let Some(raw) = i32::try_from(pgid)
@@ -377,10 +444,86 @@ fn signal_owned(pid: u32, pgid: u32, kill_group: bool, signal: rustix::process::
     }
 }
 
-fn read_boot_id() -> Option<String> {
+#[cfg(target_os = "linux")]
+pub(crate) fn read_boot_id() -> Option<String> {
     let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_boot_id() -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(process): read kern.boottime via sysctl to guard against PID reuse across reboots"
+    )]
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "kern.boottime"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn read_boot_id() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_lstart_epoch(lstart: &str) -> Option<String> {
+    let dt = jiff::civil::DateTime::strptime("%a %b %e %H:%M:%S %Y", lstart.trim()).ok()?;
+    let ts = dt.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp();
+    Some(ts.as_second().to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_proc_state_and_start_macos(pid: u32) -> Option<(String, String)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(process): inspect process state and lstart via ps to verify PID ownership on macOS"
+    )]
+    let out = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let line = text.trim();
+    let (state, rest) = line.split_once(char::is_whitespace)?;
+    let epoch = parse_macos_lstart_epoch(rest)?;
+    if state.is_empty() {
+        return None;
+    }
+    Some((state.to_owned(), epoch))
+}
+
+#[cfg(target_os = "macos")]
+fn is_owned_alive(pid: u32, expected_start_time: &str) -> bool {
+    let Some(raw) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return false;
+    };
+    if rustix::process::test_kill_process(raw).is_err() {
+        return false;
+    }
+    let Some((state, actual_start)) = read_proc_state_and_start_macos(pid) else {
+        return false;
+    };
+    if state.starts_with('Z') || state.starts_with('X') {
+        return false;
+    }
+    actual_start == expected_start_time.trim()
 }
 
 #[cfg(target_os = "linux")]

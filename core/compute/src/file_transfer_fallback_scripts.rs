@@ -70,8 +70,68 @@ pub(crate) fn stat_script() -> String {
 }
 
 pub(crate) fn download_range_script() -> String {
+    let py_dl = r#"
+import base64, errno, os, stat, sys
+p, off, length = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+if not p or "\0" in p or off < 0 or length < 0:
+    sys.exit(77)
+is_abs = p.startswith("/")
+parts = [s for s in p.split("/") if s and s != "."]
+if not parts or any(s == ".." for s in parts):
+    sys.exit(77)
+leaf = parts[-1]
+parents = parts[:-1]
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+cur_fd = os.open("/" if is_abs else ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+try:
+    for seg in parents:
+        try:
+            nxt = os.open(seg, dir_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            sys.exit(74)
+        except OSError:
+            sys.exit(77)
+        os.close(cur_fd)
+        cur_fd = nxt
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(leaf, file_flags, dir_fd=cur_fd)
+    except FileNotFoundError:
+        sys.exit(74)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            sys.exit(77)
+        sys.exit(78)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(77)
+        sz = info.st_size
+        sys.stdout.buffer.write(f"{sz}\n".encode("ascii"))
+        if off < sz and length > 0:
+            os.lseek(fd, off, os.SEEK_SET)
+            rem = min(length, sz - off)
+            chunks = []
+            while rem > 0:
+                buf = os.read(fd, min(rem, 65536))
+                if not buf:
+                    break
+                chunks.append(buf)
+                rem -= len(buf)
+            if chunks:
+                sys.stdout.buffer.write(base64.b64encode(b"".join(chunks)))
+        sys.stdout.buffer.flush()
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur_fd)
+"#;
     format!(
-        "set -e; umask 077; {POSIX_HELPERS} \
+        "set -e; umask 077; \
+         if command -v python3 >/dev/null 2>&1; then \
+           exec python3 -c '{py_dl}' \"$1\" \"$2\" \"$3\"; \
+         fi; \
+         {POSIX_HELPERS} \
          p=$1; off=$2; len=$3; \
          check_no_links \"$p\" || exit 77; \
          if [ ! -e \"$p\" ]; then exit 74; fi; \
@@ -80,7 +140,14 @@ pub(crate) fn download_range_script() -> String {
          _tmp=$(mktemp) || exit 78; \
          trap 'rm -f -- \"$_tmp\"' EXIT; \
          if [ \"$off\" -lt \"$sz\" ] && [ \"$len\" -gt 0 ]; then \
+           _want=$((sz - off)); [ \"$_want\" -gt \"$len\" ] && _want=\"$len\"; \
            if dd if=\"$p\" of=\"$_tmp\" bs=65536 skip=\"$off\" count=\"$len\" iflag=skip_bytes,count_bytes 2>/dev/null; then \
+             :; \
+           elif [ $((off % 65536)) -eq 0 ] && [ $((len % 65536)) -eq 0 ] && \
+                dd if=\"$p\" of=\"$_tmp\" bs=65536 skip=$((off / 65536)) count=$((len / 65536)) 2>/dev/null; then \
+             :; \
+           elif tail -c +$((off + 1)) \"$p\" 2>/dev/null | head -c \"$len\" > \"$_tmp\" 2>/dev/null && \
+                [ \"$(wc -c < \"$_tmp\" | tr -d '[:space:]')\" -eq \"$_want\" ]; then \
              :; \
            else \
              dd if=\"$p\" of=\"$_tmp\" bs=1 skip=\"$off\" count=\"$len\" 2>/dev/null || exit 78; \
@@ -365,4 +432,137 @@ pub(crate) fn encode_base64_std(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+
+    fn run_dl_script(
+        dir: &Path,
+        path_env: Option<&Path>,
+        operand: &str,
+        offset: u64,
+        length: u64,
+    ) -> (i32, Vec<u8>) {
+        let script = download_range_script();
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &script,
+            "sw-transfer",
+            operand,
+            &offset.to_string(),
+            &length.to_string(),
+        ])
+        .current_dir(dir);
+        if let Some(p) = path_env {
+            cmd.env("PATH", p);
+        }
+        let out = cmd.output().expect("run sh");
+        (out.status.code().unwrap_or(-1), out.stdout)
+    }
+
+    fn make_bin_dir_without_python(dir: &Path) {
+        let tools = [
+            "sh", "dd", "tail", "head", "wc", "tr", "mktemp", "rm", "base64", "stat", "awk",
+        ];
+        for tool in tools {
+            for candidate_dir in ["/bin", "/usr/bin"] {
+                let src = Path::new(candidate_dir).join(tool);
+                if src.exists() {
+                    let dst = dir.join(tool);
+                    if !dst.exists() {
+                        std::os::unix::fs::symlink(&src, &dst).expect("symlink tool");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn decode_dl_output(stdout: &[u8]) -> (u64, Vec<u8>) {
+        let text = String::from_utf8(stdout.to_vec()).expect("utf8 stdout");
+        let mut lines = text.splitn(2, '\n');
+        let sz = lines
+            .next()
+            .expect("size line")
+            .trim()
+            .parse::<u64>()
+            .expect("parse size");
+        let b64 = lines.next().unwrap_or("");
+        let data = decode_base64_std(b64).expect("decode b64");
+        (sz, data)
+    }
+
+    #[test]
+    fn download_range_script_python3_and_posix_fallbacks_match_exact_ranges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_len = 256 * 1024 + 37;
+        let payload: Vec<u8> = (0..data_len).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let file = tmp.path().join("blob.bin");
+        std::fs::write(&file, &payload).expect("write blob");
+        std::fs::write(tmp.path().join("empty.bin"), []).expect("write empty");
+        std::fs::create_dir_all(tmp.path().join("adir")).expect("mkdir");
+        std::os::unix::fs::symlink(&file, tmp.path().join("alink")).expect("symlink");
+
+        let no_py_bin = tmp.path().join("no-py-bin");
+        std::fs::create_dir_all(&no_py_bin).expect("no-py-bin");
+        make_bin_dir_without_python(&no_py_bin);
+
+        let script = download_range_script();
+        assert!(script.contains("python3 -c"));
+        assert!(script.contains("tail -c +$((off + 1))"));
+
+        let cases: &[(u64, u64)] = &[
+            (0, 65536),
+            (65536, 131072),
+            (0, 0),
+            (13, 100),
+            (65535, 4096),
+            (data_len as u64 - 10, 50),
+            (data_len as u64, 16),
+            (data_len as u64 + 100, 16),
+        ];
+
+        for path_env in [None, Some(no_py_bin.as_path())] {
+            for &(off, len) in cases {
+                let (code, stdout) = run_dl_script(tmp.path(), path_env, "./blob.bin", off, len);
+                assert_eq!(code, 0, "path_env={path_env:?} off={off} len={len}");
+                let start = (off as usize).min(payload.len());
+                let end = start.saturating_add(len as usize).min(payload.len());
+                let expected_slice = &payload[start..end];
+                let expected_b64 = encode_base64_std(expected_slice);
+                let text = String::from_utf8(stdout.clone()).expect("utf8 stdout");
+                let (first_line, rest) = text.split_once('\n').expect("size header line");
+                assert_eq!(
+                    first_line,
+                    payload.len().to_string(),
+                    "size line must precede payload (path_env={path_env:?} off={off} len={len})"
+                );
+                assert_eq!(
+                    rest.trim_end_matches(['\r', '\n']),
+                    expected_b64,
+                    "base64 line must match slice exactly (path_env={path_env:?} off={off} len={len})"
+                );
+                let (sz, got) = decode_dl_output(&stdout);
+                assert_eq!(sz, payload.len() as u64);
+                assert_eq!(got, expected_slice, "off={off} len={len}");
+            }
+
+            let (code, stdout) = run_dl_script(tmp.path(), path_env, "./empty.bin", 0, 100);
+            assert_eq!(code, 0);
+            assert_eq!(decode_dl_output(&stdout), (0, Vec::new()));
+
+            assert_eq!(
+                run_dl_script(tmp.path(), path_env, "./missing.bin", 0, 10).0,
+                74
+            );
+            assert_eq!(run_dl_script(tmp.path(), path_env, "./alink", 0, 10).0, 77);
+            assert_eq!(run_dl_script(tmp.path(), path_env, "./adir", 0, 10).0, 77);
+        }
+    }
 }
