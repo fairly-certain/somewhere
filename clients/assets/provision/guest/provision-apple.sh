@@ -115,6 +115,10 @@ prepare() {
   install -d -m 700 "$HOME/.ssh"
 
   if ! locale -a | grep -qi '^en_US\.utf8$'; then
+    if [[ ! -d /usr/share/i18n/charmaps ]] && command -v apt-get >/dev/null 2>&1; then
+      sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq
+      sudo -n DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq locales
+    fi
     sudo localedef -i en_US -f UTF-8 en_US.UTF-8
   fi
 
