@@ -62,7 +62,7 @@ pub(crate) struct Firecracker {
     /// reads without altering `sw_compute::Resource`.
     pub(crate) guest_versions: Mutex<HashMap<String, String>>,
     /// Short-lived cache of `/v1/generation-clones` keyed by the active observed machine IDs.
-    pub(crate) cached_clones: Mutex<Option<crate::clones_cache::CachedClones>>,
+    pub(crate) cached_clones: crate::clones_cache::ClonesCache,
     /// Per-machine metadata (`forge.context`, `forge.reap_action`, `forge.lease_until`, etc.)
     /// recorded on `allocate` and `restore` (`RestoreInto::New`) so returned resources and
     /// inventory observations preserve caller metadata.
@@ -687,7 +687,7 @@ mod tests {
             runtime_known: AtomicBool::new(false),
             exec_ids: Mutex::new(HashMap::new()),
             guest_versions: Mutex::new(HashMap::new()),
-            cached_clones: Mutex::new(None),
+            cached_clones: crate::clones_cache::ClonesCache::new(),
             machine_metadata: Mutex::new(HashMap::new()),
             metadata_path: None,
             metadata_persist: None,
@@ -759,7 +759,7 @@ mod tests {
             runtime_known: AtomicBool::new(false),
             exec_ids: Mutex::new(HashMap::new()),
             guest_versions: Mutex::new(HashMap::new()),
-            cached_clones: Mutex::new(None),
+            cached_clones: crate::clones_cache::ClonesCache::new(),
             machine_metadata: Mutex::new(HashMap::new()),
             metadata_path: None,
             metadata_persist: None,

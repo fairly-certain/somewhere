@@ -147,6 +147,10 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+
     /// The time left before `deadline`, or `default` when there is none.
     fn timeout(&self, deadline: Option<Timestamp>, default: SignedDuration) -> SignedDuration {
         deadline.map_or(default, |d| {

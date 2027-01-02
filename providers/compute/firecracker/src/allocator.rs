@@ -767,7 +767,7 @@ mod tests {
             runtime_known: std::sync::atomic::AtomicBool::new(false),
             exec_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
             guest_versions: std::sync::Mutex::new(std::collections::HashMap::new()),
-            cached_clones: std::sync::Mutex::new(None),
+            cached_clones: crate::clones_cache::ClonesCache::new(),
             machine_metadata: std::sync::Mutex::new(std::collections::HashMap::new()),
             metadata_path: None,
             metadata_persist: None,
