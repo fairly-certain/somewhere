@@ -30,10 +30,11 @@ pub struct Ask {
 /// The answer to an [`Ask`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// Send the request to `base` with `header` added.
+    /// Send the request to `base` with optional `header` added and optional `rewrite_path`.
     Allow {
         base: String,
-        header: (String, String),
+        header: Option<(String, String)>,
+        rewrite_path: Option<String>,
     },
     /// Refuse it, with the reason and a sentence the guest sees.
     Refuse { reason: Reason, message: String },
@@ -42,10 +43,15 @@ pub enum Answer {
 impl fmt::Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Answer::Allow { base, header } => f
+            Answer::Allow {
+                base,
+                header,
+                rewrite_path,
+            } => f
                 .debug_struct("Allow")
                 .field("base", base)
-                .field("header", &header.0)
+                .field("header", &header.as_ref().map(|h| h.0.as_str()))
+                .field("rewrite_path", rewrite_path)
                 .finish_non_exhaustive(),
             Answer::Refuse { reason, message } => f
                 .debug_struct("Refuse")

@@ -44,6 +44,44 @@ fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     host == pattern
 }
 
+/// Validates a bare lowercase DNS hostname from a per-request `/@<host>/<rest>` path strictly
+/// against `dest.allowed_hosts` (no IP literals, ports, userinfo, uppercase, or whitespace).
+pub(crate) fn validate_allowed_host(dest: &Destination, host: &str) -> Result<(), String> {
+    if dest.allowed_hosts.is_empty() {
+        return Err("declares no allowed_hosts for per-request host routing".into());
+    }
+    if host.is_empty()
+        || host.ends_with('.')
+        || host.chars().any(|c| {
+            c.is_ascii_uppercase()
+                || c.is_whitespace()
+                || c.is_control()
+                || matches!(c, ':' | '@' | '?' | '#' | '\\' | '/')
+        })
+    {
+        return Err(format!(
+            "per-request host {host:?} must be a bare lowercase DNS hostname"
+        ));
+    }
+    if !sw_ident::is_valid_dns_hostname(host) {
+        return Err(format!(
+            "per-request host {host:?} is not a valid DNS hostname"
+        ));
+    }
+    let patterns: Vec<String> = dest
+        .allowed_hosts
+        .iter()
+        .map(|p| validate_allowed_host_pattern(p))
+        .collect::<Result<_, _>>()?;
+    if !patterns.iter().any(|p| host_matches_pattern(host, p)) {
+        return Err(format!(
+            "per-request host {host:?} does not match allowed_hosts [{}]",
+            patterns.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_override_base(
     dest: &Destination,
     override_base: &str,

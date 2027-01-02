@@ -498,32 +498,105 @@ impl Access {
                 ),
             ));
         }
-        let path = ask.path.split(['?', '#']).next().unwrap_or_default();
-        if !plain_path(path) || !grant.paths.iter().any(|p| path.starts_with(p.as_str())) {
-            return Checked::Answer(refuse(
-                reason::SW_ACCESS_PATH,
-                format!(
-                    "the grant of {} allows paths under {}, not {path}",
-                    ask.destination,
-                    grant.paths.join(", ")
-                ),
-            ));
-        }
-        let now = (self.now)();
-        let Some(cached) = state
-            .secrets
-            .get(&secret_key_in_context(
-                context,
-                &ask.principal,
-                &ask.destination,
-            ))
-            .filter(|entry| entry.valid_at(now))
-        else {
-            return Checked::NeedsSecret;
+        let (base, rewrite_path) = if let Some(after_at) = ask.path.strip_prefix("/@") {
+            if destination.credential != crate::destination::Credential::None
+                || destination.allowed_hosts.is_empty()
+            {
+                return Checked::Answer(refuse(
+                    reason::SW_ACCESS_PATH,
+                    format!(
+                        "per-request host routing is only allowed on credential=none destinations with allowed_hosts, not {}",
+                        ask.destination
+                    ),
+                ));
+            }
+            let Some(slash) = after_at.find('/') else {
+                return Checked::Answer(refuse(
+                    reason::SW_ACCESS_PATH,
+                    format!(
+                        "per-request host path {:?} is missing a path after host",
+                        ask.path
+                    ),
+                ));
+            };
+            let host = &after_at[..slash];
+            let rest = &after_at[slash..];
+            if let Err(detail) = crate::destination_base::validate_allowed_host(&destination, host)
+            {
+                return Checked::Answer(refuse(
+                    reason::SW_ACCESS_PATH,
+                    format!("the destination {}: {detail}", ask.destination),
+                ));
+            }
+            let (rest_path, rest_query) = match rest.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (rest, None),
+            };
+            if rest_path.contains('#')
+                || !plain_path(rest_path)
+                || !grant
+                    .paths
+                    .iter()
+                    .any(|p| rest_path.starts_with(p.as_str()))
+            {
+                return Checked::Answer(refuse(
+                    reason::SW_ACCESS_PATH,
+                    format!(
+                        "the grant of {} allows paths under {}, not {rest_path}",
+                        ask.destination,
+                        grant.paths.join(", ")
+                    ),
+                ));
+            }
+            if let Some(query) = rest_query
+                && query
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '#')
+            {
+                return Checked::Answer(refuse(
+                    reason::SW_ACCESS_PATH,
+                    format!(
+                        "per-request query for {} must not contain control characters, whitespace, or fragments",
+                        ask.destination
+                    ),
+                ));
+            }
+            (format!("https://{host}"), Some(rest.to_owned()))
+        } else {
+            let path = ask.path.split(['?', '#']).next().unwrap_or_default();
+            if !plain_path(path) || !grant.paths.iter().any(|p| path.starts_with(p.as_str())) {
+                return Checked::Answer(refuse(
+                    reason::SW_ACCESS_PATH,
+                    format!(
+                        "the grant of {} allows paths under {}, not {path}",
+                        ask.destination,
+                        grant.paths.join(", ")
+                    ),
+                ));
+            }
+            (destination.base.clone(), None)
+        };
+        let header = if destination.credential == crate::destination::Credential::None {
+            None
+        } else {
+            let now = (self.now)();
+            let Some(cached) = state
+                .secrets
+                .get(&secret_key_in_context(
+                    context,
+                    &ask.principal,
+                    &ask.destination,
+                ))
+                .filter(|entry| entry.valid_at(now))
+            else {
+                return Checked::NeedsSecret;
+            };
+            destination.credential.header(cached.secret.expose())
         };
         Checked::Answer(Answer::Allow {
-            base: destination.base.clone(),
-            header: destination.credential.header(cached.secret.expose()),
+            base,
+            header,
+            rewrite_path,
         })
     }
 
@@ -678,10 +751,10 @@ mod gcp_ttl_tests {
         let second = access.decide(&ask).await;
         assert_eq!(secrets.reads.load(Ordering::SeqCst), 1);
         assert!(
-            matches!(first, Answer::Allow { header: (_, ref v), .. } if v == "Bearer ya29.token-1")
+            matches!(first, Answer::Allow { header: Some((_, ref v)), .. } if v == "Bearer ya29.token-1")
         );
         assert!(
-            matches!(second, Answer::Allow { header: (_, ref v), .. } if v == "Bearer ya29.token-1")
+            matches!(second, Answer::Allow { header: Some((_, ref v)), .. } if v == "Bearer ya29.token-1")
         );
 
         // Advance clock past the 5-minute GcpBearer TTL.
@@ -689,7 +762,182 @@ mod gcp_ttl_tests {
         let third = access.decide(&ask).await;
         assert_eq!(secrets.reads.load(Ordering::SeqCst), 2);
         assert!(
-            matches!(third, Answer::Allow { header: (_, ref v), .. } if v == "Bearer ya29.token-2")
+            matches!(third, Answer::Allow { header: Some((_, ref v)), .. } if v == "Bearer ya29.token-2")
         );
+    }
+
+    #[tokio::test]
+    async fn credential_none_per_request_host_routing_allows_matching_host_without_secrets() {
+        let secrets = Arc::new(CountingSecrets {
+            reads: AtomicUsize::new(0),
+        });
+        let signed = Destination {
+            name: "boat-transfer".into(),
+            base: "https://on.boat.dev".into(),
+            account: String::new(),
+            credential: Credential::None,
+            methods: vec!["GET".into(), "PUT".into()],
+            paths: vec!["/file-transfer".into()],
+            allowed_hosts: vec!["*.on.boat.dev".into()],
+            configurable_base: false,
+        }
+        .checked()
+        .expect("valid signed destination");
+        let signed_no_hosts = Destination {
+            name: "plain-none".into(),
+            base: "https://static.example.com".into(),
+            account: String::new(),
+            credential: Credential::None,
+            methods: vec!["GET".into()],
+            paths: vec!["/".into()],
+            allowed_hosts: Vec::new(),
+            configurable_base: false,
+        }
+        .checked()
+        .expect("valid plain none destination");
+        let bearer = Destination {
+            name: "bearer-dest".into(),
+            base: "https://api.example.com".into(),
+            account: "API_TOKEN".into(),
+            credential: Credential::Bearer,
+            methods: vec!["GET".into()],
+            paths: vec!["/".into()],
+            allowed_hosts: vec!["*.on.boat.dev".into()],
+            configurable_base: false,
+        }
+        .checked()
+        .expect("valid bearer destination");
+        let access = Access::new(
+            Destinations::new(vec![signed, signed_no_hosts, bearer]).expect("destinations"),
+            secrets.clone(),
+            Arc::new(|| Timestamp::UNIX_EPOCH),
+        );
+        access.opened("m1", "e1");
+        for (dest, paths) in [
+            ("boat-transfer", vec!["/file-transfer"]),
+            ("plain-none", vec!["/"]),
+            ("bearer-dest", vec!["/"]),
+        ] {
+            access.apply(GrantRow {
+                key: GrantRow::key_of("m1", dest),
+                kind: "grant".into(),
+                principal: "m1".into(),
+                destination: dest.into(),
+                state: "active".into(),
+                methods: vec!["GET".into(), "PUT".into()],
+                paths: paths.into_iter().map(str::to_owned).collect(),
+                channel: None,
+                operation: format!("op-{dest}"),
+                at: Timestamp::UNIX_EPOCH,
+            });
+        }
+
+        // Valid wildcard host routing rewrites base and path with no credential header.
+        let allowed = access
+            .decide(&Ask {
+                principal: "m1".into(),
+                epoch: "e1".into(),
+                destination: "boat-transfer".into(),
+                method: "PUT".into(),
+                path: "/@box-node-a30972dc49b49f75.on.boat.dev/file-transfer?op=upload&sig=abc"
+                    .into(),
+            })
+            .await;
+        assert_eq!(
+            allowed,
+            Answer::Allow {
+                base: "https://box-node-a30972dc49b49f75.on.boat.dev".into(),
+                header: None,
+                rewrite_path: Some("/file-transfer?op=upload&sig=abc".into()),
+            }
+        );
+        assert_eq!(secrets.reads.load(Ordering::SeqCst), 0);
+
+        // Boat signed URL with percent-encoded path in query parameter is allowed verbatim.
+        let boat_signed_path = "/@box-node-a30972dc49b49f75.on.boat.dev/file-transfer?op=upload&path=%2Ftmp%2F.sw-stage-abc.tmp&exp=1798924000&sig=deadbeef";
+        let allowed_signed = access
+            .decide(&Ask {
+                principal: "m1".into(),
+                epoch: "e1".into(),
+                destination: "boat-transfer".into(),
+                method: "PUT".into(),
+                path: boat_signed_path.into(),
+            })
+            .await;
+        assert_eq!(
+            allowed_signed,
+            Answer::Allow {
+                base: "https://box-node-a30972dc49b49f75.on.boat.dev".into(),
+                header: None,
+                rewrite_path: Some(
+                    "/file-transfer?op=upload&path=%2Ftmp%2F.sw-stage-abc.tmp&exp=1798924000&sig=deadbeef"
+                        .into()
+                ),
+            }
+        );
+
+        // Fail closed on disallowed hosts, URL tricks, traversal, encoded slash in path,
+        // query control/whitespace/fragment, uppercase, and missing path.
+        for bad_path in [
+            "/@evil.com/file-transfer?sig=abc",
+            "/@127.0.0.1/file-transfer?sig=abc",
+            "/@box-node.on.boat.dev:8443/file-transfer?sig=abc",
+            "/@box-node.on.boat.dev@evil.com/file-transfer?sig=abc",
+            "/@BOX-node.on.boat.dev/file-transfer?sig=abc",
+            "/@box-node.on.boat.dev",
+            "/@/file-transfer",
+            "/@box-node.on.boat.dev/file-transfer/../admin",
+            "/@box-node-abc.on.boat.dev/file%2Ftransfer?op=upload",
+            "/@box-node-abc.on.boat.dev/file-transfer?op=upload#frag",
+            "/@box-node-abc.on.boat.dev/file-transfer#frag",
+            "/@box-node-abc.on.boat.dev/file-transfer?op=up load",
+            "/@box-node-abc.on.boat.dev/file-transfer?op=upload\n",
+            "/@box-node.on.boat.dev/other",
+        ] {
+            let refused = access
+                .decide(&Ask {
+                    principal: "m1".into(),
+                    epoch: "e1".into(),
+                    destination: "boat-transfer".into(),
+                    method: "GET".into(),
+                    path: bad_path.into(),
+                })
+                .await;
+            assert!(
+                matches!(&refused, Answer::Refuse { reason, .. } if reason.as_str() == "SW_ACCESS_PATH"),
+                "expected SW_ACCESS_PATH for {bad_path:?}, got {refused:?}"
+            );
+        }
+
+        // Fail closed on secret-bearing (Bearer) destination with /@host/...
+        let bearer_refused = access
+            .decide(&Ask {
+                principal: "m1".into(),
+                epoch: "e1".into(),
+                destination: "bearer-dest".into(),
+                method: "GET".into(),
+                path: "/@box-node.on.boat.dev/file-transfer".into(),
+            })
+            .await;
+        assert!(
+            matches!(&bearer_refused, Answer::Refuse { reason, .. } if reason.as_str() == "SW_ACCESS_PATH"),
+            "expected SW_ACCESS_PATH for bearer destination, got {bearer_refused:?}"
+        );
+
+        // Fail closed on Credential::None with empty allowed_hosts.
+        let empty_hosts_refused = access
+            .decide(&Ask {
+                principal: "m1".into(),
+                epoch: "e1".into(),
+                destination: "plain-none".into(),
+                method: "GET".into(),
+                path: "/@box-node.on.boat.dev/file-transfer".into(),
+            })
+            .await;
+        assert!(
+            matches!(&empty_hosts_refused, Answer::Refuse { reason, .. } if reason.as_str() == "SW_ACCESS_PATH"),
+            "expected SW_ACCESS_PATH for empty allowed_hosts, got {empty_hosts_refused:?}"
+        );
+        assert_eq!(secrets.reads.load(Ordering::SeqCst), 0);
     }
 }

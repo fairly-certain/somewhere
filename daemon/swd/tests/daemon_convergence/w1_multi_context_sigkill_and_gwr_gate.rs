@@ -775,19 +775,31 @@ destinations:
 
     // BrokerContextGate + ContextScopedSecrets + Access::decide_in_context isolate tokens cleanly.
     match brokered.decide_in_context(&personal_ctx, &p_ask).await {
-        Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer gh_personal_tok_A"),
+        Answer::Allow {
+            header: Some(header),
+            ..
+        } => assert_eq!(header.1, "Bearer gh_personal_tok_A"),
         other => panic!("expected personal token A, got {other:?}"),
     }
     match brokered.decide_in_context(&acme_ctx, &a_ask).await {
-        Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer gh_acme_tok_B"),
+        Answer::Allow {
+            header: Some(header),
+            ..
+        } => assert_eq!(header.1, "Bearer gh_acme_tok_B"),
         other => panic!("expected acme token B, got {other:?}"),
     }
     match access.decide_in_context(&personal_ctx, &p_ask).await {
-        Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer gh_personal_tok_A"),
+        Answer::Allow {
+            header: Some(header),
+            ..
+        } => assert_eq!(header.1, "Bearer gh_personal_tok_A"),
         other => panic!("Access::decide_in_context personal: {other:?}"),
     }
     match access.decide_in_context(&acme_ctx, &a_ask).await {
-        Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer gh_acme_tok_B"),
+        Answer::Allow {
+            header: Some(header),
+            ..
+        } => assert_eq!(header.1, "Bearer gh_acme_tok_B"),
         other => panic!("Access::decide_in_context acme: {other:?}"),
     }
     // Cross-context reuse refused with SW_CONTEXT_BOUNDARY_VIOLATION in both directions.

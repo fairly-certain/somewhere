@@ -133,7 +133,8 @@ mod tests {
             answer,
             Answer::Allow {
                 base: "https://micheal-93373--forge-modal-bridge-api.us-east.modal.run".into(),
-                header: ("Authorization".into(), "Bearer tok".into()),
+                header: Some(("Authorization".into(), "Bearer tok".into())),
+                rewrite_path: None,
             }
         );
     }
@@ -362,7 +363,8 @@ mod tests {
             answer,
             Answer::Allow {
                 base: "https://micheal-93373--forge-modal-bridge-api.us-east.modal.run".into(),
-                header: ("Authorization".into(), "Bearer tok".into()),
+                header: Some(("Authorization".into(), "Bearer tok".into())),
+                rewrite_path: None,
             }
         );
     }
@@ -421,7 +423,8 @@ mod tests {
                 .await,
             Answer::Allow {
                 base: "https://api.example.com".into(),
-                header: ("Authorization".into(), "Bearer tok".into()),
+                header: Some(("Authorization".into(), "Bearer tok".into())),
+                rewrite_path: None,
             }
         );
 
@@ -439,5 +442,64 @@ mod tests {
             .declare(principal, "def456", &wire_destinations)
             .expect_err("legacy destination must refuse runtime override");
         assert!(err.contains("configurable_base"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn manifest_with_credential_none_and_account_none_declares_and_routes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = test_manifest_with_destination(
+            "sw-kind-boat",
+            json!({
+                "name": "boat-transfer",
+                "base": "https://on.boat.dev",
+                "allowed_hosts": ["*.on.boat.dev"],
+                "account": "none",
+                "credential": "none",
+                "methods": ["GET", "PUT"],
+                "paths": ["/file-transfer"]
+            }),
+        );
+        let wire_destinations: Vec<Value> = manifest
+            .manifest
+            .destinations
+            .iter()
+            .map(|d| serde_json::to_value(d).expect("serialize BundleDestination"))
+            .collect();
+        let brokered = make_brokered(dir.path(), BTreeMap::new());
+        let principal = "bundle:sw-kind-boat@abc123";
+        brokered
+            .declare(principal, "abc123", &wire_destinations)
+            .expect("manifest with credential=none and account=none declares cleanly");
+        brokered.access.opened(principal, "b1");
+        brokered.access.apply(GrantRow {
+            key: GrantRow::key_of(principal, "boat-transfer"),
+            kind: "grant".into(),
+            principal: principal.into(),
+            destination: "boat-transfer".into(),
+            state: "active".into(),
+            methods: vec!["GET".into(), "PUT".into()],
+            paths: vec!["/file-transfer".into()],
+            channel: Some("abc123".into()),
+            operation: "op_boat".into(),
+            at: at(),
+        });
+        assert_eq!(
+            brokered
+                .access
+                .decide(&Ask {
+                    principal: principal.into(),
+                    epoch: "b1".into(),
+                    destination: "boat-transfer".into(),
+                    method: "PUT".into(),
+                    path: "/@box-node-a30972dc49b49f75.on.boat.dev/file-transfer?op=upload&sig=abc"
+                        .into(),
+                })
+                .await,
+            Answer::Allow {
+                base: "https://box-node-a30972dc49b49f75.on.boat.dev".into(),
+                header: None,
+                rewrite_path: Some("/file-transfer?op=upload&sig=abc".into()),
+            }
+        );
     }
 }

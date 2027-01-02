@@ -168,10 +168,12 @@ impl Verb for Grant {
             .map_err(AccessFailure::Widened)?;
         // The secret is read once now, so a grant whose secret cannot be read fails here
         // and not at the first request.
-        self.access
-            .secret_in_context(&context, &principal, &destination.name)
-            .await
-            .map_err(AccessFailure::Secret)?;
+        if destination.credential != crate::Credential::None {
+            self.access
+                .secret_in_context(&context, &principal, &destination.name)
+                .await
+                .map_err(AccessFailure::Secret)?;
+        }
         let row = GrantRow {
             key: GrantRow::key_in_context(&context, &principal, &destination.name),
             kind: "grant".into(),

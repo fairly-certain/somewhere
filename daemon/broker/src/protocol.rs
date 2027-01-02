@@ -54,10 +54,13 @@ pub struct StreamLimits {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Send it to `base` with `header` added: the credential, held for this request only.
+    /// Send it to `base` with optional `header` added and optional `rewrite_path`.
     Allow {
         base: String,
-        header: [String; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header: Option<[String; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewrite_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limits: Option<StreamLimits>,
     },
@@ -73,11 +76,13 @@ impl std::fmt::Debug for Verdict {
             Verdict::Allow {
                 base,
                 header,
+                rewrite_path,
                 limits,
             } => f
                 .debug_struct("Allow")
                 .field("base", base)
-                .field("header", &header[0])
+                .field("header", &header.as_ref().map(|h| h[0].as_str()))
+                .field("rewrite_path", rewrite_path)
                 .field("limits", limits)
                 .finish_non_exhaustive(),
             Verdict::Refuse { reason, message } => f

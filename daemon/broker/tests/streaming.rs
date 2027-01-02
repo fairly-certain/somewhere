@@ -426,7 +426,8 @@ async fn start_rig(max_streams_per_principal: usize) -> Rig {
                     id: *id,
                     verdict: Verdict::Allow {
                         base: base.clone(),
-                        header: ["PRIVATE-TOKEN".into(), SECRET.into()],
+                        header: Some(["PRIVATE-TOKEN".into(), SECRET.into()]),
+                        rewrite_path: None,
                         limits,
                     },
                 });

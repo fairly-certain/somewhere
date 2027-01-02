@@ -23,24 +23,27 @@ pub enum Credential {
     /// `Authorization: Basic` with a fixed user and the secret as its password, as Git over
     /// HTTP Basic authentication takes it.
     Basic { user: String },
+    /// No credential header is added by the broker (for example pre-signed URLs).
+    None,
 }
 
 impl Credential {
-    /// The header the broker adds, with `secret` in it.
-    pub fn header(&self, secret: &str) -> (String, String) {
+    /// The header the broker adds, with `secret` in it, or `None` for [`Credential::None`].
+    pub fn header(&self, secret: &str) -> Option<(String, String)> {
         use base64::Engine as _;
         match self {
-            Credential::Header(name) => (name.clone(), secret.to_owned()),
+            Credential::Header(name) => Some((name.clone(), secret.to_owned())),
             Credential::Bearer | Credential::GcpBearer => {
-                ("Authorization".into(), format!("Bearer {secret}"))
+                Some(("Authorization".into(), format!("Bearer {secret}")))
             }
-            Credential::Basic { user } => (
+            Credential::Basic { user } => Some((
                 "Authorization".into(),
                 format!(
                     "Basic {}",
                     base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"))
                 ),
-            ),
+            )),
+            Credential::None => None,
         }
     }
 
@@ -49,7 +52,10 @@ impl Credential {
     pub fn ttl(&self) -> Option<SignedDuration> {
         match self {
             Credential::GcpBearer => Some(SignedDuration::from_mins(5)),
-            Credential::Header(_) | Credential::Bearer | Credential::Basic { .. } => None,
+            Credential::Header(_)
+            | Credential::Bearer
+            | Credential::Basic { .. }
+            | Credential::None => None,
         }
     }
 }
@@ -142,7 +148,13 @@ impl Destination {
         while self.base.ends_with('/') {
             self.base.pop();
         }
-        if self.account.trim().is_empty() {
+        if self.credential == Credential::None {
+            if !self.account.is_empty() && self.account != "none" {
+                return Err(bad(
+                    "a credential of none must use an empty account or \"none\"".into(),
+                ));
+            }
+        } else if self.account.trim().is_empty() {
             return Err(bad("it names no account".into()));
         }
         match &self.credential {
@@ -362,31 +374,70 @@ mod tests {
     fn each_credential_is_one_header() {
         assert_eq!(
             Credential::Header("X-ApiKey".into()).header("s3cret"),
-            ("X-ApiKey".into(), "s3cret".into())
+            Some(("X-ApiKey".into(), "s3cret".into()))
         );
         assert_eq!(
             Credential::Bearer.header("s3cret"),
-            ("Authorization".into(), "Bearer s3cret".into())
+            Some(("Authorization".into(), "Bearer s3cret".into()))
         );
         assert_eq!(
             Credential::GcpBearer.header("ya29.tok"),
-            ("Authorization".into(), "Bearer ya29.tok".into())
+            Some(("Authorization".into(), "Bearer ya29.tok".into()))
         );
         assert_eq!(
             Credential::GcpBearer.ttl(),
             Some(SignedDuration::from_mins(5))
         );
         assert_eq!(Credential::Bearer.ttl(), None);
+        assert_eq!(Credential::None.header("ignored"), None);
+        assert_eq!(Credential::None.ttl(), None);
         assert_eq!(
             serde_json::from_str::<Credential>("\"gcp_bearer\"").unwrap(),
             Credential::GcpBearer
+        );
+        assert_eq!(
+            serde_json::from_str::<Credential>("\"none\"").unwrap(),
+            Credential::None
         );
         assert_eq!(
             Credential::Basic {
                 user: "oauth2".into()
             }
             .header("s3cret"),
-            ("Authorization".into(), "Basic b2F1dGgyOnMzY3JldA==".into())
+            Some(("Authorization".into(), "Basic b2F1dGgyOnMzY3JldA==".into()))
         );
+    }
+
+    #[test]
+    fn credential_none_requires_empty_or_none_account() {
+        let base_none = Destination {
+            name: "boat-transfer".into(),
+            base: "https://on.boat.dev".into(),
+            account: String::new(),
+            credential: Credential::None,
+            methods: vec!["GET".into(), "PUT".into()],
+            paths: vec!["/".into()],
+            allowed_hosts: vec!["*.on.boat.dev".into()],
+            configurable_base: false,
+        };
+        assert!(base_none.clone().checked().is_ok());
+        assert!(
+            Destination {
+                account: "none".into(),
+                ..base_none.clone()
+            }
+            .checked()
+            .is_ok()
+        );
+        for bad_account in ["BOAT_API_KEY", "BOAT_TOKEN", " ", "vault/token", "NONE"] {
+            let bad = Destination {
+                account: bad_account.into(),
+                ..base_none.clone()
+            };
+            assert!(
+                bad.checked().is_err(),
+                "expected Credential::None to reject account {bad_account:?}"
+            );
+        }
     }
 }

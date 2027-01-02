@@ -126,7 +126,19 @@ impl Seen<'_> {
     /// base and header name. The header's value is the secret, and is never recorded.
     async fn decided(&mut self, case: &str, access: &Access, ask: Ask) {
         let answer = match access.decide(&ask).await {
-            Answer::Allow { base, header } => json!({"allow": {"base": base, "header": header.0}}),
+            Answer::Allow {
+                base,
+                header,
+                rewrite_path,
+            } => {
+                let mut allow = serde_json::Map::new();
+                allow.insert("base".into(), json!(base));
+                allow.insert("header".into(), json!(header.map(|h| h.0)));
+                if let Some(rewrite_path) = rewrite_path {
+                    allow.insert("rewrite_path".into(), json!(rewrite_path));
+                }
+                json!({ "allow": allow })
+            }
             Answer::Refuse { reason, message } => {
                 json!({"refuse": {"reason": reason.to_string(), "message": message}})
             }

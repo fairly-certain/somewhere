@@ -518,9 +518,14 @@ impl Brokered {
                             path,
                         };
                         let verdict = match brokered.decide_in_context(&ctx, &ask).await {
-                            Answer::Allow { base, header } => Verdict::Allow {
+                            Answer::Allow {
                                 base,
-                                header: [header.0, header.1],
+                                header,
+                                rewrite_path,
+                            } => Verdict::Allow {
+                                base,
+                                header: header.map(|(k, v)| [k, v]),
+                                rewrite_path,
                                 limits: None,
                             },
                             Answer::Refuse { reason, message } => Verdict::Refuse {
@@ -1004,11 +1009,21 @@ mod tests {
 
         // Each context resolves strictly its own secret for github.com.
         match b.decide_in_context(&personal_ctx, &p_ask).await {
-            Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer personal-secret"),
+            Answer::Allow {
+                header: Some(header),
+                ..
+            } => {
+                assert_eq!(header.1, "Bearer personal-secret")
+            }
             other => panic!("expected personal allow, got {other:?}"),
         }
         match b.decide_in_context(&work_ctx, &w_ask).await {
-            Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer work-secret"),
+            Answer::Allow {
+                header: Some(header),
+                ..
+            } => {
+                assert_eq!(header.1, "Bearer work-secret")
+            }
             other => panic!("expected work allow, got {other:?}"),
         }
 
@@ -1071,7 +1086,12 @@ mod tests {
             path: "/user".into(),
         };
         match b.decide_in_context(&derived_ctx, &shared_ask).await {
-            Answer::Allow { header, .. } => assert_eq!(header.1, "Bearer work-secret"),
+            Answer::Allow {
+                header: Some(header),
+                ..
+            } => {
+                assert_eq!(header.1, "Bearer work-secret")
+            }
             other => panic!("expected work allow from derived grant context, got {other:?}"),
         }
     }

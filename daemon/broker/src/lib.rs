@@ -414,27 +414,34 @@ async fn handle(
             "forged did not answer the broker",
         );
     };
-    let (base, [name, value], limits) = match verdict {
+    let (base, header, rewrite_path, limits) = match verdict {
         Verdict::Allow {
             base,
             header,
+            rewrite_path,
             limits,
-        } => (base, header, limits.unwrap_or_default()),
+        } => (base, header, rewrite_path, limits.unwrap_or_default()),
         Verdict::Refuse { reason, message } => {
             return refusal(StatusCode::FORBIDDEN, &reason, &message);
         }
     };
-    let (Ok(name), Ok(mut value)) = (
-        HeaderName::from_bytes(name.as_bytes()),
-        HeaderValue::from_str(&value),
-    ) else {
-        return refusal(
-            StatusCode::BAD_GATEWAY,
-            "SW_ACCESS_SECRET",
-            "the credential forged answered is not a header",
-        );
+    let credential_header = match header {
+        Some([name, value]) => {
+            let (Ok(name), Ok(mut value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(&value),
+            ) else {
+                return refusal(
+                    StatusCode::BAD_GATEWAY,
+                    "SW_ACCESS_SECRET",
+                    "the credential forged answered is not a header",
+                );
+            };
+            value.set_sensitive(true);
+            Some((name, value))
+        }
+        None => None,
     };
-    value.set_sensitive(true);
     let Ok(method_value) = reqwest::Method::from_bytes(method.as_bytes()) else {
         return refusal(
             StatusCode::BAD_REQUEST,
@@ -468,7 +475,9 @@ async fn handle(
     let (parts, body) = request.into_parts();
     let mut headers = HeaderMap::new();
     forwarded(&parts.headers, &mut headers);
-    headers.insert(name, value);
+    if let Some((name, value)) = credential_header {
+        headers.insert(name, value);
+    }
     let request_bytes = Arc::new(AtomicU64::new(0));
     let req_abort = AbortSlot::default();
     let bounded_req = BoundedBody::new(
@@ -480,9 +489,10 @@ async fn handle(
         req_abort.clone(),
     );
     let is_head = method_value == reqwest::Method::HEAD;
+    let upstream_path = rewrite_path.as_deref().unwrap_or(&path);
     let send_fut = shared
         .client
-        .request(method_value, format!("{base}{path}"))
+        .request(method_value, format!("{base}{upstream_path}"))
         .headers(headers)
         .body(reqwest::Body::wrap(bounded_req))
         .send();

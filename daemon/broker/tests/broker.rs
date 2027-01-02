@@ -280,13 +280,24 @@ async fn rig() -> Rig {
                         reason: "SW_ACCESS_NOT_GRANTED".into(),
                         message: "no grant".into(),
                     },
+                    Some(prefix) if prefix == "no-header:" => Verdict::Allow {
+                        base: base.clone(),
+                        header: None,
+                        rewrite_path: Some(
+                            path.strip_prefix("/@box-node-a30972dc49b49f75.on.boat.dev")
+                                .unwrap_or(path)
+                                .to_owned(),
+                        ),
+                        limits: None,
+                    },
                     Some(prefix) if !path.starts_with(&prefix) => Verdict::Refuse {
                         reason: "SW_ACCESS_PATH".into(),
                         message: "outside the grant".into(),
                     },
                     Some(_) => Verdict::Allow {
                         base: base.clone(),
-                        header: ["PRIVATE-TOKEN".into(), SECRET.into()],
+                        header: Some(["PRIVATE-TOKEN".into(), SECRET.into()]),
+                        rewrite_path: None,
                         limits: None,
                     },
                 };
@@ -499,5 +510,33 @@ async fn a_revoked_grant_and_a_path_outside_it_are_refused_and_a_closed_socket_t
         request(&rig.socket, "GET", "/gitlab/api/v4/projects", &[])
             .await
             .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verdict_without_header_forwards_rewrite_path_and_injects_no_credential() {
+    let rig = rig().await;
+    rig.grants
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert("signed".into(), "no-header:".into());
+    let (status, body) = request(
+        &rig.socket,
+        "GET",
+        "/signed/@box-node-a30972dc49b49f75.on.boat.dev/file-transfer?op=upload&sig=abc",
+        &[],
+    )
+    .await
+    .expect("a request");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "/file-transfer?op=upload&sig=abc");
+    let seen = rig.seen.all();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/file-transfer?op=upload&sig=abc");
+    assert!(
+        seen[0].1.is_empty(),
+        "expected no credential header injected upstream, got {:?}",
+        seen[0].1
     );
 }

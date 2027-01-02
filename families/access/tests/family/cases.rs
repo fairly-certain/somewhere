@@ -363,7 +363,8 @@ async fn a_grant_adds_the_credential_and_a_revoke_refuses_the_next_request() {
         allowed,
         Answer::Allow {
             base: "https://gitlab.example.com".into(),
-            header: ("PRIVATE-TOKEN".into(), "glpat-family-secret".into()),
+            header: Some(("PRIVATE-TOKEN".into(), "glpat-family-secret".into())),
+            rewrite_path: None,
         }
     );
     for (method, path, reason) in [
@@ -749,7 +750,8 @@ async fn a_bundles_process_reaches_only_the_destinations_it_declares() {
         allowed,
         Answer::Allow {
             base: "https://cloud.example.com".into(),
-            header: ("Authorization".into(), "Bearer sk-family-model".into()),
+            header: Some(("Authorization".into(), "Bearer sk-family-model".into())),
+            rewrite_path: None,
         }
     );
     let row = undeclared_row(daemon, access, &principal).await;
@@ -891,7 +893,8 @@ async fn contexts_isolate_shared_destination_grants_leases_and_revocations() {
             .await,
         Answer::Allow {
             base: "https://api.github.com".into(),
-            header: ("Authorization".into(), "Bearer ghp-personal-secret".into()),
+            header: Some(("Authorization".into(), "Bearer ghp-personal-secret".into())),
+            rewrite_path: None,
         }
     );
 
@@ -968,7 +971,8 @@ async fn contexts_isolate_shared_destination_grants_leases_and_revocations() {
             .await,
         Answer::Allow {
             base: "https://api.github.com".into(),
-            header: ("Authorization".into(), "Bearer ghp-work-secret".into()),
+            header: Some(("Authorization".into(), "Bearer ghp-work-secret".into())),
+            rewrite_path: None,
         }
     );
 
@@ -1023,7 +1027,8 @@ async fn contexts_isolate_shared_destination_grants_leases_and_revocations() {
             .await,
         Answer::Allow {
             base: "https://api.github.com".into(),
-            header: ("Authorization".into(), "Bearer ghp-work-secret".into()),
+            header: Some(("Authorization".into(), "Bearer ghp-work-secret".into())),
+            rewrite_path: None,
         }
     );
 }
