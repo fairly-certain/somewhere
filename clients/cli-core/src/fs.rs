@@ -210,3 +210,16 @@ pub fn free_bytes(path: &Path) -> CliResult<u64> {
     };
     Ok(st.f_bavail.saturating_mul(block))
 }
+
+/// Checks whether the current effective user has read and write permission on `path`
+/// (honouring POSIX ACLs via `faccessat(AT_EACCESS)` without opening a device fd).
+#[cfg(unix)]
+pub fn probe_rw_access(path: &Path) -> std::io::Result<()> {
+    rustix::fs::accessat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+        rustix::fs::AtFlags::EACCESS,
+    )
+    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+}

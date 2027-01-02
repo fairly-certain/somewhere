@@ -549,6 +549,20 @@ pub(crate) fn format_hex(bytes: &[u8]) -> String {
     s
 }
 
+pub(crate) fn sha256_reader_hex(reader: &mut impl std::io::Read) -> std::io::Result<String> {
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format_hex(&hasher.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

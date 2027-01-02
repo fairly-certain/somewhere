@@ -15,6 +15,7 @@ mod dev_plan;
 pub mod dev_state;
 pub mod dev_sync;
 pub mod doctor;
+mod doctor_host;
 pub mod down;
 mod down_guard;
 pub mod exec;

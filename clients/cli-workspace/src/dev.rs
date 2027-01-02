@@ -234,11 +234,8 @@ fn run_up(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
             let n = opt_str(matches, "name")
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
-                    let base = default_dev_machine_name_for(
-                        &git.repo_root,
-                        &git.git_dir,
-                        &toolchain_fp,
-                    );
+                    let base =
+                        default_dev_machine_name_for(&git.repo_root, &git.git_dir, &toolchain_fp);
                     if reuse {
                         base
                     } else {

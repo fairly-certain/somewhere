@@ -296,7 +296,10 @@ pub fn resolve_cli_context(
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            (Some(cfg.to_path_buf()), dir.join(sw_config::ACTIVE_CONTEXT_FILE))
+            (
+                Some(cfg.to_path_buf()),
+                dir.join(sw_config::ACTIVE_CONTEXT_FILE),
+            )
         }
         None => {
             let cfg = home.map(|h| {
@@ -393,8 +396,8 @@ fn lexical_clean(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn resolve_binary_and_backend_names() {
@@ -568,8 +571,18 @@ directories = ["{}"]
         let cfg = sw_config::load(&cfg_path).expect("load config");
 
         let cases = [
-            (Some("flagctx"), Some("envctx"), "flagctx", sw_config::ContextSource::Flag),
-            (None, Some("envctx"), "envctx", sw_config::ContextSource::Env),
+            (
+                Some("flagctx"),
+                Some("envctx"),
+                "flagctx",
+                sw_config::ContextSource::Flag,
+            ),
+            (
+                None,
+                Some("envctx"),
+                "envctx",
+                sw_config::ContextSource::Env,
+            ),
             (None, None, "projctx", sw_config::ContextSource::ProjectFile),
         ];
         for (flag, env, name, source) in cases {
@@ -607,16 +620,13 @@ directories = ["{}"]
             Some(&home),
         )
         .expect("cli directory");
-        let daemon = sw_config::resolve_context_with(
-            None,
-            None,
-            Some(&nested),
-            Some(&home),
-            &active,
-            &cfg,
-        )
-        .expect("daemon directory");
-        assert_eq!((cli.name.as_str(), cli.source), ("dirmap", sw_config::ContextSource::Directory));
+        let daemon =
+            sw_config::resolve_context_with(None, None, Some(&nested), Some(&home), &active, &cfg)
+                .expect("daemon directory");
+        assert_eq!(
+            (cli.name.as_str(), cli.source),
+            ("dirmap", sw_config::ContextSource::Directory)
+        );
         assert_eq!(cli, daemon);
 
         // Symlink project binding refused by the CLI binding path too.
@@ -648,9 +658,7 @@ directories = ["{}"]
         let cfg_path = home.join("config.toml");
         std::fs::write(&cfg_path, "[contexts.work]\n").expect("write config");
         let active = home.join("active-context");
-        let resolve = |cwd: &Path| {
-            resolve_context_at_dir("", None, cwd, Some(&cfg_path), &active)
-        };
+        let resolve = |cwd: &Path| resolve_context_at_dir("", None, cwd, Some(&cfg_path), &active);
 
         // Undefined context in project binding.
         let dot_dir = project.join(".somewhere");

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -375,18 +375,8 @@ pub fn hash_dev_sync_entry(repo_root: &Path, rel: &str) -> CliResult<Option<DevS
             ));
         }
     };
-    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| CliError::new("SW_DEV_SYNC_FAILED", format!("hash {rel}: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    let sha256 = crate::fs_sync::sha256_reader_hex(&mut file)
+        .map_err(|e| CliError::new("SW_DEV_SYNC_FAILED", format!("hash {rel}: {e}")))?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt as _;
@@ -398,7 +388,7 @@ pub fn hash_dev_sync_entry(repo_root: &Path, rel: &str) -> CliResult<Option<DevS
     Ok(Some(DevSyncedFile {
         kind: DEV_SYNCED_KIND_FILE.to_owned(),
         mode,
-        sha256: format_hex(&hasher.finalize()),
+        sha256,
         link: String::new(),
     }))
 }

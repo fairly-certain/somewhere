@@ -90,9 +90,14 @@ pub fn run(ctx: &mut CliCtx<'_>, _matches: &ArgMatches) -> CliResult<()> {
         fix: (!rt.available).then(|| "Start Docker Desktop, rootless Docker, or Colima".to_owned()),
     });
 
-    // 1b. Linux host virtualisation and GPU render node checks.
+    // 1b. Linux host virtualisation, GPU render node, and root sw-machined drift checks.
     #[cfg(target_os = "linux")]
-    checks.extend(linux_kvm_dri_checks());
+    {
+        checks.extend(linux_kvm_dri_checks());
+        if let Some(drift) = crate::doctor_host::linux_machined_drift_check() {
+            checks.push(drift);
+        }
+    }
 
     // 2. Config validation check.
     if let Some(cfg_path) = &ctx.opts.config_path {
@@ -353,11 +358,7 @@ fn assess_kvm_dri(
         fix: kvm_fix,
     });
     let (kvm_group_level, kvm_group_message, kvm_group_fix) = if in_kvm_group {
-        (
-            "ok",
-            "user is in the kvm group".to_owned(),
-            None,
-        )
+        ("ok", "user is in the kvm group".to_owned(), None)
     } else if kvm_access == DeviceAccess::ReadWrite {
         (
             "ok",
@@ -524,8 +525,8 @@ fn parse_group_names(text: &str, gids: &[u32]) -> Vec<String> {
 fn probe_device_access(path: &Path, uid: u32, gids: &[u32]) -> DeviceAccess {
     use std::os::unix::fs::MetadataExt;
 
-    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
-        Ok(_) => return DeviceAccess::ReadWrite,
+    match sw_client_cli_core::fs::probe_rw_access(path) {
+        Ok(()) => return DeviceAccess::ReadWrite,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DeviceAccess::Missing,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             return DeviceAccess::NotReadWrite;
@@ -637,12 +638,7 @@ mod tests {
 
     #[test]
     fn kvm_dri_checks_warn_when_missing_or_unwritable() {
-        let checks = assess_kvm_dri(
-            Path::new("/dev/kvm"),
-            DeviceAccess::Missing,
-            &[],
-            &[],
-        );
+        let checks = assess_kvm_dri(Path::new("/dev/kvm"), DeviceAccess::Missing, &[], &[]);
         let kvm = checks.iter().find(|c| c.name == "kvm").expect("kvm check");
         assert_eq!(kvm.level, "warn");
         assert!(kvm.message.contains("/dev/kvm"));
@@ -656,12 +652,21 @@ mod tests {
             .find(|c| c.name == "kvm group")
             .expect("kvm group check");
         assert_eq!(kvm_group.level, "warn");
-        assert!(kvm_group.fix.as_deref().unwrap_or("").contains("usermod -aG kvm"));
+        assert!(
+            kvm_group
+                .fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("usermod -aG kvm")
+        );
     }
 
     #[test]
     fn kvm_dri_checks_pass_when_accessible_and_in_groups() {
-        let render = vec![(PathBuf::from("/dev/dri/renderD128"), DeviceAccess::ReadWrite)];
+        let render = vec![(
+            PathBuf::from("/dev/dri/renderD128"),
+            DeviceAccess::ReadWrite,
+        )];
         let groups = vec!["kvm".to_owned(), "render".to_owned()];
         let checks = assess_kvm_dri(
             Path::new("/dev/kvm"),
@@ -670,12 +675,19 @@ mod tests {
             &groups,
         );
         assert!(checks.iter().all(|c| c.level == "ok" && c.fix.is_none()));
-        assert!(checks.iter().any(|c| c.name == "dri" && c.message.contains("renderD128")));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "dri" && c.message.contains("renderD128"))
+        );
     }
 
     #[test]
     fn kvm_group_is_ok_when_device_accessible_via_acl_without_group() {
-        let render = vec![(PathBuf::from("/dev/dri/renderD128"), DeviceAccess::ReadWrite)];
+        let render = vec![(
+            PathBuf::from("/dev/dri/renderD128"),
+            DeviceAccess::ReadWrite,
+        )];
         let groups = vec!["render".to_owned()];
         let checks = assess_kvm_dri(
             Path::new("/dev/kvm"),
@@ -694,7 +706,10 @@ mod tests {
 
     #[test]
     fn kvm_dri_checks_name_render_group_fix_for_unwritable_node() {
-        let render = vec![(PathBuf::from("/dev/dri/renderD128"), DeviceAccess::NotReadWrite)];
+        let render = vec![(
+            PathBuf::from("/dev/dri/renderD128"),
+            DeviceAccess::NotReadWrite,
+        )];
         let groups = vec!["kvm".to_owned()];
         let checks = assess_kvm_dri(
             Path::new("/dev/kvm"),
@@ -704,7 +719,12 @@ mod tests {
         );
         let dri = checks.iter().find(|c| c.name == "dri").expect("dri check");
         assert_eq!(dri.level, "warn");
-        assert!(dri.fix.as_deref().unwrap_or("").contains("usermod -aG render"));
+        assert!(
+            dri.fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("usermod -aG render")
+        );
         let render_group = checks
             .iter()
             .find(|c| c.name == "render group")

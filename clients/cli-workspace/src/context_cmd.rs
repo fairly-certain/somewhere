@@ -169,7 +169,10 @@ fn read_raw_config_doc(config_path: &Path) -> CliResult<Value> {
         Some("json") => serde_json::from_str::<Value>(&text).map_err(|e| {
             CliError::new(
                 "SW_CONFIG_INVALID",
-                format!("cannot parse JSON configuration {}: {e}", config_path.display()),
+                format!(
+                    "cannot parse JSON configuration {}: {e}",
+                    config_path.display()
+                ),
             )
         }),
         _ => sw_client_cli_core::config::parse_document_value(config_path, &text),
