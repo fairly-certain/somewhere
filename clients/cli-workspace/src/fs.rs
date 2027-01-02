@@ -257,21 +257,65 @@ fn run_read(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let client = open_daemon(ctx)?;
     let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
     let result = extract_op_result(&op);
-    let content = result
-        .get("files")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|f| f.get("content"))
-        .or_else(|| result.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let content = extract_read_content(path, &result)?;
     let payload =
         json!({ "machine": machine, "path": path, "content": content, "bytes": content.len() });
     emit_structured_or(ctx, &payload, |ctx| {
         write!(ctx.io.stdout, "{content}")
             .map_err(|e| CliError::new("SW_IO", format!("write stdout: {e}")))
     })
+}
+
+fn fs_problem_err(path: &str, err: &Value) -> CliError {
+    let code = err
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("SW_FS_ERROR");
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("filesystem error");
+    CliError::new(code.to_owned(), format!("{path}: {msg}"))
+}
+
+fn extract_read_content(path: &str, result: &Value) -> CliResult<String> {
+    let item = result
+        .get("items")
+        .or_else(|| result.get("files"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    if let Some(err) = item.and_then(|f| f.get("error")).filter(|e| !e.is_null()) {
+        return Err(fs_problem_err(path, err));
+    }
+    if item
+        .and_then(|f| f.get("truncated"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Err(CliError::new(
+            "SW_FS_TRUNCATED",
+            format!(
+                "{path}: file exceeded the read budget and was truncated; pass --max-bytes or use sw machine cp"
+            ),
+        ));
+    }
+    item.and_then(|f| f.get("content"))
+        .or_else(|| result.get("content"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            CliError::new(
+                "SW_PROTOCOL_ERROR",
+                format!("{path}: workspace.read.v1 returned neither content nor an error"),
+            )
+        })
+}
+
+fn check_ls_error(path: &str, result: &Value) -> CliResult<()> {
+    match result.get("error").filter(|e| !e.is_null()) {
+        Some(err) => Err(fs_problem_err(path, err)),
+        None => Ok(()),
+    }
 }
 
 fn run_write(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
@@ -505,6 +549,7 @@ fn run_ls(ctx: &mut CliCtx<'_>, matches: &ArgMatches) -> CliResult<()> {
     let client = open_daemon(ctx)?;
     let (op, _) = submit_typed_and_follow_json(ctx, &client, &args, None, false)?;
     let result = extract_op_result(&op);
+    check_ls_error(path, &result)?;
     emit_structured_or(ctx, &result, |ctx| {
         let mut table = HumanTable::new(ctx.opts.no_color, ["KIND", "SIZE", "NAME"]);
         if let Some(entries) = result.get("entries").and_then(Value::as_array) {
@@ -580,5 +625,44 @@ mod tests {
             encoded.len(),
             PersistedArguments::MAX
         );
+    }
+
+    #[test]
+    fn read_and_ls_fail_closed_on_fs_errors_and_read_prefers_items() {
+        let esc = json!({"items": [{"path": "../secret", "error": {"code": "escape_refused", "message": "no .."}}]});
+        let err = extract_read_content("../secret", &esc).expect_err("escape refused");
+        assert_eq!(err.code, "escape_refused");
+        assert!(err.message.contains("no .."), "{}", err.message);
+
+        let missing = json!({"items": [{"path": "nope", "error": {"code": "not_found", "message": "missing"}}]});
+        assert_eq!(
+            extract_read_content("nope", &missing).unwrap_err().code,
+            "not_found"
+        );
+
+        let ok = json!({"items": [{"content": "from-items"}], "files": [{"content": "old"}]});
+        assert_eq!(extract_read_content("a.txt", &ok).unwrap(), "from-items");
+        assert_eq!(
+            extract_read_content("a.txt", &json!({"files": [{"content": "legacy"}]})).unwrap(),
+            "legacy"
+        );
+        assert_eq!(
+            extract_read_content(
+                "a.txt",
+                &json!({"items": [{"content": "ok", "error": null}]})
+            )
+            .unwrap(),
+            "ok"
+        );
+
+        assert!(check_ls_error(".", &json!({"entries": []})).is_ok());
+        assert!(check_ls_error(".", &json!({"entries": [], "error": null})).is_ok());
+        let ls_err = check_ls_error(
+            "/etc",
+            &json!({"entries": [], "error": {"code": "escape_refused", "message": "leaves root"}}),
+        )
+        .unwrap_err();
+        assert_eq!(ls_err.code, "escape_refused");
+        assert!(ls_err.message.contains("leaves root"), "{}", ls_err.message);
     }
 }
