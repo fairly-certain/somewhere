@@ -1275,11 +1275,14 @@ fn run(
 /// `root` too, as the container would see its own files.
 fn run_for_real(root: &Path, argv: &[String], dir: &str) -> (i64, Vec<u8>, Vec<u8>) {
     let mut argv = argv.to_vec();
-    if argv.get(3).map(String::as_str) == Some("forge-stdin")
-        && let Some(staged) = argv.get_mut(4)
+    if matches!(
+        argv.get(3).map(String::as_str),
+        Some("forge-stdin" | "sw-docker-prepare" | "sw-docker-commit" | "sw-docker-cleanup")
+    ) && let Some(container_path) = argv.get_mut(4)
     {
-        *staged = root
-            .join(staged.trim_start_matches('/'))
+        let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        *container_path = real_root
+            .join(container_path.trim_start_matches('/'))
             .display()
             .to_string();
     }
@@ -1340,9 +1343,27 @@ impl UnixHttp for FakeEngine {
             }
         }
         let mut answered = self.exchange(&request);
-        if let Transfer::Download(path) = &request.transfer
+        let dl_target = match &request.transfer {
+            Transfer::Download(path) => Some((path, None)),
+            Transfer::DownloadBounded {
+                path, max_bytes, ..
+            } => Some((path, *max_bytes)),
+            _ => None,
+        };
+        if let Some((path, max_bytes)) = dl_target
             && (200..300).contains(&answered.status)
         {
+            if let Some(limit) = max_bytes
+                && (answered.body.len() as u64) > limit
+            {
+                let message = format!("SW_BROKER_BODY_LIMIT: response body exceeded {limit} bytes");
+                return Box::pin(async move {
+                    Err(ProcessError::Io {
+                        program: "fake".into(),
+                        message,
+                    })
+                });
+            }
             let written = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

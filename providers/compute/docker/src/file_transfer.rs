@@ -1,9 +1,11 @@
 //! Native [`FileTransfer`] adapter for Docker containers over Docker Engine's archive API
 //! (`HEAD`, `GET`, and `PUT /containers/{id}/archive`) paired with confined atomic sibling
-//! publication and automatic size-aware bounded range fallback for large files (> 4 MiB).
+//! publication and disk-backed streaming for large files (up to 256 MiB).
 
 #[path = "file_transfer_commit.rs"]
 mod commit;
+#[path = "download_cache.rs"]
+mod download_cache;
 
 use std::sync::Arc;
 
@@ -18,8 +20,9 @@ use sw_compute::{
 };
 
 use crate::archive_api::{
-    DOCKER_TRANSFER_MAX_CHUNK_BYTES, MAX_DIRECT_ARCHIVE_BYTES, PathStatHeader,
-    classify_docker_mode, decode_base64_header, split_parent_and_leaf,
+    DOCKER_TRANSFER_MAX_CHUNK_BYTES, MAX_ARCHIVE_BYTES, MAX_DIRECT_IN_MEMORY_ARCHIVE_BYTES,
+    PathStatHeader, classify_docker_mode, decode_base64_header, is_transfer_handle_provider_err,
+    split_parent_and_leaf,
 };
 use crate::engine::EngineError;
 use crate::exec::home as container_home;
@@ -27,10 +30,10 @@ use crate::instance::{Docker, Found, before, generation, refuse};
 use crate::stage::{StageKey, StagedStore};
 use crate::tar::decode_single_entry_tar;
 use crate::wire::{ContainerInspect, ContainerStatus};
-
-/// Threshold above which partial-range reads delegate to `ExecutorTransferFallback` so
-/// ranged downloads never re-fetch the whole container archive per chunk.
-const DIRECT_PARTIAL_RANGE_LIMIT: u64 = 256 * 1024;
+use commit::DockerExecBridge;
+use download_cache::{
+    DownloadCache, acquire_cached_archive, ensure_regular_index, fetch_archive_to_temp,
+};
 
 /// Small regular files use zero-shell `GET /archive` stat directly, avoiding `docker exec`
 /// overhead and preserving compatibility with distroless/minimal/non-root containers.
@@ -54,6 +57,7 @@ pub(crate) struct DockerFileTransfer {
     pub(super) docker: Arc<Docker>,
     pub(super) fallback: ExecutorTransferFallback,
     staged: StagedStore,
+    downloads: Arc<DownloadCache>,
 }
 
 impl std::fmt::Debug for DockerFileTransfer {
@@ -61,44 +65,6 @@ impl std::fmt::Debug for DockerFileTransfer {
         f.debug_struct("DockerFileTransfer")
             .field("id", &self.docker.id)
             .finish_non_exhaustive()
-    }
-}
-
-struct DockerExecBridge(Arc<Docker>);
-
-impl Executor for DockerExecBridge {
-    fn run<'a>(
-        &'a self,
-        op: &'a OperationContext,
-        request: RunRequest,
-    ) -> sw_kernel_types::EffectFuture<'a, Result<RunReply, ProviderError>> {
-        Box::pin(async move { self.0.run_command(op, request).await })
-    }
-
-    fn reconcile<'a>(
-        &'a self,
-        _lookup: &'a sw_compute::LookupContext,
-        _request: &'a RunRequest,
-    ) -> sw_kernel_types::EffectFuture<'a, Result<sw_kernel_types::Disposition, ProviderError>>
-    {
-        let id = self.0.id.to_string();
-        Box::pin(async move {
-            Ok(sw_kernel_types::Disposition::Unknown {
-                observation: sw_kernel_types::Observation {
-                    provider: id,
-                    native: serde_json::Value::Null,
-                },
-            })
-        })
-    }
-}
-
-impl sw_compute::Inventory for DockerExecBridge {
-    fn observe(
-        &self,
-        query: sw_compute::InventoryQuery,
-    ) -> sw_kernel_types::EffectFuture<'_, Result<sw_compute::InventoryPage, ProviderError>> {
-        Box::pin(async move { self.0.listing(query).await })
     }
 }
 
@@ -112,6 +78,7 @@ impl DockerFileTransfer {
             docker: shared,
             fallback: ExecutorTransferFallback::new(exec).with_inventory(inventory),
             staged: StagedStore::default(),
+            downloads: Arc::new(DownloadCache::default()),
         }
     }
 
@@ -237,14 +204,16 @@ impl FileTransfer for DockerFileTransfer {
             immutable_read: false,
             source_digest: true,
             staging: true,
-            // Arbitrary container images may omit python3, so advertise atomic_file_replace
-            // honestly as false while still using descriptor-relative O_NOFOLLOW when present.
-            atomic_file_replace: false,
+            // Both python3 (O_NOFOLLOW dir_fd + os.replace) and POSIX sh (ancestor symlink/dir
+            // checks + trap cleanup + chmod + sync + same-dir mv -f) publish atomically.
+            atomic_file_replace: true,
             atomic_tree_swap: false,
             conditional_commit: false,
             durable_resume: false,
             guest_companion: false,
-            binary_stream: true,
+            // Docker streams archives internally via stage_write_range/commit_staged_file and
+            // download_range rather than exposing FileTransfer::{upload_file, download_file}.
+            binary_stream: false,
             sparse_extents: false,
             max_request_bytes: DOCKER_TRANSFER_MAX_CHUNK_BYTES,
             max_response_bytes: DOCKER_TRANSFER_MAX_CHUNK_BYTES,
@@ -300,17 +269,17 @@ impl FileTransfer for DockerFileTransfer {
                 }));
             }
             // Large regular files (> 64 KiB) hash inside the container via `fallback.stat_file`
-            // instead of downloading up to 4 MiB over `GET /archive`, falling back to `GET /archive`
-            // on container-tooling/shell/permission errors (or a spurious `exists == false` after
-            // `HEAD /archive` succeeded, e.g. non-root shell lacking parent traverse) while always
-            // preserving `head_mode`.
+            // instead of downloading the payload over `GET /archive`, falling back to `GET /archive`
+            // (in memory <= 4 MiB, streaming temp file <= 256 MiB) on container-tooling/shell/
+            // permission errors (or a spurious `exists == false` after `HEAD /archive` succeeded)
+            // while always preserving `head_mode`.
             if head_stat.size > SMALL_STAT_ARCHIVE_BYTES {
                 match self.fallback.stat_file(op, request.clone()).await {
                     Ok(FileTransferReply::Ok(mut reply)) if reply.exists => {
                         reply.mode = Some(head_mode);
                         return Ok(FileTransferReply::Ok(reply));
                     }
-                    Ok(FileTransferReply::Ok(_)) if head_stat.size <= MAX_DIRECT_ARCHIVE_BYTES => {}
+                    Ok(FileTransferReply::Ok(_)) if head_stat.size <= MAX_ARCHIVE_BYTES => {}
                     Ok(FileTransferReply::Ok(reply)) => {
                         return Ok(FileTransferReply::Ok(reply));
                     }
@@ -318,10 +287,56 @@ impl FileTransfer for DockerFileTransfer {
                         return Ok(FileTransferReply::NotRunning(state));
                     }
                     Err(err)
-                        if head_stat.size <= MAX_DIRECT_ARCHIVE_BYTES
+                        if head_stat.size <= MAX_ARCHIVE_BYTES
                             && is_fallback_stat_recoverable(&err) => {}
                     Err(err) => return Err(err),
                 }
+            }
+            if head_stat.size > MAX_DIRECT_IN_MEMORY_ARCHIVE_BYTES {
+                let Some(cached) = fetch_archive_to_temp(
+                    &self.docker.engine,
+                    &container.id,
+                    &full_path,
+                    &leaf,
+                    head_stat.size,
+                    &request.machine,
+                    op.deadline,
+                )
+                .await?
+                else {
+                    return Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: false,
+                        kind: None,
+                        size: 0,
+                        sha256: None,
+                        mode: None,
+                    }));
+                };
+                if cached.index.kind != TransferEntryKind::Regular {
+                    return Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: true,
+                        kind: Some(cached.index.kind),
+                        size: 0,
+                        sha256: None,
+                        mode: Some(head_mode),
+                    }));
+                }
+                let (size, sha256) = {
+                    let len = cached.index.data_len;
+                    let out_sha = if len == 0 {
+                        Some(sha256_hex(&[]))
+                    } else {
+                        Some(cached.sha256_slice()?)
+                    };
+                    (len, out_sha)
+                };
+                return Ok(FileTransferReply::Ok(TransferStatReply {
+                    exists: true,
+                    kind: Some(cached.index.kind),
+                    size,
+                    sha256,
+                    mode: Some(head_mode),
+                }));
             }
             let tar = match self
                 .docker
@@ -390,11 +405,55 @@ impl FileTransfer for DockerFileTransfer {
                 .resource(&request.machine)
                 .into());
             }
-            let partial_read = request.offset > 0 || request.length < head_stat.size;
-            if head_stat.size > MAX_DIRECT_ARCHIVE_BYTES
-                || (partial_read && head_stat.size > DIRECT_PARTIAL_RANGE_LIMIT)
-            {
+            if head_stat.size > MAX_ARCHIVE_BYTES {
                 return self.fallback.download_range(op, request).await;
+            }
+            let partial_read = request.offset > 0 || request.length < head_stat.size;
+            if partial_read || head_stat.size > MAX_DIRECT_IN_MEMORY_ARCHIVE_BYTES {
+                let cached = match acquire_cached_archive(
+                    &self.downloads,
+                    &self.docker.engine,
+                    &container,
+                    &full_path,
+                    &leaf,
+                    &head_stat,
+                    request.offset,
+                    &request.machine,
+                    op.deadline,
+                )
+                .await
+                {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        return Err(refuse(
+                            &Action::EXEC,
+                            reason::SW_PROVIDER_TARGET_ABSENT,
+                            &request.machine,
+                            format!("remote file {full_path:?} does not exist"),
+                        ));
+                    }
+                    Err(e) if is_transfer_handle_provider_err(&e) => {
+                        return self.fallback.download_range(op, request).await;
+                    }
+                    Err(e) => return Err(e),
+                };
+                ensure_regular_index(&cached.index, &full_path, &request.machine)?;
+                let total_size = cached.index.data_len;
+                let want = usize::try_from(request.length.min(DOCKER_TRANSFER_MAX_CHUNK_BYTES))
+                    .unwrap_or(0);
+                let data = cached.read_slice(request.offset, want)?;
+                let end = request
+                    .offset
+                    .min(total_size)
+                    .saturating_add(data.len() as u64);
+                let chunk_sha256 = sha256_hex(&data);
+                return Ok(FileTransferReply::Ok(DownloadRangeReply {
+                    data,
+                    offset: request.offset,
+                    total_size,
+                    eof: end >= total_size,
+                    chunk_sha256,
+                }));
             }
             let tar = match self
                 .docker
@@ -532,26 +591,13 @@ impl FileTransfer for DockerFileTransfer {
                 .resource(&request.machine)
                 .into());
             }
-            // Large uploads (> 4 MiB) stream from verified private disk staging via bounded fallback,
-            // preserving container ID and generation verification throughout (Finding F).
-            if staged.len > MAX_DIRECT_ARCHIVE_BYTES {
-                return self
-                    .commit_large_via_fallback(
-                        op,
-                        &request.machine,
-                        &container.id,
-                        current_gen,
-                        stage_id,
-                        &clean,
-                        &mut staged,
-                        &expected_sha,
-                        mode,
-                    )
-                    .await;
-            }
+            // Stream all staged uploads (up to MAX_STAGED_FILE_BYTES = 256 MiB) through a private
+            // temp tar file and `PUT /containers/{id}/archive` with `Transfer::Upload`, never
+            // buffering the whole archive in RAM or falling back to per-chunk `docker exec`.
             self.commit_via_archive(
                 op,
                 &container,
+                current_gen,
                 &request.machine,
                 stage_id,
                 &clean,

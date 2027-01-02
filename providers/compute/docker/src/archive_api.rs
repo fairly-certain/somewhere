@@ -1,14 +1,25 @@
 //! Docker Engine `/containers/{id}/archive` HTTP helpers (`HEAD`, `GET`, `PUT`) and
 //! container-side confined atomic sibling commit script.
 
+use std::path::Path;
+
 use jiff::Timestamp;
 use serde::Deserialize;
 use sw_compute::{Action, ProviderError, ProviderRefusal, TransferEntryKind, transfer};
 
 use crate::engine::{ANSWER_LIMIT, Call, Engine, EngineError, WRITE_TIMEOUT, query};
 
-/// Maximum file size fetched/uploaded directly via Docker Engine `/containers/{id}/archive` (4 MiB).
-pub(crate) const MAX_DIRECT_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum file size fetched/uploaded via Docker Engine `/containers/{id}/archive` (256 MiB).
+/// Files above [`MAX_DIRECT_IN_MEMORY_ARCHIVE_BYTES`] stream through disk-backed temp files so
+/// multi-megabyte transfers never buffer whole archives in RAM or fall back to 512 KiB exec chunks.
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum file size buffered directly in memory over `/containers/{id}/archive` (4 MiB).
+pub(crate) const MAX_DIRECT_IN_MEMORY_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum raw archive bytes sent via `WireTransfer::InMemory` when running behind the
+/// bundle subprocess RPC bridge (whose JSON-RPC frame cap is 4 MiB after base64 expansion).
+const MAX_BUNDLE_IN_MEMORY_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum raw transfer chunk size safely carried over bundle JSON-RPC frames (2 MiB -> ~2.67 MiB b64).
 pub(crate) const DOCKER_TRANSFER_MAX_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
@@ -20,6 +31,8 @@ pub(crate) struct PathStatHeader {
     pub(crate) size: u64,
     #[serde(default)]
     pub(crate) mode: u32,
+    #[serde(default)]
+    pub(crate) mtime: String,
     #[serde(default, rename = "linkTarget")]
     pub(crate) link_target: String,
 }
@@ -118,7 +131,9 @@ pub(crate) const PREPARE_STAGE_SCRIPT: &str = concat!(
     "if command -v python3 >/dev/null 2>&1; then exec python3 -c '",
     "import os, stat, sys\n",
     "parent_dir, dest_leaf, stage_dir = sys.argv[1], sys.argv[2], sys.argv[3]\n",
-    "if not parent_dir.startswith(\"/\") or \"\\0\" in parent_dir or \"\\0\" in dest_leaf:\n",
+    "if not parent_dir.startswith(\"/\") or any(\"\\0\" in s for s in (parent_dir, dest_leaf, stage_dir)):\n",
+    "    sys.exit(77)\n",
+    "if any(not s or s in (\".\", \"..\") or \"/\" in s for s in (dest_leaf, stage_dir)):\n",
     "    sys.exit(77)\n",
     "parts = [s for s in parent_dir.split(\"/\") if s and s != \".\"]\n",
     "if any(s == \"..\" for s in parts):\n",
@@ -134,6 +149,8 @@ pub(crate) const PREPARE_STAGE_SCRIPT: &str = concat!(
     "                os.mkdir(seg, 0o755, dir_fd=cur_fd)\n",
     "            except FileExistsError:\n",
     "                pass\n",
+    "            except OSError:\n",
+    "                sys.exit(77)\n",
     "            try:\n",
     "                nxt = os.open(seg, dir_flags, dir_fd=cur_fd)\n",
     "            except OSError:\n",
@@ -158,31 +175,44 @@ pub(crate) const PREPARE_STAGE_SCRIPT: &str = concat!(
     "    os.close(cur_fd)\n",
     "' \"$1\" \"$2\" \"$3\"; fi; ",
     "d=$1; leaf=$2; sdir=$3; ",
+    "case \"$d\" in /*) ;; *) exit 77;; esac; ",
+    "case \"$leaf\" in ''|'.'|'..'|*/*) exit 77;; esac; ",
+    "case \"$sdir\" in ''|'.'|'..'|*/*) exit 77;; esac; ",
     "acc=''; rest=${d#/}; ",
     "while [ -n \"$rest\" ]; do ",
     "case \"$rest\" in */*) seg=${rest%%/*}; rest=${rest#*/};; *) seg=$rest; rest='';; esac; ",
-    "[ -z \"$seg\" ] || [ \"$seg\" = '.' ] && continue; ",
+    "if [ -z \"$seg\" ] || [ \"$seg\" = '.' ]; then continue; fi; ",
+    "if [ \"$seg\" = '..' ]; then exit 77; fi; ",
     "acc=\"$acc/$seg\"; ",
-    "[ -L \"$acc\" ] && exit 77; ",
+    "if [ -L \"$acc\" ]; then exit 77; fi; ",
     "if [ -e \"$acc\" ] && [ ! -d \"$acc\" ]; then exit 77; fi; ",
-    "if [ ! -e \"$acc\" ]; then mkdir -- \"$acc\"; fi; ",
+    "if [ ! -e \"$acc\" ]; then mkdir -- \"$acc\" 2>/dev/null || { if [ -L \"$acc\" ] || [ ! -d \"$acc\" ]; then exit 77; fi; }; fi; ",
     "done; ",
     "if [ \"$d\" = '/' ]; then p=\"/$leaf\"; sd=\"/$sdir\"; else p=\"$d/$leaf\"; sd=\"$d/$sdir\"; fi; ",
     "if [ -L \"$p\" ] || ( [ -e \"$p\" ] && [ ! -f \"$p\" ] ); then exit 77; fi; ",
-    "mkdir -m 0700 -- \"$sd\" 2>/dev/null || exit 79;"
+    "if mkdir -m 0700 -- \"$sd\" 2>/dev/null; then :; ",
+    "elif [ -e \"$sd\" ] || [ -L \"$sd\" ]; then exit 79; ",
+    "else exit 77; fi;"
 );
 
 /// Verifies and publishes `stage_leaf` from the exclusive `stage_dir` into `parent_dir/dest_leaf`
-/// through held O_NOFOLLOW directory descriptors (when python3 is present), propagating sync
-/// errors (exit 81) and always cleaning up `stage_dir`.
+/// through held O_NOFOLLOW directory descriptors (when python3 is present, else strict POSIX
+/// checks with trap cleanup and `sync`), propagating sync errors (exit 81) and always cleaning
+/// up `stage_dir`.
 pub(crate) const ATOMIC_COMMIT_SCRIPT: &str = concat!(
     "set -e; umask 077; ",
     "if command -v python3 >/dev/null 2>&1; then exec python3 -c '",
     "import hashlib, os, stat, sys\n",
     "parent_dir, dest_leaf, stage_dir, stage_leaf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n",
     "want_sz, want_sha, mode = int(sys.argv[5]), sys.argv[6].lower(), int(sys.argv[7], 8)\n",
+    "if not parent_dir.startswith(\"/\") or any(\"\\0\" in s for s in (parent_dir, dest_leaf, stage_dir, stage_leaf)):\n",
+    "    sys.exit(77)\n",
+    "if any(not s or s in (\".\", \"..\") or \"/\" in s for s in (dest_leaf, stage_dir, stage_leaf)):\n",
+    "    sys.exit(77)\n",
+    "if mode & ~0o777:\n",
+    "    sys.exit(77)\n",
     "parts = [s for s in parent_dir.split(\"/\") if s and s != \".\"]\n",
-    "if not parent_dir.startswith(\"/\") or any(s == \"..\" for s in parts):\n",
+    "if any(s == \"..\" for s in parts):\n",
     "    sys.exit(77)\n",
     "dir_flags = os.O_RDONLY | getattr(os, \"O_DIRECTORY\", 0) | getattr(os, \"O_NOFOLLOW\", 0)\n",
     "cur_fd = os.open(\"/\", os.O_RDONLY | getattr(os, \"O_DIRECTORY\", 0))\n",
@@ -237,14 +267,20 @@ pub(crate) const ATOMIC_COMMIT_SCRIPT: &str = concat!(
     "                cleanup(); sys.exit(77)\n",
     "        except FileNotFoundError:\n",
     "            pass\n",
-    "        os.fchmod(st_fd, mode)\n",
+    "        try:\n",
+    "            os.fchmod(st_fd, mode)\n",
+    "        except OSError:\n",
+    "            cleanup(); sys.exit(77)\n",
     "        try:\n",
     "            os.fsync(st_fd)\n",
     "        except OSError:\n",
     "            cleanup(); sys.exit(81)\n",
     "    finally:\n",
     "        os.close(st_fd)\n",
-    "    os.replace(stage_leaf, dest_leaf, src_dir_fd=st_dir_fd, dst_dir_fd=cur_fd)\n",
+    "    try:\n",
+    "        os.replace(stage_leaf, dest_leaf, src_dir_fd=st_dir_fd, dst_dir_fd=cur_fd)\n",
+    "    except OSError:\n",
+    "        cleanup(); sys.exit(77)\n",
     "    try:\n",
     "        os.fsync(cur_fd)\n",
     "    except OSError:\n",
@@ -256,36 +292,71 @@ pub(crate) const ATOMIC_COMMIT_SCRIPT: &str = concat!(
     "    os.close(cur_fd)\n",
     "' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\"; fi; ",
     "d=$1; leaf=$2; sdir=$3; sleaf=$4; want_sz=$5; want_sha=$6; mode=$7; ",
+    "case \"$d\" in /*) ;; *) exit 77;; esac; ",
+    "case \"$leaf\" in ''|'.'|'..'|*/*) exit 77;; esac; ",
+    "case \"$sdir\" in ''|'.'|'..'|*/*) exit 77;; esac; ",
+    "case \"$sleaf\" in ''|'.'|'..'|*/*) exit 77;; esac; ",
+    "case \"$mode\" in 0[0-7][0-7][0-7]|[0-7][0-7][0-7]) ;; *) exit 77;; esac; ",
+    "case \"$want_sz\" in ''|*[!0-9]*) exit 76;; esac; ",
     "if [ \"$d\" = '/' ]; then p=\"/$leaf\"; sd=\"/$sdir\"; else p=\"$d/$leaf\"; sd=\"$d/$sdir\"; fi; ",
     "st=\"$sd/$sleaf\"; ",
     "acc=''; rest=${d#/}; ",
     "while [ -n \"$rest\" ]; do ",
     "case \"$rest\" in */*) seg=${rest%%/*}; rest=${rest#*/};; *) seg=$rest; rest='';; esac; ",
-    "[ -z \"$seg\" ] || [ \"$seg\" = '.' ] && continue; ",
+    "if [ -z \"$seg\" ] || [ \"$seg\" = '.' ]; then continue; fi; ",
+    "if [ \"$seg\" = '..' ]; then exit 77; fi; ",
     "acc=\"$acc/$seg\"; ",
-    "[ -L \"$acc\" ] && { rm -rf -- \"$sd\"; exit 77; }; ",
+    "if [ -L \"$acc\" ] || [ ! -d \"$acc\" ]; then exit 77; fi; ",
     "done; ",
-    "if [ ! -f \"$st\" ] || [ -L \"$st\" ]; then rm -rf -- \"$sd\"; exit 74; fi; ",
-    "if [ -L \"$p\" ] || ( [ -e \"$p\" ] && [ ! -f \"$p\" ] ); then rm -rf -- \"$sd\"; exit 77; fi; ",
+    "if [ -L \"$sd\" ]; then exit 77; fi; ",
+    "if [ ! -d \"$sd\" ]; then exit 74; fi; ",
+    "cleanup() { if [ -d \"$sd\" ] && [ ! -L \"$sd\" ]; then rm -f -- \"$st\" 2>/dev/null || true; rmdir -- \"$sd\" 2>/dev/null || rm -rf -- \"$sd\" 2>/dev/null || true; fi; }; ",
+    "trap cleanup EXIT; ",
+    "if [ ! -e \"$st\" ] && [ ! -L \"$st\" ]; then exit 74; fi; ",
+    "if [ -L \"$st\" ] || [ ! -f \"$st\" ]; then exit 77; fi; ",
+    "if [ -L \"$p\" ] || ( [ -e \"$p\" ] && [ ! -f \"$p\" ] ); then exit 77; fi; ",
     "got_sz=$(wc -c < \"$st\" | tr -d '[:space:]'); ",
-    "if [ \"$got_sz\" -ne \"$want_sz\" ]; then rm -rf -- \"$sd\"; exit 76; fi; ",
+    "if [ \"$got_sz\" -ne \"$want_sz\" ]; then exit 76; fi; ",
     "if command -v sha256sum >/dev/null 2>&1; then got_sha=$(sha256sum -- \"$st\" | awk '{print $1}'); ",
     "elif command -v shasum >/dev/null 2>&1; then got_sha=$(shasum -a 256 -- \"$st\" | awk '{print $1}'); ",
-    "else got_sha=$(openssl dgst -sha256 \"$st\" | awk '{print $NF}'); fi; ",
+    "else got_sha=$(openssl dgst -sha256 -- \"$st\" | awk '{print $NF}'); fi; ",
     "got_sha=$(printf '%s' \"$got_sha\" | tr 'A-F' 'a-f'); ",
-    "if [ \"$got_sha\" != \"$want_sha\" ]; then rm -rf -- \"$sd\"; exit 76; fi; ",
-    "chmod \"$mode\" -- \"$st\"; ",
-    "sync || { rm -rf -- \"$sd\"; exit 81; }; ",
-    "mv -f -- \"$st\" \"$p\"; ",
-    "sync || { rm -rf -- \"$sd\"; exit 81; }; ",
-    "rmdir -- \"$sd\" 2>/dev/null || rm -rf -- \"$sd\";"
+    "want_sha=$(printf '%s' \"$want_sha\" | tr 'A-F' 'a-f'); ",
+    "if [ \"$got_sha\" != \"$want_sha\" ]; then exit 76; fi; ",
+    "chmod \"$mode\" \"$st\" || exit 77; ",
+    "sync || exit 81; ",
+    "mv -f -- \"$st\" \"$p\" || exit 77; ",
+    "sync || exit 81;"
 );
 
 pub(crate) const CLEANUP_STAGE_SCRIPT: &str = concat!(
     "d=$1; sdir=$2; ",
+    "case \"$d\" in /*) ;; *) exit 0;; esac; ",
+    "case \"$sdir\" in ''|'.'|'..'|*/*) exit 0;; esac; ",
+    "acc=''; rest=${d#/}; ",
+    "while [ -n \"$rest\" ]; do ",
+    "case \"$rest\" in */*) seg=${rest%%/*}; rest=${rest#*/};; *) seg=$rest; rest='';; esac; ",
+    "if [ -z \"$seg\" ] || [ \"$seg\" = '.' ]; then continue; fi; ",
+    "if [ \"$seg\" = '..' ]; then exit 0; fi; ",
+    "acc=\"$acc/$seg\"; ",
+    "if [ -L \"$acc\" ] || [ ! -d \"$acc\" ]; then exit 0; fi; ",
+    "done; ",
     "if [ \"$d\" = '/' ]; then sd=\"/$sdir\"; else sd=\"$d/$sdir\"; fi; ",
     "[ -d \"$sd\" ] && [ ! -L \"$sd\" ] && rm -rf -- \"$sd\" || true;"
 );
+
+pub(crate) fn is_transfer_handle_refusal(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::Unanswered { source, .. }
+            if source.to_string().contains("is not a live transfer handle of this call")
+    )
+}
+
+pub(crate) fn is_transfer_handle_provider_err(err: &ProviderError) -> bool {
+    err.to_string()
+        .contains("is not a live transfer handle of this call")
+}
 
 impl Engine {
     /// `HEAD /containers/{id}/archive?path=...`: returns the raw base64
@@ -342,7 +413,7 @@ impl Engine {
                     )),
                     body: None,
                     default: WRITE_TIMEOUT,
-                    limit: (MAX_DIRECT_ARCHIVE_BYTES as usize).saturating_add(16 * 1024),
+                    limit: (MAX_DIRECT_IN_MEMORY_ARCHIVE_BYTES as usize).saturating_add(16 * 1024),
                     transfer: sw_compute::Transfer::InMemory,
                 },
                 &[200],
@@ -352,33 +423,158 @@ impl Engine {
         Ok(answer.body)
     }
 
-    /// `PUT /containers/{id}/archive?path=...&noOverwriteDirNonDir=true`: extracts a tar archive
-    /// with Docker's dir/non-dir overwrite guard enabled.
-    pub(crate) async fn put_archive_checked(
+    /// `GET /containers/{id}/archive?path=...`: streams the tar archive directly to `dest`
+    /// without buffering the entire archive in memory. When running behind the bundle RPC
+    /// bridge (which rejects non-handle file paths), falls back to bounded in-memory fetch.
+    pub(crate) async fn get_archive_to_file(
         &self,
         id: &str,
         path: &str,
-        tar: Vec<u8>,
+        dest: &Path,
+        max_bytes: u64,
         deadline: Option<Timestamp>,
     ) -> Result<(), EngineError> {
-        self.exchange(
-            Call {
-                what: "container put archive",
-                method: "PUT",
-                path: self.versioned(&format!(
-                    "/containers/{}/archive?path={}&noOverwriteDirNonDir=true",
-                    query(id),
-                    query(path)
-                )),
-                body: Some(tar),
-                default: WRITE_TIMEOUT,
-                limit: ANSWER_LIMIT,
-                transfer: sw_compute::Transfer::InMemory,
-            },
-            &[200],
-            deadline,
-        )
-        .await
-        .map(|_| ())
+        let req_path = self.versioned(&format!(
+            "/containers/{}/archive?path={}",
+            query(id),
+            query(path)
+        ));
+        match self
+            .exchange(
+                Call {
+                    what: "container get archive",
+                    method: "GET",
+                    path: req_path.clone(),
+                    body: None,
+                    default: WRITE_TIMEOUT,
+                    limit: ANSWER_LIMIT,
+                    transfer: sw_compute::Transfer::DownloadBounded {
+                        path: dest.to_path_buf(),
+                        max_bytes: Some(max_bytes),
+                        expected_sha256: None,
+                    },
+                },
+                &[200],
+                deadline,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_transfer_handle_refusal(&err) => {
+                if max_bytes > MAX_BUNDLE_IN_MEMORY_ARCHIVE_BYTES.saturating_add(64 * 1024) {
+                    return Err(err);
+                }
+                let limit = max_bytes as usize;
+                let answer = self
+                    .exchange(
+                        Call {
+                            what: "container get archive",
+                            method: "GET",
+                            path: req_path,
+                            body: None,
+                            default: WRITE_TIMEOUT,
+                            limit,
+                            transfer: sw_compute::Transfer::InMemory,
+                        },
+                        &[200],
+                        deadline,
+                    )
+                    .await?;
+                // Ephemeral private temp file reserved by TempFileGuard and unlinked on drop.
+                #[allow(clippy::disallowed_methods)]
+                let written = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, &answer.body));
+                if let Err(io_err) = written {
+                    return Err(EngineError::Unanswered {
+                        what: "container get archive",
+                        socket: self.socket().display().to_string(),
+                        source: sw_compute::ProcessError::Io {
+                            program: "docker-archive".into(),
+                            message: io_err.to_string(),
+                        },
+                    });
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `PUT /containers/{id}/archive?path=...&noOverwriteDirNonDir=true`: streams a tar archive
+    /// from `tar_path` with Docker's dir/non-dir overwrite guard enabled. When running behind the
+    /// bundle RPC bridge (which rejects non-handle file paths), falls back to bounded in-memory PUT.
+    pub(crate) async fn put_archive_file_checked(
+        &self,
+        id: &str,
+        path: &str,
+        tar_path: &Path,
+        deadline: Option<Timestamp>,
+    ) -> Result<(), EngineError> {
+        let req_path = self.versioned(&format!(
+            "/containers/{}/archive?path={}&noOverwriteDirNonDir=true",
+            query(id),
+            query(path)
+        ));
+        match self
+            .exchange(
+                Call {
+                    what: "container put archive",
+                    method: "PUT",
+                    path: req_path.clone(),
+                    body: None,
+                    default: WRITE_TIMEOUT,
+                    limit: ANSWER_LIMIT,
+                    transfer: sw_compute::Transfer::Upload(tar_path.to_path_buf()),
+                },
+                &[200],
+                deadline,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_transfer_handle_refusal(&err) => {
+                let bound = MAX_BUNDLE_IN_MEMORY_ARCHIVE_BYTES.saturating_add(64 * 1024);
+                let meta =
+                    std::fs::metadata(tar_path).map_err(|io_err| EngineError::Unanswered {
+                        what: "container put archive",
+                        socket: self.socket().display().to_string(),
+                        source: sw_compute::ProcessError::Io {
+                            program: "docker-archive".into(),
+                            message: io_err.to_string(),
+                        },
+                    })?;
+                if meta.len() > bound {
+                    return Err(err);
+                }
+                let tar_bytes =
+                    std::fs::read(tar_path).map_err(|io_err| EngineError::Unanswered {
+                        what: "container put archive",
+                        socket: self.socket().display().to_string(),
+                        source: sw_compute::ProcessError::Io {
+                            program: "docker-archive".into(),
+                            message: io_err.to_string(),
+                        },
+                    })?;
+                self.exchange(
+                    Call {
+                        what: "container put archive",
+                        method: "PUT",
+                        path: req_path,
+                        body: Some(tar_bytes),
+                        default: WRITE_TIMEOUT,
+                        limit: ANSWER_LIMIT,
+                        transfer: sw_compute::Transfer::InMemory,
+                    },
+                    &[200],
+                    deadline,
+                )
+                .await
+                .map(|_| ())
+            }
+            Err(err) => Err(err),
+        }
     }
 }

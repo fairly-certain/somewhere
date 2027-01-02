@@ -7,7 +7,12 @@
 //!   bits), PAX record framing, expected entry basename, single-entry cardinality, and
 //!   zero-block end-of-archive termination.
 
+use std::io::{Read, Seek, SeekFrom, Write};
+
 use sw_compute::{Action, ProviderError, ProviderRefusal, TransferEntryKind, transfer};
+
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+const MAX_PAX_PAYLOAD_BYTES: u64 = 64 * 1024;
 
 /// Decoded single entry extracted from a Docker `/containers/{id}/archive` tar response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +21,16 @@ pub(crate) struct TarEntry {
     pub(crate) kind: TransferEntryKind,
     pub(crate) mode: u32,
     pub(crate) bytes: Vec<u8>,
+}
+
+/// Indexed single entry inside a tar file on disk, enabling zero-copy range reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TarEntryIndex {
+    pub(crate) name: String,
+    pub(crate) kind: TransferEntryKind,
+    pub(crate) mode: u32,
+    pub(crate) data_offset: u64,
+    pub(crate) data_len: u64,
 }
 
 fn integrity_err(machine: &str, msg: impl Into<String>) -> ProviderError {
@@ -75,13 +90,7 @@ fn build_ustar_header(
     Ok(header)
 }
 
-/// Encodes one regular file as a POSIX ustar/PAX tar archive. Emits a PAX extended header when
-/// `name` exceeds 100 bytes or contains non-ASCII UTF-8 bytes so filenames never truncate.
-pub(crate) fn encode_single_file_tar(
-    name: &str,
-    content: &[u8],
-    mode: u32,
-) -> Result<Vec<u8>, String> {
+fn validate_tar_entry_args(name: &str, mode: u32) -> Result<bool, String> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -91,16 +100,59 @@ pub(crate) fn encode_single_file_tar(
     {
         return Err(format!("invalid tar entry name or mode: {name:?}"));
     }
-    let needs_pax = name.len() > 100 || !name.is_ascii();
+    Ok(name.len() > 100 || !name.is_ascii())
+}
+
+fn write_zeroes(writer: &mut impl Write, mut count: u64) -> Result<(), String> {
+    const ZERO_BLOCK: [u8; 1024] = [0u8; 1024];
+    while count > 0 {
+        let take = usize::try_from(count.min(ZERO_BLOCK.len() as u64)).unwrap_or(ZERO_BLOCK.len());
+        writer
+            .write_all(&ZERO_BLOCK[..take])
+            .map_err(|e| format!("failed writing tar padding: {e}"))?;
+        count -= take as u64;
+    }
+    Ok(())
+}
+
+/// Encodes one regular file as a POSIX ustar/PAX tar archive. Emits a PAX extended header when
+/// `name` exceeds 100 bytes or contains non-ASCII UTF-8 bytes so filenames never truncate.
+pub(crate) fn encode_single_file_tar(
+    name: &str,
+    content: &[u8],
+    mode: u32,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(2048 + content.len().next_multiple_of(512));
+    encode_single_file_tar_to_writer(
+        name,
+        &mut std::io::Cursor::new(content),
+        content.len() as u64,
+        mode,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Streams one regular file from `reader` into `writer` as a POSIX ustar/PAX tar archive
+/// using a fixed 64 KiB buffer so large uploads never buffer the entire archive in RAM.
+pub(crate) fn encode_single_file_tar_to_writer(
+    name: &str,
+    reader: &mut impl Read,
+    size: u64,
+    mode: u32,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let needs_pax = validate_tar_entry_args(name, mode)?;
     if needs_pax {
         let pax_payload = format_pax_record("path", name);
         let pax_header =
             build_ustar_header(b"PaxHeaders/entry", 0o600, pax_payload.len() as u64, b'x')?;
-        out.extend_from_slice(&pax_header);
-        out.extend_from_slice(&pax_payload);
+        writer
+            .write_all(&pax_header)
+            .and_then(|()| writer.write_all(&pax_payload))
+            .map_err(|e| format!("failed writing tar PAX header: {e}"))?;
         let pad = pax_payload.len().next_multiple_of(512) - pax_payload.len();
-        out.resize(out.len() + pad, 0);
+        write_zeroes(writer, pad as u64)?;
     }
     // Safe fallback name in the ustar field when PAX carries the full path.
     let ustar_name: &[u8] = if needs_pax {
@@ -108,12 +160,42 @@ pub(crate) fn encode_single_file_tar(
     } else {
         name.as_bytes()
     };
-    let header = build_ustar_header(ustar_name, mode, content.len() as u64, b'0')?;
-    out.extend_from_slice(&header);
-    out.extend_from_slice(content);
-    let pad = content.len().next_multiple_of(512) - content.len();
-    out.resize(out.len() + pad + 1024, 0);
-    Ok(out)
+    let header = build_ustar_header(ustar_name, mode, size, b'0')?;
+    writer
+        .write_all(&header)
+        .map_err(|e| format!("failed writing tar header: {e}"))?;
+
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut written = 0u64;
+    while written < size {
+        let want = usize::try_from((size - written).min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = reader
+            .read(&mut buf[..want])
+            .map_err(|e| format!("failed reading tar source payload: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "tar source payload ended early ({written} < {size})"
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("failed writing tar payload: {e}"))?;
+        written = written.saturating_add(n as u64);
+    }
+    // Guard against the source growing past the verified size.
+    let extra = reader
+        .read(&mut buf[..1])
+        .map_err(|e| format!("failed checking tar source EOF: {e}"))?;
+    if extra != 0 {
+        return Err("tar source payload grew past expected size".into());
+    }
+
+    let pad = (512 - (size % 512)) % 512;
+    write_zeroes(writer, pad + 1024)?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed flushing tar archive: {e}"))?;
+    Ok(())
 }
 
 fn parse_octal_strict(field: &[u8]) -> Option<u64> {
@@ -360,6 +442,199 @@ pub(crate) fn decode_single_entry_tar(
     entry.ok_or_else(|| integrity_err(machine, "Docker archive contained no file entry"))
 }
 
+/// Validates a single-entry Docker tar archive on disk without buffering its payload in RAM,
+/// returning the entry's metadata and byte range inside the tar file.
+pub(crate) fn index_single_entry_tar_file(
+    file: &mut (impl Read + Seek),
+    file_len: u64,
+    expected_leaf: Option<&str>,
+    machine: &str,
+) -> Result<TarEntryIndex, ProviderError> {
+    if file_len < 1024 || !file_len.is_multiple_of(512) {
+        return Err(integrity_err(
+            machine,
+            "Docker archive is not 512-byte aligned or lacks end-of-archive blocks",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| integrity_err(machine, format!("failed seeking Docker archive: {e}")))?;
+
+    let mut pos = 0u64;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut entry: Option<TarEntryIndex> = None;
+    let mut saw_eof_blocks = false;
+    let mut block = [0u8; 512];
+    let mut zero_buf = vec![0u8; STREAM_BUF_BYTES];
+
+    while pos + 512 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .and_then(|_| file.read_exact(&mut block))
+            .map_err(|e| {
+                integrity_err(
+                    machine,
+                    format!("failed reading Docker archive header: {e}"),
+                )
+            })?;
+        if block.iter().all(|&b| b == 0) {
+            if pos + 1024 > file_len {
+                return Err(integrity_err(
+                    machine,
+                    "Docker archive has incomplete end-of-archive blocks",
+                ));
+            }
+            let mut rem = file_len - pos;
+            file.seek(SeekFrom::Start(pos)).map_err(|e| {
+                integrity_err(machine, format!("failed seeking Docker archive EOF: {e}"))
+            })?;
+            while rem > 0 {
+                let want =
+                    usize::try_from(rem.min(zero_buf.len() as u64)).unwrap_or(zero_buf.len());
+                file.read_exact(&mut zero_buf[..want]).map_err(|e| {
+                    integrity_err(machine, format!("failed reading Docker archive EOF: {e}"))
+                })?;
+                if zero_buf[..want].iter().any(|&b| b != 0) {
+                    return Err(integrity_err(
+                        machine,
+                        "Docker archive has non-zero end-of-archive padding",
+                    ));
+                }
+                rem -= want as u64;
+            }
+            saw_eof_blocks = true;
+            break;
+        }
+        if !verify_header_checksum(&block) {
+            return Err(integrity_err(
+                machine,
+                "Docker archive tar header checksum mismatch",
+            ));
+        }
+        let data_offset = pos + 512;
+        let typeflag = block[156];
+        let raw_mode = parse_octal_strict(&block[100..108])
+            .ok_or_else(|| integrity_err(machine, "invalid octal mode in Docker archive"))?;
+        let header_size = parse_octal_strict(&block[124..136])
+            .ok_or_else(|| integrity_err(machine, "invalid octal size in Docker archive"))?;
+        let size = pax_size.take().unwrap_or(header_size);
+        let remaining = file_len.saturating_sub(data_offset);
+        if size > remaining {
+            return Err(integrity_err(
+                machine,
+                "truncated Docker archive entry payload",
+            ));
+        }
+        let pad = (512 - (size % 512)) % 512;
+        let padded = size
+            .checked_add(pad)
+            .ok_or_else(|| integrity_err(machine, "Docker archive entry padding overflow"))?;
+        let next_pos = data_offset
+            .checked_add(padded)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| integrity_err(machine, "truncated Docker archive entry payload"))?;
+
+        match typeflag {
+            b'x' | b'g' => {
+                if size > MAX_PAX_PAYLOAD_BYTES {
+                    return Err(integrity_err(
+                        machine,
+                        "Docker archive PAX header exceeds size bound",
+                    ));
+                }
+                let mut payload = vec![0u8; size as usize];
+                file.read_exact(&mut payload).map_err(|e| {
+                    integrity_err(machine, format!("failed reading PAX header: {e}"))
+                })?;
+                let (p, s) = parse_pax_records(&payload, machine)?;
+                if typeflag == b'x' {
+                    if p.is_some() {
+                        pax_path = p;
+                    }
+                    if s.is_some() {
+                        pax_size = s;
+                    }
+                }
+            }
+            b'1' | b'2' => {
+                return Err(unsafe_path_err(
+                    machine,
+                    "refusing symbolic or hard link in Docker archive",
+                ));
+            }
+            b'0' | 0 | b'5' => {
+                if entry.is_some() {
+                    return Err(integrity_err(
+                        machine,
+                        "Docker single-file archive contained unexpected extra entry",
+                    ));
+                }
+                let raw_name = pax_path
+                    .take()
+                    .or_else(|| decode_header_name(&block))
+                    .ok_or_else(|| integrity_err(machine, "non-UTF-8 tar entry name"))?;
+                let clean_name = raw_name.trim_end_matches('/').trim_start_matches("./");
+                if let Some(want) = expected_leaf
+                    && clean_name != want
+                {
+                    return Err(integrity_err(
+                        machine,
+                        format!(
+                            "Docker archive entry name {clean_name:?} did not match requested {want:?}"
+                        ),
+                    ));
+                }
+                if typeflag == b'5' {
+                    entry = Some(TarEntryIndex {
+                        name: clean_name.to_owned(),
+                        kind: TransferEntryKind::Directory,
+                        mode: (raw_mode as u32) & 0o777,
+                        data_offset,
+                        data_len: 0,
+                    });
+                } else {
+                    if raw_mode & !0o777 != 0 {
+                        return Err(unsafe_path_err(
+                            machine,
+                            "refusing special permission bits in Docker archive entry",
+                        ));
+                    }
+                    entry = Some(TarEntryIndex {
+                        name: clean_name.to_owned(),
+                        kind: TransferEntryKind::Regular,
+                        mode: raw_mode as u32,
+                        data_offset,
+                        data_len: size,
+                    });
+                }
+            }
+            _ => {
+                if entry.is_some() {
+                    return Err(integrity_err(
+                        machine,
+                        "Docker single-file archive contained unexpected extra entry",
+                    ));
+                }
+                entry = Some(TarEntryIndex {
+                    name: String::new(),
+                    kind: TransferEntryKind::Other,
+                    mode: 0,
+                    data_offset,
+                    data_len: 0,
+                });
+            }
+        }
+        pos = next_pos;
+    }
+
+    if !saw_eof_blocks {
+        return Err(integrity_err(
+            machine,
+            "Docker archive missing end-of-archive zero blocks",
+        ));
+    }
+    entry.ok_or_else(|| integrity_err(machine, "Docker archive contained no file entry"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +719,86 @@ mod tests {
                 transfer::reason::SW_TRANSFER_INTEGRITY
             );
         }
+    }
+
+    #[test]
+    fn streams_encode_and_index_single_entry_tar_file() {
+        use std::io::Cursor;
+
+        // Multi-chunk payload (> 64 KiB streaming buffer) + regular name.
+        let payload: Vec<u8> = (0..(150 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let mut tar_bytes = Vec::new();
+        encode_single_file_tar_to_writer(
+            "stream.bin",
+            &mut Cursor::new(&payload),
+            payload.len() as u64,
+            0o644,
+            &mut tar_bytes,
+        )
+        .expect("stream encode");
+
+        let mut cursor = Cursor::new(&tar_bytes);
+        let idx = index_single_entry_tar_file(
+            &mut cursor,
+            tar_bytes.len() as u64,
+            Some("stream.bin"),
+            "m",
+        )
+        .expect("index");
+        assert_eq!(idx.name, "stream.bin");
+        assert_eq!(idx.kind, TransferEntryKind::Regular);
+        assert_eq!(idx.mode, 0o644);
+        assert_eq!(idx.data_len, payload.len() as u64);
+        let start = idx.data_offset as usize;
+        assert_eq!(&tar_bytes[start..start + payload.len()], payload.as_slice());
+
+        // Reject symlink entry, non-zero trailing EOF, wrong leaf, and early source EOF.
+        assert!(
+            index_single_entry_tar_file(
+                &mut Cursor::new(&tar_bytes),
+                tar_bytes.len() as u64,
+                Some("other.bin"),
+                "m"
+            )
+            .is_err()
+        );
+        let mut bad_eof = tar_bytes.clone();
+        let last = bad_eof.len() - 1;
+        bad_eof[last] = 7;
+        assert!(
+            index_single_entry_tar_file(
+                &mut Cursor::new(&bad_eof),
+                bad_eof.len() as u64,
+                Some("stream.bin"),
+                "m"
+            )
+            .is_err()
+        );
+        let mut short_out = Vec::new();
+        assert!(
+            encode_single_file_tar_to_writer(
+                "short.bin",
+                &mut Cursor::new(b"abc"),
+                10,
+                0o600,
+                &mut short_out
+            )
+            .is_err()
+        );
+        let sym_hdr = build_ustar_header(b"link", 0o777, 0, b'2').expect("sym hdr");
+        let mut sym_tar = Vec::new();
+        sym_tar.extend_from_slice(&sym_hdr);
+        sym_tar.resize(1536, 0);
+        let err = index_single_entry_tar_file(
+            &mut Cursor::new(&sym_tar),
+            sym_tar.len() as u64,
+            None,
+            "m",
+        )
+        .expect_err("symlink must refuse");
+        assert_eq!(
+            err.refusal().expect("refusal").reason,
+            transfer::reason::SW_TRANSFER_PATH_UNSAFE
+        );
     }
 }

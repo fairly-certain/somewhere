@@ -321,13 +321,18 @@ impl Owner {
     }
 }
 
-/// Merges `lease_until` and `reap_action` into caller-supplied machine metadata.
+/// Merges `ttl_seconds`, `lease_until`, and `reap_action` into caller-supplied machine metadata.
 pub(crate) fn merge_metadata(
     metadata: &std::collections::BTreeMap<String, String>,
+    ttl_seconds: Option<u64>,
     reap_action: Option<sw_compute::ReapAction>,
     lease_until: Option<jiff::Timestamp>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut out = metadata.clone();
+    if let Some(ttl) = ttl_seconds {
+        out.entry("sw.ttl_seconds".to_owned())
+            .or_insert_with(|| ttl.to_string());
+    }
     if let Some(lu) = lease_until {
         out.entry("sw.lease_until".to_owned())
             .or_insert_with(|| lu.to_string());
@@ -410,5 +415,42 @@ mod tests {
             Owner::capture_tag("0123456789abcdef0123"),
             "capture-0123456789abcdef"
         );
+    }
+
+    #[test]
+    fn merge_apply_and_extract_metadata_preserves_ttl_reap_and_lease() {
+        use std::collections::BTreeMap;
+        use sw_compute::ReapAction;
+
+        let lu: jiff::Timestamp = "2027-01-02T20:00:00Z".parse().expect("ts");
+        let caller = BTreeMap::from([("team".to_owned(), "core".to_owned())]);
+        let merged = merge_metadata(&caller, Some(3600), Some(ReapAction::Delete), Some(lu));
+        assert_eq!(merged.get("team").map(String::as_str), Some("core"));
+        assert_eq!(
+            merged.get("sw.ttl_seconds").map(String::as_str),
+            Some("3600")
+        );
+        assert_eq!(
+            merged.get("sw.reap_action").map(String::as_str),
+            Some("delete")
+        );
+        assert_eq!(
+            merged.get("sw.lease_until").map(String::as_str),
+            Some("2027-01-02T20:00:00Z")
+        );
+
+        // Explicit caller metadata keys win over defaults.
+        let explicit = BTreeMap::from([("sw.ttl_seconds".to_owned(), "900".to_owned())]);
+        let kept = merge_metadata(&explicit, Some(3600), None, None);
+        assert_eq!(kept.get("sw.ttl_seconds").map(String::as_str), Some("900"));
+
+        let labels = apply_metadata(Labels::new(), &merged);
+        assert_eq!(
+            labels
+                .get("dev.fairlycertain.somewhere.meta.sw.ttl_seconds")
+                .map(String::as_str),
+            Some("3600")
+        );
+        assert_eq!(extract_metadata(&labels), merged);
     }
 }

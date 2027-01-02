@@ -33,7 +33,7 @@ use sw_kernel_types::Disposition;
 use crate::instance::{Docker, Found, before, effect, generation, refuse, unread, unsupported};
 use crate::owner::{
     AttemptLabels, LABEL_ATTEMPT, LABEL_INSTANCE, LABEL_RESOURCE, LABEL_STAGING, Owner,
-    resource_name,
+    merge_metadata, resource_name,
 };
 use crate::wire::{ContainerInspect, ContainerStatus};
 
@@ -148,7 +148,7 @@ impl Docker {
                     name: name.clone(),
                     memory_mib: spec.memory_mib.map(u64::from),
                     channel: spec.channel.clone(),
-                    metadata: crate::owner::merge_metadata(metadata, *reap_action, *lease_until),
+                    metadata: merge_metadata(metadata, None, *reap_action, *lease_until),
                 })
             }
             CaptureRequest::Restore {

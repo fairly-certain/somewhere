@@ -971,11 +971,13 @@ impl Docker {
                 name,
                 spec,
                 metadata,
+                ttl_seconds,
                 reap_action,
                 lease_until,
                 ..
             } => {
-                let merged = crate::owner::merge_metadata(&metadata, reap_action, lease_until);
+                let merged =
+                    crate::owner::merge_metadata(&metadata, ttl_seconds, reap_action, lease_until);
                 let name = name.unwrap_or_else(|| named(&op.key));
                 let (resource, c, repeated) = self
                     .ensure(

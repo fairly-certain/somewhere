@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -13,10 +13,10 @@ use sw_compute::{
     sha256_hex, transfer,
 };
 
-/// Maximum size of one staged Docker upload file (32 MiB; files above 4 MiB stream via fallback).
-pub(crate) const MAX_STAGED_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum aggregate staged bytes retained across all active uploads (64 MiB).
-pub(crate) const MAX_TOTAL_STAGED_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum size of one staged Docker upload file (256 MiB; streamed via `PUT /archive`).
+pub(crate) const MAX_STAGED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum aggregate staged bytes retained across all active uploads (512 MiB).
+pub(crate) const MAX_TOTAL_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of concurrent staged uploads before refusing new stages.
 pub(crate) const MAX_STAGED_ENTRIES: usize = 32;
 /// Inactivity expiry window for abandoned stages (10 minutes).
@@ -45,6 +45,112 @@ pub(crate) fn random_stage_token(salt: &str) -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+/// RAII guard for a private temporary file (such as a streamed tar archive) that removes the
+/// file on drop even when an async upload/download is cancelled.
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    /// Reserves a fresh non-existent temp path for `Transfer::DownloadBounded` (which creates
+    /// the file exclusively with `O_CREAT | O_EXCL` mode `0600`).
+    pub(crate) fn reserve_path(prefix: &str, salt: &str) -> Self {
+        let dir = std::env::temp_dir();
+        let token = random_stage_token(salt);
+        Self {
+            path: dir.join(format!(".sw-docker-{prefix}-{token}.tmp")),
+        }
+    }
+
+    /// Creates a new private `0600` temp file with `create_new(true)`.
+    pub(crate) fn create_private(prefix: &str, salt: &str) -> Result<(Self, File), ProviderError> {
+        let dir = std::env::temp_dir();
+        for _ in 0..8 {
+            let token = random_stage_token(salt);
+            let path = dir.join(format!(".sw-docker-{prefix}-{token}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            // Ephemeral private 0600 staging file (not durable state; unlinked on drop).
+            #[allow(clippy::disallowed_methods)]
+            let opened = opts.open(&path);
+            match opened {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(ProviderError::Failed {
+                        reason: reason::SW_PROVIDER_FAILED,
+                        message: format!("failed creating private Docker temp file: {e}"),
+                    });
+                }
+            }
+        }
+        Err(ProviderError::Failed {
+            reason: reason::SW_PROVIDER_FAILED,
+            message: "exhausted unique private Docker temp filenames".into(),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Streams a SHA-256 hex digest over `[offset, offset + len)` of `file` using a 64 KiB buffer.
+pub(crate) fn hash_file_slice(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+) -> Result<String, ProviderError> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| ProviderError::Failed {
+            reason: reason::SW_PROVIDER_FAILED,
+            message: format!("failed seeking Docker archive file: {e}"),
+        })?;
+    // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = file
+            .read(&mut buf[..want])
+            .map_err(|e| ProviderError::Failed {
+                reason: reason::SW_PROVIDER_FAILED,
+                message: format!("failed reading Docker archive file: {e}"),
+            })?;
+        if n == 0 {
+            return Err(ProviderError::Failed {
+                reason: transfer::reason::SW_TRANSFER_INTEGRITY,
+                message: format!(
+                    "Docker archive payload ended early ({} bytes remaining)",
+                    remaining
+                ),
+            });
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -166,69 +272,74 @@ impl StagedFile {
         Ok(hex)
     }
 
-    pub(crate) fn read_all_bounded(&mut self, max_bytes: u64) -> Result<Vec<u8>, ProviderError> {
-        if self.len > max_bytes {
-            return Err(ProviderError::Failed {
-                reason: transfer::reason::SW_BROKER_BODY_LIMIT,
-                message: "staged file exceeds in-memory archive bound".into(),
-            });
-        }
+    pub(crate) fn open_read(&self) -> Result<File, ProviderError> {
+        // Ephemeral private 0600 staging file owned by `self`.
+        #[allow(clippy::disallowed_methods)]
+        File::open(&self.path).map_err(|e| ProviderError::Failed {
+            reason: reason::SW_PROVIDER_FAILED,
+            message: format!("failed opening Docker staging file: {e}"),
+        })
+    }
+
+    pub(crate) fn write_tar_to_temp(
+        &mut self,
+        leaf: &str,
+        mode: u32,
+    ) -> Result<TempFileGuard, ProviderError> {
+        let (guard, mut tar_file) = TempFileGuard::create_private("tar", leaf)?;
         self.file
             .seek(SeekFrom::Start(0))
             .map_err(|e| ProviderError::Failed {
                 reason: reason::SW_PROVIDER_FAILED,
                 message: format!("failed seeking Docker staging file: {e}"),
             })?;
-        let mut out = Vec::with_capacity(self.len as usize);
-        self.file
-            .read_to_end(&mut out)
-            .map_err(|e| ProviderError::Failed {
-                reason: reason::SW_PROVIDER_FAILED,
-                message: format!("failed reading Docker staging file: {e}"),
-            })?;
-        Ok(out)
-    }
-
-    pub(crate) fn read_chunk(
-        &mut self,
-        offset: u64,
-        max_len: usize,
-    ) -> Result<Vec<u8>, ProviderError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| ProviderError::Failed {
-                reason: reason::SW_PROVIDER_FAILED,
-                message: format!("failed seeking Docker staging file: {e}"),
-            })?;
-        let mut buf = vec![0u8; max_len];
-        let mut filled = 0usize;
-        while filled < max_len {
-            let n = self
-                .file
-                .read(&mut buf[filled..])
-                .map_err(|e| ProviderError::Failed {
-                    reason: reason::SW_PROVIDER_FAILED,
-                    message: format!("failed reading Docker staging chunk: {e}"),
-                })?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        buf.truncate(filled);
-        Ok(buf)
+        crate::tar::encode_single_file_tar_to_writer(
+            leaf,
+            &mut self.file,
+            self.len,
+            mode,
+            &mut tar_file,
+        )
+        .map_err(|e| {
+            ProviderRefusal::new(transfer::reason::SW_TRANSFER_PATH_UNSAFE, e)
+                .action(Action::EXEC)
+                .resource(&self.container_id)
+        })?;
+        Ok(guard)
     }
 }
 
 /// Bounded disk-backed staging map for Docker uploads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StagedStore {
     inner: Mutex<BTreeMap<StageKey, StagedFile>>,
     /// Bytes held by staged files currently taken out for commit and not yet dropped (Finding B).
     in_flight_bytes: Arc<AtomicU64>,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl Default for StagedStore {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            in_flight_bytes: Arc::new(AtomicU64::new(0)),
+            max_file_bytes: MAX_STAGED_FILE_BYTES,
+            max_total_bytes: MAX_TOTAL_STAGED_BYTES,
+        }
+    }
 }
 
 impl StagedStore {
+    #[cfg(test)]
+    pub(crate) fn with_limits(max_file_bytes: u64, max_total_bytes: u64) -> Self {
+        Self {
+            inner: Mutex::default(),
+            in_flight_bytes: Arc::new(AtomicU64::new(0)),
+            max_file_bytes,
+            max_total_bytes,
+        }
+    }
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<StageKey, StagedFile>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -312,7 +423,7 @@ impl StagedStore {
         }
         let next_len = buf.len.saturating_add(data.len() as u64);
         let next_total = total_held.saturating_add(data.len() as u64);
-        if next_len > MAX_STAGED_FILE_BYTES || next_total > MAX_TOTAL_STAGED_BYTES {
+        if next_len > self.max_file_bytes || next_total > self.max_total_bytes {
             if offset == 0 && buf.len == 0 {
                 guard.remove(&key);
             }
@@ -507,11 +618,11 @@ mod tests {
 
     #[test]
     fn in_flight_commit_retains_aggregate_budget_until_drop() {
-        let store = StagedStore::default();
+        let store = StagedStore::with_limits(32 * 1024 * 1024, 64 * 1024 * 1024);
         let gen1 = ResourceGeneration(1);
         let chunk = vec![0xABu8; 2 * 1024 * 1024];
 
-        // Fill two 32 MiB staged files = 64 MiB (MAX_TOTAL_STAGED_BYTES).
+        // Fill two 32 MiB staged files = 64 MiB (aggregate limit).
         for sid in ["a", "b"] {
             for i in 0..16u64 {
                 store
@@ -533,7 +644,7 @@ mod tests {
             .expect("take for commit");
         let over = store
             .write_chunk(key("c", "c.bin"), "box", "cid-1", gen1, 102, 0, b"x")
-            .expect_err("in-flight commit must still count against MAX_TOTAL_STAGED_BYTES");
+            .expect_err("in-flight commit must still count against aggregate byte budget");
         assert_eq!(
             over.refusal().expect("refusal").reason,
             transfer::reason::SW_TRANSFER_NO_SPACE
