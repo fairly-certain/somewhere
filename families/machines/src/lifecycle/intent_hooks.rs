@@ -2,7 +2,9 @@
 
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use sw_compute::{InventoryQuery, LookupContext, OperationContext, Resource, resource_of};
+use sw_compute::{
+    Clock, InventoryQuery, LookupContext, MachineState, OperationContext, Resource, resource_of,
+};
 use sw_kernel_types::{
     ContextId, Delegation, Disposition, EffectError, Observation, OperationId, OperationState,
     Terminal,
@@ -493,6 +495,88 @@ pub(super) async fn reconcile_with_metadata_fallback(
             Ok(Err(other))
         }
         other => Ok(Err(other)),
+    }
+}
+
+/// Maximum time to wait for a newly allocated or restored machine in `MachineState::Moving`
+/// to reach a settled state before returning the last observed resource.
+const SETTLE_MOVING_MAX_WAIT: SignedDuration = SignedDuration::from_secs(60);
+/// Initial backoff delay between `verbs.listed` polls while settling a `Moving` machine.
+const SETTLE_MOVING_BASE_DELAY: SignedDuration = SignedDuration::from_millis(250);
+/// Maximum backoff delay between `verbs.listed` polls while settling a `Moving` machine.
+const SETTLE_MOVING_MAX_DELAY: SignedDuration = SignedDuration::from_secs(1);
+
+/// Polls `poll` before `sleep`, returning `Some(value)` if `poll` finishes first or `None`
+/// once the injected clock's sleep elapses.
+async fn race_with_clock<T>(
+    poll: impl std::future::Future<Output = T>,
+    sleep: impl std::future::Future<Output = ()>,
+) -> Option<T> {
+    let mut poll = std::pin::pin!(poll);
+    let mut sleep = std::pin::pin!(sleep);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(value) = poll.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(value));
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Waits for a newly allocated or restored resource in [`MachineState::Moving`] to leave
+/// `Moving` by polling `verbs.listed(machine)` with bounded backoff using `clock`.
+/// Returns immediately with zero extra polls when `resource.state` is not `Moving`.
+///
+/// Always returns the best observed [`Resource`] rather than failing, so callers never refund
+/// spend or skip context registration or tombstone clearing for a machine that already exists
+/// on the provider (including when it settles into [`MachineState::Broken`], a poll fails, or
+/// the deadline elapses).
+pub(super) async fn settle_moving(
+    clock: &dyn Clock,
+    verbs: &Verbs,
+    machine: &str,
+    op: &OperationContext,
+    mut resource: Resource,
+) -> Resource {
+    if !matches!(resource.state, MachineState::Moving { .. }) {
+        return resource;
+    }
+    let cap = clock
+        .now()
+        .checked_add(SETTLE_MOVING_MAX_WAIT)
+        .unwrap_or(Timestamp::MAX);
+    let limit = match op.deadline {
+        Some(deadline) => deadline.min(cap),
+        None => cap,
+    };
+    let mut delay = SETTLE_MOVING_BASE_DELAY;
+    loop {
+        let remaining = limit.duration_since(clock.now());
+        if !remaining.is_positive() {
+            return resource;
+        }
+        clock.sleep(delay.min(remaining)).await;
+        let remaining = limit.duration_since(clock.now());
+        if !remaining.is_positive() {
+            return resource;
+        }
+        let observed = match race_with_clock(verbs.listed(machine), clock.sleep(remaining)).await {
+            Some(Ok(observed)) => observed,
+            Some(Err(_)) | None => return resource,
+        };
+        if let Some(observed) = observed {
+            if !matches!(observed.state, MachineState::Moving { .. }) {
+                return observed;
+            }
+            resource = observed;
+        }
+        delay = delay
+            .checked_mul(2)
+            .unwrap_or(SETTLE_MOVING_MAX_DELAY)
+            .min(SETTLE_MOVING_MAX_DELAY);
     }
 }
 

@@ -294,19 +294,42 @@ impl Verb for Detach {
     }
 }
 
-impl Detach {
-    fn run_inner(&self, input: DetachArguments) -> Result<Ran<Out<DetachResult>>, Failure> {
-        if input.name.trim().is_empty() {
+/// Normalizes a `machine.detach.v1` target name by stripping a leading `<hostdir_instance>/`
+/// prefix (such as `hostdir/my-app` -> `my-app`). Rejects empty names, empty suffixes
+/// (`hostdir/`), nested slashes (`hostdir/a/b`), and any other `<other>/...` prefix.
+fn normalize_detach_name<'a>(raw: &'a str, hostdir_instance: &str) -> Result<&'a str, EffectError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(refused(
+            reason::SW_MACHINE_NAME_INVALID,
+            "name must not be empty".to_owned(),
+        ));
+    }
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        if prefix != hostdir_instance {
             return Err(refused(
                 reason::SW_MACHINE_NAME_INVALID,
-                "name must not be empty".to_owned(),
-            )
-            .into());
+                format!(
+                    "expected a {hostdir_instance}/<name> or bare <name> for hostdir detach, got {trimmed}"
+                ),
+            ));
         }
-        let removed = self
-            .registrar
-            .detach(&input.name)
-            .map_err(EffectError::from)?;
+        if rest.is_empty() || rest.contains('/') {
+            return Err(refused(
+                reason::SW_MACHINE_NAME_INVALID,
+                format!("invalid hostdir machine name: {trimmed}"),
+            ));
+        }
+        Ok(rest)
+    } else {
+        Ok(trimmed)
+    }
+}
+
+impl Detach {
+    fn run_inner(&self, input: DetachArguments) -> Result<Ran<Out<DetachResult>>, Failure> {
+        let name = normalize_detach_name(&input.name, &self.provider)?;
+        let removed = self.registrar.detach(name).map_err(EffectError::from)?;
         let generation = removed.generation;
         let result = DetachResult {
             machine: removed.machine,
@@ -340,30 +363,28 @@ impl Detach {
     }
 }
 
-fn derive_enroll_key() -> DeriveLease {
-    DeriveLease(Arc::new(|arguments: &Value, _machines| {
-        let name = arguments
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
+fn derive_enroll_key(hostdir_instance: Arc<str>) -> DeriveLease {
+    DeriveLease(Arc::new(move |arguments: &Value, _machines| {
+        let raw = arguments.get("name").and_then(Value::as_str)?;
+        let name = normalize_detach_name(raw, &hostdir_instance).ok()?;
         Some(format!("enroll:{name}"))
     }))
 }
 
 /// Host-scoped exclusive lease matching the host-wide `HostdirRegistry`: two different
 /// contexts enrolling or detaching the same name serialize on the exact same lease.
-fn enroll_lease(ttl: SignedDuration) -> LeaseDecl {
+fn enroll_lease(hostdir_instance: Arc<str>, ttl: SignedDuration) -> LeaseDecl {
     LeaseDecl::on(
         ResourceKind::Resource,
         Mode::ExclusiveWrite,
-        LeaseOn::Derived(derive_enroll_key()),
+        LeaseOn::Derived(derive_enroll_key(hostdir_instance)),
         ttl,
     )
     .naming("the enrolled host directory's exclusive writer")
 }
 
-fn enroll_resource() -> ResourceAt {
-    ResourceAt::Derived(derive_enroll_key())
+fn enroll_resource(hostdir_instance: Arc<str>) -> ResourceAt {
+    ResourceAt::Derived(derive_enroll_key(hostdir_instance))
 }
 
 pub(crate) fn register(
@@ -385,6 +406,7 @@ pub(crate) fn register(
             "hostdir".to_owned()
         }
     };
+    let lease_instance: Arc<str> = Arc::from(provider.as_str());
     let instances_opt = hostdir_instance.as_ref().and(instances.cloned());
     let enroll = Enroll {
         provider: provider.clone(),
@@ -392,10 +414,11 @@ pub(crate) fn register(
         hostdir_instance: hostdir_instance.clone(),
         registrar: registrar.clone(),
     };
+    let enroll_instance = lease_instance.clone();
     composer.capability(sw_verb::complete(
         sw_verb::declare(enroll, provider.as_str()).options(|o| {
-            o.leases = vec![enroll_lease(TIMEOUT)];
-            o.resource = Some(enroll_resource());
+            o.leases = vec![enroll_lease(enroll_instance.clone(), TIMEOUT)];
+            o.resource = Some(enroll_resource(enroll_instance));
             o.publishes = vec![crate::VIEW.into(), "operation".into()];
             o.timeout = TIMEOUT;
         }),
@@ -408,8 +431,8 @@ pub(crate) fn register(
     };
     composer.capability(sw_verb::complete(
         sw_verb::declare(detach, provider.as_str()).options(|o| {
-            o.leases = vec![enroll_lease(TIMEOUT)];
-            o.resource = Some(enroll_resource());
+            o.leases = vec![enroll_lease(lease_instance.clone(), TIMEOUT)];
+            o.resource = Some(enroll_resource(lease_instance));
             o.publishes = vec![crate::VIEW.into(), "operation".into()];
             o.timeout = TIMEOUT;
         }),
@@ -491,11 +514,99 @@ mod tests {
 
     #[test]
     fn derive_enroll_key_uses_name_field() {
-        let derive = derive_enroll_key();
+        let derive = derive_enroll_key(Arc::from("hostdir"));
         let key = (derive.0)(&json!({"name": "demo"}), &sw_kernel_types::AsWritten);
         assert_eq!(key.as_deref(), Some("enroll:demo"));
+        let qualified = (derive.0)(
+            &json!({"name": "hostdir/demo"}),
+            &sw_kernel_types::AsWritten,
+        );
+        assert_eq!(qualified, key);
         assert!((derive.0)(&json!({"name": ""}), &sw_kernel_types::AsWritten).is_none());
+        assert!((derive.0)(&json!({"name": "   "}), &sw_kernel_types::AsWritten).is_none());
+        assert!((derive.0)(&json!({"name": "hostdir/"}), &sw_kernel_types::AsWritten).is_none());
+        assert!((derive.0)(&json!({"name": "other/demo"}), &sw_kernel_types::AsWritten).is_none());
+        assert!((derive.0)(&json!({"name": "hostdir/a/b"}), &sw_kernel_types::AsWritten).is_none());
         assert!((derive.0)(&json!({}), &sw_kernel_types::AsWritten).is_none());
+    }
+
+    #[test]
+    fn detach_normalizes_hostdir_prefix_and_refuses_invalid_prefixes() {
+        let registrar = Arc::new(FakeRegistrar::default());
+        let enroll = Enroll {
+            provider: "hostdir".into(),
+            instances: None,
+            hostdir_instance: None,
+            registrar: registrar.clone(),
+        };
+        let detach = Detach {
+            provider: "hostdir".into(),
+            instances: None,
+            hostdir_instance: None,
+            registrar,
+        };
+        let derive = derive_enroll_key(Arc::from("hostdir"));
+        assert_eq!(
+            (derive.0)(
+                &json!({"name": "hostdir/my-app"}),
+                &sw_kernel_types::AsWritten
+            ),
+            (derive.0)(&json!({"name": "my-app"}), &sw_kernel_types::AsWritten),
+        );
+        assert_eq!(
+            (derive.0)(
+                &json!({"name": "hostdir/my-app"}),
+                &sw_kernel_types::AsWritten
+            )
+            .as_deref(),
+            Some("enroll:my-app"),
+        );
+
+        // Qualified detach removes the bare enrolled entry.
+        enroll
+            .run_inner(EnrollArguments {
+                name: "my-app".into(),
+                path: "/srv/my-app".into(),
+                realm: None,
+                routes: Vec::new(),
+            })
+            .expect("enroll my-app");
+        let removed = detach
+            .run_inner(DetachArguments {
+                name: "hostdir/my-app".into(),
+            })
+            .expect("detach with hostdir/ prefix succeeds");
+        assert_eq!(removed.output.0["machine"], "my-app");
+        assert_eq!(removed.output.0["detached"], true);
+
+        // Bare detach still works identically.
+        enroll
+            .run_inner(EnrollArguments {
+                name: "my-app".into(),
+                path: "/srv/my-app".into(),
+                realm: None,
+                routes: Vec::new(),
+            })
+            .expect("re-enroll my-app");
+        let removed_bare = detach
+            .run_inner(DetachArguments {
+                name: "my-app".into(),
+            })
+            .expect("bare detach succeeds");
+        assert_eq!(removed_bare.output.0["machine"], "my-app");
+
+        // Foreign prefixes, empty suffix, and nested slashes are refused cleanly.
+        for bad in ["other/my-app", "hostdir/", "hostdir/a/b", "  "] {
+            let err: EffectError = detach
+                .run_inner(DetachArguments { name: bad.into() })
+                .expect_err("invalid detach name must be refused")
+                .into();
+            assert_eq!(
+                err.reason,
+                reason::SW_MACHINE_NAME_INVALID,
+                "bad input: {bad:?}"
+            );
+        }
     }
 
     #[test]

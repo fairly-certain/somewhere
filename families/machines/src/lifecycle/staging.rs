@@ -22,7 +22,7 @@ use sw_verb::{
 
 use super::intent_hooks::{
     adopt_if_own, apply_with_intent, prepare_making, reconcile_machine_stage_verbs,
-    record_created_context, resolve_from_checkpoint, stamp_context_metadata,
+    record_created_context, resolve_from_checkpoint, settle_moving, stamp_context_metadata,
 };
 #[cfg(test)]
 use super::stage_types::StageShape;
@@ -273,6 +273,7 @@ impl<S> StageHandler<S> {
     /// instance does not list (`Verb::Allocate`, `Verb::Restore`), so a listed one is refused
     /// `SW_MACHINE_EXISTS`, naming its state, unless the stage's own lookup reads it as this
     /// attempt's: the stage then answers what it made, as a reconcilable write asked again does.
+    #[allow(clippy::too_many_arguments)]
     async fn make_on_verbs(
         &self,
         verbs: &Verbs,
@@ -281,6 +282,7 @@ impl<S> StageHandler<S> {
         named: &str,
         delegation: Option<&Delegation>,
         anchor_now: jiff::Timestamp,
+        clock: &dyn sw_compute::Clock,
     ) -> Result<(StageReport, Option<Resource>), EffectError> {
         let request = &resolved.request;
         if self.stage != Stage::Machine {
@@ -320,6 +322,7 @@ impl<S> StageHandler<S> {
                 }
             }
         };
+        let resource = settle_moving(clock, verbs, &request.machine, op, resource).await;
         Ok((made_report(request, &resource), Some(resource)))
     }
 
@@ -384,8 +387,17 @@ impl<S> StageHandler<S> {
         }
         let report_result = match &resolved.provisioning {
             Provisioning::Verbs(verbs) => {
-                self.make_on_verbs(verbs, &resolved, &op, &named, call.delegation, anchor_now)
-                    .await
+                let clock = self.instances.clock();
+                self.make_on_verbs(
+                    verbs,
+                    &resolved,
+                    &op,
+                    &named,
+                    call.delegation,
+                    anchor_now,
+                    clock.as_ref(),
+                )
+                .await
             }
             Provisioning::Program(program) => {
                 // A create's machine stage never runs over a machine its instance holds.
@@ -709,5 +721,445 @@ mod tests {
         .expect("the provisioner's request");
         assert_eq!(request.memory_mib, Some(2048));
         assert!(request.repair && request.offline);
+    }
+
+    mod settle_moving_tests {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use jiff::Timestamp;
+        use sw_compute::{
+            Action, AllocationPlan, AllocationReceipt, AllocationRequest, Allocator, Clock,
+            CoverageScope, InstanceId, Inventory, InventoryPage, InventoryQuery, LifecycleAction,
+            LookupContext, PageCoverage, Platform, ProviderError, ResourceGeneration, ResourceId,
+        };
+        use sw_kernel_types::{
+            CapabilityName, CoverageStatus, DaemonId, Disposition, EffectFuture,
+        };
+
+        use super::*;
+        use crate::checkpoint_test::{
+            MockDaemon, NoopLc, info, mk_instances, mk_slot, mock_captures,
+        };
+
+        #[derive(Debug)]
+        struct StepClock {
+            now: Mutex<Timestamp>,
+            sleeps: Mutex<Vec<SignedDuration>>,
+        }
+
+        impl StepClock {
+            fn new(start: Timestamp) -> Self {
+                Self {
+                    now: Mutex::new(start),
+                    sleeps: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn sleeps(&self) -> Vec<SignedDuration> {
+                self.sleeps.lock().unwrap().clone()
+            }
+        }
+
+        impl Clock for StepClock {
+            fn now(&self) -> Timestamp {
+                *self.now.lock().unwrap()
+            }
+
+            fn sleep(&self, span: SignedDuration) -> EffectFuture<'_, ()> {
+                Box::pin(async move {
+                    self.sleeps.lock().unwrap().push(span);
+                    let mut now = self.now.lock().unwrap();
+                    *now = now.checked_add(span).unwrap_or(*now);
+                })
+            }
+        }
+
+        enum PollOutcome {
+            Resources(Vec<Resource>),
+            Err(ProviderError),
+            Pending,
+        }
+
+        struct ScriptedInv {
+            pages: Mutex<VecDeque<PollOutcome>>,
+            polls: Mutex<usize>,
+        }
+
+        impl ScriptedInv {
+            fn scripted(pages: Vec<PollOutcome>) -> Self {
+                Self {
+                    pages: Mutex::new(pages.into()),
+                    polls: Mutex::new(0),
+                }
+            }
+
+            fn polls(&self) -> usize {
+                *self.polls.lock().unwrap()
+            }
+        }
+
+        impl Inventory for ScriptedInv {
+            fn observe(
+                &self,
+                _query: InventoryQuery,
+            ) -> EffectFuture<'_, Result<InventoryPage, ProviderError>> {
+                *self.polls.lock().unwrap() += 1;
+                let outcome = self
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(PollOutcome::Resources(Vec::new()));
+                Box::pin(async move {
+                    let resources = match outcome {
+                        PollOutcome::Resources(resources) => resources,
+                        PollOutcome::Err(err) => return Err(err),
+                        PollOutcome::Pending => return std::future::pending().await,
+                    };
+                    Ok(InventoryPage {
+                        resources,
+                        coverage: vec![PageCoverage {
+                            scope: CoverageScope::Inventory,
+                            status: CoverageStatus::Checked,
+                            complete: true,
+                            detail: None,
+                        }],
+                        etag: None,
+                        not_modified: false,
+                    })
+                })
+            }
+        }
+
+        struct FixedAllocator {
+            state: MachineState,
+        }
+
+        impl Allocator for FixedAllocator {
+            fn plan(&self, request: AllocationRequest) -> Result<AllocationPlan, ProviderError> {
+                Ok(AllocationPlan {
+                    request,
+                    detail: json!({}),
+                })
+            }
+
+            fn apply<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                plan: AllocationPlan,
+            ) -> EffectFuture<'a, Result<AllocationReceipt, ProviderError>> {
+                let name = match plan.request {
+                    AllocationRequest::Create { name, .. } => name.unwrap_or_default(),
+                    AllocationRequest::Delete { .. } => unreachable!("delete not used"),
+                };
+                let state = self.state.clone();
+                Box::pin(async move {
+                    Ok(AllocationReceipt {
+                        action: Action::CREATE,
+                        resource: mk_resource(&name, state),
+                        repeated: false,
+                        native: json!({}),
+                    })
+                })
+            }
+
+            fn reconcile<'a>(
+                &'a self,
+                _at: &'a LookupContext,
+                _request: &'a AllocationRequest,
+            ) -> EffectFuture<'a, Result<Disposition, ProviderError>> {
+                unreachable!("not used")
+            }
+        }
+
+        fn mk_resource(name: &str, state: MachineState) -> Resource {
+            Resource {
+                id: ResourceId(format!("id-{name}")),
+                name: name.to_owned(),
+                external_id: None,
+                generation: ResourceGeneration(1),
+                state,
+                platform: Platform::default(),
+                memory_mib: None,
+                actions: LifecycleAction::both(),
+                idle_since: None,
+                provenance: None,
+                channel: None,
+                address: None,
+                metadata: BTreeMap::new(),
+            }
+        }
+
+        fn mk_fixture(
+            alloc_state: MachineState,
+            inv_pages: Vec<Vec<Resource>>,
+        ) -> (
+            StageHandler<MachineStage>,
+            Verbs,
+            Arc<ScriptedInv>,
+            Resolved,
+            OperationContext,
+            Timestamp,
+        ) {
+            mk_fixture_scripted(
+                alloc_state,
+                inv_pages.into_iter().map(PollOutcome::Resources).collect(),
+                SignedDuration::from_secs(30),
+            )
+        }
+
+        fn mk_fixture_scripted(
+            alloc_state: MachineState,
+            inv_pages: Vec<PollOutcome>,
+            budget: SignedDuration,
+        ) -> (
+            StageHandler<MachineStage>,
+            Verbs,
+            Arc<ScriptedInv>,
+            Resolved,
+            OperationContext,
+            Timestamp,
+        ) {
+            let ts: Timestamp = "2026-12-30T12:00:00Z".parse().unwrap();
+            let slot = mk_slot(MockDaemon {
+                info: info(ts),
+                ops: BTreeMap::new(),
+                checkpoints: BTreeMap::new(),
+            });
+            let instances = Arc::new(mk_instances(
+                "boat",
+                slot,
+                mock_captures(),
+                &[("boat", "boat")],
+            ));
+            let inv = Arc::new(ScriptedInv::scripted(inv_pages));
+            let verbs = Verbs {
+                inventory: inv.clone(),
+                allocator: Some(Arc::new(FixedAllocator { state: alloc_state })),
+                lifecycle: Arc::new(NoopLc),
+                captures: None,
+                channels: None,
+                executor: None,
+                profile: None,
+            };
+            let request = crate::lifecycle::request_of(
+                LifecycleKind::Create,
+                "vm-async",
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+            let resolved = Resolved {
+                instance: InstanceId::new("boat").unwrap(),
+                provisioning: Provisioning::Verbs(verbs.clone()),
+                request,
+                reverts: false,
+            };
+            let op = OperationContext::unleased(
+                sw_kernel_types::OperationId::from_parts(ts, 1),
+                sw_kernel_types::DaemonIdentity::alone(DaemonId::from_parts(ts, 1)),
+                CapabilityName::new(Stage::Machine.capability()).unwrap(),
+                ts.checked_add(budget).ok(),
+            );
+            let handler = StageHandler {
+                instances,
+                stage: Stage::Machine,
+                durability: LifecycleDurability::default(),
+                variant: PhantomData,
+            };
+            (handler, verbs, inv, resolved, op, ts)
+        }
+
+        #[tokio::test]
+        async fn make_on_verbs_waits_for_moving_to_settle_running() {
+            let (handler, verbs, inv, resolved, op, ts) = mk_fixture(
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                },
+                vec![
+                    // Initial pre-create check: unlisted.
+                    vec![],
+                    // Poll 1: still moving.
+                    vec![mk_resource(
+                        "vm-async",
+                        MachineState::Moving {
+                            native: "provisioning".into(),
+                        },
+                    )],
+                    // Poll 2: settled to running.
+                    vec![mk_resource("vm-async", MachineState::Running)],
+                ],
+            );
+            let clock = StepClock::new(ts);
+            let (_report, resource) = handler
+                .make_on_verbs(&verbs, &resolved, &op, "boat/vm-async", None, ts, &clock)
+                .await
+                .expect("should settle to running");
+            assert_eq!(resource.expect("resource").state, MachineState::Running);
+            assert_eq!(inv.polls(), 3, "1 pre-create check + 2 settle polls");
+            assert_eq!(
+                clock.sleeps(),
+                vec![
+                    SignedDuration::from_millis(250),
+                    SignedDuration::from_millis(500),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn make_on_verbs_returns_broken_resource_for_tracking() {
+            let (handler, verbs, inv, resolved, op, ts) = mk_fixture(
+                MachineState::Moving {
+                    native: "creating".into(),
+                },
+                vec![
+                    // Initial pre-create check: unlisted.
+                    vec![],
+                    // Poll 1: transiently absent (eventual consistency).
+                    vec![],
+                    // Poll 2: transitioned to broken.
+                    vec![mk_resource(
+                        "vm-async",
+                        MachineState::Broken {
+                            native: "failed".into(),
+                        },
+                    )],
+                ],
+            );
+            let clock = StepClock::new(ts);
+            let (_report, resource) = handler
+                .make_on_verbs(&verbs, &resolved, &op, "boat/vm-async", None, ts, &clock)
+                .await
+                .expect("broken machine must still return settled resource for tracking");
+            assert_eq!(
+                resource.expect("resource").state,
+                MachineState::Broken {
+                    native: "failed".into(),
+                }
+            );
+            assert_eq!(inv.polls(), 3, "1 pre-create check + 2 settle polls");
+        }
+
+        #[tokio::test]
+        async fn make_on_verbs_returns_last_observed_on_transient_poll_error() {
+            let (handler, verbs, inv, resolved, op, ts) = mk_fixture_scripted(
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                },
+                vec![
+                    // Initial pre-create check: unlisted.
+                    PollOutcome::Resources(vec![]),
+                    // Poll 1: transient provider error after allocation already succeeded.
+                    PollOutcome::Err(ProviderError::from(sw_compute::ProviderRefusal::new(
+                        sw_compute::reason::SW_PROVIDER_TIMEOUT,
+                        "list timed out",
+                    ))),
+                ],
+                SignedDuration::from_secs(30),
+            );
+            let clock = StepClock::new(ts);
+            let (_report, resource) = handler
+                .make_on_verbs(&verbs, &resolved, &op, "boat/vm-async", None, ts, &clock)
+                .await
+                .expect("poll error after allocate must keep allocated resource");
+            assert_eq!(
+                resource.expect("resource").state,
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                }
+            );
+            assert_eq!(inv.polls(), 2, "1 pre-create check + 1 failed settle poll");
+        }
+
+        #[tokio::test]
+        async fn make_on_verbs_skips_post_deadline_poll_when_sleep_reaches_deadline() {
+            let (handler, verbs, inv, resolved, op, ts) = mk_fixture_scripted(
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                },
+                vec![
+                    // Initial pre-create check: unlisted.
+                    PollOutcome::Resources(vec![]),
+                    // Would only be reached if settle_moving polled after deadline.
+                    PollOutcome::Resources(vec![mk_resource("vm-async", MachineState::Running)]),
+                ],
+                SignedDuration::from_millis(250),
+            );
+            let clock = StepClock::new(ts);
+            let (_report, resource) = handler
+                .make_on_verbs(&verbs, &resolved, &op, "boat/vm-async", None, ts, &clock)
+                .await
+                .expect("deadline expiry must return last observed resource");
+            assert_eq!(
+                resource.expect("resource").state,
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                }
+            );
+            assert_eq!(
+                inv.polls(),
+                1,
+                "only pre-create check; zero post-deadline settle polls"
+            );
+            assert_eq!(clock.sleeps(), vec![SignedDuration::from_millis(250)]);
+        }
+
+        #[tokio::test]
+        async fn make_on_verbs_bounds_hanging_poll_to_deadline() {
+            let (handler, verbs, inv, resolved, op, ts) = mk_fixture_scripted(
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                },
+                vec![
+                    // Initial pre-create check: unlisted.
+                    PollOutcome::Resources(vec![]),
+                    // Settle poll hangs forever; clock timeout must cancel it.
+                    PollOutcome::Pending,
+                ],
+                SignedDuration::from_secs(1),
+            );
+            let clock = StepClock::new(ts);
+            let (_report, resource) = handler
+                .make_on_verbs(&verbs, &resolved, &op, "boat/vm-async", None, ts, &clock)
+                .await
+                .expect("hung poll must stop at deadline and return last observed resource");
+            assert_eq!(
+                resource.expect("resource").state,
+                MachineState::Moving {
+                    native: "provisioning".into(),
+                }
+            );
+            assert_eq!(inv.polls(), 2, "1 pre-create check + 1 bounded settle poll");
+            assert_eq!(
+                clock.sleeps(),
+                vec![
+                    SignedDuration::from_millis(250),
+                    SignedDuration::from_millis(750),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn make_on_verbs_does_zero_extra_polls_when_running_immediately() {
+            let (handler, verbs, inv, resolved, op, ts) = mk_fixture(
+                MachineState::Running,
+                vec![
+                    // Initial pre-create check: unlisted.
+                    vec![],
+                ],
+            );
+            let clock = StepClock::new(ts);
+            let (_report, resource) = handler
+                .make_on_verbs(&verbs, &resolved, &op, "boat/vm-async", None, ts, &clock)
+                .await
+                .expect("should return running immediately");
+            assert_eq!(resource.expect("resource").state, MachineState::Running);
+            assert_eq!(
+                inv.polls(),
+                1,
+                "only the pre-create check, zero settle polls"
+            );
+            assert!(clock.sleeps().is_empty());
+        }
     }
 }
