@@ -194,8 +194,14 @@ impl Host {
             reason: reason::SW_PROVIDER_READ_FAILED,
             message,
         };
-        let meminfo = std::fs::read_to_string(&self.meminfo_path)
-            .map_err(|e| failed(format!("read {}: {e}", self.meminfo_path.display())))?;
+        let meminfo_path = self.meminfo_path.clone();
+        let meminfo = crate::guest::blocking("fc-host-meminfo", move || {
+            std::fs::read_to_string(&meminfo_path)
+                .map_err(|e| format!("read {}: {e}", meminfo_path.display()))
+        })
+        .await
+        .map_err(|e| failed(e.to_string()))?
+        .map_err(failed)?;
         // Degrade gracefully when sw-machined is temporarily unreachable so host memory still
         // reports real `/proc/meminfo` readings rather than failing or reporting 0/0.
         let active_vm_mib = match self.runtime.observations(None).await {
@@ -243,7 +249,12 @@ impl HostReport for Host {
                     format!("sw-machined is unavailable: {error}"),
                 ),
             };
-            let kvm = if std::fs::metadata(&self.kvm_path).is_ok() {
+            let kvm_path = self.kvm_path.clone();
+            let kvm_present =
+                crate::guest::blocking("fc-host-kvm", move || std::fs::metadata(&kvm_path).is_ok())
+                    .await
+                    .unwrap_or(false);
+            let kvm = if kvm_present {
                 check(
                     CHECKS[1],
                     CheckLevel::Ok,
@@ -352,12 +363,38 @@ mod tests {
     use crate::wire::{Machine, MachineSpec};
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::sync::{Condvar, PoisonError};
+        use std::task::Wake;
+
+        struct Notify {
+            woken: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                *self.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                self.cv.notify_all();
+            }
+        }
+        let notify = Arc::new(Notify {
+            woken: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let waker = Waker::from(Arc::clone(&notify));
+        let mut cx = Context::from_waker(&waker);
         let mut future = std::pin::pin!(future);
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => out,
-            Poll::Pending => panic!("host test future yielded Pending"),
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => {
+                    let guard = notify.woken.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = notify
+                        .cv
+                        .wait_while(guard, |w| !*w)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *guard = false;
+                }
+            }
         }
     }
 

@@ -11,7 +11,7 @@ use sw_machined_core::wire::{GuestIdentityBootRecord, LaunchAttempt};
 use sw_machined_store::{LAUNCH_HISTORY_PAGE_ITEMS, is_hex_id};
 
 use crate::error::{ServerError, ServerResult};
-use crate::routes::{json_bytes_ok, json_ok, require_id_or_404};
+use crate::routes::{json_bytes_ok, json_ok, require_id_or_404, run_blocking};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -103,11 +103,11 @@ async fn get_observations(State(state): State<AppState>, uri: Uri) -> ServerResu
                     "machine must be one 32-character lowercase hexadecimal machine ID",
                 ));
             }
-            Some(id.as_str())
+            Some(id.clone())
         }
         None => None,
     };
-    let result = state.observe_machines(machine_filter)?;
+    let result = run_blocking(move || state.observe_machines(machine_filter.as_deref())).await?;
     json_ok(&result)
 }
 
@@ -125,9 +125,14 @@ async fn get_launches(
             "machine must be one 32-character lowercase hexadecimal machine ID",
         ));
     }
-    let items: Vec<LaunchAttempt> = state
-        .store
-        .list_launches(machine.filter(|m| !m.is_empty()))?;
+    let machine_filter = machine.filter(|m| !m.is_empty()).map(str::to_owned);
+    let items: Vec<LaunchAttempt> = run_blocking(move || {
+        state
+            .store
+            .list_launches(machine_filter.as_deref())
+            .map_err(Into::into)
+    })
+    .await?;
     json_ok(&items)
 }
 
@@ -135,14 +140,15 @@ async fn get_launches_page(
     State(state): State<AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> ServerResult<Response> {
-    let cursor = query.get("cursor").map(String::as_str).unwrap_or("");
-    let machine = query
-        .get("machine")
-        .map(String::as_str)
-        .filter(|m| !m.is_empty());
-    let page = state
-        .store
-        .launches_page(cursor, machine, LAUNCH_HISTORY_PAGE_ITEMS)?;
+    let cursor = query.get("cursor").cloned().unwrap_or_default();
+    let machine = query.get("machine").filter(|m| !m.is_empty()).cloned();
+    let page = run_blocking(move || {
+        state
+            .store
+            .launches_page(&cursor, machine.as_deref(), LAUNCH_HISTORY_PAGE_ITEMS)
+            .map_err(Into::into)
+    })
+    .await?;
     json_ok(&page)
 }
 
@@ -151,11 +157,17 @@ async fn get_boot_log(
     Path(id): Path<String>,
 ) -> ServerResult<Response> {
     require_id_or_404(&id, "launch-not-found", "launch attempt not found")?;
-    let attempt = state
-        .store
-        .get_launch_attempt(&id)?
-        .ok_or_else(|| ServerError::not_found("launch-not-found", "launch attempt not found"))?;
-    let log = state.drivers.launcher.read_boot_log(&attempt)?;
+    let log = run_blocking(move || {
+        let attempt = state.store.get_launch_attempt(&id)?.ok_or_else(|| {
+            ServerError::not_found("launch-not-found", "launch attempt not found")
+        })?;
+        state
+            .drivers
+            .launcher
+            .read_boot_log(&attempt)
+            .map_err(Into::into)
+    })
+    .await?;
     json_ok(&log)
 }
 
@@ -164,16 +176,61 @@ async fn get_exit_status(
     Path(id): Path<String>,
 ) -> ServerResult<Response> {
     require_id_or_404(&id, "launch-not-found", "launch attempt not found")?;
-    let attempt = state
-        .store
-        .get_launch_attempt(&id)?
-        .ok_or_else(|| ServerError::not_found("launch-not-found", "launch attempt not found"))?;
-    let exit = state.drivers.launcher.read_exit_status(&attempt)?;
+    let exit = run_blocking(move || {
+        let attempt = state.store.get_launch_attempt(&id)?.ok_or_else(|| {
+            ServerError::not_found("launch-not-found", "launch attempt not found")
+        })?;
+        state
+            .drivers
+            .launcher
+            .read_exit_status(&attempt)
+            .map_err(Into::into)
+    })
+    .await?;
     json_ok(&exit)
 }
 
 async fn get_guest_identity_boots(State(state): State<AppState>) -> ServerResult<Response> {
     let items: Vec<GuestIdentityBootRecord> =
-        state.list_table_records("guest_identity_boots", "attempt_id")?;
+        run_blocking(move || state.list_table_records("guest_identity_boots", "attempt_id"))
+            .await?;
     json_ok(&items)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Notify;
+
+    use super::run_blocking;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_blocking_offloads_off_reactor_thread_without_stalling_concurrent_tasks() {
+        let reactor_thread = std::thread::current().id();
+        let entered = Arc::new(Notify::new());
+        let entered_worker = Arc::clone(&entered);
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let (worker_res, ()) = tokio::join!(
+            run_blocking(move || {
+                let worker_thread = std::thread::current().id();
+                entered_worker.notify_one();
+                release_rx.recv().map_err(|e| {
+                    crate::error::ServerError::internal("test-channel", e.to_string())
+                })?;
+                Ok(worker_thread)
+            }),
+            async {
+                entered.notified().await;
+                release_tx.send(()).expect("release blocking worker");
+            }
+        );
+
+        let worker_thread = worker_res.expect("run_blocking succeeds");
+        assert_ne!(
+            worker_thread, reactor_thread,
+            "run_blocking must run on a blocking pool thread, not the Tokio reactor thread"
+        );
+    }
 }

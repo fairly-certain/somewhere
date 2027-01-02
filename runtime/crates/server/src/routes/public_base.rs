@@ -18,7 +18,9 @@ use sw_machined_core::wire::{
 use sw_machined_store::PublicBaseBuildFileRow;
 
 use crate::error::{ServerError, ServerResult};
-use crate::routes::{SMALL_JSON_LIMIT, extract_peer_uid, json_ok, require_id_or_404, strict_json};
+use crate::routes::{
+    SMALL_JSON_LIMIT, extract_peer_uid, json_ok, require_id_or_404, run_blocking, strict_json,
+};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -153,48 +155,51 @@ async fn clone_publication(
             "request publication_id does not match URL path",
         ));
     }
-    let publication = state.store.get_base_publication(&pub_id)?.ok_or_else(|| {
-        ServerError::not_found(
-            "publication-not-found",
-            "application base publication not found",
-        )
-    })?;
-    let candidate_id = publication
-        .request
-        .as_ref()
-        .map(|r| r.candidate_id.clone())
-        .ok_or_else(|| {
-            ServerError::conflict("published-clone-incomplete", "publication has no candidate")
-        })?;
-    let candidate = state
-        .store
-        .get_base_generation(&candidate_id)?
-        .ok_or_else(|| {
-            ServerError::conflict(
-                "published-clone-incomplete",
-                "candidate generation not found",
+    let clone = run_blocking(move || {
+        let publication = state.store.get_base_publication(&pub_id)?.ok_or_else(|| {
+            ServerError::not_found(
+                "publication-not-found",
+                "application base publication not found",
             )
         })?;
-    let gen_id = candidate.disk_generation_id.ok_or_else(|| {
-        ServerError::conflict(
-            "published-clone-incomplete",
-            "candidate has no disk generation",
+        let candidate_id = publication
+            .request
+            .as_ref()
+            .map(|r| r.candidate_id.clone())
+            .ok_or_else(|| {
+                ServerError::conflict("published-clone-incomplete", "publication has no candidate")
+            })?;
+        let candidate = state
+            .store
+            .get_base_generation(&candidate_id)?
+            .ok_or_else(|| {
+                ServerError::conflict(
+                    "published-clone-incomplete",
+                    "candidate generation not found",
+                )
+            })?;
+        let gen_id = candidate.disk_generation_id.ok_or_else(|| {
+            ServerError::conflict(
+                "published-clone-incomplete",
+                "candidate has no disk generation",
+            )
+        })?;
+        let clone_req = CloneRequest {
+            request_id: req.request_id,
+            generation_id: gen_id,
+            name: req.name,
+            cpus: req.cpus,
+            memory_mib: req.memory_mib,
+        };
+        crate::routes::clones::run_clone_generation(
+            &state,
+            &clone_req,
+            actor,
+            Some(pub_id),
+            Some(candidate_id),
         )
-    })?;
-    let clone_req = CloneRequest {
-        request_id: req.request_id,
-        generation_id: gen_id,
-        name: req.name,
-        cpus: req.cpus,
-        memory_mib: req.memory_mib,
-    };
-    let clone = crate::routes::clones::run_clone_generation(
-        &state,
-        &clone_req,
-        actor,
-        Some(pub_id),
-        Some(candidate_id),
-    )?;
+    })
+    .await?;
     json_ok(&clone)
 }
 

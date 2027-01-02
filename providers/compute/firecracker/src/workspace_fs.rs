@@ -38,6 +38,10 @@ pub(crate) struct FirecrackerFs {
     /// [`SlotKind::Live`] session in [`MuxPool`], skipping redundant `GET /v1/observations` IPC
     /// calls on the warm fast path. Invalidated on eviction, teardown, or transport error.
     targets: Mutex<HashMap<String, Target>>,
+    /// Last observed `(machine_name -> BootKey)` from `locate()` or warm-target caching,
+    /// used to scope fallback caches (such as `send-file` absence) to a specific boot without
+    /// extra `GET /v1/observations` calls.
+    last_boot_keys: Mutex<HashMap<String, BootKey>>,
 }
 
 impl FirecrackerFs {
@@ -46,6 +50,7 @@ impl FirecrackerFs {
             provider,
             fallback,
             targets: Mutex::new(HashMap::new()),
+            last_boot_keys: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -251,6 +256,7 @@ impl FirecrackerFs {
     }
 
     fn cache_target(&self, name: &str, target: Target) {
+        self.record_boot_key(name, target.key.clone());
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -259,6 +265,28 @@ impl FirecrackerFs {
 
     fn invalidate_target(&self, name: &str) {
         self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
+
+    pub(crate) fn last_boot_key(&self, name: &str) -> Option<BootKey> {
+        self.last_boot_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    fn record_boot_key(&self, name: &str, key: BootKey) {
+        self.last_boot_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), key);
+    }
+
+    fn clear_boot_key(&self, name: &str) {
+        self.last_boot_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(name);
@@ -273,6 +301,7 @@ impl FirecrackerFs {
         };
         let Some(found) = self.provider.find_for_exec(name).await.map_err(unread)? else {
             self.invalidate_target(name);
+            self.clear_boot_key(name);
             return Err(ProviderRefusal::new(
                 reason::SW_PROVIDER_TARGET_ABSENT,
                 format!("{} lists no machine {name}", self.provider.id),
@@ -285,10 +314,12 @@ impl FirecrackerFs {
         if current != MachineState::Running {
             self.pool().evict(&machine_id);
             self.invalidate_target(name);
+            self.clear_boot_key(name);
             return Ok(Err(current));
         }
         let Some(user) = found.machine.guest_user.clone() else {
             self.invalidate_target(name);
+            self.clear_boot_key(name);
             return Err(ProviderRefusal::new(
                 reason::SW_PROVIDER_FAILED,
                 format!("the runtime names no guest user for {name}"),
@@ -296,14 +327,16 @@ impl FirecrackerFs {
             .resource(name)
             .into());
         };
-        Ok(Ok(Target {
+        let target = Target {
             key: BootKey {
                 machine_id,
                 boot: found.attempt_id.clone().unwrap_or_default(),
             },
             user,
             name: name.to_owned(),
-        }))
+        };
+        self.record_boot_key(name, target.key.clone());
+        Ok(Ok(target))
     }
 
     /// Runs `request` over v2 on its own thread, or answers that the fallback must.

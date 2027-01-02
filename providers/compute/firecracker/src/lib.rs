@@ -60,6 +60,7 @@ mod metadata;
 mod pool;
 mod ready;
 mod reconcile;
+mod send_file;
 mod wire_fs;
 mod workspace_fs;
 pub use host::{
