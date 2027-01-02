@@ -138,6 +138,38 @@ pub struct AbortStagedRequest {
     pub path: String,
 }
 
+/// Stream one whole local file directly to a running machine without chunked base64 framing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFileRequest {
+    pub machine: String,
+    pub stage_id: String,
+    pub path: String,
+    pub local_path: std::path::PathBuf,
+    pub expected_size: u64,
+    /// Lowercase 64-hex SHA-256 digest (with or without a `sha256:` prefix).
+    pub expected_sha256: String,
+    /// Unix permission bits (`0o000..=0o777`).
+    pub mode: u32,
+    pub stage_only: bool,
+}
+
+/// Stream one whole file from a running machine directly to a local path without chunked base64 framing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadFileRequest {
+    pub machine: String,
+    pub path: String,
+    pub local_path: std::path::PathBuf,
+    pub max_bytes: Option<u64>,
+}
+
+/// Verified receipt for a whole-file streaming download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadFileReply {
+    pub size: u64,
+    /// Lowercase 64-hex SHA-256 digest of the downloaded file.
+    pub sha256: String,
+}
+
 /// A file transfer call's future.
 pub type TransferFuture<'a, T> = EffectFuture<'a, Result<FileTransferReply<T>, ProviderError>>;
 
@@ -187,6 +219,48 @@ pub trait FileTransfer: Send + Sync {
         op: &'a OperationContext,
         request: AbortStagedRequest,
     ) -> TransferFuture<'a, ()>;
+
+    /// Stream one whole local file directly to the machine (optional fast path).
+    /// Returns [`transfer_reason::SW_TRANSFER_UNSUPPORTED`] when the adapter only supports
+    /// chunked range transfers.
+    fn upload_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: UploadFileRequest,
+    ) -> TransferFuture<'a, CommitStagedReply> {
+        let _ = op;
+        let machine = request.machine;
+        Box::pin(async move {
+            Err(ProviderRefusal::new(
+                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                "whole-file streaming upload is not supported by this transfer adapter",
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into())
+        })
+    }
+
+    /// Stream one whole remote file directly to a local path (optional fast path).
+    /// Returns [`transfer_reason::SW_TRANSFER_UNSUPPORTED`] when the adapter only supports
+    /// chunked range transfers.
+    fn download_file<'a>(
+        &'a self,
+        op: &'a OperationContext,
+        request: DownloadFileRequest,
+    ) -> TransferFuture<'a, DownloadFileReply> {
+        let _ = op;
+        let machine = request.machine;
+        Box::pin(async move {
+            Err(ProviderRefusal::new(
+                transfer_reason::SW_TRANSFER_UNSUPPORTED,
+                "whole-file streaming download is not supported by this transfer adapter",
+            )
+            .action(Action::EXEC)
+            .resource(machine)
+            .into())
+        })
+    }
 }
 
 /// Lowercase 64-character hex SHA-256 digest of `bytes`.

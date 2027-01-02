@@ -10,8 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[path = "http_multipart.rs"]
+mod multipart;
 #[path = "http_pool.rs"]
 mod pool;
+use multipart::{multipart_body, multipart_boundary, validate_multipart_names};
 use pool::{HttpBody, checkin_conn, checkout_conn, dial_conn, is_idempotent_method, wants_close};
 
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
@@ -169,10 +172,17 @@ async fn build_outgoing(request: &HttpRequest) -> Result<hyper::Request<HttpBody
         .method(request.method.as_str())
         .uri(request.path.as_str())
         .header(hyper::header::HOST, "localhost");
+    let is_multipart = matches!(request.transfer, Transfer::UploadMultipart { .. });
     for (name, value) in &request.headers {
+        if is_multipart
+            && (name.eq_ignore_ascii_case("content-type")
+                || name.eq_ignore_ascii_case("content-length"))
+        {
+            continue;
+        }
         builder = builder.header(name.as_str(), value.as_str());
     }
-    if request.body.is_some() && !has_header(&request.headers, "content-type") {
+    if request.body.is_some() && !is_multipart && !has_header(&request.headers, "content-type") {
         builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
     }
     let body = match &request.transfer {
@@ -249,6 +259,34 @@ async fn build_outgoing(request: &HttpRequest) -> Result<hyper::Request<HttpBody
             );
             BodyExt::boxed(StreamBody::new(chunks))
         }
+        Transfer::UploadMultipart {
+            path,
+            field,
+            filename,
+        } => {
+            let safe_filename =
+                validate_multipart_names(field, filename).map_err(|e| failed(request, e))?;
+            let (file, size) = open_upload_range(path, 0, None)
+                .await
+                .map_err(|e| failed(request, format!("{}: {e}", path.display())))?;
+            let boundary = multipart_boundary();
+            let head = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{safe_filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .into_bytes();
+            let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+            let total_len = (head.len() as u64)
+                .checked_add(size)
+                .and_then(|n| n.checked_add(tail.len() as u64))
+                .ok_or_else(|| failed(request, "multipart upload size overflow"))?;
+            builder = builder
+                .header(
+                    hyper::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header(hyper::header::CONTENT_LENGTH, total_len);
+            multipart_body(file, size, head, tail)
+        }
         Transfer::InMemory | Transfer::Download(_) | Transfer::DownloadBounded { .. } => {
             BodyExt::boxed(
                 Full::new(Bytes::from(request.body.clone().unwrap_or_default()))
@@ -281,6 +319,12 @@ fn server_hung_up(error: &hyper::Error) -> bool {
 }
 
 async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
+    if let Transfer::UploadMultipart {
+        field, filename, ..
+    } = &request.transfer
+    {
+        validate_multipart_names(field, filename).map_err(|e| failed(request, e))?;
+    }
     let request_close = wants_close(&request.headers);
     let poolable = !request_close
         && matches!(
@@ -355,17 +399,18 @@ async fn exchange(request: &HttpRequest) -> Result<HttpResponse, ProcessError> {
                 body: Vec::new(),
             })
             .map_err(|e| failed(request, format!("{}: {e}", path.display())))?,
-            Transfer::InMemory | Transfer::Upload(_) | Transfer::UploadRange { .. } => {
-                Limited::new(response.into_body(), request.limit)
-                    .collect()
-                    .await
-                    .map(|body| HttpResponse {
-                        status,
-                        headers,
-                        body: body.to_bytes().to_vec(),
-                    })
-                    .map_err(|e| failed(request, format!("the answer's body: {e}")))?
-            }
+            Transfer::InMemory
+            | Transfer::Upload(_)
+            | Transfer::UploadRange { .. }
+            | Transfer::UploadMultipart { .. } => Limited::new(response.into_body(), request.limit)
+                .collect()
+                .await
+                .map(|body| HttpResponse {
+                    status,
+                    headers,
+                    body: body.to_bytes().to_vec(),
+                })
+                .map_err(|e| failed(request, format!("the answer's body: {e}")))?,
         }
     } else {
         Limited::new(response.into_body(), request.limit)
@@ -1353,5 +1398,185 @@ mod tests {
         );
         let _ = close_done_tx.send(());
         close_srv.await.unwrap();
+    }
+
+    async fn read_http_request_raw(
+        mut stream: tokio::net::UnixStream,
+    ) -> (Vec<(String, String)>, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let header_end = loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF before headers");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim().to_owned();
+                if k_low == "content-length" {
+                    content_len = v_trim.parse().unwrap();
+                }
+                headers.push((k_low, v_trim));
+            }
+        }
+        let body_start = header_end + 4;
+        while raw.len() - body_start < content_len {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF before Content-Length");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let body = raw[body_start..body_start + content_len].to_vec();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        (headers, body)
+    }
+
+    #[tokio::test]
+    async fn upload_multipart_frames_exact_content_length_empty_and_multichunk() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Small file with quote/backslash in filename + caller content-type overridden.
+        let cases: &[(&str, &str, Vec<u8>, &str)] = &[
+            (
+                "small.bin",
+                "a\"b\\c.bin",
+                b"hello multipart".to_vec(),
+                "abc.bin",
+            ),
+            ("empty.bin", "zero.bin", Vec::new(), "zero.bin"),
+            (
+                "large.bin",
+                "big.bin",
+                (0..(200 * 1024 + 37)).map(|i| (i % 251) as u8).collect(),
+                "big.bin",
+            ),
+        ];
+
+        for (file_name, raw_filename, payload, want_filename) in cases {
+            let src = dir.path().join(file_name);
+            std::fs::write(&src, payload).unwrap();
+            let sock = dir.path().join(format!("{file_name}.sock"));
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let srv = tokio::spawn(async move {
+                let (conn, _) = listener.accept().await.unwrap();
+                read_http_request_raw(conn).await
+            });
+
+            let resp = UnixClient
+                .request(HttpRequest {
+                    headers: vec![
+                        ("X-Sw-Runtime-Protocol".into(), "1".into()),
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Content-Length".into(), "999999".into()),
+                    ],
+                    body: None,
+                    transfer: Transfer::UploadMultipart {
+                        path: src,
+                        field: "file".into(),
+                        filename: (*raw_filename).into(),
+                    },
+                    ..request(sock, SignedDuration::from_secs(5))
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"{}");
+
+            let (headers, body) = srv.await.unwrap();
+            let ct_headers: Vec<&str> = headers
+                .iter()
+                .filter(|(k, _)| k == "content-type")
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(ct_headers.len(), 1, "must emit single Content-Type header");
+            let boundary = ct_headers[0]
+                .strip_prefix("multipart/form-data; boundary=")
+                .expect("multipart boundary header");
+            assert!(boundary.starts_with("----SwTransfer"));
+            let cl_headers: Vec<usize> = headers
+                .iter()
+                .filter(|(k, _)| k == "content-length")
+                .map(|(_, v)| v.parse().unwrap())
+                .collect();
+            assert_eq!(cl_headers, vec![body.len()], "exact Content-Length match");
+
+            let expected_head = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{want_filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            );
+            let expected_tail = format!("\r\n--{boundary}--\r\n");
+            let mut expected_body = expected_head.into_bytes();
+            expected_body.extend_from_slice(payload);
+            expected_body.extend_from_slice(expected_tail.as_bytes());
+            assert_eq!(body, expected_body, "case {file_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_multipart_rejects_bad_names_and_detects_file_shrink() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shrink.bin");
+        std::fs::write(&src, vec![b'a'; 128 * 1024]).unwrap();
+
+        for (field, filename) in [
+            ("", "ok.bin"),
+            ("file\r\nX-Bad: 1", "ok.bin"),
+            ("file\n", "ok.bin"),
+            ("file\0x", "ok.bin"),
+            ("file\"x", "ok.bin"),
+            ("file", ""),
+            ("file", "bad\rname"),
+            ("file", "bad\nname"),
+            ("file", "bad\0name"),
+            ("file", "\"\\"),
+        ] {
+            let err = UnixClient
+                .request(HttpRequest {
+                    body: None,
+                    transfer: Transfer::UploadMultipart {
+                        path: src.clone(),
+                        field: field.into(),
+                        filename: filename.into(),
+                    },
+                    ..request(dir.path().join("unused.sock"), SignedDuration::from_secs(5))
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid multipart"),
+                "({field:?}, {filename:?}): {err}"
+            );
+        }
+
+        // Deterministically simulate file shrinking after metadata len is captured.
+        let file = tokio::fs::File::open(&src).await.unwrap();
+        let original_len = file.metadata().await.unwrap().len();
+        let truncate_file = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+        truncate_file.set_len(1024).unwrap();
+        drop(truncate_file);
+
+        let body = multipart_body(
+            file,
+            original_len,
+            b"--b\r\n\r\n".to_vec(),
+            b"\r\n--b--\r\n".to_vec(),
+        );
+        let err = body
+            .collect()
+            .await
+            .expect_err("shrunk file must fail multipart stream");
+        assert!(
+            err.to_string().contains("SW_TRANSFER_SOURCE_CHANGED"),
+            "{err}"
+        );
     }
 }

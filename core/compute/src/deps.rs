@@ -339,6 +339,13 @@ pub enum Transfer {
         offset: u64,
         len: u64,
     },
+    /// The request's body streams a file wrapped in `multipart/form-data` directly from disk
+    /// without buffering the full file in memory.
+    UploadMultipart {
+        path: PathBuf,
+        field: String,
+        filename: String,
+    },
     /// A successful answer's body streams into this new file up to `max_bytes` (when set),
     /// verifying whole-file SHA-256 against `expected_sha256` (when set) and removing the
     /// partial file on any error.

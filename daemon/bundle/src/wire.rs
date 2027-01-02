@@ -602,6 +602,7 @@ pub fn read_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn every_verb_has_one_name() {
@@ -769,6 +770,38 @@ mod tests {
         let text = serde_json::to_string(&download_bounded).expect("serialize");
         let back: WireTransfer = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(back, download_bounded);
+
+        let upload_multipart = WireTransfer::UploadMultipart {
+            handle: "xfer-3".into(),
+            field: "file".into(),
+            filename: "bundle.tar.gz".into(),
+        };
+        let text = serde_json::to_string(&upload_multipart).expect("serialize");
+        let back: WireTransfer = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, upload_multipart);
+
+        let wire_http = WireHttp::of(&sw_compute::HttpRequest {
+            socket: PathBuf::from("/tmp/broker.sock"),
+            method: "POST".into(),
+            path: "/files/upload".into(),
+            headers: Vec::new(),
+            body: None,
+            timeout: jiff::SignedDuration::from_secs(5),
+            limit: 1024,
+            transfer: sw_compute::Transfer::UploadMultipart {
+                path: PathBuf::from("forge-transfer:7"),
+                field: "file".into(),
+                filename: "app.bin".into(),
+            },
+        });
+        assert_eq!(
+            wire_http.transfer,
+            WireTransfer::UploadMultipart {
+                handle: "forge-transfer:7".into(),
+                field: "file".into(),
+                filename: "app.bin".into(),
+            }
+        );
     }
 
     #[test]

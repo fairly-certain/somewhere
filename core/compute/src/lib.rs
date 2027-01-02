@@ -98,12 +98,12 @@ pub use factory::{
 };
 pub use faults::{Fault, FaultKind, Faults};
 pub use file_transfer::{
-    AbortStagedRequest, CommitStagedReply, CommitStagedRequest, DownloadRangeReply,
-    DownloadRangeRequest, FileTransfer, FileTransferReply, MAX_STAGE_ID_LEN,
-    MAX_TRANSFER_CHUNK_BYTES, StageWriteReply, StageWriteRequest, TransferEntryKind,
-    TransferFuture, TransferStatReply, TransferStatRequest, download_file_streaming,
-    normalize_sha256_hex, sha256_hex, validate_stage_id, validate_transfer_mode,
-    validate_transfer_path,
+    AbortStagedRequest, CommitStagedReply, CommitStagedRequest, DownloadFileReply,
+    DownloadFileRequest, DownloadRangeReply, DownloadRangeRequest, FileTransfer, FileTransferReply,
+    MAX_STAGE_ID_LEN, MAX_TRANSFER_CHUNK_BYTES, StageWriteReply, StageWriteRequest,
+    TransferEntryKind, TransferFuture, TransferStatReply, TransferStatRequest, UploadFileRequest,
+    download_file_streaming, normalize_sha256_hex, sha256_hex, validate_stage_id,
+    validate_transfer_mode, validate_transfer_path,
 };
 pub use file_transfer_fallback::ExecutorTransferFallback;
 pub use guest_cas::{

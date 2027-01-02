@@ -207,16 +207,117 @@ fn has_header(headers: &[(String, String)], target: &str) -> bool {
     headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(target))
 }
 
+fn validate_multipart_names(field: &str, filename: &str) -> Result<String, String> {
+    if field.is_empty()
+        || field
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | ';'))
+    {
+        return Err(format!("invalid multipart field name {field:?}"));
+    }
+    if filename.is_empty() || filename.chars().any(char::is_control) {
+        return Err(format!("invalid multipart filename {filename:?}"));
+    }
+    let safe_filename: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\'))
+        .collect();
+    if safe_filename.is_empty() {
+        return Err(format!("invalid multipart filename {filename:?}"));
+    }
+    Ok(safe_filename)
+}
+
+fn multipart_boundary() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let r1 = RandomState::new().build_hasher().finish();
+    let r2 = RandomState::new().build_hasher().finish();
+    format!("----SwTransfer{r1:016x}{r2:016x}{seq:08x}")
+}
+
+/// Streams `head`, then chunks directly from [`FileRangeBody`], then `tail`, with exact
+/// `Content-Length` and O(1) memory.
+struct MultipartBody {
+    head: Option<Bytes>,
+    file: FileRangeBody,
+    tail: Option<Bytes>,
+    remaining: u64,
+}
+
+impl Body for MultipartBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.as_mut().get_mut();
+        if let Some(head) = this.head.take() {
+            this.remaining = this.remaining.saturating_sub(head.len() as u64);
+            return Poll::Ready(Some(Ok(Frame::data(head))));
+        }
+        if !this.file.is_end_stream() {
+            return match Pin::new(&mut this.file).poll_frame(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        this.remaining = this.remaining.saturating_sub(data.len() as u64);
+                    }
+                    Poll::Ready(Some(Ok(frame)))
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.tail = None;
+                    this.remaining = 0;
+                    Poll::Ready(Some(Err(e)))
+                }
+                Poll::Ready(None) => {
+                    if let Some(tail) = this.tail.take() {
+                        this.remaining = this.remaining.saturating_sub(tail.len() as u64);
+                        Poll::Ready(Some(Ok(Frame::data(tail))))
+                    } else {
+                        Poll::Ready(None)
+                    }
+                }
+            };
+        }
+        if let Some(tail) = this.tail.take() {
+            this.remaining = this.remaining.saturating_sub(tail.len() as u64);
+            return Poll::Ready(Some(Ok(Frame::data(tail))));
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.head.is_none() && self.file.is_end_stream() && self.tail.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
 async fn build_outgoing(
     destination: &str,
     path: &str,
     request: &Request,
 ) -> Result<hyper::Request<OutBody>, ProcessError> {
+    let is_multipart = matches!(request.transfer, Transfer::UploadMultipart { .. });
     let mut builder = hyper::Request::builder()
         .method(request.method.as_str())
         .uri(format!("/{destination}{path}"))
         .header("host", "broker");
     for (name, value) in &request.headers {
+        if is_multipart
+            && (name.eq_ignore_ascii_case("content-type")
+                || name.eq_ignore_ascii_case("content-length"))
+        {
+            continue;
+        }
         builder = builder.header(name.as_str(), value.as_str());
     }
     let body: OutBody = match &request.transfer {
@@ -243,6 +344,37 @@ async fn build_outgoing(
                 builder = builder.header("content-length", exact);
             }
             body.boxed()
+        }
+        Transfer::UploadMultipart {
+            path: file_path,
+            field,
+            filename,
+        } => {
+            let safe_filename = validate_multipart_names(field, filename).map_err(unanswered)?;
+            let (file, file_len) = FileRangeBody::open(file_path, 0, None).await?;
+            let boundary = multipart_boundary();
+            let head = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{safe_filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .into_bytes();
+            let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+            let total_len = (head.len() as u64)
+                .checked_add(file_len)
+                .and_then(|n| n.checked_add(tail.len() as u64))
+                .ok_or_else(|| unanswered("multipart upload size overflow"))?;
+            builder = builder
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("content-length", total_len);
+            MultipartBody {
+                head: Some(Bytes::from(head)),
+                file,
+                tail: Some(Bytes::from(tail)),
+                remaining: total_len,
+            }
+            .boxed()
         }
         Transfer::InMemory | Transfer::Download(_) | Transfer::DownloadBounded { .. } => {
             Full::new(Bytes::from(request.body.clone().unwrap_or_default()))

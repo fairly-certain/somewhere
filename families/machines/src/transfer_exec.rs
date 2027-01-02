@@ -1,22 +1,23 @@
 //! Execution handler for `machine.transfer.v1` (streaming verified file upload and download).
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use sw_compute::{
     AbortStagedRequest, CommitStagedRequest, FileTransferReply, MAX_TRANSFER_CHUNK_BYTES,
-    OperationContext, PublishMode, StageWriteRequest, TransferDirection, TransferState,
-    download_file_streaming, sha256_hex, transfer as compute_transfer, validate_transfer_mode,
-    validate_transfer_path,
+    OperationContext, ProviderError, PublishMode, StageWriteRequest, TransferDirection,
+    TransferState, UploadFileRequest, sha256_hex, transfer as compute_transfer,
+    validate_transfer_mode, validate_transfer_path,
 };
 use sw_kernel_types::EffectCall;
 use sw_verb::{Described, IdempotentWrite, Plain, Ran, Verb};
 
+#[path = "transfer_exec_download.rs"]
+mod download;
 use crate::handlers::{Instances, refused};
 use crate::reason;
 use crate::row::MachineName;
@@ -26,8 +27,7 @@ use crate::transfer_verbs::{
     route_kind_str, state_str, validate_local_file_path,
 };
 use crate::verb::{Failure, ran};
-
-static LOCAL_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+use download::run_download;
 
 pub(crate) fn describe_transfer_plan() -> Described {
     Described::new(
@@ -163,6 +163,7 @@ impl Verb for TransferRun {
                     &transfer_id,
                     input.mode,
                     caps.max_request_bytes,
+                    caps.binary_stream,
                     stage_only,
                 )
                 .await?
@@ -178,6 +179,7 @@ impl Verb for TransferRun {
                     &transfer_id,
                     input.mode,
                     caps.max_response_bytes,
+                    caps.binary_stream,
                     stage_only,
                 )
                 .await?
@@ -228,6 +230,7 @@ async fn run_upload(
     transfer_id: &str,
     requested_mode: Option<u32>,
     max_request_bytes: u64,
+    binary_stream: bool,
     stage_only: bool,
 ) -> Result<(u64, String, u32), Failure> {
     let lstat = std::fs::symlink_metadata(local_path).map_err(|e| {
@@ -264,8 +267,82 @@ async fn run_upload(
     }
     let raw_mode = requested_mode.unwrap_or_else(|| fstat.permissions().mode() & 0o777);
     let final_mode = validate_transfer_mode(raw_mode, &name.name)?;
-    let chunk_cap = max_request_bytes.min(MAX_TRANSFER_CHUNK_BYTES) as usize;
     let stage_id = format!("tx_{}", &sha256_hex(transfer_id.as_bytes())[..16]);
+
+    if binary_stream {
+        // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
+        let mut pre_hasher = Sha256::new();
+        let mut pre_buf = [0u8; 64 << 10];
+        let mut pre_size = 0u64;
+        loop {
+            let n = file.read(&mut pre_buf).map_err(|e| {
+                refused(
+                    compute_transfer::reason::SW_TRANSFER_INTEGRITY,
+                    format!("read local source: {e}"),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            pre_hasher.update(&pre_buf[..n]);
+            pre_size = pre_size.saturating_add(n as u64);
+        }
+        if pre_size != fstat.len() {
+            return Err(refused(
+                compute_transfer::reason::SW_TRANSFER_SOURCE_CHANGED,
+                format!(
+                    "local upload source changed size during hash ({} -> {pre_size})",
+                    fstat.len()
+                ),
+            )
+            .into());
+        }
+        let mut pre_hex = String::with_capacity(64);
+        for byte in pre_hasher.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(pre_hex, "{byte:02x}");
+        }
+        match ft
+            .upload_file(
+                op,
+                UploadFileRequest {
+                    machine: name.name.clone(),
+                    stage_id: stage_id.clone(),
+                    path: clean_remote.to_owned(),
+                    local_path: local_path.to_path_buf(),
+                    expected_size: pre_size,
+                    expected_sha256: pre_hex,
+                    mode: final_mode,
+                    stage_only,
+                },
+            )
+            .await
+        {
+            Ok(FileTransferReply::Ok(committed)) => {
+                return Ok((committed.size, committed.sha256, committed.mode));
+            }
+            Ok(FileTransferReply::NotRunning(state)) => {
+                return Err(refused(
+                    reason::SW_MACHINE_NOT_RUNNING,
+                    format!("{qualified} is {}", state.word()),
+                )
+                .into());
+            }
+            Err(ProviderError::Refused(ref r))
+                if r.reason == compute_transfer::reason::SW_TRANSFER_UNSUPPORTED =>
+            {
+                file.seek(SeekFrom::Start(0)).map_err(|e| {
+                    refused(
+                        compute_transfer::reason::SW_TRANSFER_INTEGRITY,
+                        format!("rewind local source: {e}"),
+                    )
+                })?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let chunk_cap = max_request_bytes.min(MAX_TRANSFER_CHUNK_BYTES) as usize;
     // ast-grep-ignore: no-hand-rolled-sha256 -- home(digest): streaming hash
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; chunk_cap];
@@ -370,118 +447,16 @@ async fn run_upload(
     Ok((committed.size, committed.sha256, committed.mode))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transfer execution parameters stay explicit and typed"
-)]
-async fn run_download(
-    ft: &dyn sw_compute::FileTransfer,
-    op: &OperationContext,
-    name: &MachineName,
-    qualified: &str,
-    local_path: &std::path::Path,
-    clean_remote: &str,
-    transfer_id: &str,
-    requested_mode: Option<u32>,
-    max_response_bytes: u64,
-    stage_only: bool,
-) -> Result<(u64, String, u32), Failure> {
-    let Some(parent) = local_path.parent() else {
-        return Err(refused(
-            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-            "local download path has no parent directory".to_owned(),
-        )
-        .into());
-    };
-    let seq = LOCAL_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".sw-tx-{}-{}-{seq}.tmp",
-        &sha256_hex(transfer_id.as_bytes())[..12],
-        std::process::id(),
-    ));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "private exclusive 0600 staging file beside download destination; synced and atomically renamed"
-    )]
-    let mut stage_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp_path)
-        .map_err(|e| {
-            refused(
-                compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-                format!("create local stage file: {e}"),
-            )
-        })?;
-    let step = max_response_bytes.min(MAX_TRANSFER_CHUNK_BYTES);
-    let dl_res = download_file_streaming(ft, op, &name.name, clean_remote, step, |chunk| {
-        stage_file
-            .write_all(chunk)
-            .map_err(|e| sw_compute::ProviderError::Failed {
-                reason: compute_transfer::reason::SW_TRANSFER_NO_SPACE,
-                message: format!("write local stage file: {e}"),
-            })
-    })
-    .await;
-    let committed = match dl_res {
-        Ok(FileTransferReply::Ok(c)) => c,
-        Ok(FileTransferReply::NotRunning(state)) => {
-            drop(stage_file);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(refused(
-                reason::SW_MACHINE_NOT_RUNNING,
-                format!("{qualified} is {}", state.word()),
-            )
-            .into());
-        }
-        Err(err) => {
-            drop(stage_file);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err.into());
-        }
-    };
-    let final_mode = requested_mode.unwrap_or(committed.mode) & 0o777;
-    let _ = stage_file.set_permissions(std::fs::Permissions::from_mode(if final_mode == 0 {
-        0o644
-    } else {
-        final_mode
-    }));
-    stage_file.sync_all().map_err(|e| {
-        let _ = std::fs::remove_file(&temp_path);
-        refused(
-            compute_transfer::reason::SW_TRANSFER_NO_SPACE,
-            format!("sync local stage file: {e}"),
-        )
-    })?;
-    drop(stage_file);
-    if stage_only {
-        // Leave the existing local destination untouched; verified bytes stay in the private stage file.
-        return Ok((committed.size, committed.sha256, final_mode));
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "atomic publication of verified private stage file to local download path"
-    )]
-    std::fs::rename(&temp_path, local_path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp_path);
-        refused(
-            compute_transfer::reason::SW_TRANSFER_PATH_UNSAFE,
-            format!("publish local download file: {e}"),
-        )
-    })?;
-    Ok((committed.size, committed.sha256, final_mode))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use sw_compute::{
-        CommitStagedReply, DownloadRangeReply, DownloadRangeRequest, FileTransfer, StageWriteReply,
-        TransferCapabilities, TransferEntryKind, TransferFuture, TransferStatReply,
-        TransferStatRequest,
+        CommitStagedReply, DownloadFileRequest, DownloadRangeReply, DownloadRangeRequest,
+        FileTransfer, StageWriteReply, TransferCapabilities, TransferEntryKind, TransferFuture,
+        TransferStatReply, TransferStatRequest,
     };
     use sw_kernel_types::{CapabilityName, DaemonId, DaemonIdentity, OperationId};
 
@@ -695,6 +670,7 @@ mod tests {
             "tx_stage1",
             Some(0o644),
             65536,
+            false,
             true,
         )
         .await
@@ -719,6 +695,7 @@ mod tests {
             "tx_stage2",
             None,
             65536,
+            false,
             true,
         )
         .await
@@ -875,6 +852,7 @@ mod tests {
             Some(0o644),
             4096,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -885,6 +863,504 @@ mod tests {
         assert_eq!(
             ft.committed.lock().unwrap().get("dist/big.bin").unwrap(),
             &payload
+        );
+    }
+
+    #[tokio::test]
+    async fn run_upload_and_download_use_streaming_fast_path_and_fall_back_when_unsupported() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct StreamingMockFt {
+            caps: TransferCapabilities,
+            stream_uploads: Arc<AtomicUsize>,
+            stream_downloads: Arc<AtomicUsize>,
+            chunk_writes: Arc<AtomicUsize>,
+            chunk_reads: Arc<AtomicUsize>,
+            unsupported: bool,
+            remote_bytes: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl FileTransfer for StreamingMockFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                self.caps.clone()
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                let d = self.remote_bytes.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: true,
+                        kind: Some(TransferEntryKind::Regular),
+                        size: d.len() as u64,
+                        mode: Some(0o644),
+                        sha256: Some(sha256_hex(&d)),
+                    }))
+                })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                self.chunk_reads.fetch_add(1, Ordering::AcqRel);
+                let d = self.remote_bytes.lock().unwrap().clone();
+                Box::pin(async move {
+                    let start = (req.offset as usize).min(d.len());
+                    let end = start.saturating_add(req.length as usize).min(d.len());
+                    let slice = d[start..end].to_vec();
+                    Ok(FileTransferReply::Ok(DownloadRangeReply {
+                        chunk_sha256: sha256_hex(&slice),
+                        eof: end == d.len(),
+                        total_size: d.len() as u64,
+                        offset: req.offset,
+                        data: slice,
+                    }))
+                })
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                self.chunk_writes.fetch_add(1, Ordering::AcqRel);
+                let remote = Arc::clone(&self.remote_bytes);
+                Box::pin(async move {
+                    if req.offset == 0 {
+                        *remote.lock().unwrap() = req.data.clone();
+                    } else {
+                        remote.lock().unwrap().extend_from_slice(&req.data);
+                    }
+                    Ok(FileTransferReply::Ok(StageWriteReply {
+                        bytes_written: req.data.len() as u64,
+                        chunk_sha256: sha256_hex(&req.data),
+                    }))
+                })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                let d = self.remote_bytes.lock().unwrap().clone();
+                Box::pin(async move {
+                    Ok(FileTransferReply::Ok(CommitStagedReply {
+                        size: d.len() as u64,
+                        sha256: sha256_hex(&d),
+                        mode: req.mode,
+                    }))
+                })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                Box::pin(async { Ok(FileTransferReply::Ok(())) })
+            }
+            fn upload_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: UploadFileRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                self.stream_uploads.fetch_add(1, Ordering::AcqRel);
+                let unsupported = self.unsupported;
+                let remote = Arc::clone(&self.remote_bytes);
+                Box::pin(async move {
+                    if unsupported {
+                        return Err(sw_compute::ProviderRefusal::new(
+                            compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
+                            "no fast path",
+                        )
+                        .into());
+                    }
+                    let data = std::fs::read(&req.local_path).unwrap();
+                    let sha = sha256_hex(&data);
+                    assert_eq!(data.len() as u64, req.expected_size);
+                    assert_eq!(sha, req.expected_sha256);
+                    *remote.lock().unwrap() = data;
+                    Ok(FileTransferReply::Ok(CommitStagedReply {
+                        size: req.expected_size,
+                        sha256: sha,
+                        mode: req.mode,
+                    }))
+                })
+            }
+            fn download_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: DownloadFileRequest,
+            ) -> TransferFuture<'a, sw_compute::DownloadFileReply> {
+                self.stream_downloads.fetch_add(1, Ordering::AcqRel);
+                let unsupported = self.unsupported;
+                let remote = Arc::clone(&self.remote_bytes);
+                Box::pin(async move {
+                    if unsupported {
+                        return Err(sw_compute::ProviderRefusal::new(
+                            compute_transfer::reason::SW_TRANSFER_UNSUPPORTED,
+                            "no fast path",
+                        )
+                        .into());
+                    }
+                    assert!(!req.local_path.exists(), "must pass non-existent temp path");
+                    let data = remote.lock().unwrap().clone();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test mock writes streamed file"
+                    )]
+                    std::fs::write(&req.local_path, &data).unwrap();
+                    Ok(FileTransferReply::Ok(sw_compute::DownloadFileReply {
+                        size: data.len() as u64,
+                        sha256: sha256_hex(&data),
+                    }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        let payload = b"fast-path-streaming-bytes".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let op = dummy_op();
+        let name = MachineName {
+            kind: Some("modal".into()),
+            name: "vm-1".into(),
+        };
+
+        // 1. binary_stream=true hits upload_file and download_file with zero chunk calls.
+        let mut caps = TransferCapabilities::bounded_exec_baseline(1);
+        caps.binary_stream = true;
+        let ft = StreamingMockFt {
+            caps: caps.clone(),
+            stream_uploads: Arc::new(AtomicUsize::new(0)),
+            stream_downloads: Arc::new(AtomicUsize::new(0)),
+            chunk_writes: Arc::new(AtomicUsize::new(0)),
+            chunk_reads: Arc::new(AtomicUsize::new(0)),
+            unsupported: false,
+            remote_bytes: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (sz, sha, _) = run_upload(
+            &ft,
+            &op,
+            &name,
+            "modal/vm-1",
+            &src,
+            "out.bin",
+            "tx_s1",
+            Some(0o644),
+            4096,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sz, payload.len() as u64);
+        assert_eq!(sha, sha256_hex(&payload));
+        assert_eq!(ft.stream_uploads.load(Ordering::Acquire), 1);
+        assert_eq!(ft.chunk_writes.load(Ordering::Acquire), 0);
+
+        let (dl_sz, dl_sha, _) = run_download(
+            &ft,
+            &op,
+            &name,
+            "modal/vm-1",
+            &dst,
+            "out.bin",
+            "tx_s2",
+            Some(0o644),
+            4096,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_sz, payload.len() as u64);
+        assert_eq!(dl_sha, sha256_hex(&payload));
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(ft.stream_downloads.load(Ordering::Acquire), 1);
+        assert_eq!(ft.chunk_reads.load(Ordering::Acquire), 0);
+
+        // 2. SW_TRANSFER_UNSUPPORTED rewinds and falls back cleanly to chunked loops.
+        let dst_fb = dir.path().join("dst-fb.bin");
+        let ft_fb = StreamingMockFt {
+            caps,
+            stream_uploads: Arc::new(AtomicUsize::new(0)),
+            stream_downloads: Arc::new(AtomicUsize::new(0)),
+            chunk_writes: Arc::new(AtomicUsize::new(0)),
+            chunk_reads: Arc::new(AtomicUsize::new(0)),
+            unsupported: true,
+            remote_bytes: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (sz, _, _) = run_upload(
+            &ft_fb,
+            &op,
+            &name,
+            "modal/vm-1",
+            &src,
+            "out.bin",
+            "tx_f1",
+            Some(0o644),
+            8,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sz, payload.len() as u64);
+        assert_eq!(ft_fb.stream_uploads.load(Ordering::Acquire), 1);
+        assert!(ft_fb.chunk_writes.load(Ordering::Acquire) > 1);
+        assert_eq!(*ft_fb.remote_bytes.lock().unwrap(), payload);
+
+        let (dl_sz, _, _) = run_download(
+            &ft_fb,
+            &op,
+            &name,
+            "modal/vm-1",
+            &dst_fb,
+            "out.bin",
+            "tx_f2",
+            Some(0o644),
+            8,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_sz, payload.len() as u64);
+        assert_eq!(std::fs::read(&dst_fb).unwrap(), payload);
+        assert_eq!(ft_fb.stream_downloads.load(Ordering::Acquire), 1);
+        assert!(ft_fb.chunk_reads.load(Ordering::Acquire) > 1);
+
+        // 3. binary_stream=false skips fast path completely.
+        let dst_no = dir.path().join("dst-no.bin");
+        let ft_no = StreamingMockFt {
+            caps: TransferCapabilities::bounded_exec_baseline(1),
+            stream_uploads: Arc::new(AtomicUsize::new(0)),
+            stream_downloads: Arc::new(AtomicUsize::new(0)),
+            chunk_writes: Arc::new(AtomicUsize::new(0)),
+            chunk_reads: Arc::new(AtomicUsize::new(0)),
+            unsupported: false,
+            remote_bytes: Arc::new(Mutex::new(Vec::new())),
+        };
+        run_upload(
+            &ft_no,
+            &op,
+            &name,
+            "modal/vm-1",
+            &src,
+            "out.bin",
+            "tx_n1",
+            Some(0o644),
+            4096,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        run_download(
+            &ft_no,
+            &op,
+            &name,
+            "modal/vm-1",
+            &dst_no,
+            "out.bin",
+            "tx_n2",
+            Some(0o644),
+            4096,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ft_no.stream_uploads.load(Ordering::Acquire), 0);
+        assert_eq!(ft_no.stream_downloads.load(Ordering::Acquire), 0);
+        assert_eq!(ft_no.chunk_writes.load(Ordering::Acquire), 1);
+        assert_eq!(ft_no.chunk_reads.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn run_download_preserves_remote_mode_and_honours_explicit_zero_mode() {
+        #[derive(Debug)]
+        struct ModeMockFt {
+            caps: TransferCapabilities,
+            remote_bytes: Vec<u8>,
+            remote_mode: Option<u32>,
+        }
+
+        impl FileTransfer for ModeMockFt {
+            fn capabilities(&self) -> TransferCapabilities {
+                self.caps.clone()
+            }
+            fn stat_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: TransferStatRequest,
+            ) -> TransferFuture<'a, TransferStatReply> {
+                let d = self.remote_bytes.clone();
+                let mode = self.remote_mode;
+                Box::pin(async move {
+                    Ok(FileTransferReply::Ok(TransferStatReply {
+                        exists: true,
+                        kind: Some(TransferEntryKind::Regular),
+                        size: d.len() as u64,
+                        mode,
+                        sha256: Some(sha256_hex(&d)),
+                    }))
+                })
+            }
+            fn download_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: DownloadRangeRequest,
+            ) -> TransferFuture<'a, DownloadRangeReply> {
+                let d = self.remote_bytes.clone();
+                Box::pin(async move {
+                    let start = (req.offset as usize).min(d.len());
+                    let end = start.saturating_add(req.length as usize).min(d.len());
+                    let slice = d[start..end].to_vec();
+                    Ok(FileTransferReply::Ok(DownloadRangeReply {
+                        chunk_sha256: sha256_hex(&slice),
+                        eof: end == d.len(),
+                        total_size: d.len() as u64,
+                        offset: req.offset,
+                        data: slice,
+                    }))
+                })
+            }
+            fn stage_write_range<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: StageWriteRequest,
+            ) -> TransferFuture<'a, StageWriteReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn commit_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: CommitStagedRequest,
+            ) -> TransferFuture<'a, CommitStagedReply> {
+                Box::pin(async { unreachable!() })
+            }
+            fn abort_staged_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                _req: AbortStagedRequest,
+            ) -> TransferFuture<'a, ()> {
+                Box::pin(async { unreachable!() })
+            }
+            fn download_file<'a>(
+                &'a self,
+                _op: &'a OperationContext,
+                req: DownloadFileRequest,
+            ) -> TransferFuture<'a, sw_compute::DownloadFileReply> {
+                let data = self.remote_bytes.clone();
+                Box::pin(async move {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "test mock writes streamed file"
+                    )]
+                    std::fs::write(&req.local_path, &data).unwrap();
+                    Ok(FileTransferReply::Ok(sw_compute::DownloadFileReply {
+                        size: data.len() as u64,
+                        sha256: sha256_hex(&data),
+                    }))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let op = dummy_op();
+        let name = MachineName {
+            kind: Some("modal".into()),
+            name: "vm-1".into(),
+        };
+        let mut caps = TransferCapabilities::bounded_exec_baseline(1);
+        caps.binary_stream = true;
+        let ft = ModeMockFt {
+            caps,
+            remote_bytes: b"#!/bin/sh\necho hi\n".to_vec(),
+            remote_mode: Some(0o755),
+        };
+
+        // 1. Streaming download with requested_mode=None preserves remote 0o755.
+        let exec_dst = dir.path().join("run.sh");
+        let (_, _, mode) = run_download(
+            &ft,
+            &op,
+            &name,
+            "modal/vm-1",
+            &exec_dst,
+            "run.sh",
+            "tx_m1",
+            None,
+            4096,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode, 0o755);
+        assert_eq!(
+            std::fs::metadata(&exec_dst).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // 2. Streaming download with requested_mode=Some(0o000) applies 0o000 on disk.
+        let zero_stream_dst = dir.path().join("zero-stream.bin");
+        let (_, _, mode) = run_download(
+            &ft,
+            &op,
+            &name,
+            "modal/vm-1",
+            &zero_stream_dst,
+            "run.sh",
+            "tx_m2",
+            Some(0o000),
+            4096,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode, 0o000);
+        assert_eq!(
+            std::fs::metadata(&zero_stream_dst)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o000
+        );
+
+        // 3. Chunked download with requested_mode=Some(0o000) also applies 0o000 on disk.
+        let zero_chunk_dst = dir.path().join("zero-chunk.bin");
+        let (_, _, mode) = run_download(
+            &ft,
+            &op,
+            &name,
+            "modal/vm-1",
+            &zero_chunk_dst,
+            "run.sh",
+            "tx_m3",
+            Some(0o000),
+            4096,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode, 0o000);
+        assert_eq!(
+            std::fs::metadata(&zero_chunk_dst)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o000
         );
     }
 }

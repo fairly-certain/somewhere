@@ -1007,7 +1007,11 @@ impl Remote {
         }
     }
 
-    fn handle(&self, path: &Path, direction: Direction) -> (String, (String, PathBuf, Direction)) {
+    pub(crate) fn handle(
+        &self,
+        path: &Path,
+        direction: Direction,
+    ) -> (String, (String, PathBuf, Direction)) {
         let handle = format!(
             "forge-transfer:{}",
             self.shared.handles.fetch_add(1, Ordering::SeqCst) + 1

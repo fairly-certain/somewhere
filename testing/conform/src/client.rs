@@ -149,6 +149,12 @@ async fn exchange(request: HttpRequest) -> Result<HttpResponse, ProcessError> {
                 .map_err(|e| failed(&socket, e))?;
             buf
         }
+        Transfer::UploadMultipart { .. } => {
+            return Err(failed(
+                &socket,
+                "Transfer::UploadMultipart is not supported by the conformance client",
+            ));
+        }
         _ => request.body.clone().unwrap_or_default(),
     };
     let mut builder = hyper::Request::builder()
@@ -158,7 +164,7 @@ async fn exchange(request: HttpRequest) -> Result<HttpResponse, ProcessError> {
     if request.body.is_some()
         || matches!(
             request.transfer,
-            Transfer::Upload(_) | Transfer::UploadRange { .. }
+            Transfer::Upload(_) | Transfer::UploadRange { .. } | Transfer::UploadMultipart { .. }
         )
     {
         builder = builder.header("content-type", "application/json");
@@ -210,7 +216,10 @@ async fn exchange(request: HttpRequest) -> Result<HttpResponse, ProcessError> {
                     body: Vec::new(),
                 });
             }
-            Transfer::InMemory | Transfer::Upload(_) | Transfer::UploadRange { .. } => {}
+            Transfer::InMemory
+            | Transfer::Upload(_)
+            | Transfer::UploadRange { .. }
+            | Transfer::UploadMultipart { .. } => {}
         }
     }
     let body = Limited::new(answer.into_body(), request.limit)

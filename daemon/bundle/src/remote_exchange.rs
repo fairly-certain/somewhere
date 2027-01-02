@@ -47,6 +47,34 @@ pub(crate) fn resolve_wire_transfer(
             offset: *offset,
             len: *len,
         }),
+        WireTransfer::UploadMultipart {
+            handle: h,
+            field,
+            filename,
+        } => {
+            if field.is_empty()
+                || field
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '\\' | ';'))
+            {
+                return Err(format!("invalid multipart field name {field:?}"));
+            }
+            if filename.is_empty() || filename.chars().any(char::is_control) {
+                return Err(format!("invalid multipart filename {filename:?}"));
+            }
+            let safe_filename: String = filename
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\\'))
+                .collect();
+            if safe_filename.is_empty() {
+                return Err(format!("invalid multipart filename {filename:?}"));
+            }
+            Ok(sw_compute::Transfer::UploadMultipart {
+                path: lookup(h, Direction::Upload)?,
+                field: field.clone(),
+                filename: safe_filename,
+            })
+        }
         WireTransfer::DownloadBounded {
             handle: h,
             max_bytes,
@@ -483,5 +511,63 @@ mod tests {
                 expected_sha256: Some(good_sha),
             }
         );
+
+        let multipart = resolve_wire_transfer(
+            &WireTransfer::UploadMultipart {
+                handle: "up-1".into(),
+                field: "file".into(),
+                filename: "a\"b\\c.tar.gz".into(),
+            },
+            &handles,
+        )
+        .expect("valid multipart upload");
+        assert_eq!(
+            multipart,
+            sw_compute::Transfer::UploadMultipart {
+                path: PathBuf::from("/tmp/source.bin"),
+                field: "file".into(),
+                filename: "abc.tar.gz".into(),
+            }
+        );
+
+        for bad in [
+            WireTransfer::UploadMultipart {
+                handle: "/etc/passwd".into(),
+                field: "file".into(),
+                filename: "a.bin".into(),
+            },
+            WireTransfer::UploadMultipart {
+                handle: "dn-1".into(),
+                field: "file".into(),
+                filename: "a.bin".into(),
+            },
+            WireTransfer::UploadMultipart {
+                handle: "up-1".into(),
+                field: "file\r\nX-Evil: 1".into(),
+                filename: "a.bin".into(),
+            },
+            WireTransfer::UploadMultipart {
+                handle: "up-1".into(),
+                field: "".into(),
+                filename: "a.bin".into(),
+            },
+            WireTransfer::UploadMultipart {
+                handle: "up-1".into(),
+                field: "file".into(),
+                filename: "a\nb.bin".into(),
+            },
+            WireTransfer::UploadMultipart {
+                handle: "up-1".into(),
+                field: "file".into(),
+                filename: "a\0b.bin".into(),
+            },
+            WireTransfer::UploadMultipart {
+                handle: "up-1".into(),
+                field: "file".into(),
+                filename: "\"\\".into(),
+            },
+        ] {
+            assert!(resolve_wire_transfer(&bad, &handles).is_err(), "{bad:?}");
+        }
     }
 }

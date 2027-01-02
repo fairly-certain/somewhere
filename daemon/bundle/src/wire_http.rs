@@ -22,6 +22,11 @@ pub enum WireTransfer {
         offset: u64,
         len: u64,
     },
+    UploadMultipart {
+        handle: String,
+        field: String,
+        filename: String,
+    },
     DownloadBounded {
         handle: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +76,15 @@ impl WireHttp {
                         len: *len,
                     }
                 }
+                sw_compute::Transfer::UploadMultipart {
+                    path,
+                    field,
+                    filename,
+                } => WireTransfer::UploadMultipart {
+                    handle: handle(path),
+                    field: field.clone(),
+                    filename: filename.clone(),
+                },
                 sw_compute::Transfer::DownloadBounded {
                     path,
                     max_bytes,
